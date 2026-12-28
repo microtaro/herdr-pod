@@ -4,6 +4,9 @@ use regex::Regex;
 use std::sync::LazyLock;
 static SKIP: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:#{1,6}(?:\s|$)|\||<!--|[\s*_=:-]+$)").unwrap());
+// Legacy editors sent the date only when the separator was a fullwidth colon.
+static DATE_IN_WORDS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}：").unwrap());
 static LINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:[-*]\s+)?(?:(\d{4}-\d{2}-\d{2})(?:\s*[:：–—-]\s*|\s+))?(.*)$").unwrap()
 });
@@ -218,6 +221,11 @@ pub fn change(db: &Store, op: &str, p: &V) -> Result<V> {
                         !requested.contains(['\n', '\r']),
                         "記憶は1行で指定してください"
                     );
+                    ensure!(
+                        DATE_IN_WORDS.is_match(requested),
+                        "指定した記憶は変更されました"
+                    );
+                    let lines: Vec<_> = prev.lines().collect();
                     let asked = facts(requested)
                         .into_iter()
                         .next()
@@ -225,7 +233,13 @@ pub fn change(db: &Store, op: &str, p: &V) -> Result<V> {
                     let mut found = rows
                         .iter()
                         .filter(matches_line)
-                        .find(|r| r["text"] == asked["text"] && r["date"] == asked["date"])
+                        .find(|r| {
+                            r["text"] == asked["text"]
+                                && r["date"] == asked["date"]
+                                && lines
+                                    .get(r.n("line") as usize)
+                                    .is_some_and(|line| line.contains(requested))
+                        })
                         .context("指定した記憶は変更されました")?
                         .clone();
                     found["date"] = V::Null;

@@ -23,7 +23,7 @@ pub fn serve() {
             assert!(text(&body["query"]).starts_with("query("));
             assert_eq!(body["variables"]["number"], 3);
             json!({"data":{"repositoryOwner":{"projectV2":{"items":{"pageInfo":{"hasNextPage":false},
-                "nodes":[{"content":{"url":"https://github.com/one/demo/pull/4","title":"Project row"}},{"content":null}]}}}}})
+                "nodes":[{"content":{"__typename":"PullRequest","url":"https://github.com/one/demo/pull/4","title":"Project row"}},{"content":null}]}}}}})
         } else {
             assert!(matches!(
                 path.as_str(),

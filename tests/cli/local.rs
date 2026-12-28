@@ -2640,4 +2640,35 @@ fn dated_fact_compatibility(t: &Lab) {
         "bots.memory.edit",
         json!({"botId":id,"fact":"2026-12-25：午後","text":"置換"}),
     );
+    // An old editor may only replace the exact dated words it received.
+    for fact in [
+        "2026-12-26：夜",
+        "2026-12-26 夜",
+        "2026-12-27:午後",
+        "2026-12-27： 午後",
+    ] {
+        t.reject(
+            "bots.memory.edit",
+            json!({"botId":id,"fact":fact,"text":"置換"}),
+        );
+    }
+    assert_eq!(t.profile(&id)["memory"], result["memory"]);
+    let duplicate = t.call(
+        "bot.save",
+        json!({
+            "name":"同じ日付","memory":"- 2026-12-27 午後\n- 2026-12-27：午後\n"
+        }),
+    )["bot"]
+        .take();
+    t.call(
+        "bots.memory.edit",
+        json!({"botId":duplicate,"fact":"2026-12-27：午後","text":"2026-12-27：夕方"}),
+    );
+    // Orca 1.4.324 applies a set of changed facts. The first line still
+    // states 午後, so no removal is recorded. The new fact is anchored
+    // after that line because the second line matched the legacy key.
+    assert_eq!(
+        t.profile(&duplicate)["memory"],
+        "- 2026-12-27 午後\n- 2026-12-27：夕方\n- 2026-12-27：午後\n"
+    );
 }

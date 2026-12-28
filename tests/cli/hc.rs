@@ -3453,6 +3453,7 @@ fn github_handoff(t: &Lab) {
     let project = t.call("bots.github.tasks", json!({"owner":"one","project":3}));
     let url = &tasks["tasks"][0]["url"];
     assert_eq!(project["tasks"][0]["url"], *url);
+    assert_eq!(project["tasks"][0]["pr"], true);
     let p = json!({"botId":b["bot"],"url":url,"note":"   Check this   ","request":"send-once"});
     let sent = t.call("bots.github.send", p.clone());
     let (data, _) = t.reply(&sent["chat"], "新規");
