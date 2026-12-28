@@ -1,17 +1,20 @@
 <!doctype html>
-<html lang="ja">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>Herdr Pod — Herdr で AI ボットとチームを組む</title>
-<meta name="description" content="Windows 版 Herdr Desktop で、役割の違う AI ボットが同じグループで相談し、仕事を分担できる非公式 mod。実際の画面と Windows・WSL の導入手順を紹介します。">
+<title>Herdr Pod — An AI team in Herdr Desktop</title>
+<meta name="description" content="Bring AI bots together in Herdr Desktop on Windows. See the interface, compare memory use and response times with Orca, and install on Windows or WSL.">
 <meta property="og:title" content="Herdr Pod">
 <meta property="og:type" content="website">
-<meta property="og:description" content="Herdr で AI ボットとチームを組む。Orca Bots に敬意を込めて。">
-<meta property="og:image" content="https://microtaro.github.io/herdr-pod/images/group.png">
-<meta property="og:image:alt" content="Herdr Pod のグループチャットと仕事の一覧">
-<meta property="og:locale" content="ja_JP">
+<meta property="og:description" content="An AI team in Herdr Desktop. Built as a tribute to Orca Bots.">
+<meta property="og:image" content="https://microtaro.github.io/herdr-pod/images/en/group.png">
+<meta property="og:image:alt" content="A group chat with a shared task list in Herdr Pod">
+<meta property="og:locale" content="en_US">
+<link rel="alternate" hreflang="en" href="index.html">
+<link rel="alternate" hreflang="ja" href="ja.html">
+<link rel="alternate" hreflang="x-default" href="index.html">
 <link rel="icon" href="fin.svg" type="image/svg+xml">
 <style>
 :root {
@@ -20,6 +23,7 @@
   --ink: #102e42;
   --sub: #3e5c6a;
   --teal: #006e70;
+  --orca: #516d99;
   --line: #b9d6d9;
   --foam: #fff;
   --sun: #ffce61;
@@ -37,6 +41,7 @@
     --ink:#effaf8;
     --sub:#bad2db;
     --teal:#77e4da;
+    --orca:#adc8f5;
     --line:#30515f;
     --foam:#0c212d;
     --terminal:#071820;
@@ -63,6 +68,13 @@ header {display:flex;align-items:center;justify-content:space-between;min-height
 .brand {gap:10px;font-size:25px;font-weight:750;letter-spacing:-.045em;line-height:1;color:var(--ink);text-decoration:none;white-space:nowrap}
 .mark {width:44px;height:38px}
 nav.row {gap:clamp(16px,2.7vw,44px);font-size:14px;font-weight:600}
+.languages {display:flex;align-items:center;gap:4px;font-size:13px;font-weight:600;white-space:nowrap;color:var(--sub)}
+.languages > * {padding:5px 9px;border-radius:7px}
+.languages [aria-current] {color:var(--ink);background:var(--tab)}
+.languages a:hover {color:var(--teal)}
+header .languages {order:1}
+.foot {align-items:center}
+:lang(en) h1 {word-break:normal;letter-spacing:-.045em}
 nav a {text-decoration:none;color:var(--ink);white-space:nowrap}
 nav a:hover {color:var(--teal)}
 .github {gap:8px}
@@ -96,8 +108,35 @@ figcaption {position:relative;display:grid;gap:12px;padding-top:21px;justify-ite
 #scenes {justify-content:center}
 #caption {font-size:14px;min-height:1.8em;text-align:center;color:var(--sub);text-wrap:pretty}
 .label {font-size:12px;color:var(--sub)}
-#install,.thanks {width:min(90%,1140px);margin-inline:auto}
-#install {padding-block:80px;display:grid;gap:35px}
+#performance,#install,.thanks {width:min(90%,1140px);margin-inline:auto}
+#performance,#install {padding-block:80px;display:grid;gap:35px}
+#performance {border-bottom:1px solid var(--line)}
+.conditions {display:grid;gap:12px}
+.conditions time {font-size:14px;color:var(--sub)}
+.conditions p,.metrics p,.method {font-size:15px;color:var(--sub)}
+.metrics {display:grid;grid-template-columns:1fr 1fr;gap:clamp(32px,5vw,84px)}
+.metrics section {min-width:0;display:grid;grid-template-rows:auto auto 1fr;gap:14px}
+.metrics h3 {font-size:21px}
+.metrics h3 span {color:var(--sub);font-size:15px;font-weight:500}
+.metrics table {width:100%;border-collapse:collapse;table-layout:fixed;font-variant-numeric:tabular-nums}
+.metrics th,.metrics td {text-align:left;font-weight:600;padding:9px 0}
+.metrics tr {border-bottom:1px solid var(--line)}
+.metrics th {font-size:14px}
+.metrics th:first-child {width:30%;color:var(--sub)}
+.metrics tr>:nth-child(2) {color:var(--teal)}
+.metrics tr>:nth-child(3) {color:var(--orca)}
+.metrics td {font-size:20px;line-height:1.4}
+.metrics td::after {
+  content:"";display:block;height:7px;margin:5px 12% 4px 0;border-radius:3px;
+  background:linear-gradient(to right,currentColor calc(100% * var(--n) / var(--max)),var(--sea) 0);
+}
+.metrics strong {color:var(--ink)}
+.method {display:grid;gap:12px}
+.method summary {cursor:pointer;color:var(--teal);font-weight:650;padding-block:8px}
+.method summary:focus-visible {outline:3px solid var(--teal);outline-offset:3px}
+.method dl {display:grid;grid-template-columns:auto 1fr;gap:12px 24px;margin:10px 0 0}
+.method dt {font-weight:650;color:var(--ink)}
+.method dd {margin:0;max-width:66em}
 h2 {font-size:clamp(29px,2.8vw,42px);letter-spacing:-.045em}
 .intro-head {display:flex;align-items:center;justify-content:space-between;gap:22px;flex-wrap:wrap}
 #systems {padding:5px;border:1px solid var(--line);border-radius:12px}
@@ -150,17 +189,25 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
   .desc {max-width:36em;font-size:16px}
   h1 {font-size:clamp(38px,6vw,50px)}
   h1 br {display:none}
-  #install,.thanks {width:min(90%,760px)}
-  #install {padding-block:54px;gap:26px}
+  #performance,#install,.thanks {width:min(90%,760px)}
+  #performance,#install {padding-block:54px;gap:26px}
   .guide,.thanks {grid-template-columns:100%;gap:32px}
   .steps {gap:22px}
   .thanks {gap:16px;padding-block:44px}
+}
+@media (max-width:780px) {
+  header {flex-wrap:wrap;gap:8px;padding-top:12px}
+  header .languages {order:0}
+  nav.row {width:100%;justify-content:space-between;gap:8px;padding-block:5px;border-block:1px solid var(--line)}
+  .metrics {grid-template-columns:100%}
+  .method dl {grid-template-columns:1fr;gap:5px}
+  .method dd {margin-bottom:9px}
 }
 @media (max-width:610px) {
   .brand {font-size:21px;gap:7px}
   .mark {width:35px}
   nav.row {font-size:13px;gap:14px}
-  nav .optional {display:none}
+  .languages > * {padding:4px 7px}
   .github {gap:5px}
   .hero {padding-block:20px 34px;gap:15px}
   h1 br {display:block}
@@ -176,7 +223,12 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
   #scenes {display:grid;width:100%;grid-template-columns:1fr 1fr}
   #scenes button {font-size:14px;min-height:40px}
   #caption {font-size:13px;text-align:left;min-height:3.6em}
-  #install {padding-block:43px}
+  #performance,#install {padding-block:43px}
+  #performance h2 {font-size:clamp(24px,6.7vw,29px)}
+  .metrics td {font-size:18px}
+  .metrics h3 {font-size:18px}
+  .metrics th {font-size:13px}
+  .conditions .intro-head {gap:8px}
   .intro-head {gap:18px}
   #systems {width:100%}
   #systems button {flex:1}
@@ -186,21 +238,29 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
   .steps li {padding-left:40px}
   .foot {gap:9px}
 }
+@media (max-width:400px) {
+  .languages > * {padding:4px 5px}
+  nav.row {gap:6px;font-size:12px}
+  .brand {font-size:19px;gap:5px}
+  .mark {width:30px}
+  .github svg {display:none}
+}
 @media (prefers-reduced-motion:reduce) {:root {scroll-behavior:auto}}
 </style>
 </head>
 <body id="top">
 <div class="sky">
 <header class="wrap">
-  <a class="row brand" href="#top" aria-label="Herdr Pod トップ">
+  <a class="row brand" href="#top" aria-label="Herdr Pod home">
     <svg class="mark" viewBox="0 0 54 42" aria-hidden="true">
       <path fill="currentColor" d="M2 27c7-1 12-4 17-12C23 8 30 3 39 4c-6 6-7 14 0 21-5 4-12 5-19 2-6-2-11-2-18 0Z"/>
       <path d="M4 34q7-5 17-1t18-1q6-3 11-2" fill="none" stroke="var(--teal)" stroke-width="5" stroke-linecap="round"/>
       <circle cx="46" cy="13" r="4" fill="var(--sun)"/>
     </svg>Herdr Pod
   </a>
-  <nav class="row" aria-label="メイン">
-    <a href="#gallery" class="optional">画面</a><a href="#install">導入手順</a>
+  <div class="languages" aria-label="Language" role="group"><span aria-current="page" lang="en">English</span><a href="ja.html" hreflang="ja" lang="ja">日本語</a></div>
+  <nav class="row" aria-label="Main">
+    <a href="#gallery">Screens</a><a href="#performance">Performance</a><a href="#install">Install</a>
     <a class="github row" href="https://github.com/microtaro/herdr-pod">GitHub <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 14 14 4M4 4h10v10"/></svg></a>
   </nav>
 </header>
@@ -209,12 +269,12 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
 <div class="sky">
   <section class="hero wrap" aria-labelledby="title">
     <div class="intro">
-      <p class="row kicker">Windows 版 Herdr Desktop 用 mod</p>
-      <h1 id="title">Herdr に、<br><em>AI のチームを。</em></h1>
-      <p class="desc">設計をソラに、実装をリクに、レビューをナギに。ひとつのグループでボット同士が相談し、進行役のミナがみんなの答えをまとめます。</p>
+      <p class="row kicker">Herdr Desktop mod for Windows</p>
+      <h1 id="title">Your AI team <br><em>in Herdr.</em></h1>
+      <p class="desc">Sora designs, Riku builds, and Nagi reviews. They talk to each other in one group chat, and Mina brings their answers together.</p>
       <div class="intro-links">
-        <a class="action" href="#install">導入手順を見る <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M10 2v15m-7-7 7 7 7-7"/></svg></a>
-        <a class="small-link" href="#thanks">Inspired by Orca Bots</a>
+        <a class="action" href="#install">Install Herdr Pod <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M10 2v15m-7-7 7 7 7-7"/></svg></a>
+        <a class="small-link" href="#thanks">A tribute to Orca Bots</a>
       </div>
     </div>
     <figure id="gallery" class="showcase">
@@ -240,27 +300,77 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
           <svg x="24" y="52" width="104" height="76" viewBox="368 2128 312 228"><image href="images/reviewer.webp" width="2656" height="2968"/></svg>
         </svg>
       </svg>
-      <a id="expand" class="screen" href="images/group.png" aria-label="グループチャットの画面を拡大">
-        <img id="shot" src="images/group.png" width="1350" height="832" alt="タイマーの設計について4人のボットが意見を交わすグループチャット">
+      <a id="expand" class="screen" href="images/en/group.png" aria-label="Enlarge group chat">
+        <img id="shot" src="images/en/group.png" width="1350" height="832" alt="Four bots discuss a focus timer, with their tasks listed beside the chat">
         <span class="enlarge"><svg viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" fill="none" aria-hidden="true"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg></span>
       </a>
       <figcaption>
-        <div id="scenes" class="switches" role="group" aria-label="画面を選ぶ">
-          <button type="button" aria-pressed="true" data-id="group">グループ</button>
-          <button type="button" aria-pressed="false" data-id="faces">ボット設定</button>
-          <button type="button" aria-pressed="false" data-id="assign">担当別の依頼</button>
-          <button type="button" aria-pressed="false" data-id="task">仕事の詳細</button>
+        <div id="scenes" class="switches" role="group" aria-label="Choose a screenshot">
+          <button type="button" aria-pressed="true" data-id="group">Group chat</button>
+          <button type="button" aria-pressed="false" data-id="faces">Bot settings</button>
+          <button type="button" aria-pressed="false" data-id="assign">Assignments</button>
+          <button type="button" aria-pressed="false" data-id="task">Task details</button>
         </div>
-        <p id="caption" aria-live="polite">タイマーの設計を相談。会話の横で、進行中の仕事と確認待ちの項目を見渡せます。</p>
-        <p class="label">Windows 版 Herdr の実際の画面です。会話と仕事は架空の例です。</p>
+        <p id="caption" aria-live="polite">The team plans a focus timer. See who’s working on each task and which decisions still need your input.</p>
+        <p class="label">Captured in Herdr on Windows. The mod’s controls are in Japanese. Chats and tasks are fictional examples.</p>
       </figcaption>
     </figure>
   </section>
 </div>
+<section id="performance" aria-labelledby="performance-title">
+  <div class="conditions">
+    <div class="intro-head">
+      <h2 id="performance-title">Memory use and response time</h2>
+      <time datetime="2026-12-28">Measured on December 28, 2026</time>
+    </div>
+    <p>We asked a group of three bots running Codex, Claude Code, and agy the same three arithmetic questions on one Windows 11 Pro PC. Each value is the average of two runs per app.</p>
+  </div>
+  <div class="metrics">
+    <section aria-labelledby="memory-title">
+      <h3 id="memory-title">Private working set <span>(MiB)</span></h3>
+      <table aria-labelledby="memory-title" style="--max:1300">
+        <thead><tr><th scope="col">Stage</th><th scope="col">Herdr Pod</th><th scope="col">Orca</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">Before</th><td style="--n:101.3">101.3</td><td style="--n:904.1">904.1</td></tr>
+          <tr><th scope="row">Peak</th><td style="--n:352.4">352.4</td><td style="--n:1211.3">1,211.3</td></tr>
+          <tr><th scope="row">After</th><td style="--n:343.9">343.9</td><td style="--n:1073.5">1,073.5</td></tr>
+        </tbody>
+      </table>
+      <p>In these runs, <strong>Herdr Pod used 70.9% less memory at peak</strong> than Orca. We measured each app and its child processes with personal CLI settings disabled.</p>
+    </section>
+    <section aria-labelledby="reply-title">
+      <h3 id="reply-title">Time for all three bots to reply <span>(seconds)</span></h3>
+      <table aria-labelledby="reply-title" style="--max:8">
+        <thead><tr><th scope="col">Question</th><th scope="col">Herdr Pod</th><th scope="col">Orca</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">First</th><td style="--n:7.25">7.25</td><td style="--n:7.49">7.49</td></tr>
+          <tr><th scope="row">Second</th><td style="--n:3.72">3.72</td><td style="--n:4.45">4.45</td></tr>
+          <tr><th scope="row">Third</th><td style="--n:4.78">4.78</td><td style="--n:5.06">5.06</td></tr>
+        </tbody>
+      </table>
+      <p>For the second and third questions, <strong>Herdr Pod averaged 4.25 seconds and Orca 4.76</strong>. This includes model and network time. The sample was small, and Orca was faster on some turns.</p>
+    </section>
+  </div>
+  <details class="method">
+    <summary>Test setup, memory breakdown, and time to load screen data</summary>
+    <dl>
+      <dt>Test setup</dt>
+      <dd>We compared Herdr Desktop 0.1.21, hc 0.1.23, and Bots v58 with Orca 1.4.323. Both the UI and bots ran on Windows. Each run used a fresh profile, one terminal, and a group chat in a window of the same size.</dd>
+      <dt>Memory</dt>
+      <dd>About every 100 ms we summed the private working sets of the app, terminal, AI command-line tools, and their child processes. Herdr totals include hc and the Pod background service. “Before” is the median for the 10 seconds before sending. “After” is the median from 15 to 30 seconds after the last reply. Peak is the highest sample from the first send to the final reply. We excluded shared memory and dedicated GPU memory.</dd>
+      <dt>At peak</dt>
+      <dd>The AI tools and their child processes used 232.3 MiB in Herdr Pod and 225.4 MiB in Orca. The remaining processes used 120.1 and 985.9 MiB, respectively. In a separate run with personal settings that launched a browser and MCP servers, Herdr Pod reached 1,315.5 MiB in total.</dd>
+      <dt>Response times</dt>
+      <dd>We timed each turn from sending to everyone until all three replies appeared in the chat history. Across the four follow-up turns per app, Herdr Pod took 3.41–5.89 seconds and Orca took 3.76–6.31 seconds. We only tested short arithmetic questions. Coding and long-running tasks were outside the test.</dd>
+      <dt>Screen data</dt>
+      <dd>In a separate test on December 27, after we added persistent connections, Herdr fetched data for a screen in a median of 3.0 ms from Windows and 3.5 ms from WSL. We took 24 readings per host, excluding the initial connection, rendering, and AI response time.</dd>
+    </dl>
+  </details>
+</section>
 <section id="install" aria-labelledby="install-title">
   <div class="intro-head">
-    <h2 id="install-title">Herdr に追加する</h2>
-    <div id="systems" class="switches" role="group" aria-label="ボットの実行先">
+    <h2 id="install-title">Add Herdr Pod to Herdr</h2>
+    <div id="systems" class="switches" role="group" aria-label="Where the bots run">
       <button type="button" aria-pressed="true" data-id="windows">Windows</button>
       <button type="button" aria-pressed="false" data-id="wsl">WSL</button>
     </div>
@@ -268,47 +378,48 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
   <div class="guide">
     <ol class="steps">
       <li>
-        <h3>実行先を選ぶ</h3>
-        <p>Windows 版 <a href="https://github.com/herdrdev/herdr-app">Herdr Desktop</a> の Settings → Machines → This computer で<span id="machine"> Windows </span>を選びます。再起動して通常の画面が開いたら、Herdr を閉じます。</p>
+        <h3>Choose where to run your bots</h3>
+        <p>In <a href="https://github.com/herdrdev/herdr-app">Herdr Desktop</a> for Windows, go to Settings → Machines → This computer and select <span id="machine">Windows</span>. Restart Herdr, wait for the main window to open, then close it.</p>
       </li>
       <li>
-        <h3>コマンドを用意する</h3>
-        <p id="tools">Windows 側に hc、Git、Rust と Cargo、Visual Studio の C++ ビルドツールを用意します。</p>
-        <p>Codex、Claude Code、Antigravity CLI など、使う AI の CLI に同じ実行先でログインします。Orca のインストールは不要です。</p>
+        <h3>Prepare your tools</h3>
+        <p id="tools">On Windows, install hc, Git, Rust with Cargo, and the Visual Studio C++ Build Tools.</p>
+        <p>On the same host, sign in to the AI tools you plan to use, such as Codex, Claude Code, or Antigravity CLI. You can use Herdr Pod without installing Orca.</p>
       </li>
       <li>
-        <h3>チェック後に配置する</h3>
-        <p>ソースからビルドし、<code>herdr-app check</code> の結果と配置先を確認します。配置が済んだら Herdr を開き、コマンドパレットで「Bots を開く」を選んでください。</p>
+        <h3>Check the mod and install it</h3>
+        <p>Build from source. Check the output of <code>herdr-app check</code> and the installation path. After installation, open Herdr and choose <span lang="ja">「Bots を開く」</span> (Open Bots) from the command palette.</p>
       </li>
     </ol>
     <div class="commands">
       <div class="console">
-        <div class="console-head"><span id="shell">PowerShell でビルドと確認</span><button class="copy" type="button" data-copy="check">コピー</button></div>
+        <div class="console-head"><span id="shell">Build and check in PowerShell</span><button class="copy" type="button" data-copy="check">Copy</button></div>
         <pre tabindex="0"><code id="check">git clone https://github.com/microtaro/herdr-pod.git
 cd herdr-pod
 .\scripts\bots-mod.ps1</code></pre>
       </div>
       <div class="console">
-        <div class="console-head"><span>確認が通ったら同じ端末で配置</span><button class="copy" type="button" data-copy="place">コピー</button></div>
+        <div class="console-head"><span>If the check passes, use the same shell</span><button class="copy" type="button" data-copy="place">Copy</button></div>
         <pre tabindex="0"><code id="place">.\scripts\bots-mod.ps1 -Install</code></pre>
       </div>
-      <p id="where">画面とボットはどちらも Windows で動きます。既存の同名 mod は上書きしません。</p>
-      <p class="note">会話と記憶は実行先に平文で保存されます。以前の Bots の記録がある場合は、初回起動前に保存先をバックアップしてください。</p>
+      <p id="where">Both the UI and the bots run on Windows. The installer leaves any existing mod of the same name in place.</p>
+      <p class="note">The host stores chats and bot memory in plain text. If you’ve used Bots before, back up its data before the first launch.</p>
     </div>
   </div>
   <div class="below">
-    <h3>最初の会話を始める</h3>
-    <p>「＋ 新規ボット」で役割の違う二人を作り、「＋ グループチャット」で選びます。宛先を「全員」にしたら、タイマーの最初の画面について二人に聞いてみましょう。</p>
-    <a href="https://github.com/microtaro/herdr-pod#readme">保存先や権限について README で確認する ↗</a>
+    <h3>Start a conversation</h3>
+    <p>Use <span lang="ja">「＋ 新規ボット」</span> (New bot) to create two bots with different roles. Select both under <span lang="ja">「＋ グループチャット」</span> (Group chat). Choose <span lang="ja">「全員」</span> (Everyone) and ask what the first screen of a focus timer should look like.</p>
+    <a href="https://github.com/microtaro/herdr-pod#readme">Storage and permissions in the README (Japanese) ↗</a>
   </div>
 </section>
 <div class="sky">
   <section id="thanks" class="thanks" aria-labelledby="thanks-title">
-    <h2 id="thanks-title">Orca Bots に<br>敬意を込めて。</h2>
+    <h2 id="thanks-title">A tribute to <br>Orca Bots</h2>
     <div class="thanks-copy">
-      <p>一人ずつに自分の居場所と記憶があり、必要なときにチームを組める。<a href="https://github.com/stablyai/orca">Orca Bots</a> のこの発想を Herdr で使いたくて、シャチの群れを表す「Pod」と名付けました。</p>
-      <p>設計やボットの表情、衣装、テンプレート、スキルを公開してくださった Orca の開発チームと、mod の仕組みや <a href="https://github.com/herdrdev/herdr-core">hc</a> を提供してくださった Herdr の開発チームに感謝します。</p>
-      <p>Herdr Pod は独立した非公式プロジェクトです。</p>
+      <p>Each bot has a home and a memory of its own. When a task calls for a team, the bots can work together. Our goal is to reproduce the ideas and inner workings of <a href="https://github.com/stablyai/orca">Orca Bots</a> as faithfully as possible in Herdr.</p>
+      <p>We follow Orca Bots closely, from how the interface looks and feels to how bots keep memories, talk to one another, and hand work to Workers. Even the name is a nod to Orca. A group of orcas is called a pod.</p>
+      <p>Thank you to the Orca team for sharing their designs, bot faces, outfits, templates, and skills, and to the Herdr team for the mod system and <a href="https://github.com/herdrdev/herdr-core">hc</a>.</p>
+      <p>Herdr Pod is an independent, unofficial project.</p>
     </div>
   </section>
 </div>
@@ -316,13 +427,14 @@ cd herdr-pod
 <footer class="wrap foot">
   <span>Herdr Pod © 2026 microtaro · <a href="LICENSE.txt">MIT License</a></span>
   <span>Orca © 2026 Lovecast Inc. · <a href="ORCA-LICENSE.txt">Orca MIT License</a></span>
+  <div class="languages" aria-label="Language" role="group"><span aria-current="page" lang="en">English</span><a href="ja.html" hreflang="ja" lang="ja">日本語</a></div>
 </footer>
 <dialog id="preview" aria-labelledby="preview-title">
   <div class="dialog-bar">
     <strong id="preview-title"></strong>
     <div class="row">
-      <button id="zoom" type="button">原寸で見る</button>
-      <button id="close" type="button" autofocus>閉じる ×</button>
+      <button id="zoom" type="button">Actual size</button>
+      <button id="close" type="button" autofocus>Close ×</button>
     </div>
   </div>
   <div id="pan" tabindex="0"><img alt="" id="large"></div>
@@ -330,11 +442,16 @@ cd herdr-pod
 <script>
 "use strict";
 const get = id => document.getElementById(id);
+function keepSection() {
+  for (const link of document.querySelectorAll("a[hreflang]")) link.hash = location.hash;
+}
+keepSection();
+window.addEventListener("hashchange", keepSection);
 const scenes = {
   group: [get("shot").alt, get("caption").textContent],
-  faces: ["ミナのボット設定で顔と衣装を選ぶ画面", "進行役のミナに役割を伝えます。顔や衣装を選ぶと、会話の中でも担当を見分けられます。"],
-  assign: ["ソラ、ナギ、リクに別々の依頼文を用意した画面", "ソラには操作の設計、ナギにはテスト、リクには実装の相談を。ミナが三人の回答をまとめます。"],
-  task: ["通知音について判断を待っている仕事の詳細画面", "通知音は必要か、判断を待つ仕事を確認。ここからコメントを残したり、Worker を起動したりできます。"]
+  faces: ["Mina’s bot settings with a choice of faces and outfits", "Give Mina the role of coordinator. A face and an outfit help you spot each bot in the chat."],
+  assign: ["Separate instructions for Sora, Nagi, and Riku", "Ask Sora to design the controls, Nagi to plan a test, and Riku to think through implementation. Mina collects all three replies."],
+  task: ["A task waiting for a decision about the timer alert", "Should the timer play a sound? Open the task to leave a comment or start a Worker."]
 };
 function switcher(id, onSelect) {
   const buttons = Array.from(get(id).querySelectorAll("button"));
@@ -354,16 +471,16 @@ function switcher(id, onSelect) {
 }
 switcher("scenes", (id, name) => {
   const [alt, text] = scenes[id];
-  get("shot").src = "images/" + id + ".png";
+  get("shot").src = "images/en/" + id + ".png";
   get("shot").alt = alt;
   get("expand").href = get("shot").src;
-  get("expand").setAttribute("aria-label", name + "の画面を拡大");
+  get("expand").setAttribute("aria-label", "Enlarge " + name.toLowerCase());
   get("caption").textContent = text;
 });
 const dialog = get("preview");
 function zoom(full) {
   get("pan").classList.toggle("full", full);
-  get("zoom").textContent = full ? "全体を見る" : "原寸で見る";
+  get("zoom").textContent = full ? "Fit to window" : "Actual size";
   get("pan").scrollTo(0, 0);
 }
 get("expand").addEventListener("click", event => {
@@ -381,16 +498,16 @@ dialog.addEventListener("click", event => { if (event.target === dialog) dialog.
 const windows = {};
 for (const key of ["machine", "tools", "shell", "check", "place", "where"]) windows[key] = get(key).textContent;
 const wsl = {
-  machine: " Ubuntu などの WSL 環境",
-  tools: "WSL 側に hc、Git、Rust と Cargo、C コンパイラーを用意します。",
-  shell: "WSL の Bash でビルドと確認",
+  machine: "a WSL distribution such as Ubuntu",
+  tools: "In WSL, install hc, Git, Rust with Cargo, and a C compiler.",
+  shell: "Build and check in WSL Bash",
   check: windows.check.split("\n").slice(0, 2).concat("bash scripts/bots-mod.sh --check").join("\n"),
   place: "bash scripts/bots-mod.sh --install",
-  where: "画面は Windows、実行と記録は WSL です。配置後も WSL のフォルダーから起動するため、移動や削除は避けてください。"
+  where: "The UI runs on Windows. The bots run and store their data in WSL. Herdr starts the mod from its WSL folder, so keep that folder in place."
 };
 switcher("systems", id => {
   for (const [key, value] of Object.entries(id === "wsl" ? wsl : windows)) get(key).textContent = value;
-  for (const button of document.querySelectorAll(".copy")) button.textContent = "コピー";
+  for (const button of document.querySelectorAll(".copy")) button.textContent = "Copy";
 });
 for (const button of document.querySelectorAll(".copy")) {
   button.setAttribute("aria-live", "polite");
@@ -398,17 +515,17 @@ for (const button of document.querySelectorAll(".copy")) {
     const code = get(button.dataset.copy);
     try {
       await navigator.clipboard.writeText(code.textContent);
-      button.textContent = "コピーしました";
+      button.textContent = "Copied";
     } catch {
       const range = document.createRange();
       range.selectNodeContents(code);
       const selection = window.getSelection();
       selection.removeAllRanges();
       selection.addRange(range);
-      button.textContent = "選択しました";
+      button.textContent = "Selected";
     }
     clearTimeout(button.reset);
-    button.reset = setTimeout(() => { button.textContent = "コピー"; }, 2400);
+    button.reset = setTimeout(() => { button.textContent = "Copy"; }, 2400);
   });
 }
 </script>

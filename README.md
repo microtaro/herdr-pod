@@ -2,11 +2,13 @@
 
 **Windows版 [Herdr Desktop](https://github.com/herdrdev/herdr-app) で、役割の違うAIボットを同じ会話に招き、仕事を分担できる非公式modです。**
 
-[Orca Bots](https://github.com/stablyai/orca) に敬意を込めて、シャチの群れを表す「Pod」と名付けました。一体ずつのボットに自分のホームと記憶があり、必要なときにチームを組める。その発想をHerdrでも使いたくて作りました。設計やコード、ボットたちの表情まで公開してくださったOrcaの開発チームに感謝します。
+それぞれのボットが専用のホームと記憶を持ち、必要なときにチームを組む。Herdr Podは、[Orca Bots](https://github.com/stablyai/orca) の**発想や仕組みをHerdr上でできる限り忠実に再現すること**を目指しています。画面や操作感から、記憶の残し方、ボット同士の連絡、Workerへの仕事の引き継ぎまで、Orca Botsをお手本にしています。
 
-Herdr Pod is an independent project inspired by Orca Bots. It brings group chat and task delegation to [Herdr Desktop](https://github.com/herdrdev/herdr-app) using Rust and [herdr-core (`hc`)](https://github.com/herdrdev/herdr-core). You can run it on Windows or WSL without installing Orca.
+シャチの群れを表す「Pod」という名前にも、Orca Botsへの敬意を込めました。設計やコード、ボットたちの表情まで公開してくださったOrcaの開発チームに感謝します。
 
-**[画面と導入手順を見る](https://microtaro.github.io/herdr-pod/)** ・ [ボット設定](site/images/faces.png) ・ [担当別の依頼](site/images/assign.png) ・ [仕事の詳細](site/images/task.png)
+Herdr Pod is an independent mod that aims to reproduce the user experience and inner workings of Orca Bots as faithfully as possible on [Herdr Desktop](https://github.com/herdrdev/herdr-app). It runs on Windows or WSL using Rust and [herdr-core (`hc`)](https://github.com/herdrdev/herdr-core). You can use it without installing Orca.
+
+**[English](https://microtaro.github.io/herdr-pod/) ・ [日本語](https://microtaro.github.io/herdr-pod/ja.html)** ・ [メモリ使用量と応答時間](https://microtaro.github.io/herdr-pod/ja.html#performance) ・ [ボット設定](site/images/faces.png) ・ [担当別の依頼](site/images/assign.png) ・ [仕事の詳細](site/images/task.png)
 
 ![タイマーの設計について4人のボットが相談し、右欄に仕事の一覧が表示された画面](site/images/group.png)
 
