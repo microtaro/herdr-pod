@@ -456,6 +456,7 @@ impl Store {
             "focus.claim" => return chats::claim_open(self, p),
             "tools.check" | "tools.cancel" => return mcp::check(self, p, op == "tools.cancel"),
             "portrait" => return files::portrait(p),
+            "models.list" => return models::list(self, p.field("agent", 80)?),
             "skills" => return files::skills(self, p, None),
             "doctor" => return runtime::doctor(self),
             "recover" => return runtime::recover(self),

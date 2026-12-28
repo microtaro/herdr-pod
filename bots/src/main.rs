@@ -50,6 +50,7 @@ mod mcp;
 mod memory;
 mod memorylog;
 mod mentions;
+mod models;
 mod package;
 mod platform;
 mod provider;

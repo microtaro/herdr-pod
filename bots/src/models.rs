@@ -1,0 +1,317 @@
+//! List models only when a picker opens, on the host that would run the agent.
+//! No chat, prompt, tool request or settings change is needed for discovery.
+use super::*;
+use std::{io::Read, sync::mpsc};
+
+const LIMIT: u64 = 8 * 1024 * 1024;
+const MAX_ROWS: usize = 1024;
+const TIMEOUT: Duration = Duration::from_secs(12);
+
+#[derive(Default)]
+struct Models(Vec<V>);
+
+impl Models {
+    fn add(&mut self, id: &str, label: &str) {
+        let id = id.trim();
+        if id.is_empty()
+            || id.len() > 160
+            || id.starts_with('-')
+            || id.chars().any(char::is_control)
+            || self.0.len() >= MAX_ROWS
+            || self.0.iter().any(|m| m["id"] == id)
+        {
+            return;
+        }
+        let label = label.trim();
+        let label = if label.is_empty() || label.len() > 240 || label.chars().any(char::is_control)
+        {
+            id
+        } else {
+            label
+        };
+        self.0.push(json!({"id":id,"label":label}));
+    }
+    fn codex(&mut self, entries: &V) {
+        for row in entries.as_array().into_iter().flatten() {
+            if !row.yes("hidden") && matches!(row.s("visibility"), "" | "list") {
+                let id = [row.s("model"), row.s("slug"), row.s("id")]
+                    .into_iter()
+                    .find(|s| !s.is_empty())
+                    .unwrap_or("");
+                self.add(id, row.s("displayName"));
+            }
+        }
+    }
+    fn claude(&mut self, entries: &V) {
+        for row in entries.as_array().into_iter().flatten() {
+            let id = row.s("value");
+            if !id.is_empty() && id != "default" {
+                // Keep aliases, including those with a different context window.
+                self.add(id, row.s("displayName"));
+            }
+        }
+    }
+    fn agy(&mut self, line: &str) {
+        if let Some((id, name)) = line.split_once('\t') {
+            self.add(id, name);
+        }
+    }
+}
+
+fn send(input: &mut impl Write, body: V) -> Result<()> {
+    writeln!(input, "{body}")?;
+    input.flush()?;
+    Ok(())
+}
+
+fn read_listing(agent: &str, mut input: impl Write, out: impl Read) -> Result<Models> {
+    let mut models = Models::default();
+    let mut seq = 1;
+    let mut cursor = String::new();
+    match agent {
+        "codex" => send(
+            &mut input,
+            json!({"method":"initialize","id":seq,
+            "params":{"clientInfo":{"name":"herdr_bots","version":env!("CARGO_PKG_VERSION")}}}),
+        )?,
+        "claude" => send(
+            &mut input,
+            json!({"type":"control_request","request_id":"pod-list",
+            "request":{"subtype":"list_models"}}),
+        )?,
+        "pi" => send(&mut input, json!({"type":"get_available_models"}))?,
+        _ => {}
+    }
+    // Codex expects stdin to stay open across paginated replies. Batch CLIs
+    // (including Claude in print mode) can wait for EOF before exiting.
+    let mut input = (agent == "codex").then_some(input);
+    for line in BufReader::new(out.take(LIMIT)).lines() {
+        let line = line?;
+        if agent == "agy" {
+            models.agy(&line);
+            continue;
+        }
+        if agent == "opencode" {
+            if line.contains('/') && !line.contains(char::is_whitespace) {
+                models.add(&line, "");
+            }
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<V>(&line) else {
+            continue;
+        };
+        match agent {
+            "codex" if msg["id"] == seq => {
+                let input = input.as_mut().unwrap();
+                ensure!(msg["error"].is_null(), "Codex の一覧を取得できません");
+                let mut params = json!({"limit":100,"includeHidden":false});
+                if seq == 1 {
+                    send(input, json!({"method":"initialized"}))?;
+                } else {
+                    let result = &msg["result"];
+                    models.codex(&result["data"]);
+                    let next = result.s("nextCursor");
+                    if next.is_empty() || next == cursor || seq >= 12 || models.0.len() >= MAX_ROWS
+                    {
+                        break;
+                    }
+                    cursor = next.to_owned();
+                    params["cursor"] = json!(next);
+                }
+                seq += 1;
+                send(
+                    input,
+                    json!({"method":"model/list","id":seq,"params":params}),
+                )?;
+            }
+            "claude"
+                if msg["type"] == "control_response"
+                    && msg["response"]["request_id"] == "pod-list" =>
+            {
+                models.claude(&msg["response"]["response"]["models"]);
+                break;
+            }
+            "pi" if msg["command"] == "get_available_models" => {
+                for row in msg["data"]["models"].as_array().into_iter().flatten() {
+                    if !row.s("id").is_empty() && !row.s("provider").is_empty() {
+                        models.add(
+                            &format!("{}/{}", row.s("provider"), row.s("id")),
+                            row.s("name"),
+                        );
+                    }
+                }
+                break;
+            }
+            _ => {}
+        }
+    }
+    Ok(models)
+}
+
+fn probe(root: &Path, agent: &'static str, exe: &Path) -> Result<Models> {
+    let args: &[&str] = match agent {
+        "codex" => &["app-server"],
+        "claude" => &[
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--strict-mcp-config",
+            "--no-session-persistence",
+            "--disable-slash-commands",
+            "--tools",
+            "",
+        ],
+        "agy" | "opencode" => &["models"],
+        "pi" => &["--mode", "rpc", "--no-session", "--no-extensions"],
+        _ => return Ok(Models::default()),
+    };
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .current_dir(root)
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let (mut child, group) = platform::ProcessGroup::spawn(&mut cmd)?;
+    let input = child.stdin.take().unwrap();
+    let out = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let _ = tx.send(read_listing(agent, input, out));
+    });
+    let result = rx.recv_timeout(TIMEOUT);
+    // These processes only belong to this probe. Never stop the chat's CLI.
+    group.kill();
+    let _ = child.wait();
+    result?
+}
+
+fn cache(agent: &str) -> Result<Models> {
+    let (dir, folder, name) = match agent {
+        "codex" => ("CODEX_HOME", ".codex", "models_cache.json"),
+        "hermes" => ("HERMES_HOME", ".hermes", "provider_models_cache.json"),
+        _ => return Ok(Models::default()),
+    };
+    let home = env::var_os(dir)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or(platform::home()?.join(folder));
+    let file = platform::read_regular(&home.join(name), false)?;
+    let data: V = serde_json::from_reader(file.take(LIMIT))?;
+    let mut models = Models::default();
+    if agent == "codex" {
+        models.codex(&data["models"]);
+    } else if let Some(providers) = data.as_object() {
+        for (provider, record) in providers {
+            if record.yes("fallback")
+                || !provider
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+            {
+                continue;
+            }
+            for value in record["models"].as_array().into_iter().flatten() {
+                if let Some(id) = value.as_str() {
+                    models.add(&format!("{provider}:{id}"), "");
+                }
+            }
+        }
+    }
+    Ok(models)
+}
+
+pub fn list(db: &Store, agent: &str) -> Result<V> {
+    let agent = *agents::ALL
+        .iter()
+        .find(|a| **a == agent)
+        .context("Agent を確認してください")?;
+    let Some(exe) = platform::program(agents::launch(agent).0) else {
+        return Ok(json!({"source":"missing","models":[]}));
+    };
+    let listed = probe(&db.root, agent, &exe).unwrap_or_default();
+    if !listed.0.is_empty() {
+        return Ok(json!({"source":"cli","models":listed.0}));
+    }
+    let cached = cache(agent).unwrap_or_default();
+    let source = if cached.0.is_empty() {
+        "unavailable"
+    } else {
+        "cache"
+    };
+    Ok(json!({"source":source, "models":cached.0}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_pages_preserve_order_skip_hidden_and_never_start_a_thread() {
+        let lines = br#"{"id":1,"result":{}}
+{"method":"account/updated","params":{}}
+{"id":2,"result":{"data":[{"id":"u1","model":"first","displayName":"First"},{"id":"hidden","hidden":true}],"nextCursor":"next"}}
+{"id":3,"result":{"data":[{"model":"first"},{"model":"second"},{"model":"-bad"}]}}
+"#;
+        let mut stdin = vec![];
+        let models = read_listing("codex", &mut stdin, &lines[..]).unwrap();
+        assert_eq!(
+            json!(models.0),
+            json!([{"id":"first","label":"First"},{"id":"second","label":"second"}])
+        );
+        let calls = String::from_utf8(stdin)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<V>(l).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            calls.iter().map(|c| c.s("method")).collect::<Vec<_>>(),
+            ["initialize", "initialized", "model/list", "model/list"]
+        );
+        assert_eq!(calls[3]["params"]["cursor"], "next");
+        assert_eq!(calls[3]["params"]["includeHidden"], false);
+        let mut cached = Models::default();
+        cached.codex(
+            &json!([{"slug":"cached","visibility":"list"},{"slug":"disabled","visibility":"hide"}]),
+        );
+        assert_eq!(cached.0.len(), 1);
+        assert_eq!(cached.0[0]["id"], "cached");
+    }
+
+    #[test]
+    fn claude_control_response_does_not_send_a_prompt_or_select_default() {
+        let mut input = Vec::new();
+        let lines = br#"{"type":"control_response","response":{"request_id":"other","response":{"models":[{"value":"unrelated"}]}}}
+{"type":"control_response","response":{"request_id":"pod-list","response":{"models":[{"value":"default"},{"value":"opus","displayName":"Opus"},{"value":"alias[1m]"}]}}}
+"#;
+        let rows = read_listing("claude", &mut input, &lines[..]).unwrap().0;
+        assert_eq!(
+            json!(rows),
+            json!([{"id":"opus","label":"Opus"},{"id":"alias[1m]","label":"alias[1m]"}])
+        );
+        let request = serde_json::from_slice::<V>(&input).unwrap();
+        assert_eq!(request["request"]["subtype"], "list_models");
+        assert_eq!(request["type"], "control_request");
+    }
+
+    #[test]
+    fn agy_uses_id_not_display_name_and_pi_keeps_provider() {
+        let agy = read_listing(
+            "agy",
+            Vec::new(),
+            &b"loading\r\nm1\tModel One\r\nm2\tModel Two\n"[..],
+        )
+        .unwrap();
+        assert_eq!(agy.0.len(), 2);
+        assert_eq!(agy.0[1], json!({"id":"m2","label":"Model Two"}));
+        let pi = read_listing("pi", Vec::new(), &br#"{"command":"get_available_models","data":{"models":[{"provider":"p","id":"m","name":"Model"}]}}"#[..]).unwrap();
+        assert_eq!(pi.0[0]["id"], "p/m");
+    }
+}

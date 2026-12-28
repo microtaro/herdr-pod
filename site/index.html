@@ -286,7 +286,7 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
 <div class="sky">
   <section class="hero wrap" aria-labelledby="title">
     <div class="intro">
-      <p class="row kicker">Herdr Desktop mod for Windows · 0.1.1</p>
+      <p class="row kicker">Herdr Desktop mod for Windows · 0.1.2</p>
       <h1 id="title">Your AI team <br><em>in Herdr.</em></h1>
       <p class="desc">Sora designs, Riku builds, and Nagi reviews. They talk to each other in one group chat, and Mina brings their answers together.</p>
       <div class="intro-links">
@@ -339,6 +339,19 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
     <h2 id="changes-title">Release history and differences from Orca Bots</h2>
     <p>We plan to check new Orca Bots releases regularly and record what we bring to Herdr Pod. Dates use Japan Standard Time.</p>
   </div>
+  <article class="release">
+    <div class="version">
+      <h3><a href="https://github.com/microtaro/herdr-pod/compare/v0.1.1...v0.1.2">Herdr Pod 0.1.2</a></h3>
+      <time datetime="2026-12-28">December 28, 2026</time>
+    </div>
+    <div class="adopted">
+      <p>Based on <a href="https://github.com/stablyai/orca/releases/tag/v1.4.324">Orca 1.4.324</a> (December 27, 2026)</p>
+      <ul>
+        <li>Use <span lang="ja">絵を変更</span> to <a href="https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/avatars/BotPicturePicker.tsx">choose a character, background color and outfit</a>. The editor highlights the current selections.</li>
+        <li>Choose a default model before your first chat. The <a href="https://github.com/stablyai/orca/blob/v1.4.324/src/main/runtime/agent-session/model-catalog/structured-agent-model-catalog-discovery.ts">model picker</a> asks the CLI on the execution host for available models. We tested Codex, Claude Code and agy on Windows and WSL. You can also enter a model ID.</li>
+      </ul>
+    </div>
+  </article>
   <article class="release">
     <div class="version">
       <h3><a href="https://github.com/microtaro/herdr-pod/compare/v0.1.0...v0.1.1">Herdr Pod 0.1.1</a></h3>

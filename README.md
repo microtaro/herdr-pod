@@ -1,4 +1,4 @@
-# Herdr Pod 0.1.1
+# Herdr Pod 0.1.2
 
 **English** · [日本語](README.ja.md)
 
@@ -29,6 +29,7 @@ The interface runs in Herdr on Windows. Rust and [herdr-core (hc)](https://githu
 
 | Herdr Pod | Orca reference and release date (JST) | What we adopted |
 | --- | --- | --- |
+| [0.1.2](https://github.com/microtaro/herdr-pod/compare/v0.1.1...v0.1.2) · Dec 28, 2026 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324) · Dec 27, 2026 | [Pick a bot picture](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/avatars/BotPicturePicker.tsx) while creating or editing a bot. [Load model choices from the execution host](https://github.com/stablyai/orca/blob/v1.4.324/src/main/runtime/agent-session/model-catalog/structured-agent-model-catalog-discovery.ts) even before the first chat. |
 | [0.1.1](https://github.com/microtaro/herdr-pod/compare/v0.1.0...v0.1.1) · Dec 28, 2026 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324) · Dec 27, 2026 | [Send a GitHub task to a new bot conversation](https://github.com/stablyai/orca/blob/v1.4.324/src/shared/bots/bot-task-handoff.ts), [reopen the last task](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/items/bot-item-cold-restore.ts) and [check the original line before editing a dated memory](https://github.com/stablyai/orca/blob/v1.4.324/src/main/runtime/rpc/methods/bots/soul-memory/bots-memory.ts#L104-L115). |
 | 0.1.1 · Dec 28, 2026 | [1.4.323](https://github.com/stablyai/orca/releases/tag/v1.4.323) · Dec 26, 2026 through 1.4.324 | [Multi-host lists](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/lib/bot-host-listing.ts), [GitHub accounts and default bots](https://github.com/stablyai/orca/blob/v1.4.324/src/main/runtime/rpc/methods/bots/connectors/bots-github.ts), comment requests, replies and selected events. |
 | [0.1.0](https://github.com/microtaro/herdr-pod/tree/v0.1.0) · Dec 28, 2026 | [Dec 25 source](https://github.com/stablyai/orca/tree/60ac12c0b0e40c0b127aac61536b5382fc04daa7) and [1.4.323](https://github.com/stablyai/orca/tree/v1.4.323) · Dec 26, 2026 | Bot homes, memory, group chats, messages between bots, tasks, Workers and automations. Fixes for home changes, closing Workers and recovering approvals after a restart. |
@@ -82,9 +83,9 @@ bash scripts/bots-mod.sh --install
 
 Both installers default to `%USERPROFILE%\.config\herdr-app\mods\bots`. They stop if that folder already exists.
 
-### Upgrade from 0.1.0
+### Upgrade from 0.1.0 or 0.1.1
 
-Finish any work, stop the timer, close Herdr and the Bots terminals, and wait for the background processes to exit. Back up the [data directory](#data-and-permissions) and the old mod. The first launch of 0.1.1 upgrades the storage format from v58 to v59.
+Finish any work, stop the timer, close Herdr and the Bots terminals, and wait for the background processes to exit. Back up the [data directory](#data-and-permissions) and the old mod. Update both the mod and the Rust executable on each host. Version 0.1.2 keeps the v59 storage format used in 0.1.1. Upgrading from 0.1.0 converts v58 to v59 on first launch.
 
 1. Get the new source in a separate folder. Run the build and checks above.
 2. Move the previous `mods\bots` folder outside `mods`. Keep the old WSL checkout if you used one.
@@ -93,10 +94,12 @@ Finish any work, stop the timer, close Herdr and the Bots terminals, and wait fo
 ## Start a group chat
 
 1. Open the command palette and choose **Bots を開く** (Open Bots). In the left sidebar choose **＋ → 実行環境を確認** to check the host and AI tools.
-2. Choose **＋ 新規ボット** to create a designer and a reviewer. Select an AI tool for each.
+2. Choose **＋ 新規ボット** to create a designer and a reviewer. Use **絵を変更** to pick a character, background color and outfit. Select an AI tool, then open **既定のモデル** to choose its default model for the bot.
 3. Choose **＋ グループチャット**, select both bots and address **全員** (everyone). Try a short request that needs no file access.
 
 > We’re building a timer. Designer, suggest three essential features. Reviewer, identify one interaction we might overlook.
+
+The model picker also works in new chats and Worker settings. We checked model discovery with Codex, Claude Code and agy on Windows and WSL. Choices depend on the CLI and account on the execution host. If a model is missing, use **再取得** to refresh the list or enter its ID manually.
 
 To see Bots in the sidebar, switch to the `bots` layout. Use the arrows to swap Bots and the usual Spaces and Agents sections. If the installer could not derive that layout from your default, you can still use the Bots tab.
 

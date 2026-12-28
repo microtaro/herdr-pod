@@ -1,4 +1,5 @@
 import { div } from "gpui-kit";
+import { modelPicker } from "./model-picker.js";
 
 import {
   dateTime,
@@ -1142,6 +1143,11 @@ function detail(v, pane, x) {
                     "worker-" + a,
                     a,
                     () => {
+                      if (a !== (v.workerAgent || bot.agent)) {
+                        i.workerModel.set_value("");
+                        v.openModels = null;
+                        v.workerEffort = "";
+                      }
                       v.workerAgent = a;
                     },
                     a === (v.workerAgent || bot.agent) ? "selected" : "quiet",
@@ -1149,7 +1155,7 @@ function detail(v, pane, x) {
                 ),
               ),
           )
-          .child(field(i.workerModel))
+          .child(modelPicker(v, "workerModel", v.workerAgent || bot.agent))
           .child(
             row(3)
               .flex_wrap()
@@ -1181,7 +1187,7 @@ function detail(v, pane, x) {
                     title: i.worker.value(),
                     body: i.spec.value(),
                     agent: v.workerAgent || bot.agent,
-                    model: i.workerModel.value() || undefined,
+                    model: i.workerModel.value().trim() || undefined,
                     worktree: project ? v.workerPlacement || "current" : "current",
                     setup: project && v.workerPlacement !== "current" ? v.setupMode || "inherit" : undefined,
                     baseBranch:

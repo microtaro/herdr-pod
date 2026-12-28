@@ -1,4 +1,4 @@
-# Herdr Pod 0.1.1
+# Herdr Pod 0.1.2
 
 [English](README.md) ・ **日本語**
 
@@ -28,6 +28,7 @@ Windows版Herdrで Herdr Pod 0.1.0 を撮影しました。会話と仕事は架
 
 | Herdr Pod | 参照した Orca と公開日（日本時間） | 取り込んだところ |
 | --- | --- | --- |
+| [0.1.2](https://github.com/microtaro/herdr-pod/compare/v0.1.1...v0.1.2)　2026-12-28 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324)　2026-12-27 | 作成・編集時に[ボットの絵を選ぶ](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/avatars/BotPicturePicker.tsx)操作を改善。初回の会話前から[実行先のモデル一覧を取得](https://github.com/stablyai/orca/blob/v1.4.324/src/main/runtime/agent-session/model-catalog/structured-agent-model-catalog-discovery.ts)して選択可能に |
 | [0.1.1](https://github.com/microtaro/herdr-pod/compare/v0.1.0...v0.1.1)　2026-12-28 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324)　2026-12-27 | [GitHub の仕事を新しい会話に渡す](https://github.com/stablyai/orca/blob/v1.4.324/src/shared/bots/bot-task-handoff.ts)、[最後に開いた仕事を復元する](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/items/bot-item-cold-restore.ts)、[日付付きの記憶を編集する前に元の行を照合する](https://github.com/stablyai/orca/blob/v1.4.324/src/main/runtime/rpc/methods/bots/soul-memory/bots-memory.ts#L104-L115) |
 | 0.1.1　2026-12-28 | [1.4.323](https://github.com/stablyai/orca/releases/tag/v1.4.323)　2026-12-26 から 1.4.324 | [複数ホストのボット一覧](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/lib/bot-host-listing.ts)、[GitHub の接続先と既定ボット](https://github.com/stablyai/orca/blob/v1.4.324/src/main/runtime/rpc/methods/bots/connectors/bots-github.ts)、コメントの受付と返信、イベントの一部 |
 | [0.1.0](https://github.com/microtaro/herdr-pod/tree/v0.1.0)　2026-12-28 | [2026-12-25 のソース](https://github.com/stablyai/orca/tree/60ac12c0b0e40c0b127aac61536b5382fc04daa7) と [1.4.323](https://github.com/stablyai/orca/tree/v1.4.323)　2026-12-26 | 専用ホーム、記憶、グループ、ボット同士の連絡、仕事と Worker、オートメーション。ホーム変更時の引き継ぎ、Worker を人が閉じたときの扱い、承認直後の再起動なども反映 |
@@ -81,9 +82,9 @@ bash scripts/bots-mod.sh --install
 
 どちらも既定の配置先は `%USERPROFILE%\.config\herdr-app\mods\bots` です。既に同名のmodがある場合は上書きせずに止まります。
 
-### 0.1.0 から更新する場合
+### 0.1.0 または 0.1.1 から更新する場合
 
-仕事を終え、タイマーを停止して Herdr と Bots の端末を閉じ、常駐処理の終了を待ちます。[記録の保存先](#記録と権限)と以前の mod をバックアップします。0.1.1 の初回起動で保存形式が v58 から v59 に変わります。
+仕事を終え、タイマーを停止して Herdr と Bots の端末を閉じ、常駐処理の終了を待ちます。[記録の保存先](#記録と権限)と以前の mod をバックアップします。画面の mod と各実行先の Rust 版プログラムを両方更新してください。0.1.2 の保存形式は 0.1.1 と同じ v59 です。0.1.0 から更新する場合は初回起動で v58 から v59 に変わります。
 
 1. 新しいソースを別のフォルダーに取得し、上記のビルドとチェックまで進めます。
 2. 以前の `mods\bots` フォルダーを `mods` の外へ移します。WSL で実行していた場合は以前のソースも残します。
@@ -92,10 +93,12 @@ bash scripts/bots-mod.sh --install
 ## 最初のグループチャット
 
 1. Herdrを起動し、コマンドパレットから **「Bots を開く」** を選びます。左の「＋」から「実行環境を確認」を開き、実行先とAIのCLIを確認します。
-2. 「＋ 新規ボット」で「設計」と「レビュー」を作り、それぞれに使うAIを選びます。
+2. 「＋ 新規ボット」で「設計」と「レビュー」を作ります。「絵を変更」からキャラクター・背景色・衣装を選び、使う AI を選んでから「既定のモデル」を開きます。
 3. 「＋ グループチャット」で二人を選んで、宛先を「全員」にします。最初はファイル操作のない短い相談から試せます。
 
 > タイマーアプリを作ります。設計さんは最小限の機能を三つ、レビューさんは見落としやすい操作を一つ挙げてください。
+
+新しい会話と Worker の設定でもモデルを選べます。Windows と WSL で Codex・Claude Code・agy の候補を取得できることを確認しました。候補は実行先の CLI とアカウントによって異なります。使いたいモデルが見つからないときは「再取得」を押すか、モデル ID を直接入力してください。
 
 左欄にも表示したい場合はレイアウト `bots` を選びます。通常のSpaces・AgentsとBotsの上下を矢印で入れ替えられます。標準レイアウトから `bots` を作れなかった場合も、タブで使えます。
 

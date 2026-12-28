@@ -127,7 +127,7 @@ class Panel {
       name: "名前",
       role: "このボットの役割と実行内容",
       memory: "共有する長期記憶",
-      model: "既定のモデル",
+      model: "モデル ID を手入力",
       folder: "一覧のフォルダー名",
       project: "プロジェクトの絶対パス（任意）",
       template: "テンプレートを検索",
@@ -156,10 +156,10 @@ class Panel {
       run: "計画名",
       gate: "承認が必要な理由",
       decision: "承認への回答",
-      workerModel: "既定のモデル",
+      workerModel: "モデル ID を手入力",
       baseBranch: "開始ブランチ（空欄は HEAD）",
       branchName: "新しいブランチ名（省略可）",
-      chatModel: "既定のモデル",
+      chatModel: "モデル ID を手入力",
       takeover: "引き継ぐ内容",
       rename: "新しい会話名",
       personal: "自分の仕事を追加",
@@ -199,7 +199,8 @@ class Panel {
         ? TextareaState
         : InputState;
       const input = type.new({ placeholder, value: k === "at" ? "09:00" : "" });
-      if (["template", "find", "filter"].includes(k)) input.on("change", (_, c) => c.notify());
+      if (["template", "find", "filter", "model", "chatModel", "workerModel"].includes(k))
+        input.on("change", (_, c) => c.notify());
       if (k === "message")
         input.on("submit", (event, c) => {
           if (!event.shift && this.mode === "home" && this.chat && !this.confirm) this.send(c);
@@ -790,6 +791,7 @@ class Panel {
     this.moveRoom = false;
     this.renaming = false;
     this.nextAgent = "";
+    this.openModels = null;
     this.takeFolder = "";
     this.takeSpace = "";
     this.takeFrom = null;
@@ -874,6 +876,7 @@ class Panel {
     this.rememberItem(id);
     this.item = id;
     this.workerAgent = "";
+    this.openModels = null;
     this.inputs.workerModel.set_value("");
     this.inputs.branchName.set_value("");
     this.inputs.baseBranch.set_value("");
@@ -897,6 +900,8 @@ class Panel {
     this.hostMcp = !!profile?.host_mcp;
     this.skills = null;
     this.greet = true;
+    this.emoji = profile?.emoji || "";
+    this.openModels = null;
     this.portrait = profile?.portrait || "";
     this.importing = false;
     this.importFolder = "";
@@ -964,7 +969,8 @@ class Panel {
       roleHash: p?.roleHash,
       memoryHash: p?.memoryHash,
       template: this.template,
-      model: this.inputs.model.value(),
+      model: this.inputs.model.value().trim(),
+      emoji: this.emoji,
       face: this.face,
       outfit: this.outfit,
       portrait: this.portrait,

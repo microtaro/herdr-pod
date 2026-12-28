@@ -104,6 +104,7 @@ function botRows(v, nav, bot, q) {
         v.takeHome = false;
         v.takeSpace = "";
         v.inputs.chatModel.set_value("");
+        v.openModels = null;
         v.inputs.takeover.set_value("");
         v.mode = "chat";
         v.panel = 1;

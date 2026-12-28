@@ -5,6 +5,7 @@ import { toolSettings } from "./tools.js";
 import { spaces, appHome, pickFiles } from "herdr";
 import { outfits } from "./outfits.js";
 import { templates } from "./catalog.js";
+import { modelPicker } from "./model-picker.js";
 import { colors, faces, dateTime } from "./model.js";
 import {
   col,
@@ -69,11 +70,19 @@ function templateList(v) {
 }
 
 function looks(v) {
-  return col(5)
+  const custom = !!(v.portrait || v.emoji);
+  const mark = (b, selected) =>
+    b.border_1().border_color(selected && !custom ? theme().accent : theme().background);
+  function mascot() {
+    v.emoji = "";
+    v.portrait = "";
+  }
+  return col(5).flex_none().bg(theme().background).p(8).rounded(9)
     .child(
+      row().child(title("ボットの絵")).child(fill()).child(
       button(
         "portrait",
-        "画像を選択",
+        "画像ファイルを選択",
         (cx) =>
           cx.spawn(async (c) => {
             try {
@@ -82,6 +91,7 @@ function looks(v) {
               if (path)
                 v.request(c, "portrait", { home: appHome(), path: hostPath(path, v.host) }, (r) => {
                   v.portrait = r.portrait;
+                  v.emoji = "";
                 });
             } catch (e) {
               v.error = String(e);
@@ -89,38 +99,41 @@ function looks(v) {
             }
           }),
         "raised",
-      ),
+      )).child(button("close-looks", "完了", () => { v.looks = false; }, "raised")),
     )
+    .child(small("背景色"))
     .child(
       row(4)
         .flex_wrap()
         .children(
           colors.map((c) =>
-            button(
+            mark(button(
               "color-" + c,
               div().size(19).rounded(10).bg(c),
               () => {
+                mascot();
                 v.color = c;
               },
               v.color === c ? "selected" : "quiet",
-            ),
+            ).px(6), v.color === c),
           ),
         ),
     )
+    .child(small("キャラクター"))
     .child(
       row(3)
         .flex_wrap()
         .children(
           faces.map((f) =>
-            button(
+            mark(button(
               "face-" + f,
               avatar({ face: f, color: v.color, outfit: v.outfit }, 33),
               () => {
-                v.portrait = "";
+                mascot();
                 v.face = f;
               },
               v.face === f ? "selected" : "quiet",
-            ),
+            ).px(5), v.face === f),
           ),
         ),
     )
@@ -130,14 +143,15 @@ function looks(v) {
         .flex_wrap()
         .children(
           ["", ...Object.keys(outfits)].map((outfit) =>
-            button(
+            mark(button(
               "wear-" + outfit,
               avatar({ face: v.face, color: v.color, outfit }, 39),
               () => {
+                mascot();
                 v.outfit = outfit;
               },
               v.outfit === outfit ? "selected" : "quiet",
-            ),
+            ).px(5), v.outfit === outfit),
           ),
         ),
     );
@@ -182,9 +196,11 @@ export function editor(v) {
     .child(
       row(10)
         .child(
-          button("face", avatar(v, 60), () => {
+          button("face", col(3).items_center().child(avatar(v, 60))
+            .child(small(v.looks ? "閉じる ▲" : "絵を変更 ▼", t.foreground)), () => {
+            v.openModels = null;
             v.looks = !v.looks;
-          }),
+          }, "raised").tooltip("絵・背景色・衣装を選択"),
         )
         .child(col().flex_1().child(field(i.name).border_color(t.surface).text_size(20).font_semibold())),
     );
@@ -210,12 +226,18 @@ export function editor(v) {
           .children(
             v.providers(v.agent).map((a) => {
               const opt = v.agentOptions?.find((o) => o.agent === a);
-              const label = { codex: "Codex", claude: "Claude Code", agy: "agy" }[a] || a;
+              const label = (v.agent === a ? "✓ " : "") +
+                ({ codex: "Codex", claude: "Claude Code", agy: "agy" }[a] || a);
               return button(
                 "agent-" + a,
                 opt && !opt.installed ? small(label + "  未検出") : label,
                 () => {
                   v.chooseDefault = false;
+                  if (v.agent !== a) {
+                    i.model.set_value("");
+                    v.openModels = null;
+                    v.effort = "";
+                  }
                   v.agent = a;
                 },
                 v.agent === a ? "selected" : "raised",
@@ -224,6 +246,9 @@ export function editor(v) {
           ),
       ),
   );
+  // Direct children above the picker: header, name, optional GitHub, role, agent.
+  panel.child(modelPicker(v, "model", v.agent, "", () =>
+    v.settingsScroll.scroll_to_item(isNew ? 4 : 5)));
   panel.child(
     button("more", v.more ? "設定を折りたたむ" : "＋ プロジェクトにリンク・詳細設定", () => {
       v.more = !v.more;
@@ -288,6 +313,8 @@ export function editor(v) {
                   const hint = r.agentHint === "antigravity" ? "agy" : r.agentHint;
                   if (v.agentOptions?.some((a) => a.agent === hint && a.installed)) {
                     v.chooseDefault = false;
+                    if (v.agent !== hint) i.model.set_value("");
+                    v.openModels = null;
                     v.agent = hint;
                   }
                   v.face = r.face || "A1";
@@ -339,19 +366,9 @@ export function editor(v) {
       }),
     );
   if (v.more) {
-    const choice = v.data.choices?.agents?.find((a) => a.agent === v.agent);
+    const choice = v.agentOptions?.find((a) => a.agent === v.agent);
     if (choice)
       panel.child(small(choice.installed ? "検出　" + choice.path : "実行環境の PATH に見つかりません。"));
-    if (choice?.models.length)
-      panel.child(
-        row()
-          .flex_wrap()
-          .children(
-            choice.models.map((name) =>
-              button("model-" + name, name, () => i.model.set_value(name), "raised"),
-            ),
-          ),
-      );
     panel.child(form("プロジェクト", i.project));
     for (const s of spaces().filter((s) => v.matchesSpace(s) && s.folder))
       panel.child(
@@ -370,7 +387,6 @@ export function editor(v) {
       )
       .child(small("自動起動を許可すると、ボットが専用のブランチと worktree を作り、作業を依頼できます。"));
     panel
-      .child(form("モデル（ホームと新しい会話に適用）", i.model))
       .child(form("フォルダー", i.folder))
       .child(form("メモリー", i.memory, 5));
     function options(key, name, choices) {
@@ -538,7 +554,7 @@ export function editor(v) {
     );
   footer.child(button("save", v.busy ? "保存中…" : isNew ? "作成" : "保存", (cx) => v.commit(cx), "primary"));
   const wanted =
-    v.more || v.looks || v.template || v.showAllAgents || v.importing || v.parts ? v.height - 30 : 450;
+    v.more || v.looks || v.openModels || v.template || v.showAllAgents || v.importing || v.parts ? v.height - 30 : 518;
   return shell.child(
     box
       .h(Math.max(220, Math.min(v.height - 30, wanted)))

@@ -1,4 +1,5 @@
 import { hostPath, hostName } from "./host.js";
+import { modelPicker } from "./model-picker.js";
 import { div } from "gpui-kit";
 import { TextView } from "gpui-base";
 import { run, pickFiles, spaces } from "herdr";
@@ -544,6 +545,10 @@ export function newChat(v) {
                 "ag-" + agent,
                 agent,
                 () => {
+                  if (agent !== chosen) {
+                    v.inputs.chatModel.set_value("");
+                    v.openModels = null;
+                  }
                   v.nextAgent = agent;
                 },
                 chosen === agent ? "selected" : "quiet",
@@ -551,7 +556,7 @@ export function newChat(v) {
             ),
           ),
       )
-      .child(form("モデル", v.inputs.chatModel));
+      .child(modelPicker(v, "chatModel", chosen, chosen === v.bot.agent ? v.bot.model : ""));
     body.child(small("作業場所"));
     body.child(
       button(
@@ -710,7 +715,7 @@ export function newChat(v) {
                 body: v.inputs.takeover.value(),
                 home: !!v.takeHome,
                 agent: v.nextAgent || undefined,
-                model: v.inputs.chatModel.value() || undefined,
+                model: v.inputs.chatModel.value().trim() || undefined,
               },
               (r, c) => v.select(c, r.chat),
             );
