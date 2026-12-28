@@ -108,9 +108,23 @@ figcaption {position:relative;display:grid;gap:12px;padding-top:21px;justify-ite
 #scenes {justify-content:center}
 #caption {font-size:14px;min-height:1.8em;text-align:center;color:var(--sub);text-wrap:pretty}
 .label {font-size:12px;color:var(--sub)}
-#performance,#install,.thanks {width:min(90%,1140px);margin-inline:auto}
-#performance,#install {padding-block:80px;display:grid;gap:35px}
-#performance {border-bottom:1px solid var(--line)}
+#changes,#performance,#install,.thanks {width:min(90%,1140px);margin-inline:auto}
+#changes,#performance,#install {padding-block:80px;display:grid;gap:35px}
+#changes,#performance {border-bottom:1px solid var(--line)}
+.release {display:grid;grid-template-columns:23% 1fr;gap:30px;border-top:1px solid var(--line);padding-top:28px}
+.version, .adopted, .limits {display:grid;align-content:start;gap:10px}
+.version h3 {font-size:21px}
+.version time {font-size:14px;color:var(--sub)}
+.adopted>p:first-of-type,.adopted ul+p {font-weight:650}
+.adopted ul {padding-left:1.2em;display:grid;gap:6px}
+.adopted ul+p {margin-top:8px}
+.adopted li::marker {color:var(--teal)}
+.limits {background:var(--sea);padding:22px 28px;gap:8px;border-left:4px solid var(--teal)}
+.limits h3 {font-size:19px}
+.limits p,.adopted,.limits details {font-size:15px}
+.limits summary {cursor:pointer;color:var(--teal);font-weight:650;padding-block:5px}
+.limits summary:focus-visible {outline:3px solid var(--teal);outline-offset:3px}
+.limits details p {margin-top:10px;overflow-wrap:anywhere}
 .conditions {display:grid;gap:12px}
 .conditions time {font-size:14px;color:var(--sub)}
 .conditions p,.metrics p,.method {font-size:15px;color:var(--sub)}
@@ -189,8 +203,8 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
   .desc {max-width:36em;font-size:16px}
   h1 {font-size:clamp(38px,6vw,50px)}
   h1 br {display:none}
-  #performance,#install,.thanks {width:min(90%,760px)}
-  #performance,#install {padding-block:54px;gap:26px}
+  #changes,#performance,#install,.thanks {width:min(90%,760px)}
+  #changes,#performance,#install {padding-block:54px;gap:26px}
   .guide,.thanks {grid-template-columns:100%;gap:32px}
   .steps {gap:22px}
   .thanks {gap:16px;padding-block:44px}
@@ -199,6 +213,9 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
   header {flex-wrap:wrap;gap:8px;padding-top:12px}
   header .languages {order:0}
   nav.row {width:100%;justify-content:space-between;gap:8px;padding-block:5px;border-block:1px solid var(--line)}
+  .release {grid-template-columns:100%;gap:14px;padding-top:22px}
+  .version {display:flex;gap:8px 16px;align-items:baseline;flex-wrap:wrap}
+  .limits {padding:18px}
   .metrics {grid-template-columns:100%}
   .method dl {grid-template-columns:1fr;gap:5px}
   .method dd {margin-bottom:9px}
@@ -223,8 +240,8 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
   #scenes {display:grid;width:100%;grid-template-columns:1fr 1fr}
   #scenes button {font-size:14px;min-height:40px}
   #caption {font-size:13px;text-align:left;min-height:3.6em}
-  #performance,#install {padding-block:43px}
-  #performance h2 {font-size:clamp(24px,6.7vw,29px)}
+  #changes,#performance,#install {padding-block:43px}
+  #changes h2, #performance h2 {font-size:clamp(24px,6.7vw,29px)}
   .metrics td {font-size:18px}
   .metrics h3 {font-size:18px}
   .metrics th {font-size:13px}
@@ -260,7 +277,7 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
   </a>
   <div class="languages" aria-label="Language" role="group"><span aria-current="page" lang="en">English</span><a href="ja.html" hreflang="ja" lang="ja">日本語</a></div>
   <nav class="row" aria-label="Main">
-    <a href="#gallery">Screens</a><a href="#performance">Performance</a><a href="#install">Install</a>
+    <a href="#changes">Changes</a><a href="#performance">Performance</a><a href="#install">Install</a>
     <a class="github row" href="https://github.com/microtaro/herdr-pod">GitHub <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 14 14 4M4 4h10v10"/></svg></a>
   </nav>
 </header>
@@ -269,7 +286,7 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
 <div class="sky">
   <section class="hero wrap" aria-labelledby="title">
     <div class="intro">
-      <p class="row kicker">Herdr Desktop mod for Windows</p>
+      <p class="row kicker">Herdr Desktop mod for Windows · 0.1.1</p>
       <h1 id="title">Your AI team <br><em>in Herdr.</em></h1>
       <p class="desc">Sora designs, Riku builds, and Nagi reviews. They talk to each other in one group chat, and Mina brings their answers together.</p>
       <div class="intro-links">
@@ -312,16 +329,61 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
           <button type="button" aria-pressed="false" data-id="task">Task details</button>
         </div>
         <p id="caption" aria-live="polite">The team plans a focus timer. See who’s working on each task and which decisions still need your input.</p>
-        <p class="label">Captured in Herdr on Windows. The mod’s controls are in Japanese. Chats and tasks are fictional examples.</p>
+        <p class="label">Version 0.1.0 in Herdr on Windows. The mod’s controls are in Japanese. Chats and tasks are fictional examples.</p>
       </figcaption>
     </figure>
   </section>
 </div>
+<section id="changes" aria-labelledby="changes-title">
+  <div class="conditions">
+    <h2 id="changes-title">Release history and differences from Orca Bots</h2>
+    <p>We plan to check new Orca Bots releases regularly and record what we bring to Herdr Pod. Dates use Japan Standard Time.</p>
+  </div>
+  <article class="release">
+    <div class="version">
+      <h3><a href="https://github.com/microtaro/herdr-pod/compare/v0.1.0...v0.1.1">Herdr Pod 0.1.1</a></h3>
+      <time datetime="2026-12-28">December 28, 2026</time>
+    </div>
+    <div class="adopted">
+      <p>From <a href="https://github.com/stablyai/orca/releases/tag/v1.4.324">Orca 1.4.324</a> (December 27, 2026)</p>
+      <ul>
+        <li><a href="https://github.com/stablyai/orca/blob/v1.4.324/src/shared/bots/bot-task-handoff.ts">Send to bot</a> starts a new chat with just the GitHub issue or pull request link and your optional note. Pick a task from a repository or project, or paste its URL.</li>
+        <li><a href="https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/items/bot-item-cold-restore.ts">Reopen the last task</a> for each bot or group when you return to Herdr.</li>
+      </ul>
+      <p>Also present in <a href="https://github.com/stablyai/orca/releases/tag/v1.4.323">Orca 1.4.323</a> (December 26, 2026)</p>
+      <ul>
+        <li><a href="https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/lib/bot-host-listing.ts">One sidebar</a> lists bots and groups from Windows, WSL and other configured hc machines. Each host keeps its own data and drafts.</li>
+        <li><a href="https://github.com/stablyai/orca/blob/v1.4.324/src/main/runtime/rpc/methods/bots/connectors/bots-github.ts">GitHub connections</a> let you set a default bot, receive requests in comments, review replies before posting and trigger automations on selected events.</li>
+      </ul>
+    </div>
+  </article>
+  <article class="release">
+    <div class="version">
+      <h3><a href="https://github.com/microtaro/herdr-pod/tree/v0.1.0">Herdr Pod 0.1.0</a></h3>
+      <time datetime="2026-12-28">December 28, 2026</time>
+    </div>
+    <div class="adopted">
+      <p><a href="https://github.com/stablyai/orca/tree/60ac12c0b0e40c0b127aac61536b5382fc04daa7">Orca source from December 25, 2026</a> and <a href="https://github.com/stablyai/orca/releases/tag/v1.4.323">Orca 1.4.323</a> (December 26, 2026)</p>
+      <p>The first release brought bot homes and memory, group chats, messages between bots, Workers and automations to Herdr. It also picked up fixes for changing a bot’s home, closing Workers and recovering approvals after a restart.</p>
+    </div>
+  </article>
+  <aside class="limits" aria-labelledby="limits-title">
+    <h3 id="limits-title">External integrations are partial</h3>
+    <p>Herdr Pod checks GitHub through the signed-in gh CLI about once a minute while the Bots tab is open. It uses @herdr-pod for requests. Orca Cloud account sharing and invitations, instant delivery via the GitHub App, and dedicated Slack, Discord, Linear and Google integrations are unavailable.</p>
+    <p>All members of a group and its Workers must run on the same host.</p>
+    <details>
+      <summary>How to use 0.1.1 and what we tested</summary>
+      <p>Build the same version of Herdr Pod on each additional host. Add the host and the executable path to <code>hosts.js</code> in the Windows mod folder. We switched between Windows and WSL on one screen. We tested hc reconnection between sessions on one PC. A second physical PC remains untested.</p>
+      <p>Open GitHub in the sidebar. Select a task under <span lang="ja">仕事</span> and click <span lang="ja">ボットに送る</span> to send it to a bot. Use <span lang="ja">接続設定</span> to receive requests in comments. By default you review each request before it runs and each reply before it goes out.</p>
+      <p>We used live GitHub accounts for pull request lists and connection settings. We used simulated responses for Projects, comments, replies and events. We did not post a live comment. <a href="https://github.com/microtaro/herdr-pod/tree/v0.1.1#readme">Setup and testing notes (Japanese)</a></p>
+    </details>
+  </aside>
+</section>
 <section id="performance" aria-labelledby="performance-title">
   <div class="conditions">
     <div class="intro-head">
       <h2 id="performance-title">Memory use and response time</h2>
-      <time datetime="2026-12-28">Measured on December 28, 2026</time>
+      <time datetime="2026-12-28">Herdr Pod 0.1.0 · Orca 1.4.323 · Measured on December 28, 2026</time>
     </div>
     <p>We asked a group of three bots running Codex, Claude Code, and agy the same three arithmetic questions on one Windows 11 Pro PC. Each value is the average of two runs per app.</p>
   </div>
@@ -355,7 +417,7 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
     <summary>Test setup, memory breakdown, and time to load screen data</summary>
     <dl>
       <dt>Test setup</dt>
-      <dd>We compared Herdr Desktop 0.1.21, hc 0.1.23, and Bots v58 with Orca 1.4.323. Both the UI and bots ran on Windows. Each run used a fresh profile, one terminal, and a group chat in a window of the same size.</dd>
+      <dd>We compared Herdr Desktop 0.1.21, hc 0.1.23, and Herdr Pod 0.1.0 (data format v58) with Orca 1.4.323. Both the UI and bots ran on Windows. Each run used a fresh profile, one terminal, and a group chat in a window of the same size.</dd>
       <dt>Memory</dt>
       <dd>About every 100 ms we summed the private working sets of the app, terminal, AI command-line tools, and their child processes. Herdr totals include hc and the Pod background service. “Before” is the median for the 10 seconds before sending. “After” is the median from 15 to 30 seconds after the last reply. Peak is the highest sample from the first send to the final reply. We excluded shared memory and dedicated GPU memory.</dd>
       <dt>At peak</dt>

@@ -35,6 +35,7 @@ mod cleanup;
 mod coordinator;
 mod dock;
 mod files;
+mod github;
 mod group;
 mod homes;
 mod items;
@@ -172,6 +173,10 @@ fn run() -> Result<V> {
     if op == "read-agent" {
         return platform::read_agent(&args[2..]);
     }
+    if matches!(op, "--version" | "-V") {
+        println!("Herdr Pod {}", env!("CARGO_PKG_VERSION"));
+        return Ok(V::Null);
+    }
     if op == "config" {
         layout::config()?;
         return Ok(V::Null);
@@ -199,6 +204,9 @@ fn run() -> Result<V> {
         }
     };
     let db = Store::open(&root)?;
+    if op == "machine-request" {
+        return rpc::machines::receive(&db);
+    }
     if op == "runtime" {
         return rpc::start(&db);
     }

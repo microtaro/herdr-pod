@@ -1,3 +1,4 @@
+import { openGitHub } from "./github.js";
 import { hostPath, hostName } from "./host.js";
 import { div } from "gpui-kit";
 import { toolSettings } from "./tools.js";
@@ -76,9 +77,10 @@ function looks(v) {
         (cx) =>
           cx.spawn(async (c) => {
             try {
+              if (v.host.machine) throw Error("別のマシンでは付属の画像を選んでください。");
               const [path] = (await pickFiles({ prompt: "画像を選択" })) || [];
               if (path)
-                v.request(c, "portrait", { home: appHome(), path: hostPath(path) }, (r) => {
+                v.request(c, "portrait", { home: appHome(), path: hostPath(path, v.host) }, (r) => {
                   v.portrait = r.portrait;
                 });
             } catch (e) {
@@ -186,6 +188,7 @@ export function editor(v) {
         )
         .child(col().flex_1().child(field(i.name).border_color(t.surface).text_size(20).font_semibold())),
     );
+  if (!isNew && v.profile) panel.child(button("github-settings", "GitHub 連携", (c) => openGitHub(v, c, "connect", v.profile.id), "raised"));
   if (v.looks) panel.child(looks(v));
   panel.child(field(i.role, 5)).child(
     col(6)
@@ -193,7 +196,7 @@ export function editor(v) {
       .child(
         row(8)
           .child(small("ホスト"))
-          .child(badgeHost())
+          .child(badgeHost(v))
           .child(fill())
           .child(
             button("all-agents", v.showAllAgents ? "利用できるものだけ" : "全 Agent を表示", () => {
@@ -275,8 +278,8 @@ export function editor(v) {
             "read-profile",
             "役割と記憶の下書きを置き換える",
             (cx) =>
-              v.request(cx, "bots.share.review", { folder: hostPath(i.source.value()), shared: true }, (r) => {
-                v.importFolder = hostPath(i.source.value());
+              v.request(cx, "bots.share.review", { folder: hostPath(i.source.value(), v.host), shared: true }, (r) => {
+                v.importFolder = hostPath(i.source.value(), v.host);
                 v.importHash = r.importHash;
                 v.parts = r.package ? r : null;
                 v.includeParts = false;
@@ -350,7 +353,7 @@ export function editor(v) {
           ),
       );
     panel.child(form("プロジェクト", i.project));
-    for (const s of spaces().filter((s) => !s.machine && s.folder?.startsWith("/")))
+    for (const s of spaces().filter((s) => v.matchesSpace(s) && s.folder))
       panel.child(
         button("link-" + s.id, clip(s.name + "  ·  " + s.folder), () => i.project.set_value(s.folder)),
       );
@@ -545,7 +548,7 @@ export function editor(v) {
   );
 }
 
-const badgeHost = () => row().h(32).px(9).bg(theme().raised).rounded(7).child(hostName());
+const badgeHost = (v) => row().h(32).px(9).bg(theme().raised).rounded(7).child(hostName(v.host));
 function previewFile(body) {
   if (typeof body === "string") return body;
   return (body.executable ? "実行可能ファイル　" : "") + (body.text ?? "バイナリ " + body.bytes + " バイト");
@@ -678,7 +681,7 @@ function sharing(v, panel, profile) {
     box.child(
       button(
         "export",
-        "確認した内容を " + hostName() + " に保存",
+        "確認した内容を " + hostName(v.host) + " に保存",
         (cx) => {
           if (fields.sharePurpose.value() !== m.purpose || fields.shareNote.value() !== (m.setupNote || "")) {
             v.error = "説明を反映してから保存してください";

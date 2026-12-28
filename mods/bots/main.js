@@ -15,7 +15,8 @@ import {
   spaces,
   props,
 } from "herdr";
-import { openRuntime } from "./host.js";
+import { kept, remember } from "./fleet.js";
+import { executionHosts, openRuntime } from "./host.js";
 import { WorkerSubscriptions } from "./rpc.js";
 import { colors, nonce, groupMessageId, GroupTranscripts } from "./model.js";
 import { col, row, fill, small, button, theme } from "./ui.js";
@@ -24,13 +25,74 @@ import { menu, windowBar } from "./selection.js";
 import { sidebar, embedded } from "./sidebar.js";
 import { inbox, automations, conversation, newChat, lastIndex } from "./conversation.js";
 import { work } from "./work.js";
+import { github, openGitHub, refreshInbox } from "./github.js";
 import { records } from "./records.js";
 
 export default class Bots extends View {
   init(_, cx) {
+    const all = executionHosts();
+    const fixed = props()?.host;
+    this.panels = all.filter((h) => !fixed || h.key === fixed).map((h) => new Panel(this, h));
+    const last = localStorage.getItem("activeHost");
+    this.active = this.panels.find((p) => p.host.key === last) || this.panels[0];
+    for (const p of this.panels) p.init(cx);
+  }
+  switchHost(panel, cx) {
+    const prev = this.active;
+    if (prev !== panel) {
+      prev.workerUpdates?.close();
+      prev.workerUpdates = null;
+      panel.width = prev.width;
+      panel.height = prev.height;
+      panel.inputs.find.set_value(prev.inputs.find.value());
+      this.active = panel;
+      localStorage.setItem("activeHost", panel.host.key);
+      if (panel.dock) panel.watchWorkers(cx);
+    }
+  }
+  activate(panel, cx, id = null) {
+    if (!panel || panel.offline || !panel.ready) return;
+    this.switchHost(panel, cx);
+    if (id) panel.select(cx, id);
+    else {
+      panel.restoreItem();
+      panel.reload(cx);
+    }
+    cx.notify();
+  }
+  close() {
+    for (const p of this.panels) p.close();
+  }
+  render(cx) {
+    if (!this.active) return small("このウィンドウのホストは設定から外れました。");
+    const req = shared("bots.open");
+    const dest = req?.host && this.panels.find((p) => p.host.key === req.host);
+    if (dest && dest.ready && !dest.offline && !this.active.rail && !this.active.nav &&
+        !this.active.tabs && req.at + 20000 > Date.now() && req.space === focused()?.space &&
+        (!req.pane || req.pane === props()?.pane) && props()?.pane === focused()?.pane) {
+      this.switchHost(dest, cx);
+    }
+    return this.active.render(cx);
+  }
+}
+
+// A separate controller keeps form inputs, window actions and pending responses
+// attached to the host that issued them, even across asynchronous switches.
+class Panel {
+  constructor(fleet, host) {
+    this.fleet = fleet;
+    this.host = host;
+    this.cacheKey = "roster:" + host.key;
+    this.savedRows = kept(localStorage.getItem(this.cacheKey));
+  }
+  get active() { return this.fleet.active === this; }
+  key(name) { return "bots." + name + ":" + this.host.key; }
+  init(cx) {
     this.nav = props()?.nav;
-    if (!checking()) this.connect(cx);
-    if (this.nav) return;
+    if (this.nav) {
+      if (!checking()) this.connect(cx);
+      return;
+    }
     this.tabs = props()?.tabs;
     this.rail = !!props()?.rail;
     this.editorFocus = cx.focus_handle();
@@ -107,6 +169,12 @@ export default class Bots extends View {
       toolName: "接続名",
       toolSource: "コマンドまたは環境変数名",
       toolConfig: "接続の設定（JSON）",
+      ghRepo: "owner/repo",
+      ghUser: "GitHub のユーザー名",
+      ghHandle: "呼び名（例 mina）",
+      ghLink: "https://github.com/owner/repo/issues/123",
+      ghNote: "ボットへのメモ（任意）",
+      ghReply: "GitHub に投稿する返信",
       linkName: "資料名",
       linkPath: "HTTPS または絶対パス",
     };
@@ -120,6 +188,8 @@ export default class Bots extends View {
         "spec",
         "mail",
         "toolConfig",
+        "ghNote",
+        "ghReply",
         "toolSource",
         "shareNote",
         "prompt",
@@ -140,9 +210,10 @@ export default class Bots extends View {
       this.edit(null);
       return;
     }
+    this.connect(cx);
     this.showRecovery(cx);
     this.toEnd = true;
-    this.cid = this.tabs?.[0]?.chat || shared("bots.selected") || localStorage.getItem("selected");
+    this.cid = this.tabs?.[0]?.chat || shared(this.key("selected")) || localStorage.getItem(this.key("selected")) || (this.host.primary && localStorage.getItem("selected"));
     this.reload(cx);
     cx.timer.every(20000, (c) => {
       this.armSchedule(c);
@@ -174,7 +245,7 @@ export default class Bots extends View {
   runScheduled(c) {
     if (
       !this.rail &&
-      (this.data.bots.some((b) => b.auto_tidy && !b.paused && !b.archived) ||
+      (this.data.github?.connected || this.data.bots.some((b) => b.auto_tidy && !b.paused && !b.archived) ||
         this.data.chats.some((c) => c.resume_at) ||
         this.data.jobs.some((j) => j.enabled && j.days !== "event") ||
         this.data.items.some((x) => x.state === "waiting" && !x.checked)) &&
@@ -211,6 +282,12 @@ export default class Bots extends View {
         .map((o) => o.agent) || ["codex", "claude", "agy"]
     );
   }
+  matchesSpace(space) {
+    return this.host.primary ? !space.machine : !!this.host.machine && space.machine === this.host.machine;
+  }
+  spaceId(id) {
+    return this.host.machine ? this.host.machine + "/" + id : id;
+  }
   get chat() {
     return this.data.chats.find((c) => c.id === this.cid);
   }
@@ -236,7 +313,7 @@ export default class Bots extends View {
 
   connect(cx) {
     this.rpc = openRuntime(cx, (c, revision) => {
-      if (this.nav || (revision !== null && revision === this.data.revision)) return;
+      if (this.nav || (revision !== null && revision === this.data.revision && !this.offline)) return;
       if (this.error === this.disconnectError) this.error = "";
       if (revision === null) {
         this.showRecovery(c);
@@ -246,10 +323,11 @@ export default class Bots extends View {
     }, (c, error) => {
       this.workerUpdates?.close();
       this.workerUpdates = null;
+      this.offline = true;
       this.disconnectError = "Bots に再接続します。" + String(error);
       this.error = this.disconnectError;
       c.notify();
-    });
+    }, this.host);
   }
 
   watchWorkers(cx) {
@@ -276,7 +354,8 @@ export default class Bots extends View {
   reload(cx, changed = false) {
     // Render the first result during a stream, then fetch the latest revision once.
     // A change of chat, item or page must still bypass the previous request.
-    const key = JSON.stringify([this.cid, this.item, this.page, this.mode, this.book, this.activityPage]);
+    const compact = this.rail || !this.active;
+    const key = JSON.stringify([compact, this.cid, this.item, this.page, this.mode, this.book, this.activityPage]);
     if (this.loadingKey === key) {
       this.pendingChange = this.reloadPending ? this.pendingChange && changed : changed;
       this.reloadPending = true;
@@ -291,15 +370,15 @@ export default class Bots extends View {
           ? this.data.revision : undefined;
         const update = await this.rpc.call("snapshot", {
           since,
-          chat: this.rail ? undefined : this.cid,
-          rail: this.rail,
+          chat: compact ? undefined : this.cid,
+          rail: compact,
           activity:
             this.mode === "activity" ? { latest: true, before: this.activityPage, limit: 24 } : undefined,
           item: this.item,
           roomPage: true,
           before: this.page,
           book: this.mode === "records" ? this.book : undefined,
-          editor: !this.rail && (!this.agentOptions || this.mode === "edit" || this.mode === "new"),
+          editor: !compact && (!this.agentOptions || this.mode === "edit" || this.mode === "new"),
         });
         if (this.seq !== seq) return;
         const was = this.chat,
@@ -307,6 +386,22 @@ export default class Bots extends View {
         this.loadedKey = key;
         const data = this.transcripts.merge(old, update);
         this.data = data;
+        data.separateCore = !this.host.primary && !this.host.machine;
+        this.offline = false;
+        if (this.fleet.panels.length > 1) {
+          const cache = remember(data);
+          if (cache !== this.lastCache) {
+            this.lastCache = cache;
+            this.savedRows = kept(cache);
+            try { localStorage.setItem(this.cacheKey, cache); } catch {}
+          }
+        }
+        if (!this.active) {
+          this.ready = true;
+          c.notify();
+          return;
+        }
+        if (this.mode === "github" && this.github?.page === "inbox") refreshInbox(this, c);
         if (update.changedRooms && !update.messages) {
           // The rail still needs to repaint unread counts for other rooms.
           c.notify();
@@ -367,6 +462,10 @@ export default class Bots extends View {
           this.cid = null;
           if (!this.ready && !data.bots.length && !this.rail) this.edit(null);
         }
+        if (!this.ready && this.restoreItem()) {
+          this.reload(c);
+          return;
+        }
         if (!this.tabs && this.ready && (this.rail || !embedded())) {
           for (const req of data.approvals.filter((a) => !old.approvals?.some((r) => r.id === a.id))) {
             const chat = data.chats.find((c) => c.id === req.chat);
@@ -394,14 +493,14 @@ export default class Bots extends View {
           !this.tabs &&
           focused()?.pane === props()?.pane &&
           this.cid &&
-          this.cid !== shared("bots.selected")
+          this.cid !== shared(this.key("selected"))
         )
-          setShared("bots.selected", this.cid);
+          setShared(this.key("selected"), this.cid);
         const last = data.messages?.at(-1);
         const visible = !this.rail && this.mode === "home" && (this.width >= 780 || this.panel === 1);
         if (
           last &&
-          shared("bots.unread") !== this.cid &&
+          shared(this.key("unread")) !== this.cid &&
           !this.page &&
           visible &&
           (this.opening || (window()?.active && props()?.pane && props()?.pane === focused()?.pane)) &&
@@ -531,9 +630,10 @@ export default class Bots extends View {
     cx.spawn(async (c) => {
       try {
         const info = await this.rpc.call("doctor");
-        const result = await hc(["server", "status", "--json"]);
-        const server = JSON.parse(result.stdout);
-        this.health = { ...info, same: server.pid === info.pid };
+        if (this.host.primary) {
+          const result = await hc(["server", "status", "--json"]);
+          this.health = { ...info, same: JSON.parse(result.stdout).pid === info.pid };
+        } else this.health = { ...info, same: null };
       } catch (e) {
         this.error = String(e);
       }
@@ -632,21 +732,22 @@ export default class Bots extends View {
     const target = panes().find((p) => p.mod === "bots" && space.tabs.some((t) => t.id === p.tab));
     this.menu = false;
     if (id) this.cid = id;
-    setShared("bots.open", { mode, id, before, at: Date.now(), space: space.id, pane: target?.pane });
+    setShared("bots.open", { host: this.host.key, mode, id, before, at: Date.now(), space: space.id, pane: target?.pane });
     if (target) run("tab.select", { id: target.tab });
     else run("tab.new", { name: "Bots", mod: "bots" });
   }
   receive(cx) {
     const req =
-      /** @type {{at:number,mode:string,id?:string,pane?:string,space:string,before?:number}|null} */ (
+      /** @type {{at:number,mode:string,host?:string,id?:string,pane?:string,space:string,before?:number}|null} */ (
         shared("bots.open")
       );
-    if (!this.ready || !req || req.at === this.handled || Date.now() - req.at > 20000) return;
+    if (!this.ready || !req || (req.host && req.host !== this.host.key) || req.at === this.handled || Date.now() - req.at > 20000) return;
     const focus = focused();
     if (!focus || focus.space !== req.space || (req.pane && req.pane !== focus.pane)) return;
     if (props()?.pane && focus.pane !== props().pane) return;
     if (!panes().some((p) => p.pane === focus.pane && p.mod === "bots")) return;
     this.handled = req.at;
+    localStorage.setItem("activeHost", this.host.key);
     const c = cx;
     setShared("bots.open", null);
     if (req.id) {
@@ -656,7 +757,9 @@ export default class Bots extends View {
         this.reload(c);
       }
     }
-    if (req.mode === "new") {
+    if (req.mode === "github") {
+      openGitHub(this, c);
+    } else if (req.mode === "new") {
       this.edit(null);
       this.reload(c);
     } else if (req.mode === "records" && req.id) this.openRecords(c, "memory");
@@ -678,8 +781,8 @@ export default class Bots extends View {
     this.activityPage = null;
     this.setRecipients([]);
     this.manualReply = false;
-    if (shared("bots.unread") === id) setShared("bots.unread", null);
-    if (!this.tabs && shared("bots.selected") !== id) setShared("bots.selected", id);
+    if (shared(this.key("unread")) === id) setShared(this.key("unread"), null);
+    if (!this.tabs && shared(this.key("selected")) !== id) setShared(this.key("selected"), id);
     const i = this.inputs;
     if (this.cid) this.drafts[this.cid] = { body: i.message.value(), files: this.files };
     this.cid = id;
@@ -719,6 +822,8 @@ export default class Bots extends View {
     this.picker = "";
     this.moveRoom = false;
     this.mode = "home";
+    if (item) this.rememberItem(item);
+    else this.restoreItem();
     this.panel = 1;
     this.page = 0;
     this.members = [];
@@ -734,11 +839,39 @@ export default class Bots extends View {
       this.scroll.scroll_to_item(lastIndex(this));
       cx.notify();
     }
-    if (!this.tabs) localStorage.setItem("selected", id);
+    if (!this.tabs) localStorage.setItem(this.key("selected"), id);
     this.reload(cx);
   }
 
+  get itemKey() {
+    const scope = this.room ? "group/" + this.room.id : "bot/" + this.bot?.id;
+    return this.key("lastItem/" + scope);
+  }
+
+  rememberItem(id) {
+    if (!this.bot || this.rail) return;
+    if (id) localStorage.setItem(this.itemKey, String(id));
+    else localStorage.removeItem(this.itemKey);
+  }
+
+  restoreItem() {
+    if (this.rail || !this.bot || this.item || this.mode !== "home") return false;
+    const id = Number(localStorage.getItem(this.itemKey));
+    if (!id) return false;
+    const target = this.data.items.find((x) => x.id === id);
+    const belongs = target && (this.room
+      ? this.data.chats.some((c) => c.room === this.room.id && c.id === target.chat)
+      : target.bot === this.bot.id);
+    if (!belongs) {
+      this.rememberItem(null);
+      return false;
+    }
+    this.item = id;
+    return true;
+  }
+
   detail(cx, id) {
+    this.rememberItem(id);
     this.item = id;
     this.workerAgent = "";
     this.inputs.workerModel.set_value("");
@@ -910,9 +1043,11 @@ export default class Bots extends View {
 
   render(cx) {
     const t = theme();
-    this.terms = terminals();
+    this.terms = this.host.primary ? terminals().filter((t) => !t.address?.includes("/")) :
+      this.host.machine ? terminals().filter((t) => t.address?.startsWith(this.host.machine + "/"))
+        .map((t) => ({ ...t, address: t.address.slice(this.host.machine.length + 1), remote: t.address })) : [];
     const root = col(0)
-      .id("bots-root")
+      .id(this.key("root"))
       .size_full()
       .text_size(13)
       .bg(t.surface)
@@ -938,8 +1073,8 @@ export default class Bots extends View {
         }
       });
     }
-    if (!this.nav && this.ready && this.sidebarReset !== shared("bots.selectionReset")) {
-      this.sidebarReset = shared("bots.selectionReset");
+    if (!this.nav && this.ready && this.sidebarReset !== shared(this.key("selectionReset"))) {
+      this.sidebarReset = shared(this.key("selectionReset"));
       if (this.sidebarReset) cx.spawn(async (c) => this.reload(c));
     }
     if (this.error && this.rail)
@@ -968,8 +1103,17 @@ export default class Bots extends View {
       );
     if (this.nav) return root.child(menu(this, (op, p) => this.rpc.call(op, p)));
     if (this.tabs) root.child(windowBar(this));
+    if (this.fleet.panels.length > 1 && !this.rail) {
+      const hosts = row(3).px(8).flex_wrap().child(small("実行先"));
+      for (const [n, p] of this.fleet.panels.entries()) {
+        if (p.offline || !p.ready) hosts.child(small(p.host.name + (p.offline ? " · 切断" : " · 接続中")));
+        else hosts.child(button("host-" + n, p.host.name, (c) => this.fleet.activate(p, c),
+          p === this ? "selected" : "quiet"));
+      }
+      root.child(hosts);
+    }
     if (this.rail && !this.confirm) {
-      const selected = shared("bots.selected");
+      const selected = shared(this.key("selected"));
       if (this.data.chats.some((c) => c.id === selected)) this.cid = selected;
       return root.child(sidebar(this));
     }
@@ -1005,6 +1149,8 @@ export default class Bots extends View {
           ),
       );
     }
+    if (this.mode === "github" && !this.offline) return root.child(github(this));
+    if (this.offline && this.fleet.panels.length > 1) return root.child(sidebar(this));
     if (["edit", "new", "templates"].includes(this.mode)) return root.child(editor(this));
     const narrow = this.width < (integrated ? 610 : 780);
     this.right = narrow ? this.width : this.width >= 1120 ? 340 : 280;

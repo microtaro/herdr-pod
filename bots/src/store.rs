@@ -85,6 +85,7 @@ impl Store {
             include_str!("../v56.sql"),
             include_str!("../v57.sql"),
             include_str!("../v58.sql"),
+            include_str!("../v59.sql"),
         ];
         let version = || {
             conn.query_row("PRAGMA user_version", [], |r| {
@@ -285,6 +286,7 @@ impl Store {
         }
         let mut out = json!({"unseenSuggestions":self.one("SELECT count(*) AS n FROM visible_suggestions WHERE seen=0",[])?.n("n"),"revision":revision,"root":self.root,"timer":schedule::state(self)});
         out["workerSettings"] = workers::preferences(self)?;
+        out["github"] = github::summary(self)?;
         if let Some(req)=self.rows("SELECT value FROM settings WHERE name='ui.open' AND json_extract(value,'$.expires')>?",[now()])?.first(){
             out["open"]=serde_json::from_str(req.s("value"))?;
         }
@@ -420,6 +422,12 @@ impl Store {
         Ok(out)
     }
     pub fn call(&self, op: &str, p: &V) -> Result<V> {
+        if op == "tick" {
+            github::background(self);
+        }
+        if let Some(name) = op.strip_prefix("bots.github.") {
+            return github::call(self, name, p);
+        }
         if let Some(result) = local::route(self, op, p) {
             return result;
         }

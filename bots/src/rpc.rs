@@ -12,6 +12,7 @@ use std::{
 };
 
 mod changes;
+pub(crate) mod machines;
 mod mail_waits;
 mod subscriptions;
 const LIMIT: usize = 8 * 1024 * 1024;
@@ -424,6 +425,10 @@ impl Server {
                 params: v["params"].take(),
                 out: tx.clone(),
             };
+            if job.method == "machine.call" {
+                machines::dispatch(job, self.active.clone())?;
+                continue;
+            }
             if mail_waits::Waits::handles(&job.method, &job.params) {
                 self.mail_waits.request(key, job, &self.active)?;
                 continue;

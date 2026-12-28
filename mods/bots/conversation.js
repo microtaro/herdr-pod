@@ -566,15 +566,15 @@ export function newChat(v) {
         v.takeFolder ? "quiet" : "selected",
       ),
     );
-    for (const sp of spaces().filter((s) => !s.machine && s.folder?.startsWith("/")))
+    for (const sp of spaces().filter((s) => v.matchesSpace(s) && s.folder))
       body.child(
         button(
           "take-" + sp.id,
           clip(sp.name + "　·　" + sp.folder),
           () => {
             v.takeFolder = sp.folder;
-            v.takeSpace = sp.id;
-            v.takeFrom = v.data.workspaces?.find((w) => w.folder === sp.folder || w.space === sp.id);
+            v.takeSpace = v.host.machine ? sp.id.slice(v.host.machine.length + 1) : sp.id;
+            v.takeFrom = v.data.workspaces?.find((w) => w.folder === sp.folder || v.spaceId(w.space) === sp.id);
             v.confirmTransfer = false;
           },
           v.takeSpace === sp.id && v.takeFolder === sp.folder ? "selected" : "quiet",
@@ -737,9 +737,9 @@ export function conversation(v) {
   const body = col(0).flex_1().bg(t.surface);
   const head = bar().child(clip(v.room?.name || ch.title).font_semibold());
   if (term && !v.room)
-    head
-      .child(button("peek", "端末", () => run("terminal.peek", { terminal: term.address })))
-      .child(
+    head.child(button("peek", "端末", () => run("terminal.peek", { terminal: term.remote || term.address })));
+  if (!v.room && (term || ch.running || ch.queued))
+    head.child(
         button("stop", "停止", (cx) =>
           v.confirmAction(cx, "stop", { chat: v.cid }, "この端末を停止し、保留中の依頼を取り消しますか？"),
         ),
@@ -816,7 +816,7 @@ export function conversation(v) {
         ),
     );
   if (ch.kind === "worker") {
-    const space = spaces().find((s) => !s.machine && s.folder === ch.cwd);
+    const space = spaces().find((s) => v.matchesSpace(s) && s.folder === ch.cwd);
     body.child(
       row()
         .px(10)
@@ -826,9 +826,9 @@ export function conversation(v) {
             "worktree",
             "作業場所を開く",
             () =>
-              space
+              !v.host.primary && !v.host.machine ? v.error = "この作業場所は " + v.host.name + " で開いてください。" : space
                 ? run("space.select", { id: space.id })
-                : run("space.new", { name: ch.title, folder: ch.cwd, machine: "" }),
+                : run("space.new", { name: ch.title, folder: ch.cwd, machine: v.host.machine || "" }),
             "raised",
           ).tooltip(ch.cwd),
         )
@@ -874,7 +874,7 @@ export function conversation(v) {
           ),
         );
       if (term)
-        line.child(button("peek-" + b.id, "端末", () => run("terminal.peek", { terminal: term.address })));
+        line.child(button("peek-" + b.id, "端末", () => run("terminal.peek", { terminal: term.remote || term.address })));
       if (term || seat.running || seat.queued)
         line.child(
           button("stop-" + b.id, "停止", (cx) =>
@@ -928,7 +928,7 @@ export function conversation(v) {
         .truncate(),
     );
   body.child(entries(v));
-  if (!v.room && (ch.queued || (ch.running && !term)))
+  if (!v.room && (ch.queued || (ch.running && !term && !v.data.separateCore)))
     body.child(button("wake", "保留中の依頼を確認・再開", (cx) => v.request(cx, "wake", { chat: v.cid })));
   if (ch.closed || (b.paused && !v.room))
     return body.child(small(ch.closed ? "閉じた会話です。" : "受付を一時停止しています。").p(15));
@@ -937,8 +937,9 @@ export function conversation(v) {
     .gap(4)
     .on_drop((e, cx) => {
       try {
+        if (v.host.machine) throw Error("このマシンのファイルを別ホストには添付できません。");
         for (const path of e.paths) {
-          const file = hostPath(path);
+          const file = hostPath(path, v.host);
           if (!v.files.includes(file)) v.files.push(file);
         }
       } catch (e) {
@@ -954,9 +955,10 @@ export function conversation(v) {
       button("attach", "＋", (cx) =>
         cx.spawn(async (c) => {
           try {
+            if (v.host.machine) throw Error("このマシンのファイルを別ホストには添付できません。");
             const files = await pickFiles({ multiple: true, prompt: "資料を選択" });
             for (const f of files || []) {
-              const file = hostPath(f);
+              const file = hostPath(f, v.host);
               if (v.files.includes(file)) continue;
               v.files.push(file);
             }
@@ -1181,9 +1183,9 @@ export function automations(v) {
   const timer = v.data.timer;
   const active =
     timer &&
-    v.terms.some(
+    (v.data.separateCore || v.terms.some(
       (t) => t.address === timer.address && t.state === "live" && t.labels?.bots_timer === timer.token,
-    );
+    ));
   pane.child(
     small(
       active
@@ -1192,7 +1194,7 @@ export function automations(v) {
     ),
   );
   if (
-    active ||
+    active || v.data.github?.connected ||
     v.data.chats.some((c) => c.resume_at) ||
     v.data.bots.some((b) => b.auto_tidy && !b.paused && !b.archived) ||
     v.data.jobs.some((j) => j.enabled && j.days !== "event") ||
@@ -1305,7 +1307,7 @@ export function automations(v) {
               cron: "分 時 日 月 曜日（例 0 9 * * 1-5）",
               rrule: "RRULE（例 FREQ=WEEKLY;BYDAY=MO,WE;BYHOUR=9）",
               once: "実行日時　YYYY-MM-DD HH:MM",
-              event: "受け付けるイベント名（ローカル CLI から送信）",
+              event: "イベント名（例 github.workflow_finished）",
             }[v.days] || "時刻",
             i.at,
           ),
@@ -1456,7 +1458,7 @@ export function automations(v) {
         )
         .child(
           small(
-            (j.timezone || hostName()) + (j.catchup ? " · 実行漏れを補う" : "") + (j.item ? " · #" + j.item : ""),
+            (j.timezone || hostName(v.host)) + (j.catchup ? " · 実行漏れを補う" : "") + (j.item ? " · #" + j.item : ""),
           ),
         )
         .when(

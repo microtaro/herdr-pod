@@ -143,6 +143,7 @@ fn shared_runtime_notifications_and_idle_exit() {
     assert_eq!(next["event"], "bots.changed");
     assert_ne!(next["revision"], notice["revision"]);
     assert!(trial.launch() == *info);
+    machine_request(&trial, &mut second, id, &next["revision"]);
     live_subscriptions(&trial, info, &reply["result"]["chat"]);
     drop(second);
     let start = Instant::now();
@@ -156,6 +157,43 @@ fn shared_runtime_notifications_and_idle_exit() {
     }
     thread::sleep(Duration::from_millis(250));
     fs::remove_dir_all(&trial.0).unwrap();
+}
+
+// Exercise the remote half of hc exec with the local test profile. Neither
+// credentials nor caller-supplied transport controls cross this boundary.
+fn machine_request(trial: &Trial, socket: &mut BufReader<TcpStream>, bot: &V, revision: &V) {
+    let via_stdin = |input: V| {
+        let mut child = trial
+            .command()
+            .arg("machine-request")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        serde_json::to_writer(child.stdin.take().unwrap(), &input).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let frame: V = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(out.status.success(), frame.get("error").is_none());
+        for key in ["identity", "token", "port"] {
+            assert!(frame.get(key).is_none());
+        }
+        frame
+    };
+    let profile = via_stdin(json!({"id":99,"stream":true,"method":"profile","params":{"bot":bot}}));
+    assert_eq!(profile["id"], 1);
+    assert_eq!(profile["result"]["role"], "日本語🐋");
+    assert_eq!(
+        via_stdin(json!({"method":"machine.watch","params":{}}))["result"],
+        *revision
+    );
+    assert!(via_stdin(json!({"method":"machine.call","params":{}}))["error"].is_string());
+    for (machine, cli) in [("-bad", "herdr-bots"), ("demo", "/usr/bin/other")] {
+        let call = json!({"id":8,"method":"machine.call","params":{"machine":machine,"cli":cli,"request":{"method":"snapshot"}}});
+        writeln!(socket.get_mut(), "{call}").unwrap();
+        let result = response(socket);
+        assert_eq!(result["id"], 8);
+        assert!(result["error"].is_string());
+    }
 }
 
 fn response(socket: &mut BufReader<TcpStream>) -> V {

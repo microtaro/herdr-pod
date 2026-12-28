@@ -1,3 +1,5 @@
+import { openGitHub } from "./github.js";
+import { roster } from "./fleet.js";
 import { div } from "gpui-kit";
 import { agents, run, spaces, layout, setShared } from "herdr";
 import { status, termFor } from "./model.js";
@@ -71,7 +73,7 @@ function botRows(v, nav, bot, q) {
     placed.add(c.id);
     nav.child(chatRow(v, c, level), c.id);
     const w = data.workspaces?.find((w) => w.chat === c.id && w.space);
-    const sp = w && spaces().find((s) => s.id === w.space && !s.machine);
+    const sp = w && spaces().find((s) => v.matchesSpace(s) && s.id === v.spaceId(w.space));
     if (sp) {
       nav.child(
         button("workspace-" + w.chat, clip("▣  " + sp.name), () =>
@@ -215,6 +217,32 @@ export function sidebar(v) {
     v.navScroll.scroll_to_item(0);
     v.menu = false;
   }
+  if (v.fleet.panels.length > 1) {
+    const query = i.find.value().trim().toLowerCase();
+    for (const [n, panel] of v.fleet.panels.entries()) {
+      if (panel === v && !v.offline) continue;
+      const name = panel.host.name;
+      const offline = panel.offline || !panel.ready;
+      if (offline) nav.child(small(name + (panel.offline ? " · 切断" : " · 接続中")).tooltip(panel.error || name));
+      else {
+        const needs = panel.data.items.filter((x) => x.state === "needs_you").length;
+        nav.child(button("target-" + n, row().flex_1().child(clip(name)).child(small(needs ? "要対応 " + needs : "開く")),
+          (cx) => v.fleet.activate(panel, cx), "raised"));
+      }
+      const rows = offline ? panel.savedRows : roster(panel.data);
+      for (const [j, r] of rows.entries()) {
+        if (query && !r.name.toLowerCase().includes(query) && !name.toLowerCase().includes(query)) continue;
+        if (offline) nav.child(small((r.group ? "◎ " : "  ") + r.name).truncate());
+        else {
+          const content = row().flex_1().child(r.bot ? avatar(r.bot, 24) : small("◎")).child(clip(r.name));
+          if (r.unread) content.child(small("●", t.accent));
+          nav.child(button("other-" + n + "-" + j, content, (cx) => v.fleet.activate(panel, cx, r.chat)).tooltip(name));
+        }
+      }
+    }
+    if (v.offline) return left.child(botPanel.child(entries));
+    nav.child(line()).child(small(v.host.name));
+  }
   if (v.oldFolder !== undefined)
     nav.child(
       col(4)
@@ -331,7 +359,7 @@ export function sidebar(v) {
       nav.child(
         button("mark-unread", "この会話を未読にする", (cx) => {
           v.menu = false;
-          setShared("bots.unread", v.cid);
+          setShared(v.key("unread"), v.cid);
           v.request(cx, "chat.unseen", { chat: v.cid });
         }),
       );
@@ -340,8 +368,8 @@ export function sidebar(v) {
       const h = v.health;
       nav.child(
         small(
-          "hc " + h.version + " · " + (h.same ? "接続先が一致" : "接続先が違います"),
-          h.same ? t.done : t.blocked,
+          "hc " + h.version + " · " + (h.same === null ? v.host.name : h.same ? "接続先が一致" : "接続先が違います"),
+          h.same === false ? t.blocked : t.done,
         ),
       );
       for (const [name, path] of Object.entries(h.paths))
@@ -503,10 +531,13 @@ export function sidebar(v) {
       localStorage.setItem("projectsFirst", v.projectsFirst ? "yes" : "no");
     }
   });
+  const gh = d.github;
+  const ghButton = button("github", "GitHub" + (gh?.pending ? "　未処理 " + gh.pending : "") + (gh?.errors ? "　接続を確認" : ""), (c) => openGitHub(v, c));
   if (v.rail)
     return left
       .child(botPanel)
       .child(line())
+      .child(ghButton)
       .child(
         button("auto", "◷   オートメーション" + (d.unseenSuggestions ? "　" + d.unseenSuggestions : ""), () =>
           v.openPanel("auto"),
@@ -564,6 +595,7 @@ export function sidebar(v) {
     .child(grip)
     .child(v.projectsFirst ? botPanel : project)
     .child(line())
+    .child(ghButton)
     .child(
       button("auto", "◷   オートメーション" + (d.unseenSuggestions ? "　" + d.unseenSuggestions : ""), () => {
         v.mode = "auto";

@@ -2,6 +2,10 @@
 use super::*;
 
 cases!(hc:
+    github_handoff,
+    github_comments,
+    github_auto,
+    github_events,
     claude_memory,
     answered_worker_after_restart,
     legacy_worker_question,
@@ -3441,4 +3445,159 @@ fn delegated_handover(t: &Lab) {
     });
     assert_eq!(flow.count(t, "answer"), 1);
     assert_eq!(flow.count(t, "notice"), 0);
+}
+
+fn github_handoff(t: &Lab) {
+    let b = github::setup(t);
+    let tasks = t.call("bots.github.tasks", json!({"repo":"one/demo"}));
+    let project = t.call("bots.github.tasks", json!({"owner":"one","project":3}));
+    let url = &tasks["tasks"][0]["url"];
+    assert_eq!(project["tasks"][0]["url"], *url);
+    let p = json!({"botId":b["bot"],"url":url,"note":"   Check this   ","request":"send-once"});
+    let sent = t.call("bots.github.send", p.clone());
+    let (data, _) = t.reply(&sent["chat"], "新規");
+    assert_eq!(
+        data["messages"][0]["body"],
+        "https://github.com/one/demo/pull/4\n\nCheck this"
+    );
+    assert_eq!(t.call("bots.github.send", p)["chat"], sent["chat"]);
+    assert_ne!(sent["chat"], b["chat"]);
+    t.reject(
+        "bots.github.send",
+        json!({"botId":b["bot"],"url":"https://other.com/a/b/pull/4","request":"send-twice"}),
+    );
+    t.reject("bots.github.tasks", json!({"repo":"--help"}));
+    assert!(!t.home.join("posts").exists());
+}
+
+fn github_comments(t: &Lab) {
+    use github::*;
+    let b = setup(t);
+    link(t, &b, false);
+    t.call(
+        "bots.github.setDefaultBot",
+        json!({"userId":"101","botId":b["bot"]}),
+    );
+    let mut m = comment(1, 101, false);
+    m["body"] = json!("@herdr-pod: Check tests");
+    feed(t, "comments", json!([m, m, comment(2, 999, false)]));
+    feed(t, "reviews", json!([comment(3, 202, true)]));
+    assert_eq!(t.call("bots.github.sync", json!({}))["received"], 2);
+    assert_eq!(t.call("bots.github.sync", json!({}))["received"], 0);
+    let rows = inbox(t);
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+    assert_eq!(rows[0]["thread"], 42);
+    assert_eq!(rows[0]["state"], "pending");
+    let id = json!({"id":rows[0]["id"]});
+    let first = t.call("bots.github.dispatch", id.clone());
+    t.reject("bots.github.dispatch", id);
+    t.reply(&first["chat"], "新規");
+    let r = reply(&rows[0]);
+    for (field, val) in [
+        ("repo", json!("one/new")),
+        ("confirm", json!(false)),
+        ("body", json!("Bearer notarealcredential")),
+    ] {
+        let mut req = r.clone();
+        req[field] = val;
+        t.reject("bots.github.reply", req);
+    }
+    for flag in ["switched", "moved"] {
+        feed(t, flag, json!(true));
+        t.reject("bots.github.reply", r.clone());
+        fs::remove_file(t.home.join(flag)).unwrap();
+    }
+    assert!(!t.home.join("posts").exists());
+    feed(t, "drop-response", json!(true));
+    t.reject("bots.github.reply", r.clone());
+    assert_eq!(inbox(t)[0]["state"], "posting");
+    fs::remove_file(t.home.join("drop-response")).unwrap();
+    t.call("bots.github.reply", r.clone());
+    t.reject("bots.github.reply", r);
+    let posts: V = serde_json::from_slice(&fs::read(t.home.join("posts")).unwrap()).unwrap();
+    assert_eq!(posts.as_array().unwrap().len(), 1);
+    assert_eq!(
+        posts[0]["path"],
+        "repos/one/demo/pulls/4/comments/42/replies"
+    );
+    feed(t, "reviews", json!([comment(4, 202, true)]));
+    t.call("bots.github.sync", json!({}));
+    let again = t.call("bots.github.dispatch", json!({"id":inbox(t)[0]["id"]}));
+    assert_eq!(again["chat"], first["chat"]);
+    let route = inbox(t)[0]["route"].clone();
+    t.call("bots.github.remove", json!({"userId":"101","route":route}));
+    assert_eq!(inbox(t), json!([]));
+    link(t, &b, false);
+    assert!(t.call("bots.github.state", json!({}))["value"]["defaultBotId"].is_null());
+    t.call("bots.github.unlink", json!({"userId":"101"}));
+    assert_eq!(
+        t.call("bots.github.state", json!({}))["value"]["accounts"],
+        json!([])
+    );
+    assert!(t.chat(&first["chat"])["messages"].is_array());
+}
+
+fn github_auto(t: &Lab) {
+    use github::*;
+    let b = setup(t);
+    link(t, &b, true);
+    feed(
+        t,
+        "comments",
+        json!([comment(8, 101, false), comment(9, 202, false)]),
+    );
+    let sync = t.call("bots.github.sync", json!({}));
+    assert_eq!(sync["received"], 2, "{sync}");
+    let posted = sync["posted"].as_u64().unwrap();
+    let entries = t.call("bots.github.inbox", json!({"all":true}))["entries"].take();
+    assert_eq!(entries[0]["state"], "pending");
+    let chat = &entries[1]["chat"];
+    t.reply(chat, "新規");
+    t.call("bots.github.dismiss", json!({"id":entries[0]["id"]}));
+    let sync = t.call("bots.github.sync", json!({}));
+    assert_eq!(posted + sync["posted"].as_u64().unwrap(), 1, "{sync}");
+    assert_eq!(t.call("bots.github.sync", json!({}))["posted"], 0);
+    let posts: V = serde_json::from_slice(&fs::read(t.home.join("posts")).unwrap()).unwrap();
+    assert_eq!(posts[0]["path"], "repos/one/demo/issues/4/comments");
+    assert_eq!(inbox(t), json!([]));
+}
+
+fn github_events(t: &Lab) {
+    use github::*;
+    let b = setup(t);
+    link(t, &b, false);
+    let other = t.bot("Elsewhere");
+    for (cid, at) in [
+        (&b["chat"], "github.workflow_finished"),
+        (&b["chat"], "github.comment"),
+        (&other, "github.workflow_finished"),
+    ] {
+        let job = t.call(
+            "job.add",
+            json!({"chat":cid,"title":at,"prompt":"Report","at":at,"days":"event"}),
+        );
+        t.call("job.toggle", job);
+    }
+    feed(
+        t,
+        "comments",
+        json!([comment(23, 101, false), comment(24, 202, false)]),
+    );
+    for _ in 0..2 {
+        let sync = t.call("bots.github.sync", json!({}));
+        assert_eq!(sync["problems"], json!([]), "{sync}");
+    }
+    let db = t.db();
+    let count = |cid: &V| {
+        db.query_row(
+            "SELECT count(*) FROM executions e JOIN schedules s ON s.id=e.job WHERE s.chat=?",
+            [text(cid)],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(count(&b["chat"]), 2);
+    assert_eq!(count(&other), 0);
+    assert_eq!(inbox(t).as_array().unwrap().len(), 2);
+    assert!(!t.home.join("posts").exists());
 }

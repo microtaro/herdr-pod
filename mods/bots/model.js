@@ -93,7 +93,7 @@ export function status(b, data, terms) {
     return "needs_you";
   if (live.some((t) => t.status === "working")) return "working";
   if (b.paused) return "paused";
-  if (chats.some((c) => c.running && !termFor(c, terms))) return "missing";
+  if (chats.some((c) => c.running && !termFor(c, terms))) return data.separateCore ? "working" : "missing";
   if (chats.some((c) => c.queued)) return "queued";
   if (chats.some((c) => c.retry_message)) return "quota";
   if (chats.some((c) => c.last_delivery === "failed")) return "failed";

@@ -50,7 +50,7 @@ export function openRowMenu(v, items) {
     mod: "bots",
     width: 248,
     height: 354,
-    props: { nav: { items, folders: v.data.folders || [] } },
+    props: { host: v.host.key, nav: { items, folders: v.data.folders || [] } },
   });
 }
 export function menu(v, call) {
@@ -68,7 +68,7 @@ export function menu(v, call) {
         try {
           const r = await call("sidebar.apply", { entries: items, action, folder });
           if (r.errors?.length) throw Error(r.errors.join("\n"));
-          setShared("bots.selectionReset", Date.now());
+          setShared(v.key("selectionReset"), Date.now());
           exit();
         } catch (e) {
           v.error = String(e);
@@ -97,8 +97,8 @@ export function menu(v, call) {
         kind: "window",
         width: 0.71,
         height: 0.78,
-        key: "bots-" + tabs.map((t) => t.chat).join("-"),
-        props: { tabs },
+        key: "bots-" + v.host.key + tabs.map((t) => t.chat).join("-"),
+        props: { host: v.host.key, tabs },
         keep: true,
       });
     }),
@@ -115,7 +115,7 @@ export function menu(v, call) {
   box.child(button("read", "既読にする", act("read"))).child(button("unread", "未読に戻す", act("unread")));
   box.child(line()).child(
     button("dismiss", "選択を解除", () => {
-      setShared("bots.selectionReset", Date.now());
+      setShared(v.key("selectionReset"), Date.now());
       exit();
     }),
   );
@@ -164,7 +164,7 @@ export function windowBar(v) {
     );
 }
 export function beginRows(v) {
-  const reset = shared("bots.selectionReset");
+  const reset = shared(v.key("selectionReset"));
   if (reset !== v.lastReset) {
     v.selectedRows = [];
     v.lastReset = reset;

@@ -578,6 +578,7 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
             let slot = format!("event-{}", hash(&format!("{event}\n{key}")));
             let mut count = 0;
             for mut j in db.rows("SELECT s.* FROM schedules s JOIN chats c ON c.id=s.chat JOIN bots b ON b.id=c.bot WHERE s.enabled=1 AND s.days='event' AND s.at=? AND c.closed=0 AND b.archived=0 AND b.paused=0", [event])? {
+                if let Some(bot)=p["_githubBot"].as_str() && db.chat(j.s("chat"))?["bot"] != bot { continue; }
                 if db.has("SELECT 1 FROM executions WHERE job=? AND slot=?", params![j["id"], slot])? {
                     continue;
                 }
@@ -803,7 +804,7 @@ pub fn state(db: &Store) -> V {
     V::Null
 }
 pub fn needed(db: &Store) -> Result<bool> {
-    db.has("SELECT 1 FROM schedules WHERE enabled=1 AND days!='event' UNION ALL SELECT 1 FROM items WHERE state='waiting' AND checked=0 AND personal=0 UNION ALL SELECT 1 FROM continuations UNION ALL SELECT 1 FROM bots WHERE auto_tidy=1 AND archived=0 AND paused=0", [])
+    db.has("SELECT 1 FROM github_routes UNION ALL SELECT 1 FROM schedules WHERE enabled=1 AND days!='event' UNION ALL SELECT 1 FROM items WHERE state='waiting' AND checked=0 AND personal=0 UNION ALL SELECT 1 FROM continuations UNION ALL SELECT 1 FROM bots WHERE auto_tidy=1 AND archived=0 AND paused=0", [])
 }
 pub fn set_timer(db: &Store, on: bool) -> Result<V> {
     let _lock = runtime::lock(db, "timer")?;

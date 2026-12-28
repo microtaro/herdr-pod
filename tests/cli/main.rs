@@ -10,6 +10,7 @@ use std::{
 };
 mod desktop;
 mod fixture;
+mod github;
 mod lab;
 mod rpc;
 
@@ -40,6 +41,9 @@ mod store;
 fn main() {
     let exe = env::args().next().unwrap();
     let name = Path::new(&exe).file_stem().unwrap().to_str().unwrap();
+    if name == "gh" {
+        return github::serve();
+    }
     if fixture::PROVIDERS.contains(&name) {
         return fixture::agent(name);
     }

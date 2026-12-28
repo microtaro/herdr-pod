@@ -44,7 +44,7 @@ foreach ($name in 'bots-smoke','bots-test') {
     Copy-Item -LiteralPath "$repo\tests\desktop\mod.json" -Destination $stage
     if ($name -eq 'bots-smoke') {
         Copy-Item -LiteralPath "$repo\tests\desktop\windows.js" -Destination "$stage\main.js"
-        Copy-Item -LiteralPath "$root\app\mods\bots\host.js","$root\app\mods\bots\rpc.js","$root\app\mods\bots\config.js" -Destination $stage
+        Copy-Item -LiteralPath "$root\app\mods\bots\host.js","$root\app\mods\bots\rpc.js","$root\app\mods\bots\config.js","$root\app\mods\bots\hosts.js","$root\app\mods\bots\fleet.js" -Destination $stage
     } else {
         Copy-Item -LiteralPath "$repo\tests\desktop\main.js" -Destination $stage
         $config = 'export const runner = ' + ($Runner | ConvertTo-Json -Compress) + ';' +

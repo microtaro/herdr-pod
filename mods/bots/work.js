@@ -863,6 +863,7 @@ function detail(v, pane, x) {
         .child(
           button("home", "‹ ホーム", () => {
             v.item = null;
+            v.rememberItem(null);
           }),
         )
         .child(fill())

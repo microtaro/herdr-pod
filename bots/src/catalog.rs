@@ -155,7 +155,7 @@ pub fn listing(db: &Store, p: &V, bot: &V) -> Result<V> {
         }
         b["avatar"] = avatar(b);
         b["slack"] = V::Null;
-        b["github"] = V::Null;
+        b["github"] = github::settings(db, b.s("id"))?;
         b["linear"] = V::Null;
         if b["agent"] == "agy" {
             b["agent"] = json!("antigravity");

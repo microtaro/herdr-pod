@@ -549,12 +549,13 @@ function manage(v, pane, d) {
     );
   if (d.work.workspaces.length) pane.child(title("引き継いだ作業場所"));
   for (const w of d.work.workspaces) {
+    const space = spaces().find((s) => v.matchesSpace(s) && s.id === v.spaceId(w.space));
     pane.child(
       card()
         .child(title(w.title))
         .child(small(w.folder))
-        .when(!!w.space && spaces().some((s) => s.id === w.space && !s.machine), (el) =>
-          el.child(button("go-space-" + w.chat, "Herdr で開く", () => run("space.select", { id: w.space }))),
+        .when(!!w.space && !!space, (el) =>
+          el.child(button("go-space-" + w.chat, "Herdr で開く", () => run("space.select", { id: space.id }))),
         )
         .child(div().child(w.goal))
         .child(
