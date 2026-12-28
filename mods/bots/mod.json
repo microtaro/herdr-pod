@@ -1,0 +1,11 @@
+{
+  "place": "none",
+  "palette": [
+    {
+      "title": "Bots を開く",
+      "words": "bots ボット",
+      "command": "tab.new",
+      "args": { "name": "Bots", "mod": "bots" }
+    }
+  ]
+}

@@ -1,0 +1,229 @@
+{
+  "support": {
+    "skills": [
+      "issue-triage"
+    ],
+    "jobs": [
+      {
+        "at": "0 9-17/2 * * 1-5",
+        "prompt": "List new questions nobody has answered in the Slack channels my owner picked, oldest first, with links. Note which already have an issue.",
+        "days": "cron"
+      }
+    ]
+  },
+  "feedback": {
+    "skills": [
+      "feedback-themes"
+    ],
+    "jobs": [
+      {
+        "at": "0 9 * * 1",
+        "prompt": "Group last week’s feedback in the channels my owner picked into themes with the feedback-themes skill, biggest first.",
+        "days": "cron"
+      }
+    ]
+  },
+  "bug-intake": {
+    "skills": [
+      "issue-triage"
+    ],
+    "jobs": []
+  },
+  "issue-triage": {
+    "skills": [
+      "issue-triage"
+    ],
+    "jobs": []
+  },
+  "release": {
+    "skills": [
+      "release-readiness"
+    ],
+    "jobs": [
+      {
+        "at": "0 9 * * 1-5",
+        "prompt": "Update the release readiness list with the release-readiness skill: failing checks, pull requests waiting for review, open blockers. Lead with blocked or ready.",
+        "days": "cron"
+      }
+    ]
+  },
+  "release-notes": {
+    "skills": [
+      "release-notes-style"
+    ],
+    "jobs": []
+  },
+  "ci-failures": {
+    "skills": [
+      "ci-failure-triage"
+    ],
+    "jobs": [
+      {
+        "at": "0 9 * * 1",
+        "prompt": "Read the last week of check runs in the repos my owner picked and update the list of flaky checks with the ci-failure-triage skill, worst first.",
+        "days": "cron"
+      }
+    ]
+  },
+  "deploy-watch": {
+    "skills": [],
+    "jobs": []
+  },
+  "briefing": {
+    "skills": [
+      "status-brief"
+    ],
+    "jobs": [
+      {
+        "at": "0 15 * * 5",
+        "prompt": "Write this week’s brief on the projects my owner picked with the status-brief skill: changed, blocked, needs a decision.",
+        "days": "cron"
+      }
+    ]
+  },
+  "docs-upkeep": {
+    "skills": [],
+    "jobs": [
+      {
+        "at": "0 10 * * 3",
+        "prompt": "Read last week’s merged pull requests in the repos my owner picked and list docs pages that now say something wrong, with the page, the line and what changed.",
+        "days": "cron"
+      }
+    ]
+  },
+  "spec-drafts": {
+    "skills": [
+      "spec-format"
+    ],
+    "jobs": []
+  },
+  "backlog-cleanup": {
+    "skills": [
+      "issue-triage"
+    ],
+    "jobs": [
+      {
+        "at": "0 9 1 * *",
+        "prompt": "List the team’s Linear issues untouched for 60 days, likely duplicates (using the issue-triage skill) and issues with no owner. Change nothing until my owner says so.",
+        "days": "cron"
+      }
+    ]
+  },
+  "incident-notes": {
+    "skills": [
+      "incident-timeline"
+    ],
+    "jobs": []
+  },
+  "oncall-handoff": {
+    "skills": [
+      "incident-timeline"
+    ],
+    "jobs": [
+      {
+        "at": "0 16 * * 5",
+        "prompt": "Write the on-call handoff for the past week: alerts by count, incidents with a one-line summary each, and open follow-ups with owners.",
+        "days": "cron"
+      }
+    ]
+  },
+  "followup": {
+    "skills": [],
+    "jobs": [
+      {
+        "at": "0 16 * * *",
+        "prompt": "Find questions to my owner with no reply, and things my owner said they’d do, in Slack threads and Linear comments. Oldest first, with links.",
+        "days": "cron"
+      }
+    ]
+  },
+  "standup": {
+    "skills": [
+      "status-brief"
+    ],
+    "jobs": [
+      {
+        "at": "0 9 * * 1-5",
+        "prompt": "Write my owner’s standup notes with the status-brief skill: what they and their agents did yesterday (workspaces, merged pull requests, moved issues) and what is next.",
+        "days": "cron"
+      }
+    ]
+  },
+  "email-digest": {
+    "skills": [],
+    "jobs": [
+      {
+        "at": "0 9 * * 1-5",
+        "prompt": "List emails since yesterday afternoon that need a reply from my owner, newest first, one line each. Skip newsletters and notifications. Never send email.",
+        "days": "cron"
+      },
+      {
+        "at": "0 14 * * 1-5",
+        "prompt": "List emails since this morning that need a reply from my owner, newest first, one line each. Skip newsletters and notifications. Never send email.",
+        "days": "cron"
+      }
+    ]
+  },
+  "meeting-prep": {
+    "skills": [],
+    "jobs": []
+  },
+  "pr-review": {
+    "skills": [
+      "pr-review-checklist"
+    ],
+    "jobs": []
+  },
+  "bug-investigation": {
+    "skills": [
+      "bug-reproduction"
+    ],
+    "jobs": []
+  },
+  "dependency-updates": {
+    "skills": [
+      "dependency-upgrade"
+    ],
+    "jobs": [
+      {
+        "at": "0 9 * * 1",
+        "prompt": "Check the repos my owner picked for new security advisories and new major versions since last week. List them here, most urgent first, grouped the way the dependency-upgrade skill says.",
+        "days": "cron"
+      }
+    ]
+  },
+  "unreviewed-work": {
+    "skills": [],
+    "jobs": [
+      {
+        "at": "0 9 * * 1-5",
+        "prompt": "List my owner’s workspaces whose agent finished with changes that have no pull request and no review yet, with the size of each diff and when it finished. Judge folder workspaces by activity only.",
+        "days": "cron"
+      }
+    ]
+  },
+  "workspace-cleanup": {
+    "skills": [
+      "workspace-hygiene"
+    ],
+    "jobs": [
+      {
+        "at": "0 16 * * 5",
+        "prompt": "List my owner’s workspaces that look done or abandoned, using the workspace-hygiene skill, with anything uncommitted or unpushed. Remove nothing until my owner picks.",
+        "days": "cron"
+      }
+    ]
+  },
+  "security-check": {
+    "skills": [
+      "security-checklist"
+    ],
+    "jobs": [
+      {
+        "at": "0 9 * * 1",
+        "prompt": "Review last week’s merged pull requests in the repos my owner picked with the security-checklist skill. List anything that needs a second look, with file and line, or say nothing was found.",
+        "days": "cron"
+      }
+    ]
+  }
+}

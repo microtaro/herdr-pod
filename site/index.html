@@ -1,0 +1,416 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Herdr Pod — Herdr で AI ボットとチームを組む</title>
+<meta name="description" content="Windows 版 Herdr Desktop で、役割の違う AI ボットが同じグループで相談し、仕事を分担できる非公式 mod。実際の画面と Windows・WSL の導入手順を紹介します。">
+<meta property="og:title" content="Herdr Pod">
+<meta property="og:type" content="website">
+<meta property="og:description" content="Herdr で AI ボットとチームを組む。Orca Bots に敬意を込めて。">
+<meta property="og:image" content="https://microtaro.github.io/herdr-pod/images/group.png">
+<meta property="og:image:alt" content="Herdr Pod のグループチャットと仕事の一覧">
+<meta property="og:locale" content="ja_JP">
+<link rel="icon" href="fin.svg" type="image/svg+xml">
+<style>
+:root {
+  color-scheme: light;
+  --sea: #e6f5f6;
+  --ink: #102e42;
+  --sub: #3e5c6a;
+  --teal: #006e70;
+  --line: #b9d6d9;
+  --foam: #fff;
+  --sun: #ffce61;
+  --terminal:#102e42;
+  --on-terminal: #efffff;
+  --tab: #cceced;
+  --shadow: 0 16px 45px -15px rgba(10,60,79,.24),0 2px 6px rgba(10,60,79,.07);
+  font-family: "Segoe UI", "Yu Gothic UI", "Hiragino Sans", "Meiryo", sans-serif;
+  scroll-behavior: smooth;
+}
+@media (prefers-color-scheme:dark) {
+  :root {
+    color-scheme:dark;
+    --sea:#102a37;
+    --ink:#effaf8;
+    --sub:#bad2db;
+    --teal:#77e4da;
+    --line:#30515f;
+    --foam:#0c212d;
+    --terminal:#071820;
+    --tab:#1b444d;
+    --shadow:0 16px 48px -15px #010d15aa;
+  }
+}
+* {box-sizing:border-box}
+body, h1, h2, h3, p, figure, pre, ul, ol {margin:0}
+body {color:var(--ink);background:var(--foam);line-height:1.8}
+h1,h2,h3 {line-height:1.32; text-wrap:balance}
+button, a {font:inherit; color:inherit; -webkit-tap-highlight-color:transparent}
+a {color:var(--teal);text-underline-offset:.22em}
+a:hover {text-decoration-thickness:2px}
+button {padding:0;border:0;background:none;cursor:pointer}
+button:focus-visible, a:focus-visible, pre:focus-visible {outline:3px solid var(--teal);outline-offset:4px}
+img,svg {display:block;max-width:100%}
+svg {flex:none}
+[hidden] {display:none!important}
+.wrap {width:min(92%,1416px);margin-inline:auto}
+.row {display:flex;gap:1em;align-items:center}
+.sky {background:var(--sea)}
+header {display:flex;align-items:center;justify-content:space-between;min-height:78px;gap:16px}
+.brand {gap:10px;font-size:25px;font-weight:750;letter-spacing:-.045em;line-height:1;color:var(--ink);text-decoration:none;white-space:nowrap}
+.mark {width:44px;height:38px}
+nav.row {gap:clamp(16px,2.7vw,44px);font-size:14px;font-weight:600}
+nav a {text-decoration:none;color:var(--ink);white-space:nowrap}
+nav a:hover {color:var(--teal)}
+.github {gap:8px}
+.github svg {width:18px}
+.hero {display:grid;grid-template-columns: minmax(0, .87fr) minmax(0,1.73fr);align-items:center;gap:clamp(30px,4.1vw,78px); padding-block:14px 62px}
+.intro {display:grid;justify-items:start;gap:26px; padding-bottom:32px}
+.kicker {color:var(--teal);font-size:13px;letter-spacing:.065em;font-weight:700;gap:10px}
+.kicker::before {content:"";display:block;width:24px;height:3px;background:currentColor}
+h1 {font-size:clamp(40px,4.3vw,66px);letter-spacing:-.058em;line-height:1.23;font-weight:760;word-break:keep-all}
+h1 em {font-style:normal;color:var(--teal)}
+.desc {max-width:26em;line-height:1.95;color:var(--sub);font-size:clamp(16px,1.16vw,18px)}
+.action {display:inline-flex;gap:19px;align-items:center;background:var(--ink);color:var(--foam);padding:12px 20px;border-radius:9px;text-decoration:none;font-weight:700;font-size:16px;min-height:50px}
+.action:hover {background:var(--teal)}
+.action svg,.small-link svg {width:18px}
+.small-link {display:inline-flex;align-items:center;gap:5px;font-size:14px;color:var(--sub);font-weight:600;text-decoration:none}
+.small-link:hover {text-decoration:underline}
+.intro-links {display:flex;align-items:center;flex-wrap:wrap;gap:16px 22px}
+.showcase {min-width:0; position:relative}
+.crew {width:100%;height:auto; pointer-events:none}
+.crew .signals {color:var(--teal)}
+.screen {width:100%;padding:0;background:#fff;border-radius:10px;overflow:hidden;box-shadow:var(--shadow);cursor:zoom-in;display:block;position:relative}
+.screen img {width:100%;height:auto}
+.screen .enlarge {position:absolute;bottom:12px;right:12px;display:flex;align-items:center;justify-content:center;width:38px;height:38px;color:var(--ink);border-radius:8px;border:1px solid var(--line);background:var(--foam)}
+.screen:hover .enlarge {background:var(--ink);color:var(--foam)}
+.enlarge svg {width:20px}
+figcaption {position:relative;display:grid;gap:12px;padding-top:21px;justify-items:center}
+.switches {display:flex;gap:4px;flex-wrap:wrap}
+.switches button {padding:7px 15px;color:var(--sub);font-size:14px;font-weight:650; border-radius:8px}
+.switches button[aria-pressed="true"] {background:var(--ink);color:var(--foam)}
+.switches button[aria-pressed="false"]:hover {background:var(--tab);color:var(--teal)}
+#scenes {justify-content:center}
+#caption {font-size:14px;min-height:1.8em;text-align:center;color:var(--sub);text-wrap:pretty}
+.label {font-size:12px;color:var(--sub)}
+#install,.thanks {width:min(90%,1140px);margin-inline:auto}
+#install {padding-block:80px;display:grid;gap:35px}
+h2 {font-size:clamp(29px,2.8vw,42px);letter-spacing:-.045em}
+.intro-head {display:flex;align-items:center;justify-content:space-between;gap:22px;flex-wrap:wrap}
+#systems {padding:5px;border:1px solid var(--line);border-radius:12px}
+#systems button {min-width:110px}
+.guide {display:grid;grid-template-columns: minmax(0,.82fr) minmax(0,1.25fr);gap:clamp(26px,5vw,80px)}
+.steps {padding:0;list-style:none;counter-reset:count;display:grid;gap:26px;align-content:start}
+.steps li {position:relative;padding-left:46px;counter-increment:count;display:grid;gap:6px}
+.steps li::before {position:absolute;inset:0 auto auto 0;content:counter(count);display:grid;place-items:center;color:var(--teal);background:var(--sea);width:32px;height:32px;font-weight:700;border-radius:50%;line-height:1}
+h3 {font-size:19px;letter-spacing:-.015em;line-height:1.6}
+.steps p,.commands p,.thanks p {font-size:15px;color:var(--sub);max-width:60em}
+.commands {min-width:0;display:grid;gap:18px;align-content:start}
+.console {background:var(--terminal);color:var(--on-terminal);border-radius:12px;overflow:hidden;min-width:0}
+.console-head {display:flex;align-items:center;justify-content:space-between;padding:10px 18px;border-bottom:1px solid #ffffff25; font-size:13px;gap:8px}
+.copy {padding:3px 10px;border-radius:5px; border:1px solid #ffffff50;line-height:1.7;flex:none;font-weight:600}
+.copy:hover {background:#ffffff20}
+.copy:focus-visible,.console pre:focus-visible {outline:2px solid var(--sun);outline-offset:1px}
+pre,code {font-family:"Cascadia Mono", "Consolas","SFMono-Regular",monospace;font-size:.93em}
+pre {padding:16px 18px 20px;line-height:1.8;overflow-x:auto;tab-size:2}
+pre code {font-size:1em}
+.note {color:var(--sub);font-size:14px;max-width:69ch}
+.guide a,.thanks a {font-weight:650}
+.below {border-top:1px solid var(--line);padding-top:25px;display:grid;gap:10px}
+.below a {justify-self:start;font-weight:600}
+.thanks {display:grid;align-items:center;gap:26px 56px;grid-template-columns:.82fr 1.25fr;padding-block:58px}
+.thanks h2 {font-size:clamp(26px,2.35vw,34px)}
+.thanks-copy {display:grid;gap:14px}
+.foot {padding-block:23px;display:flex;gap:16px 34px;flex-wrap:wrap;justify-content:space-between;font-size:13px;color:var(--sub)}
+dialog {inset:0;background:var(--foam);color:var(--ink);padding:0;border:none;width:96vw;max-width:1660px;max-height:94dvh;border-radius:12px;overflow:hidden}
+dialog::backdrop {background:rgba(5,24,37,.84)}
+.dialog-bar {display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;font-size:15px;min-height:56px}
+.dialog-bar button {padding:4px 12px;font-weight:600;border-radius:6px; font-size:14px}
+.dialog-bar button:hover {background:var(--tab)}
+.dialog-bar .row {gap:4px}
+#pan {overflow:auto;max-height:calc(94dvh - 60px);background:var(--sea)}
+#pan img {width:100%; max-height:calc(94dvh - 60px);object-fit:contain}
+#pan.full img {width:1350px;max-height:none;max-width:none;margin-inline:auto}
+@media (min-width:1650px) {.hero {padding-block:40px 90px}}
+@media (max-width:1120px) {
+  .hero {gap:28px}
+  .intro {gap:20px;padding-bottom:12px}
+  .intro-links {gap:14px}
+  .switches button {padding-inline:11px}
+  .desc {font-size:15px}
+}
+@media (max-width:940px) {
+  .wrap {width:min(90%,760px)}
+  header {min-height:65px}
+  .hero {grid-template-columns:100%;gap:6px;padding-block:35px 44px}
+  .intro {padding:0;gap:18px}
+  .desc {max-width:36em;font-size:16px}
+  h1 {font-size:clamp(38px,6vw,50px)}
+  h1 br {display:none}
+  #install,.thanks {width:min(90%,760px)}
+  #install {padding-block:54px;gap:26px}
+  .guide,.thanks {grid-template-columns:100%;gap:32px}
+  .steps {gap:22px}
+  .thanks {gap:16px;padding-block:44px}
+}
+@media (max-width:610px) {
+  .brand {font-size:21px;gap:7px}
+  .mark {width:35px}
+  nav.row {font-size:13px;gap:14px}
+  nav .optional {display:none}
+  .github {gap:5px}
+  .hero {padding-block:20px 34px;gap:15px}
+  h1 br {display:block}
+  h1 {font-size:clamp(38px,10vw,48px)}
+  .desc {font-size:15px}
+  .kicker {font-size:12px}
+  .intro-links {gap:14px}
+  .action {font-size:14px;min-height:44px;padding:10px 16px;gap:12px}
+  .small-link {font-size:13px}
+  .screen {border-radius:6px}
+  .screen .enlarge {height:32px;width:32px;bottom:7px;right:7px}
+  figcaption {padding-top:14px;gap:10px}
+  #scenes {display:grid;width:100%;grid-template-columns:1fr 1fr}
+  #scenes button {font-size:14px;min-height:40px}
+  #caption {font-size:13px;text-align:left;min-height:3.6em}
+  #install {padding-block:43px}
+  .intro-head {gap:18px}
+  #systems {width:100%}
+  #systems button {flex:1}
+  pre {font-size:13px;padding-inline:14px}
+  .dialog-bar {font-size:13px;padding-inline:10px}
+  .dialog-bar button {padding:5px 8px;font-size:13px}
+  .steps li {padding-left:40px}
+  .foot {gap:9px}
+}
+@media (prefers-reduced-motion:reduce) {:root {scroll-behavior:auto}}
+</style>
+</head>
+<body id="top">
+<div class="sky">
+<header class="wrap">
+  <a class="row brand" href="#top" aria-label="Herdr Pod トップ">
+    <svg class="mark" viewBox="0 0 54 42" aria-hidden="true">
+      <path fill="currentColor" d="M2 27c7-1 12-4 17-12C23 8 30 3 39 4c-6 6-7 14 0 21-5 4-12 5-19 2-6-2-11-2-18 0Z"/>
+      <path d="M4 34q7-5 17-1t18-1q6-3 11-2" fill="none" stroke="var(--teal)" stroke-width="5" stroke-linecap="round"/>
+      <circle cx="46" cy="13" r="4" fill="var(--sun)"/>
+    </svg>Herdr Pod
+  </a>
+  <nav class="row" aria-label="メイン">
+    <a href="#gallery" class="optional">画面</a><a href="#install">導入手順</a>
+    <a class="github row" href="https://github.com/microtaro/herdr-pod">GitHub <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 14 14 4M4 4h10v10"/></svg></a>
+  </nav>
+</header>
+</div>
+<main>
+<div class="sky">
+  <section class="hero wrap" aria-labelledby="title">
+    <div class="intro">
+      <p class="row kicker">Windows 版 Herdr Desktop 用 mod</p>
+      <h1 id="title">Herdr に、<br><em>AI のチームを。</em></h1>
+      <p class="desc">設計をソラに、実装をリクに、レビューをナギに。ひとつのグループでボット同士が相談し、進行役のミナがみんなの答えをまとめます。</p>
+      <div class="intro-links">
+        <a class="action" href="#install">導入手順を見る <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M10 2v15m-7-7 7 7 7-7"/></svg></a>
+        <a class="small-link" href="#thanks">Inspired by Orca Bots</a>
+      </div>
+    </div>
+    <figure id="gallery" class="showcase">
+      <!-- The same face and outfit layers as the mod. See ORCA-LICENSE.txt. -->
+      <svg class="crew" viewBox="0 0 840 90" aria-hidden="true">
+        <g class="signals" stroke="currentColor" stroke-width="3.5" fill="none" stroke-linecap="round">
+          <path d="m376 42-12-9m23 1-2-15m-15 39-12-1m364-23 10-12m-1 24 15-4"/>
+          <circle cx="778" cy="65" r="5" stroke-width="2.5"/>
+        </g>
+        <circle cx="330" cy="66" r="6" fill="var(--sun)"/>
+        <circle cx="749" cy="15" r="7" fill="var(--sun)"/>
+        <image href="images/A1.webp" x="390" y="2" width="88" height="88"/>
+        <svg x="477" y="11" width="79" height="79" viewBox="0 0 128 128">
+          <image href="images/H1.webp" width="128" height="128"/>
+          <svg x="16" y="1.3333" width="102.6667" height="126.6667" viewBox="344 416 308 380"><image href="images/artist.webp" width="1604" height="1616"/></svg>
+        </svg>
+        <svg x="556" y="6" width="84" height="84" viewBox="0 0 128 128">
+          <image href="images/G1.webp" width="128" height="128"/>
+          <svg x="24" y="0" width="81.3333" height="56" viewBox="16 212 244 168"><image href="images/hard-hat.webp" width="1328" height="760"/></svg>
+        </svg>
+        <svg x="640" y="8" width="82" height="82" viewBox="0 0 128 128">
+          <svg width="128" height="128" viewBox="544 16 512 512"><image href="images/reviewer.webp" width="2656" height="2968"/></svg>
+          <svg x="24" y="52" width="104" height="76" viewBox="368 2128 312 228"><image href="images/reviewer.webp" width="2656" height="2968"/></svg>
+        </svg>
+      </svg>
+      <a id="expand" class="screen" href="images/group.png" aria-label="グループチャットの画面を拡大">
+        <img id="shot" src="images/group.png" width="1350" height="832" alt="タイマーの設計について4人のボットが意見を交わすグループチャット">
+        <span class="enlarge"><svg viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" fill="none" aria-hidden="true"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg></span>
+      </a>
+      <figcaption>
+        <div id="scenes" class="switches" role="group" aria-label="画面を選ぶ">
+          <button type="button" aria-pressed="true" data-id="group">グループ</button>
+          <button type="button" aria-pressed="false" data-id="faces">ボット設定</button>
+          <button type="button" aria-pressed="false" data-id="assign">担当別の依頼</button>
+          <button type="button" aria-pressed="false" data-id="task">仕事の詳細</button>
+        </div>
+        <p id="caption" aria-live="polite">タイマーの設計を相談。会話の横で、進行中の仕事と確認待ちの項目を見渡せます。</p>
+        <p class="label">Windows 版 Herdr の実際の画面です。会話と仕事は架空の例です。</p>
+      </figcaption>
+    </figure>
+  </section>
+</div>
+<section id="install" aria-labelledby="install-title">
+  <div class="intro-head">
+    <h2 id="install-title">Herdr に追加する</h2>
+    <div id="systems" class="switches" role="group" aria-label="ボットの実行先">
+      <button type="button" aria-pressed="true" data-id="windows">Windows</button>
+      <button type="button" aria-pressed="false" data-id="wsl">WSL</button>
+    </div>
+  </div>
+  <div class="guide">
+    <ol class="steps">
+      <li>
+        <h3>実行先を選ぶ</h3>
+        <p>Windows 版 <a href="https://github.com/herdrdev/herdr-app">Herdr Desktop</a> の Settings → Machines → This computer で<span id="machine"> Windows </span>を選びます。再起動して通常の画面が開いたら、Herdr を閉じます。</p>
+      </li>
+      <li>
+        <h3>コマンドを用意する</h3>
+        <p id="tools">Windows 側に hc、Git、Rust と Cargo、Visual Studio の C++ ビルドツールを用意します。</p>
+        <p>Codex、Claude Code、Antigravity CLI など、使う AI の CLI に同じ実行先でログインします。Orca のインストールは不要です。</p>
+      </li>
+      <li>
+        <h3>チェック後に配置する</h3>
+        <p>ソースからビルドし、<code>herdr-app check</code> の結果と配置先を確認します。配置が済んだら Herdr を開き、コマンドパレットで「Bots を開く」を選んでください。</p>
+      </li>
+    </ol>
+    <div class="commands">
+      <div class="console">
+        <div class="console-head"><span id="shell">PowerShell でビルドと確認</span><button class="copy" type="button" data-copy="check">コピー</button></div>
+        <pre tabindex="0"><code id="check">git clone https://github.com/microtaro/herdr-pod.git
+cd herdr-pod
+.\scripts\bots-mod.ps1</code></pre>
+      </div>
+      <div class="console">
+        <div class="console-head"><span>確認が通ったら同じ端末で配置</span><button class="copy" type="button" data-copy="place">コピー</button></div>
+        <pre tabindex="0"><code id="place">.\scripts\bots-mod.ps1 -Install</code></pre>
+      </div>
+      <p id="where">画面とボットはどちらも Windows で動きます。既存の同名 mod は上書きしません。</p>
+      <p class="note">会話と記憶は実行先に平文で保存されます。以前の Bots の記録がある場合は、初回起動前に保存先をバックアップしてください。</p>
+    </div>
+  </div>
+  <div class="below">
+    <h3>最初の会話を始める</h3>
+    <p>「＋ 新規ボット」で役割の違う二人を作り、「＋ グループチャット」で選びます。宛先を「全員」にしたら、タイマーの最初の画面について二人に聞いてみましょう。</p>
+    <a href="https://github.com/microtaro/herdr-pod#readme">保存先や権限について README で確認する ↗</a>
+  </div>
+</section>
+<div class="sky">
+  <section id="thanks" class="thanks" aria-labelledby="thanks-title">
+    <h2 id="thanks-title">Orca Bots に<br>敬意を込めて。</h2>
+    <div class="thanks-copy">
+      <p>一人ずつに自分の居場所と記憶があり、必要なときにチームを組める。<a href="https://github.com/stablyai/orca">Orca Bots</a> のこの発想を Herdr で使いたくて、シャチの群れを表す「Pod」と名付けました。</p>
+      <p>設計やボットの表情、衣装、テンプレート、スキルを公開してくださった Orca の開発チームと、mod の仕組みや <a href="https://github.com/herdrdev/herdr-core">hc</a> を提供してくださった Herdr の開発チームに感謝します。</p>
+      <p>Herdr Pod は独立した非公式プロジェクトです。</p>
+    </div>
+  </section>
+</div>
+</main>
+<footer class="wrap foot">
+  <span>Herdr Pod © 2026 microtaro · <a href="LICENSE.txt">MIT License</a></span>
+  <span>Orca © 2026 Lovecast Inc. · <a href="ORCA-LICENSE.txt">Orca MIT License</a></span>
+</footer>
+<dialog id="preview" aria-labelledby="preview-title">
+  <div class="dialog-bar">
+    <strong id="preview-title"></strong>
+    <div class="row">
+      <button id="zoom" type="button">原寸で見る</button>
+      <button id="close" type="button" autofocus>閉じる ×</button>
+    </div>
+  </div>
+  <div id="pan" tabindex="0"><img alt="" id="large"></div>
+</dialog>
+<script>
+"use strict";
+const get = id => document.getElementById(id);
+const scenes = {
+  group: [get("shot").alt, get("caption").textContent],
+  faces: ["ミナのボット設定で顔と衣装を選ぶ画面", "進行役のミナに役割を伝えます。顔や衣装を選ぶと、会話の中でも担当を見分けられます。"],
+  assign: ["ソラ、ナギ、リクに別々の依頼文を用意した画面", "ソラには操作の設計、ナギにはテスト、リクには実装の相談を。ミナが三人の回答をまとめます。"],
+  task: ["通知音について判断を待っている仕事の詳細画面", "通知音は必要か、判断を待つ仕事を確認。ここからコメントを残したり、Worker を起動したりできます。"]
+};
+function switcher(id, onSelect) {
+  const buttons = Array.from(get(id).querySelectorAll("button"));
+  buttons.forEach((button, i) => {
+    button.addEventListener("click", () => {
+      for (const option of buttons) option.setAttribute("aria-pressed", String(option === button));
+      onSelect(button.dataset.id, button.textContent);
+    });
+    button.addEventListener("keydown", event => {
+      if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+      event.preventDefault();
+      const next = buttons[(i + (event.key === "ArrowRight" ? 1 : -1) + buttons.length) % buttons.length];
+      next.focus();
+      next.click();
+    });
+  });
+}
+switcher("scenes", (id, name) => {
+  const [alt, text] = scenes[id];
+  get("shot").src = "images/" + id + ".png";
+  get("shot").alt = alt;
+  get("expand").href = get("shot").src;
+  get("expand").setAttribute("aria-label", name + "の画面を拡大");
+  get("caption").textContent = text;
+});
+const dialog = get("preview");
+function zoom(full) {
+  get("pan").classList.toggle("full", full);
+  get("zoom").textContent = full ? "全体を見る" : "原寸で見る";
+  get("pan").scrollTo(0, 0);
+}
+get("expand").addEventListener("click", event => {
+  if (!dialog.showModal || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  event.preventDefault();
+  get("preview-title").textContent = get("scenes").querySelector('[aria-pressed="true"]').textContent;
+  get("large").src = get("shot").src;
+  get("large").alt = get("shot").alt;
+  dialog.showModal();
+  zoom(false);
+});
+get("zoom").addEventListener("click", () => zoom(!get("pan").classList.contains("full")));
+get("close").addEventListener("click", () => dialog.close());
+dialog.addEventListener("click", event => { if (event.target === dialog) dialog.close(); });
+const windows = {};
+for (const key of ["machine", "tools", "shell", "check", "place", "where"]) windows[key] = get(key).textContent;
+const wsl = {
+  machine: " Ubuntu などの WSL 環境",
+  tools: "WSL 側に hc、Git、Rust と Cargo、C コンパイラーを用意します。",
+  shell: "WSL の Bash でビルドと確認",
+  check: windows.check.split("\n").slice(0, 2).concat("bash scripts/bots-mod.sh --check").join("\n"),
+  place: "bash scripts/bots-mod.sh --install",
+  where: "画面は Windows、実行と記録は WSL です。配置後も WSL のフォルダーから起動するため、移動や削除は避けてください。"
+};
+switcher("systems", id => {
+  for (const [key, value] of Object.entries(id === "wsl" ? wsl : windows)) get(key).textContent = value;
+  for (const button of document.querySelectorAll(".copy")) button.textContent = "コピー";
+});
+for (const button of document.querySelectorAll(".copy")) {
+  button.setAttribute("aria-live", "polite");
+  button.addEventListener("click", async () => {
+    const code = get(button.dataset.copy);
+    try {
+      await navigator.clipboard.writeText(code.textContent);
+      button.textContent = "コピーしました";
+    } catch {
+      const range = document.createRange();
+      range.selectNodeContents(code);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      button.textContent = "選択しました";
+    }
+    clearTimeout(button.reset);
+    button.reset = setTimeout(() => { button.textContent = "コピー"; }, 2400);
+  });
+}
+</script>
+</body>
+</html>

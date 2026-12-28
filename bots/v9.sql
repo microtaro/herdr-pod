@@ -1,0 +1,5 @@
+ALTER TABLE dispatches ADD COLUMN settled INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE dispatches ADD COLUMN acknowledged INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE dispatches ADD COLUMN kept INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE dispatches ADD COLUMN release_at INTEGER;
+CREATE INDEX worker_dispatch ON dispatches(worker);

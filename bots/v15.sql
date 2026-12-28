@@ -1,0 +1,11 @@
+ALTER TABLE folders ADD COLUMN icon TEXT NOT NULL DEFAULT '▰';
+ALTER TABLE folders ADD COLUMN color TEXT NOT NULL DEFAULT '';
+ALTER TABLE folders ADD COLUMN position INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE rooms ADD COLUMN muted INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE chats ADD COLUMN retry_at INTEGER;
+ALTER TABLE chats ADD COLUMN retry_message INTEGER;
+ALTER TABLE workspaces ADD COLUMN previous TEXT;
+ALTER TABLE workspaces ADD COLUMN previous_closed INTEGER;
+CREATE INDEX workspace_folder ON workspaces(folder);
+CREATE INDEX messages_chat_read ON messages(chat,id,role);
+CREATE INDEX IF NOT EXISTS messages_chat_delivery ON messages(chat,delivery,id);

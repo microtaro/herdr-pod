@@ -1,0 +1,12 @@
+ALTER TABLE schedules ADD COLUMN definition TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE schedules ADD COLUMN created_at INTEGER;
+ALTER TABLE schedules ADD COLUMN creation_key TEXT;
+ALTER TABLE schedules ADD COLUMN creation_hash TEXT;
+ALTER TABLE schedules ADD COLUMN grace INTEGER;
+ALTER TABLE schedules ADD COLUMN deadline INTEGER;
+ALTER TABLE schedules ADD COLUMN version INTEGER NOT NULL DEFAULT 1;
+CREATE UNIQUE INDEX job_creation ON schedules(creation_key) WHERE creation_key IS NOT NULL;
+ALTER TABLE executions ADD COLUMN precheck TEXT;
+ALTER TABLE executions ADD COLUMN status TEXT;
+ALTER TABLE executions ADD COLUMN rerun_of INTEGER;
+CREATE INDEX job_run_page ON executions(job,id DESC);

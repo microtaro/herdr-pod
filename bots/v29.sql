@@ -1,0 +1,22 @@
+-- Editing a name or a schedule does not invalidate a pending picture selection.
+ALTER TABLE bots ADD COLUMN avatar_revision INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE bots ADD COLUMN emoji TEXT NOT NULL DEFAULT '';
+ALTER TABLE bots ADD COLUMN preferences TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE bots ADD COLUMN stale_days INTEGER DEFAULT 3;
+ALTER TABLE bots ADD COLUMN tidy_job INTEGER REFERENCES schedules ON DELETE SET NULL;
+ALTER TABLE bots ADD COLUMN avatar_png TEXT;
+CREATE TABLE bot_offer_choices (
+ source TEXT NOT NULL REFERENCES bots ON DELETE CASCADE, offer TEXT NOT NULL,
+ target TEXT REFERENCES bots ON DELETE SET NULL, choice TEXT NOT NULL, PRIMARY KEY(source,offer)
+);
+CREATE TABLE bot_skill_links (
+ bot TEXT NOT NULL REFERENCES bots ON DELETE CASCADE, name TEXT NOT NULL,
+ path TEXT NOT NULL, PRIMARY KEY(bot,name)
+);
+CREATE TABLE chat_requests (
+ bot TEXT NOT NULL REFERENCES bots ON DELETE CASCADE, request TEXT NOT NULL,
+ chat TEXT NOT NULL REFERENCES chats ON DELETE CASCADE, PRIMARY KEY(bot,request)
+);
+CREATE TABLE package_reviews (
+ id TEXT PRIMARY KEY, path TEXT NOT NULL, digest TEXT NOT NULL, created INTEGER NOT NULL
+);

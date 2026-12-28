@@ -1,0 +1,29 @@
+[package]
+name = "herdr-bots"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/microtaro/herdr-pod"
+publish = false
+
+[[bin]]
+name = "herdr-bots"
+path = "bots/src/main.rs"
+
+[[test]]
+name = "cli"
+path = "tests/cli/main.rs"
+harness = false
+
+[dependencies]
+anyhow = "1"
+serde_json = "1"
+rusqlite = { version = "0.40", features = ["bundled"] }
+regex = "1"
+libc = "0.2"
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+base64 = "0.22"
+
+[profile.release]
+strip = true

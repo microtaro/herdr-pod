@@ -1,0 +1,35 @@
+/target/
+/tmp/
+node_modules/
+mods/*/gpui-kit.d.ts
+mods/*/jsconfig.json
+.DS_Store
+
+# Local settings and data
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.log
+*.sqlite*
+*.db
+*.db-shm
+*.db-wal
+.herdr-bots/
+.aws/
+.ssh/
+
+# Keep local notes, reports and agent configuration out of this repository
+.claude/
+.codex/
+/docs/
+/research/
+/reports/
+*.md
+!/README.md
+!/bots/templates/*.md
+*.tsv
+*.jsonl
+*.zip

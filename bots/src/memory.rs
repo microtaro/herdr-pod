@@ -1,0 +1,261 @@
+//! Edit one line without reformatting markdown, comments, source labels or CRLF.
+use super::*;
+use regex::Regex;
+use std::sync::LazyLock;
+static SKIP: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:#{1,6}(?:\s|$)|\||<!--|[\s*_=:-]+$)").unwrap());
+static LINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:[-*]\s+)?(?:(\d{4}-\d{2}-\d{2})(?:\s*[:：–—-]\s*|\s+))?(.*)$").unwrap()
+});
+
+pub fn openers(lines: &[String]) -> Vec<Option<usize>> {
+    let mut open = None;
+    let mut at = vec![None];
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        let ch = t.chars().next().unwrap_or_default();
+        let n = t.chars().take_while(|c| *c == ch).count();
+        if matches!(ch, '`' | '~') && n >= 3 && (ch == '~' || !t[n..].contains('`')) {
+            match open {
+                None => open = Some((ch, n, i)),
+                Some((c, width, _)) if c == ch && n >= width && n == t.len() => open = None,
+                _ => {}
+            }
+        }
+        at.push(open.map(|v| v.2));
+    }
+    at
+}
+pub fn facts(s: &str) -> Vec<V> {
+    let lines = s.lines().map(String::from).collect::<Vec<_>>();
+    let marks = openers(&lines);
+    let mut out = vec![];
+    for (line, raw) in lines.iter().enumerate() {
+        if marks[line].is_some() || marks[line + 1].is_some() {
+            continue;
+        }
+        let t = raw.trim();
+        if t.is_empty()
+            || SKIP.is_match(t)
+            || t == "One line per fact, newest first. Longer notes go in memory/<topic>.md."
+        {
+            continue;
+        }
+        let Some(m) = LINE.captures(t) else { continue };
+        let body = m[2].trim();
+        let (fact, source) = body
+            .rsplit_once(" · from: ")
+            .map_or((body, ""), |(v, k)| (v.trim(), k.trim()));
+        out.push(json!({"line":line,"text":fact,"date":m.get(1).map(|x|x.as_str()),"source":(!source.is_empty()).then_some(source)}));
+    }
+    out
+}
+static NORMALIZE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\s*[\r\n\x0b\x0c\u{2028}\u{2029}]\s*").unwrap());
+static SEPARATOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\s*·\s*(from:)").unwrap());
+fn single(s: &str) -> String {
+    SEPARATOR
+        .replace_all(&NORMALIZE.replace_all(s.trim(), " "), " - $1")
+        .into_owned()
+}
+fn add(prev: &str, rows: &[V], new: &str) -> Result<Option<String>> {
+    let d = schedule::local(now(), "")?;
+    let added = format!(
+        "- {:04}-{:02}-{:02} {new}",
+        d.tm_year + 1900,
+        d.tm_mon + 1,
+        d.tm_mday
+    );
+    let parsed = facts(&added);
+    let key = memorylog::key(
+        parsed
+            .first()
+            .context("記憶する内容を指定してください")?
+            .s("text"),
+    );
+    ensure!(!key.is_empty(), "記憶する内容を指定してください");
+    if rows.iter().any(|f| memorylog::key(f.s("text")) == key) {
+        return Ok(None);
+    }
+    let nl = if prev.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines = prev
+        .replace("\r\n", "\n")
+        .split('\n')
+        .map(String::from)
+        .collect::<Vec<_>>();
+    let first = rows.iter().map(|f| f.n("line") as usize).find(|&i| {
+        let raw = lines[i].trim_start();
+        raw.strip_prefix(['-', '*'])
+            .is_some_and(|s| s.starts_with(char::is_whitespace))
+    });
+    let pos = first.or_else(|| openers(&lines)[lines.len()]);
+    let next = if let Some(i) = pos {
+        lines.insert(i, added);
+        lines.join(nl)
+    } else if prev.trim_end().is_empty() {
+        format!("{added}{nl}")
+    } else {
+        format!("{}{nl}{nl}{added}{nl}", prev.trim_end())
+    };
+    Ok(Some(memorylog::apply_edit(prev, &next)))
+}
+
+fn edit(prev: &str, f: &V, new: &str) -> String {
+    let nl = if prev.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines = prev
+        .replace("\r\n", "\n")
+        .split('\n')
+        .map(String::from)
+        .collect::<Vec<_>>();
+    let raw = &mut lines[f.n("line") as usize];
+    let body = raw.trim_start();
+    let first = body
+        .strip_prefix(['-', '*'])
+        .filter(|s| s.starts_with(char::is_whitespace))
+        .map_or(body, str::trim_start);
+    let mut words = String::new();
+    if let Some(d) = f["date"].as_str() {
+        words.push_str(d);
+        words.push(' ');
+    }
+    words.push_str(new);
+    if let Some(s) = f["source"].as_str() {
+        words.push_str(" · from: ");
+        words.push_str(s);
+    }
+    let prefix = &raw[..raw.len() - first.len()];
+    for candidate in [format!("{prefix}{words}"), format!("- {words}")] {
+        if !facts(&candidate).is_empty() {
+            *raw = candidate;
+            break;
+        }
+    }
+    memorylog::apply_edit(prev, &lines.join(nl))
+}
+pub fn change(db: &Store, op: &str, p: &V) -> Result<V> {
+    let b = db.profile(db.bot(p.s("bot"))?)?;
+    let prev = b.s("memory");
+    if !p["memoryHash"].is_null() {
+        ensure!(
+            p["memoryHash"] == b["memoryHash"],
+            "記憶が更新されました。開き直してください"
+        );
+    }
+    let next = if op == "memory.undo" {
+        memorylog::undo(db, &b, p.n("id"))?
+    } else if op == "tidy.undo" {
+        let s = db.one("SELECT revision,id,state FROM suggestions WHERE bot=? AND kind='tidy' ORDER BY id DESC LIMIT 1", [b.s("id")])?;
+        ensure!(
+            s["revision"].is_i64() && s["revision"] == p["id"],
+            "最後の整理を選んでください"
+        );
+        if s["state"] == "undone" {
+            prev.to_owned()
+        } else {
+            let id = s.n("revision");
+            let rev = db.one(
+                "SELECT * FROM revisions WHERE bot=? AND file='MEMORY.md' AND id=?",
+                params![b["id"], id],
+            )?;
+            // Duplicate lines merged by the tidy-up can share a single fact key.
+            // Keep exact formatting only for an untouched document.
+            let next = if rev["after_hash"] == b["memoryHash"]
+                && rev.yes("undoable")
+                && rev.n("created") >= now() - 90 * 86_400_000
+                && !db.has(
+                    "SELECT 1 FROM revisions WHERE bot=? AND file='MEMORY.md' AND id>?",
+                    params![b["id"], id],
+                )? {
+                rev.s("body").to_owned()
+            } else {
+                memorylog::undo(db, &b, id)?
+            };
+            if next != prev {
+                db.exec(
+                    "UPDATE suggestions SET state='undone' WHERE id=?",
+                    [s.n("id")],
+                )?;
+            }
+            next
+        }
+    } else {
+        let rows = b["facts"].as_array().unwrap();
+        if op == "memory.forget" {
+            let request = p.field("fact", 6000)?.trim();
+            // A single request names one fact. A pasted block must not
+            // accidentally delete the fact on the first line of that block.
+            let wanted = request
+                .strip_prefix(['-', '*'])
+                .filter(|s| s.starts_with(char::is_whitespace))
+                .map_or(request, str::trim_start);
+            let key = if wanted.contains(['\r', '\n', '\u{2028}', '\u{2029}']) {
+                String::new()
+            } else {
+                facts(&format!("- {wanted}"))
+                    .first()
+                    .map(|f| memorylog::key(f.s("text")))
+                    .unwrap_or_default()
+            };
+            if key.is_empty() {
+                prev.to_string()
+            } else {
+                memorylog::drop_keys(prev, &[key].into_iter().collect())
+            }
+        } else {
+            let new = single(p.field("text", 6000)?);
+            if p["fact"].is_string() {
+                let matches_line = |r: &&V| p["line"].is_null() || p["line"] == r["line"];
+                if let Some(f) = rows
+                    .iter()
+                    .filter(matches_line)
+                    .find(|r| r["text"] == p["fact"])
+                {
+                    edit(prev, f, &new)
+                } else {
+                    // Older editors include the date in both the key and the replacement.
+                    let requested = p.s("fact");
+                    ensure!(
+                        !requested.contains(['\n', '\r']),
+                        "記憶は1行で指定してください"
+                    );
+                    let asked = facts(requested)
+                        .into_iter()
+                        .next()
+                        .context("記憶を確認してください")?;
+                    let mut found = rows
+                        .iter()
+                        .filter(matches_line)
+                        .find(|r| r["text"] == asked["text"] && r["date"] == asked["date"])
+                        .context("指定した記憶は変更されました")?
+                        .clone();
+                    found["date"] = V::Null;
+                    edit(prev, &found, &new)
+                }
+            } else {
+                let Some(next) = add(prev, rows, &new)? else {
+                    return Ok(json!({"alreadyInMemory":true}));
+                };
+                next
+            }
+        }
+    };
+    if next == prev {
+        return Ok(
+            json!({"changed":false,"forgot":false,"undone":false,"tidyUp":if op=="tidy.undo"{tidy::view(db,b.s("id"))?["tidyUp"].take()}else{V::Null}}),
+        );
+    }
+    db.update_note(&b, "MEMORY.md", &next)?;
+    let actor = if op.ends_with(".undo") {
+        json!({"kind":"undo","of":p.n("id").to_string()})
+    } else if p["callerSessionId"].is_string() {
+        json!({"kind":if op=="memory.forget"{"bot"}else{"chat"},"sessionId":p["callerSessionId"],"source":null})
+    } else if p["botId"].is_string() {
+        json!({"kind":"owner","via":"cli"})
+    } else {
+        json!({"kind":"owner"})
+    };
+    memorylog::author(db, db.last(), &actor)?;
+    Ok(
+        json!({"changed":true,"alreadyInMemory":false,"revision":db.last(),"memoryHash":hash(&next),"undone":op.ends_with(".undo"),"forgot":op=="memory.forget","tidyUp":if op=="tidy.undo"{tidy::view(db,b.s("id"))?["tidyUp"].take()}else{V::Null}}),
+    )
+}

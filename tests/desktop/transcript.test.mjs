@@ -1,0 +1,79 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { GroupTranscripts, groupPeerLine, groupMessageId } from "../../mods/bots/model.js";
+
+test("a new group post gets its own UUID", () => {
+  const ids = new Set(Array.from({length: 128}, groupMessageId));
+  assert.equal(ids.size,128);
+  for (const id of ids) assert.match(id, /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+});
+
+test("peer lines use the stored speaker and target, independent of the current roster", () => {
+  const peer = { author: {kind:"bot",name:"甲"}, turns: [{botName:"乙"}] };
+  assert.equal(groupPeerLine({ ...peer, requester: {name:"甲"} }), "甲 が 乙 に質問しました");
+  assert.equal(groupPeerLine({ ...peer, requester: {name:"甲",told:true} }), "甲 が 乙 に伝えました");
+  assert.equal(groupPeerLine({ ...peer, answeredBy: {name:"丙"} }), "甲 が 丙 の返信を読みました");
+  assert.equal(groupPeerLine({ ...peer, fromItems:true }), "甲 が項目の更新を読みました");
+  assert.equal(groupPeerLine(peer), "甲 がフォローアップしました");
+});
+
+const data = { root: "C:\\記録", revision: "a", messages: [{ id: 41, body: "最新" }] };
+const group = { id: "room" };
+const thread = { id: "topic", main: group.id };
+
+test("a room, a thread and a different data directory cannot share a transcript", () => {
+  const cache = new GroupTranscripts();
+  cache.remember(data, group);
+  assert.deepEqual(cache.read(data, thread), []);
+  assert.deepEqual(cache.read(data, { ...group, archived: 1 }), []);
+  assert.deepEqual(cache.read(data, null), []);
+  assert.deepEqual(cache.read({ ...data, root: "別" }, group), []);
+  cache.remember({ ...data, messages: [{ id: 42 }] }, thread);
+  assert.deepEqual(cache.read(data, { ...thread, main: "other" }), []);
+  assert.deepEqual(cache.read(data, thread), [{ id: 42 }]);
+  assert.deepEqual(cache.read(data, group), data.messages);
+});
+
+test("earlier pages do not replace the last page, and changes invalidate it", () => {
+  const cache = new GroupTranscripts();
+  cache.remember(data, group, 0);
+  cache.remember({ ...data, messages: [{ id: 1 }] }, group, 41);
+  assert.deepEqual(cache.read(data, group), data.messages);
+  assert.deepEqual(cache.read({ ...data, revision: "b" }, group), []);
+  cache.remember({ ...data, messages: [] }, group);
+  assert.deepEqual(cache.read(data, group), []);
+  cache.remember(data, group);
+  cache.clear();
+  assert.deepEqual(cache.read(data, group), []);
+});
+
+test("reading a room keeps it among the sixteen most recent rooms", () => {
+  const cache = new GroupTranscripts();
+  for (let id = 1; id <= 16; id++) cache.remember(data, { id });
+  assert.deepEqual(cache.read(data, { id: 1 }), data.messages);
+  cache.remember(data, { id: 17 });
+  assert.deepEqual(cache.read(data, { id: 1 }), data.messages);
+  assert.deepEqual(cache.read(data, { id: 2 }), []);
+  assert.deepEqual(cache.read(data, { id: 17 }), data.messages);
+});
+
+test("room updates preserve other histories and streams across merged changes", () => {
+  const cache = new GroupTranscripts();
+  const a = { id: "a", room: group.id }, b = { id: "b", room: thread.id };
+  const state = { ...data, chats: [a, b], rooms: [group, thread], streams: [{chat:"a"}, {chat:"b"}] };
+  cache.remember(state, group);
+  cache.remember({ ...state, messages: [{ id: 42 }] }, thread);
+  const next = cache.merge(state, { revision: "b", changedRooms: [thread.id],
+    rooms: [{ ...thread, title: "更新" }], chats: [{ ...b, latest: 43 }], streams: [] });
+  assert.equal(next.messages, state.messages);
+  assert.equal(next.chats[1].latest, 43);
+  assert.equal(next.rooms[1].title, "更新");
+  assert.deepEqual(next.streams, [{chat:"a"}]);
+  assert.deepEqual(cache.read(next, thread), []);
+  assert.equal(cache.read(next, group), state.messages);
+  const last = cache.merge(next, { revision: "c", changedRooms: [group.id, thread.id],
+    rooms: [group, thread], chats: [a, b], messages: [{ id: 44 }], streams: [{chat:"b"}] });
+  assert.deepEqual(last.messages, [{ id: 44 }]);
+  assert.deepEqual(cache.read(last, group), []);
+  assert.deepEqual(last.streams, [{chat:"b"}]);
+});

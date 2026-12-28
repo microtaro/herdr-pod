@@ -1,0 +1,3 @@
+CREATE TABLE folders(name TEXT PRIMARY KEY);
+INSERT OR IGNORE INTO folders SELECT folder FROM bots WHERE folder!='';
+ALTER TABLE rooms ADD COLUMN folder TEXT NOT NULL DEFAULT '';

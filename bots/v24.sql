@@ -1,0 +1,18 @@
+ALTER TABLE chats ADD COLUMN agent_effort TEXT;
+ALTER TABLE dispatches ADD COLUMN worktree TEXT;
+ALTER TABLE dispatches ADD COLUMN branch TEXT;
+ALTER TABLE dispatches ADD COLUMN base_branch TEXT;
+ALTER TABLE dispatches ADD COLUMN placement TEXT;
+ALTER TABLE dispatches ADD COLUMN retry_of INTEGER REFERENCES dispatches ON DELETE SET NULL;
+ALTER TABLE dispatches ADD COLUMN origin_item INTEGER REFERENCES items ON DELETE SET NULL;
+ALTER TABLE dispatches ADD COLUMN question_link INTEGER REFERENCES messages ON DELETE SET NULL;
+ALTER TABLE dispatches ADD COLUMN deadline INTEGER;
+ALTER TABLE dispatches ADD COLUMN ready INTEGER;
+ALTER TABLE dispatches ADD COLUMN setup TEXT;
+ALTER TABLE dispatches ADD COLUMN label TEXT;
+ALTER TABLE dispatches ADD COLUMN comment TEXT;
+ALTER TABLE dispatches ADD COLUMN depth INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE requests ADD COLUMN placement_args TEXT NOT NULL DEFAULT '{}';
+CREATE INDEX worker_parent_state ON dispatches(parent,state);
+CREATE INDEX worker_claim ON dispatches(worker,state);
+UPDATE dispatches SET worktree=(SELECT cwd FROM chats WHERE id=worker) WHERE worker IS NOT NULL;

@@ -1,0 +1,48 @@
+CREATE TABLE IF NOT EXISTS bots (
+ id TEXT PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE, home TEXT NOT NULL UNIQUE,
+ face TEXT NOT NULL, color TEXT NOT NULL, folder TEXT NOT NULL, project TEXT NOT NULL,
+ agent TEXT NOT NULL CHECK(agent IN ('codex','claude')), model TEXT NOT NULL,
+ paused INTEGER DEFAULT 0, muted INTEGER DEFAULT 0, archived INTEGER DEFAULT 0,
+ created INTEGER NOT NULL, revision INTEGER DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS rooms (
+ id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, created INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS chats (
+ id TEXT PRIMARY KEY, bot TEXT NOT NULL REFERENCES bots, title TEXT NOT NULL,
+ kind TEXT NOT NULL CHECK(kind IN ('home','chat','worker','group','auto')),
+ parent TEXT REFERENCES chats, room TEXT REFERENCES rooms, item INTEGER REFERENCES items,
+ cwd TEXT NOT NULL, address TEXT, token TEXT, session TEXT, agent TEXT NOT NULL, model TEXT NOT NULL,
+ created INTEGER NOT NULL, closed INTEGER DEFAULT 0, seen INTEGER DEFAULT 0,
+ UNIQUE(room,bot)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS home_per_bot ON chats(bot) WHERE kind='home';
+CREATE TABLE IF NOT EXISTS items (
+ id INTEGER PRIMARY KEY, bot TEXT NOT NULL REFERENCES bots, chat TEXT NOT NULL REFERENCES chats,
+ title TEXT NOT NULL, goal TEXT NOT NULL, state TEXT NOT NULL
+ CHECK(state IN ('planned','working','waiting','needs_you','done','canceled')),
+ reason TEXT DEFAULT '', snoozed INTEGER DEFAULT 0, updated INTEGER NOT NULL, revision INTEGER DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS events (
+ id INTEGER PRIMARY KEY, item INTEGER NOT NULL REFERENCES items, actor TEXT NOT NULL,
+ kind TEXT NOT NULL, body TEXT NOT NULL, created INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS questions (
+ id INTEGER PRIMARY KEY, item INTEGER NOT NULL REFERENCES items, origin TEXT NOT NULL REFERENCES chats,
+ prompt TEXT NOT NULL, options TEXT NOT NULL, recommended INTEGER, answer TEXT, answered INTEGER, canceled INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS messages (
+ id INTEGER PRIMARY KEY, chat TEXT NOT NULL REFERENCES chats, role TEXT NOT NULL, body TEXT NOT NULL,
+ created INTEGER NOT NULL, delivery TEXT NOT NULL, item INTEGER REFERENCES items, question INTEGER REFERENCES questions,
+ source TEXT REFERENCES chats, error TEXT DEFAULT '', reply_to INTEGER REFERENCES messages,
+ nonce TEXT UNIQUE, depth INTEGER DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS thread_messages ON messages(chat,id);
+CREATE INDEX IF NOT EXISTS delivery_queue ON messages(chat,delivery,id);
+CREATE TABLE IF NOT EXISTS revisions (
+ id INTEGER PRIMARY KEY, bot TEXT NOT NULL REFERENCES bots, file TEXT NOT NULL, body TEXT NOT NULL, created INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS schedules (
+ id INTEGER PRIMARY KEY, chat TEXT NOT NULL REFERENCES chats, title TEXT NOT NULL, prompt TEXT NOT NULL,
+ at TEXT NOT NULL, days TEXT NOT NULL, enabled INTEGER DEFAULT 0, last_run TEXT DEFAULT ''
+);

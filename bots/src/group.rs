@@ -1,0 +1,312 @@
+//! Each post, mention or mailbox line has a sequence. A delivery has its own
+//! operation id, and late replies are ordered by (original sequence, reply id).
+use super::*;
+pub(super) mod context;
+pub(super) mod inbox;
+pub(super) mod pages;
+pub fn profile(db: &Store, id: &str) -> Result<V> {
+    let mut r = db.one("SELECT * FROM rooms WHERE id=? AND archived=0", [id])?;
+    r["replyMode"] = match r.s("mode") {
+        "mention" => json!({"kind":"mentions"}),
+        "all" => json!({"kind":"all"}),
+        s => json!({"kind":"bot","botId":s}),
+    };
+    r["hostId"] = json!("local");
+    r["sidebarFolder"] = r["folder"].clone();
+    if let Some(home) = r["home"].as_str() {
+        r["folder"] = json!(Path::new(home).file_name().and_then(|f| f.to_str()));
+    }
+    r["createdAt"] = r["created"].clone();
+    let former = |rid: &str| -> Result<V> {
+        Ok(json!(
+            db.rows(
+                "SELECT id FROM chats WHERE room=? AND closed=1 ORDER BY seat,rowid",
+                [rid]
+            )?
+            .iter()
+            .map(|c| c.s("id"))
+            .collect::<Vec<_>>()
+        ))
+    };
+    r["formerSessionIds"] = former(id)?;
+    if let Some(mut latest) = db.rows("SELECT CASE WHEN m.role!='owner' THEN coalesce(json_extract(m.at_turn,'$.name'),b.name,c.former_name) END AS authorName,substr(coalesce(line.text,m.body),1,500) AS text,m.created AS at FROM messages m LEFT JOIN room_lines line ON line.id=m.id JOIN chats c ON c.id=m.chat LEFT JOIN bots b ON b.id=c.bot WHERE c.room=? AND (m.sequence IS NOT NULL OR m.role='agent') ORDER BY m.id DESC LIMIT 1",[id])?.pop(){
+        let text=latest.s("text").encode_utf16().take(500).collect::<Vec<_>>();
+        latest["text"]=json!(String::from_utf16_lossy(&text));
+        r["latest"]=latest;
+    }
+    r["folderWorkspaceId"] = if r["main"].is_string() {
+        r["main"].clone()
+    } else {
+        r["id"].clone()
+    };
+    r["sidebarOrder"] = r["position"].clone();
+    r["members"]=json!(db.rows("SELECT coalesce(c.bot,c.former_bot) AS botId,c.id AS sessionId,coalesce(b.name,c.former_name) AS botName,coalesce(c.stopped_through,0) AS stoppedThroughSequence,c.seen FROM chats c LEFT JOIN bots b ON b.id=c.bot WHERE c.room=? AND c.closed=0 ORDER BY c.seat,c.rowid",[id])?);
+    r["threads"]=json!(db.rows("SELECT id,created AS createdAt,CASE WHEN untitled=0 THEN name END AS title FROM rooms WHERE main=? AND archived=0 ORDER BY created,rowid",[id])?);
+    for entry in r["threads"].as_array_mut().unwrap() {
+        if entry["title"].is_null() {
+            entry.as_object_mut().unwrap().remove("title");
+        }
+        entry["formerSessionIds"] = former(entry.s("id"))?;
+        entry["members"]=json!(db.rows("SELECT c.bot AS botId,c.id AS sessionId,coalesce(c.stopped_through,0) AS stoppedThroughSequence FROM chats c WHERE c.room=? AND c.closed=0 ORDER BY c.seat,c.rowid",[entry.s("id")])?);
+    }
+    Ok(r)
+}
+pub fn listing(db: &Store, bot: &V) -> Result<V> {
+    let rooms=db.rows("SELECT * FROM rooms WHERE archived=0 AND (?1 IS NULL OR id IN (SELECT room FROM chats WHERE bot=?1 AND closed=0)) ORDER BY position,created",params![bot])?;
+    let groups = rooms
+        .iter()
+        .filter(|r| r["main"].is_null())
+        .map(|r| profile(db, r.s("id")))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(json!({"rooms":rooms,"groups":groups}))
+}
+// Materialize only display data. A room can outlive both its membership and
+// the bot that replied. Never consult a new seat for an older operation.
+fn turn_identity(turn: &mut V) -> Result<()> {
+    let map = turn.as_object_mut().unwrap();
+    if let Some(profile) = map
+        .remove("profile")
+        .and_then(|s| s.as_str().map(String::from))
+    {
+        let b: V = serde_json::from_str(&profile)?;
+        map.insert("botId".into(), b["id"].clone());
+        map.insert("botName".into(), b["name"].clone());
+        map.insert("avatar".into(), catalog::avatar(&b));
+        map.insert(
+            "agent".into(),
+            if b["agent"] == "agy" {
+                json!("antigravity")
+            } else {
+                b["agent"].clone()
+            },
+        );
+        for (src, dst) in [("color", "avatarColor"), ("outfit", "avatarOutfit")] {
+            if !b.s(src).is_empty() {
+                map.insert(dst.into(), b[src].clone());
+            }
+        }
+    }
+    if turn.yes("revoked") {
+        turn["revoked"] = json!(true);
+    } else {
+        turn.as_object_mut().unwrap().remove("revoked");
+    }
+    if turn["reply"].is_string() {
+        turn["outcome"] = json!("success")
+    }
+    if turn["status"] == "failed" {
+        turn["outcome"] = json!(if turn.yes("manual_stop") {
+            "cancellation"
+        } else {
+            "failure"
+        });
+    }
+    if let (Some(start), Some(end)) = (turn["started"].as_i64(), turn["finished"].as_i64()) {
+        turn["durationMs"] = json!((end - start).max(0));
+    }
+    if turn["error"].is_null() {
+        turn.as_object_mut().unwrap().remove("error");
+    }
+    Ok(())
+}
+fn journal(m: &V, operation: &str) -> V {
+    let mut item = m.clone();
+    let role = match m.s("role") {
+        "owner" | "copy" => "user",
+        "agent" => "assistant",
+        "tool" => "tool",
+        "thinking" => "reasoning",
+        _ => "system",
+    };
+    item["itemId"] = json!(format!("message-{}", m.n("id")));
+    item["revision"] = json!(1);
+    item["sequence"] = m["id"].clone();
+    item["observedAt"] = m["created"].clone();
+    item["turnScope"] = json!({"kind":"turn","turnItemId":operation});
+    item["body"] = json!({"kind":"message","role":role,"blocks":[{"type":"text","text":m["body"]}],"state":if m["delivery"]=="running"{"running"}else{"completed"}});
+    if let Some(note) = m["compact"].as_str() {
+        item["body"]["command"] = compact(note);
+    }
+    item
+}
+fn compact(note: &str) -> V {
+    let mut value = json!({"name":"compact"});
+    if !note.is_empty() {
+        value["instructions"] = json!(note);
+    }
+    value
+}
+fn line_author(line: &V) -> V {
+    if line["role"] == "owner" && line["mail_kind"].is_null() {
+        json!({"kind":"owner"})
+    } else if line["purpose"] == "mention" {
+        json!({"kind":"bot","id":line["speaker_id"],"name":line["speaker_name"]})
+    } else {
+        json!({"kind":"bot","id":line["recipient_id"],"name":line["recipient_name"]})
+    }
+}
+
+pub fn posted(db: &Store, mid: i64) -> Result<V> {
+    let mut row=db.one("SELECT m.id AS message,m.sequence,m.compact,m.nonce AS id,m.text,m.created AS createdAt,m.steer,m.attachments,coalesce(r.main,r.id) AS groupId,CASE WHEN r.main IS NOT NULL THEN r.id END AS threadId FROM room_lines m JOIN chats c ON c.id=m.chat JOIN rooms r ON r.id=c.room WHERE m.id=?",[mid])?;
+    if let Some(note) = row["compact"].as_str() {
+        row["command"] = compact(note);
+    }
+    row.as_object_mut().unwrap().remove("compact");
+    row["followUps"] = json!(if row.yes("steer") { "steer" } else { "queue" });
+    if row.s("id").is_empty() {
+        row["id"] = json!(mid.to_string())
+    }
+    if row["threadId"].is_null() {
+        row.as_object_mut().unwrap().remove("threadId");
+    }
+    let images: Vec<String> = serde_json::from_str(row.s("attachments"))?;
+    row["images"]=json!(images.iter().map(|path|{
+        let p=Path::new(path);
+        json!({"path":path,"name":p.file_name().and_then(|s|s.to_str()).unwrap_or(path),"bytes":p.symlink_metadata().map(|m|m.len()).unwrap_or_default()})
+    }).collect::<Vec<_>>());
+    let line = db.one("SELECT * FROM room_lines WHERE id=?", [mid])?;
+    row["author"] = line_author(&line);
+    let own = line["mail_kind"].as_str();
+    let mailbox = own.is_some() || line["role"] != "owner" && line["purpose"] != "mention";
+    if line["role"] != "owner" || own.is_some() {
+        if let Some(origin) = own {
+            row[origin] = json!(true);
+        } else {
+            row["rootRequestId"] = line["request_id"].clone();
+            row["rootSequence"] = line["root_sequence"].clone();
+        }
+        if own == Some("fromItems") || matches!(line.s("role"), "report" | "failure") {
+            row["mailFollowUp"] = json!(true);
+        }
+        let speaker = json!({"id":line["speaker_id"],"name":line["speaker_name"]});
+        if line["purpose"] == "mention" && own.is_none() {
+            row["id"] = json!(format!(
+                "handoff:{}:{}",
+                line.s("source_operation"),
+                line.s("recipient_id")
+            ));
+            row["mentioned"] = json!(true);
+            row["requester"] = speaker;
+        } else {
+            row["id"] = json!(format!("mail:{}:{mid}", line.s("chat")));
+            if own.is_none() && line["speaker_id"].is_string() && line["speaker_name"].is_string() {
+                if line["role"] == "answer" {
+                    row["answeredBy"] = speaker;
+                } else if matches!(line.s("role"), "notice" | "peer") {
+                    row["requester"] = speaker;
+                    if line["role"] == "notice" {
+                        row["requester"]["told"] = json!(true);
+                    }
+                }
+            }
+        }
+        let map = row.as_object_mut().unwrap();
+        for k in ["followUps", "images", "attachments", "steer"] {
+            map.remove(k);
+        }
+    }
+    let mut turns=db.rows("SELECT m.id,m.operation AS operationId,m.at_turn AS profile,c.id AS sessionId,c.closed AS revoked,m.delivery AS status,m.manual_stop,m.error,t.started,t.finished,
+        coalesce(rt.reply,(SELECT body FROM messages WHERE chat=m.chat AND reply_to=m.id AND role='agent' ORDER BY id DESC LIMIT 1)) AS reply,
+        rt.continued_by AS continuedBy,rt.handed_off, (SELECT json_group_array(DISTINCT json_extract(p.at_turn,'$.id')) FROM messages p WHERE p.reply_to=m.id AND p.role IN ('peer','notice') AND p.purpose!='mention' AND p.at_turn IS NOT NULL) AS mailed,
+        (SELECT body FROM messages a WHERE a.reply_to=m.id AND a.role='answer' LIMIT 1) AS answer,
+        (SELECT json_group_array(CAST(d.id AS TEXT)) FROM dispatches d WHERE d.origin=m.id AND d.worker IS NOT NULL) AS workers
+        FROM messages m JOIN chats c ON c.id=m.chat LEFT JOIN timings t ON t.message=m.id
+        LEFT JOIN room_turns rt ON rt.message=m.id
+        WHERE (m.id=?1 OR (m.root=?1 AND m.role='copy')) AND m.operation IS NOT NULL ORDER BY m.id",[mid])?;
+    for turn in &mut turns {
+        turn_identity(turn)?;
+        if mailbox {
+            turn["mailbox"] = json!(true);
+        }
+        if let Some(text) = turn["reply"].as_str() {
+            turn["reply"] = json!(context::tail(text));
+        }
+        if turn["reply"].is_null() && matches!(turn.s("status"), "running" | "queued" | "held") {
+            turn.as_object_mut().unwrap().remove("reply");
+        }
+        let fields = turn.as_object_mut().unwrap();
+        if let Some(V::String(raw)) = fields.remove("handed_off") {
+            fields.insert("handedOff".into(), serde_json::from_str(&raw)?);
+        }
+        if let Some(V::String(raw)) = fields.remove("mailed")
+            && raw != "[]"
+        {
+            fields.insert("mailed".into(), serde_json::from_str(&raw)?);
+        }
+        if fields["continuedBy"].is_null() {
+            fields.remove("continuedBy");
+        }
+        if fields["answer"].is_null() {
+            fields.remove("answer");
+        }
+        let ids: V = serde_json::from_str(turn.s("workers"))?;
+        turn.as_object_mut().unwrap().remove("workers");
+        if ids != json!([]) {
+            turn["workerDispatchIds"] = ids;
+        }
+    }
+    row["turns"] = json!(turns);
+    Ok(row)
+}
+pub fn read(db: &Store, p: &V, turn: bool) -> Result<V> {
+    let rid = p.field("room", 128)?;
+    let room = db.one("SELECT * FROM rooms WHERE id=? AND archived=0", [rid])?;
+    if let Some(view) = p["viewerChat"].as_str() {
+        let c = db.chat(view)?;
+        ensure!(
+            c["room"] == rid && !c.yes("closed"),
+            "参加中の会話を選択してください"
+        );
+    }
+    let mut result = json!({"room":room,"group":profile(db,room["main"].as_str().unwrap_or(rid))?,"members":db.rows("SELECT c.id,c.bot,b.name,c.closed,c.seen FROM chats c LEFT JOIN bots b ON b.id=c.bot WHERE c.room=? AND c.closed=0 ORDER BY c.seat,c.rowid",[rid])?,"threads":db.rows("SELECT * FROM rooms WHERE main=? AND archived=0",[rid])?,"messages":[],"hasEarlier":false});
+    if turn {
+        let (root, seat) = if let Some(key) = p["operationId"].as_str() {
+            let Some(m)=db.rows("SELECT m.id,m.operation FROM messages m JOIN chats c ON c.id=m.chat WHERE c.room=?1 AND ((?3 AND m.nonce=?2 AND m.role='owner') OR m.operation=?2)",params![rid,key,p["groupId"].is_null()])?.pop() else{
+                result["items"]=json!([]);
+                return Ok(result);
+            };
+            (m.n("id"), m["operation"] == key)
+        } else {
+            (
+                p["operationId"]
+                    .as_i64()
+                    .or(p["root"].as_i64())
+                    .unwrap_or(0),
+                false,
+            )
+        };
+        let data=db.rows("SELECT m.*,coalesce(b.name,c.former_name) AS name FROM messages m JOIN chats c ON c.id=m.chat LEFT JOIN bots b ON b.id=c.bot WHERE c.room=?1 AND ((?3 AND (m.id=?2 OR m.reply_to=?2) AND m.chat=(SELECT chat FROM messages WHERE id=?2)) OR (NOT ?3 AND (?2=0 OR m.root=?2 OR m.id=?2))) ORDER BY m.id",params![rid,root,seat])?;
+        let items = data
+            .iter()
+            .map(|m| {
+                let op = m["operation"]
+                    .as_str()
+                    .or(p["operationId"].as_str())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("message-{root}"));
+                journal(m, &op)
+            })
+            .collect::<Vec<_>>();
+        result["items"] = json!(items);
+        result["messages"] = json!(data);
+        return Ok(result);
+    }
+    if p.yes("includeReplies") {
+        if !p["replyRange"].is_null() {
+            pages::replies(db, rid, &p["replyRange"], &mut result)?;
+            return Ok(result);
+        }
+        result["replyCursor"] = db.one(
+            "SELECT coalesce(max(id),0) AS n FROM room_replies WHERE room=?",
+            [rid],
+        )?["n"]
+            .clone();
+    }
+    pages::messages(
+        db,
+        rid,
+        p["before"].as_i64().unwrap_or(i64::MAX),
+        &mut result,
+    )?;
+    Ok(result)
+}
