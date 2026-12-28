@@ -175,19 +175,19 @@ export function beginRows(v) {
   );
   v.orderedRows = [];
 }
-export function selectionBar(v) {
+export function selectionBar(v, actionButton = button) {
   const chosen = v.selectedRows;
   return row(3)
     .child(small(chosen.length + " 件"))
     .child(fill())
     .child(
-      button("all", "全選択", () => {
+      actionButton("all", "全選択", () => {
         v.selectedRows = v.orderedRows.slice();
       }),
     )
-    .child(button("batch", "操作", () => openRowMenu(v, chosen), "raised"))
+    .child(actionButton("batch", "操作", () => openRowMenu(v, chosen), "raised"))
     .child(
-      button("clear", "×", () => {
+      actionButton("clear", "×", () => {
         v.selectedRows = [];
         v.multi = false;
       }),
@@ -257,7 +257,7 @@ export function finishDrop(v, c) {
     },
   );
 }
-export function entry(v, b, home, kind, body, active, state) {
+export function entry(v, b, home, kind, body, active, state, actionButton = button) {
   const item = {
     kind,
     id: b.id,
@@ -287,7 +287,7 @@ export function entry(v, b, home, kind, body, active, state) {
     .filter(Boolean)
     .join("\n");
   const select = () => (checked ? v.selectedRows : [item]);
-  const el = button(
+  const el = actionButton(
     kind + b.id,
     header,
     (c) => {

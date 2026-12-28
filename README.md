@@ -1,4 +1,4 @@
-# Herdr Pod 0.1.2
+# Herdr Pod 0.1.3
 
 **English** · [日本語](README.ja.md)
 
@@ -29,6 +29,7 @@ The interface runs in Herdr on Windows. Rust and [herdr-core (hc)](https://githu
 
 | Herdr Pod | Orca reference and release date (JST) | What we adopted |
 | --- | --- | --- |
+| [0.1.3](https://github.com/microtaro/herdr-pod/compare/v0.1.2...v0.1.3) · Dec 28, 2026 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324) · Dec 27, 2026 | [Show or hide Automations](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/appearance/AppearanceSidebarAdvancedSettings.tsx#L84-L98). Herdr Pod adds a separate GitHub switch. The optional [Bots Compact layout](#optional-compact-sidebar) lets you set one row height for Spaces, Agents and Bots. Git ahead and behind counts appear next to each project name. |
 | [0.1.2](https://github.com/microtaro/herdr-pod/compare/v0.1.1...v0.1.2) · Dec 28, 2026 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324) · Dec 27, 2026 | [Pick a bot picture](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/avatars/BotPicturePicker.tsx) while creating or editing a bot. [Load model choices from the execution host](https://github.com/stablyai/orca/blob/v1.4.324/src/main/runtime/agent-session/model-catalog/structured-agent-model-catalog-discovery.ts) even before the first chat. |
 | [0.1.1](https://github.com/microtaro/herdr-pod/compare/v0.1.0...v0.1.1) · Dec 28, 2026 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324) · Dec 27, 2026 | [Send a GitHub task to a new bot conversation](https://github.com/stablyai/orca/blob/v1.4.324/src/shared/bots/bot-task-handoff.ts), [reopen the last task](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/items/bot-item-cold-restore.ts) and [check the original line before editing a dated memory](https://github.com/stablyai/orca/blob/v1.4.324/src/main/runtime/rpc/methods/bots/soul-memory/bots-memory.ts#L104-L115). |
 | 0.1.1 · Dec 28, 2026 | [1.4.323](https://github.com/stablyai/orca/releases/tag/v1.4.323) · Dec 26, 2026 through 1.4.324 | [Multi-host lists](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/lib/bot-host-listing.ts), [GitHub accounts and default bots](https://github.com/stablyai/orca/blob/v1.4.324/src/main/runtime/rpc/methods/bots/connectors/bots-github.ts), comment requests, replies and selected events. |
@@ -83,9 +84,9 @@ bash scripts/bots-mod.sh --install
 
 Both installers default to `%USERPROFILE%\.config\herdr-app\mods\bots`. They stop if that folder already exists.
 
-### Upgrade from 0.1.0 or 0.1.1
+### Upgrade from 0.1.0, 0.1.1 or 0.1.2
 
-Finish any work, stop the timer, close Herdr and the Bots terminals, and wait for the background processes to exit. Back up the [data directory](#data-and-permissions) and the old mod. Update both the mod and the Rust executable on each host. Version 0.1.2 keeps the v59 storage format used in 0.1.1. Upgrading from 0.1.0 converts v58 to v59 on first launch.
+Finish any work, stop the timer, close Herdr and the Bots terminals, and wait for the background processes to exit. Back up the [data directory](#data-and-permissions) and the old mod. Update both the mod and the Rust executable on each host. Version 0.1.3 uses the same v59 storage format as 0.1.1 and 0.1.2. Upgrading from 0.1.0 converts v58 to v59 on first launch.
 
 1. Get the new source in a separate folder. Run the build and checks above.
 2. Move the previous `mods\bots` folder outside `mods`. Keep the old WSL checkout if you used one.
@@ -93,7 +94,7 @@ Finish any work, stop the timer, close Herdr and the Bots terminals, and wait fo
 
 ## Start a group chat
 
-1. Open the command palette and choose **Bots を開く** (Open Bots). In the left sidebar choose **＋ → 実行環境を確認** to check the host and AI tools.
+1. Open **Herdr** from the Windows Start menu. In the command palette, choose **Bots を開く** (Open Bots). In the left sidebar choose **＋ → 実行環境を確認** to check the host and AI tools.
 2. Choose **＋ 新規ボット** to create a designer and a reviewer. Use **絵を変更** to pick a character, background color and outfit. Select an AI tool, then open **既定のモデル** to choose its default model for the bot.
 3. Choose **＋ グループチャット**, select both bots and address **全員** (everyone). Try a short request that needs no file access.
 
@@ -102,6 +103,27 @@ Finish any work, stop the timer, close Herdr and the Bots terminals, and wait fo
 The model picker also works in new chats and Worker settings. We checked model discovery with Codex, Claude Code and agy on Windows and WSL. Choices depend on the CLI and account on the execution host. If a model is missing, use **再取得** to refresh the list or enter its ID manually.
 
 To see Bots in the sidebar, switch to the `bots` layout. Use the arrows to swap Bots and the usual Spaces and Agents sections. If the installer could not derive that layout from your default, you can still use the Bots tab.
+
+### Show or hide sidebar buttons
+
+In the `bots` and **Bots Compact** layouts, go to **Settings → Look** and toggle **Show Automations button** or **Show GitHub button**. You can also right-click a button to open Look. Hidden actions remain under **Bots → ＋**. Schedules and connections stay active. Each layout saves its own choices.
+
+If you kept the `bots` layout from an earlier release, the new switches are missing. You can keep your layout and add Bots Compact, or back up and move `layouts\bots.json` out of the layouts folder before installing the update to generate a fresh layout.
+
+## Optional compact sidebar
+
+**Bots Compact** requires Herdr Pod 0.1.3 or later to resize the Bots list. It keeps the existing `bots` layout available and adds a second layout. Green **↑** after a project name counts local commits missing from its upstream. Red **↓** counts upstream commits missing locally. These numbers use the last known Git refs. Uncommitted files do not count.
+
+With Herdr open and the `bots` layout installed, run the check from the repository root. Add `-Install` to the same command to install and switch layouts.
+
+| Shell | Check |
+|---|---|
+| Windows PowerShell | `./scripts/pod-side.ps1` |
+| WSL | `powershell.exe -NoProfile -File "$(wslpath -w "$PWD/scripts/pod-side.ps1")"` |
+
+In **Settings → Look**, use **Sidebar row height** for Spaces, Agents and Bots (21, 23, 26 or 30 px before zoom, default 23). This also sizes the GitHub and automation buttons. Drag the dividers to size each section independently. **Color Git counts** toggles the colors. Choose `bots` to go back.
+
+The installer uses a local copy of Herdr's `sheet-side` files. We tested Herdr Desktop 0.1.21. This copy does not update automatically with Herdr. The installer leaves existing `pod-side` and `bots-compact` installations untouched.
 
 ## Add more hosts
 

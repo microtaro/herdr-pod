@@ -1,7 +1,7 @@
 import { openGitHub } from "./github.js";
 import { roster } from "./fleet.js";
 import { div } from "gpui-kit";
-import { agents, run, spaces, layout, setShared } from "herdr";
+import { agents, run, spaces, layout, layoutOptions, setShared } from "herdr";
 import { status, termFor } from "./model.js";
 import {
   col,
@@ -10,7 +10,7 @@ import {
   title,
   small,
   clip,
-  button,
+  button as defaultButton,
   field,
   line,
   scroll,
@@ -31,7 +31,7 @@ const labels = {
   queued: "送信待ち",
 };
 
-function chatRow(v, c, level = 0) {
+function chatRow(v, c, level, button) {
   const live = termFor(c, v.terms);
   const content = row()
     .flex_1()
@@ -45,21 +45,22 @@ function chatRow(v, c, level = 0) {
 }
 
 function botRows(v, nav, bot, q) {
+  const { button, height } = nav;
   const data = v.data,
     state = status(bot, data, v.terms);
   const chats = data.chats.filter((c) => c.bot === bot.id && !c.room);
   const home = chats.find((c) => c.kind === "home");
-  const header = row(8)
+  const header = row(height ? 5 : 8)
     .flex_1()
-    .child(avatar(bot, 30))
+    .child(avatar(bot, height ? Math.min(height - 3, 24) : 30))
     .child(
-      col(1)
+      (height ? row(4) : col(1))
         .flex_1()
         .child(clip(bot.name).font_semibold())
-        .when(!!labels[state], (el) => el.child(small(labels[state], statusColor(state)))),
+        .when(!!labels[state], (el) => el.child(small(labels[state], statusColor(state)).flex_none())),
     )
     .child(small(bot.muted ? "◌" : "●", statusColor(state)));
-  nav.child(entry(v, bot, home, "bot", header, v.bot?.id === bot.id && !v.room, labels[state]));
+  nav.child(entry(v, bot, home, "bot", header, v.bot?.id === bot.id && !v.room, labels[state], button));
   if ((v.bot?.id !== bot.id || v.room) && !q) return;
   const shown = chats.filter((c) => !c.closed || v.includeClosed || q);
   const descendants = new Map(),
@@ -71,7 +72,7 @@ function botRows(v, nav, bot, q) {
   function renderChat(c, level) {
     if (placed.has(c.id)) return;
     placed.add(c.id);
-    nav.child(chatRow(v, c, level), c.id);
+    nav.child(chatRow(v, c, level, button), c.id);
     const w = data.workspaces?.find((w) => w.chat === c.id && w.space);
     const sp = w && spaces().find((s) => v.matchesSpace(s) && s.id === v.spaceId(w.space));
     if (sp) {
@@ -140,18 +141,28 @@ export function sidebar(v) {
     i = v.inputs,
     d = v.data;
   beginRows(v);
+  // Only layouts declaring the option opt in. Keep normal tabs and forms unchanged.
+  const options = layoutOptions();
+  const requested = Number(options.pod_row_height);
+  const height = [21, 23, 26, 30].includes(requested) ? requested : 0;
+  const button = height
+    ? (...args) => defaultButton(...args).py(0).px(5).h(height)
+    : defaultButton;
   const isFirst = v.rail && column(layout())?.children?.[0]?.id === "bots-list";
-  const left = col(7)
-    .w(v.width < 780 ? v.width : v.width >= 1120 ? 260 : 210)
-    .p(10)
+  const left = col(height ? 0 : 7)
+    .px(height ? 8 : 10)
+    .py(height ? 4 : 10)
     .bg(t.chrome)
     .border_r_1()
     .border_color(t.border);
-  const botPanel = col(6).flex_1().min_h(0);
+  if (v.rail) left.w_full();
+  else left.w(v.width < 780 ? v.width : v.width >= 1120 ? 260 : 210);
+  const botPanel = col(height ? 0 : 6).flex_1().min_h(0);
   if (v.rail) left.flex_1();
   left.child(
     row(3)
-      .child(field(i.find).flex_1().h(32).bg(t.raised).border_color(t.raised))
+      .flex_none()
+      .child(field(i.find).flex_1().h(height || 32).bg(t.raised).border_color(t.raised))
       .when(!!i.find.value(), (e) =>
         e.child(
           button("clear-find", "✕", () => {
@@ -162,9 +173,9 @@ export function sidebar(v) {
       ),
   );
   botPanel.child(
-    row()
+    row(height ? 2 : 6).flex_none()
       .child(
-        title("Bots")
+        (height ? div().font_semibold().text_size(13).child("Bots") : title("Bots"))
           .id("bots-header")
           .on_mouse_down("left", (e) => {
             v.sectionDrag = e.position.y;
@@ -195,10 +206,12 @@ export function sidebar(v) {
         }),
       ),
   );
-  if (v.multi || v.selectedRows.length) botPanel.child(selectionBar(v));
-  const entries = scroll("nav").gap(2).track_scroll(v.navScroll);
+  if (v.multi || v.selectedRows.length) botPanel.child(selectionBar(v, button));
+  const entries = scroll("nav").gap(height ? 0 : 2).track_scroll(v.navScroll);
   let index = 0;
   const nav = {
+    height,
+    button,
     child(element, chat) {
       entries.child(element);
       if (chat && chat === v.cid && v.revealed !== chat && !v.menu && v.oldFolder === undefined) {
@@ -235,7 +248,7 @@ export function sidebar(v) {
         if (query && !r.name.toLowerCase().includes(query) && !name.toLowerCase().includes(query)) continue;
         if (offline) nav.child(small((r.group ? "◎ " : "  ") + r.name).truncate());
         else {
-          const content = row().flex_1().child(r.bot ? avatar(r.bot, 24) : small("◎")).child(clip(r.name));
+          const content = row().flex_1().child(r.bot ? avatar(r.bot, height ? Math.min(height - 3, 24) : 24) : small("◎")).child(clip(r.name));
           if (r.unread) content.child(small("●", t.accent));
           nav.child(button("other-" + n + "-" + j, content, (cx) => v.fleet.activate(panel, cx, r.chat)).tooltip(name));
         }
@@ -319,6 +332,42 @@ export function sidebar(v) {
       (x.state === "needs_you" || (x.personal && !["done", "canceled"].includes(x.state))) &&
       x.seen < x.updated,
   ).length;
+  const gh = d.github;
+  const shortcuts = [
+    {
+      id: "github", show: options.pod_show_github !== false,
+      label: "GitHub" + (gh?.pending ? "　未処理 " + gh.pending : "") + (gh?.errors ? "　接続を確認" : ""),
+      open: (cx) => openGitHub(v, cx),
+    },
+    {
+      id: "auto", show: options.pod_show_automations !== false,
+      label: "◷   オートメーション" + (d.unseenSuggestions ? "　" + d.unseenSuggestions : ""),
+      open: () => {
+        if (v.rail) return v.openPanel("auto");
+        v.menu = false;
+        v.mode = "auto";
+        v.panel = 1;
+      },
+    },
+  ];
+  const look = () => run("app.settings", { section: "look" });
+  function withShortcuts(list) {
+    if (shortcuts.some((s) => s.show)) list.child(line());
+    for (const s of shortcuts) {
+      if (!s.show) continue;
+      const action = button(s.id, s.label, s.open);
+      if (options.pod_show_automations !== undefined)
+        action.on_mouse_down("right", look).tooltip("右クリックで左欄の表示設定を開く");
+      list.child(action);
+    }
+    return list;
+  }
+  if (v.menu) {
+    for (const s of shortcuts)
+      if (!s.show) nav.child(button(s.id, s.label, s.open));
+    if (options.pod_show_automations !== undefined)
+      nav.child(button("sidebar-settings", "左欄の表示設定", look));
+  }
   if (v.menu && v.cid)
     nav.child(
       button("records", "記憶・連絡・履歴", (cx) => {
@@ -405,7 +454,7 @@ export function sidebar(v) {
       nav.child(small(v.results.length + " 件を表示"));
       for (const hit of v.results)
         nav.child(
-          button(
+          defaultButton(
             "hit-" + hit.id,
             col(2)
               .flex_1()
@@ -453,7 +502,7 @@ export function sidebar(v) {
     const count = d.items.filter((x) => x.state === "needs_you" && group.some((b) => b.id === x.bot)).length;
     const style = d.folderStyles?.find((x) => x.name === folder);
     if (!folder && d.folders?.length)
-      nav.child(target(v, row().id("no-folder").py(2).child(small("フォルダーなし")).child(fill()), ""));
+      nav.child(target(v, row().id("no-folder").when(!!height, el => el.h(height)).py(2).child(small("フォルダーなし")).child(fill()), ""));
     if (folder)
       nav.child(
         dragFolder(
@@ -508,6 +557,7 @@ export function sidebar(v) {
             ),
             room.id === v.chat?.room,
             "グループ",
+            button,
           ),
           room.id === v.chat?.room ? v.cid : null,
         );
@@ -532,22 +582,11 @@ export function sidebar(v) {
       localStorage.setItem("projectsFirst", v.projectsFirst ? "yes" : "no");
     }
   });
-  const gh = d.github;
-  const ghButton = button("github", "GitHub" + (gh?.pending ? "　未処理 " + gh.pending : "") + (gh?.errors ? "　接続を確認" : ""), (c) => openGitHub(v, c));
-  if (v.rail)
-    return left
-      .child(botPanel)
-      .child(line())
-      .child(ghButton)
-      .child(
-        button("auto", "◷   オートメーション" + (d.unseenSuggestions ? "　" + d.unseenSuggestions : ""), () =>
-          v.openPanel("auto"),
-        ),
-      );
+  if (v.rail) return withShortcuts(left.child(botPanel));
   const available = Math.max(180, v.height - 136);
   const projectHeight = Math.max(74, Math.min(available - 98, available * v.projectSize));
   const project = col(3).flex_none().h(projectHeight);
-  const projectList = scroll("projects").gap(1);
+  const projectList = scroll("projects").gap(height ? 0 : 1);
   const flip = () => {
     v.projectsFirst = !v.projectsFirst;
     localStorage.setItem("projectsFirst", v.projectsFirst ? "yes" : "no");
@@ -591,16 +630,8 @@ export function sidebar(v) {
       if (v.divider) localStorage.setItem("projectSize", String(v.projectSize));
       v.divider = null;
     });
-  return left
+  return withShortcuts(left
     .child(v.projectsFirst ? project : botPanel)
     .child(grip)
-    .child(v.projectsFirst ? botPanel : project)
-    .child(line())
-    .child(ghButton)
-    .child(
-      button("auto", "◷   オートメーション" + (d.unseenSuggestions ? "　" + d.unseenSuggestions : ""), () => {
-        v.mode = "auto";
-        v.panel = 1;
-      }),
-    );
+    .child(v.projectsFirst ? botPanel : project));
 }

@@ -286,7 +286,7 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
 <div class="sky">
   <section class="hero wrap" aria-labelledby="title">
     <div class="intro">
-      <p class="row kicker">Windows 版 Herdr Desktop 用 mod · 0.1.2</p>
+      <p class="row kicker">Windows 版 Herdr Desktop 用 mod · 0.1.3</p>
       <h1 id="title">Herdr に、<br><em>AI のチームを。</em></h1>
       <p class="desc">設計をソラに、実装をリクに、レビューをナギに。ひとつのグループでボット同士が相談し、進行役のミナがみんなの答えをまとめます。</p>
       <div class="intro-links">
@@ -339,6 +339,20 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
     <h2 id="changes-title">更新履歴と Orca Bots との違い</h2>
     <p>今後も Orca Bots の更新を定期的に確認し、Herdr Pod に取り込んだ機能と違いを記録していきます。日付は日本時間です。</p>
   </div>
+  <article class="release">
+    <div class="version">
+      <h3><a href="https://github.com/microtaro/herdr-pod/compare/v0.1.2...v0.1.3">Herdr Pod 0.1.3</a></h3>
+      <time datetime="2026-12-28">2026年12月28日</time>
+    </div>
+    <div class="adopted">
+      <p><a href="https://github.com/stablyai/orca/releases/tag/v1.4.324">Orca 1.4.324</a>（2026年12月27日）を参照</p>
+      <ul>
+        <li>Settings → Look で<a href="https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/appearance/AppearanceSidebarAdvancedSettings.tsx#L84-L98">オートメーションのボタン</a>を隠せます。GitHub にも独立したスイッチを追加しました。予定と接続はそのままです。</li>
+        <li><a href="https://github.com/microtaro/herdr-pod/blob/main/README.ja.md#左欄の行間を詰める任意">Bots Compact</a> を追加すると、Spaces・Agents・Bots の行の高さをまとめて 21、23、26、30 px から選べます。元のレイアウトにも戻せます。</li>
+        <li>プロジェクト名の隣に Git のコミット数の差を表示します。緑の ↑ は手元だけにあるコミット、赤の ↓ は追跡先だけにあるコミットです。</li>
+      </ul>
+    </div>
+  </article>
   <article class="release">
     <div class="version">
       <h3><a href="https://github.com/microtaro/herdr-pod/compare/v0.1.1...v0.1.2">Herdr Pod 0.1.2</a></h3>

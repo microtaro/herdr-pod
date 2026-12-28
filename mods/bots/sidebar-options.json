@@ -1,0 +1,14 @@
+{
+  "pod_show_automations": {
+    "kind": "switch",
+    "label": "Show Automations button",
+    "description": "Hiding this button leaves schedules running.",
+    "default": true
+  },
+  "pod_show_github": {
+    "kind": "switch",
+    "label": "Show GitHub button",
+    "description": "Hiding this button keeps GitHub connected.",
+    "default": true
+  }
+}

@@ -267,8 +267,13 @@ fn stale_wait_checks_once() -> Result<()> {
 fn profile_layout_and_foreign_keys() -> Result<()> {
     let l = Lab::new()?;
     assert!(l.db.has("SELECT 1 FROM pragma_foreign_keys WHERE foreign_keys=1", [])?);
-    let tree = json!({"children":[{"id":"sidebar","children":[{"id":"sidebar-lists","type":"column","children":[{"id":"spaces"},{"id":"agents"}]}]}]});
+    let tree = json!({"options":{"old":{"kind":"switch","default":false}},"children":[{"id":"sidebar","children":[{"id":"sidebar-lists","type":"column","children":[{"id":"spaces"},{"id":"agents"}]}]}]});
     let out = layout::with_bots(tree.clone())?;
+    assert_eq!(out["options"]["old"], tree["options"]["old"]);
+    for key in ["pod_show_github", "pod_show_automations"] {
+        assert_eq!(out["options"][key]["kind"], "switch");
+        assert_eq!(out["options"][key]["default"], true);
+    }
     assert_eq!(
         out["children"][0]["children"][0]["children"][1]["children"],
         tree["children"][0]["children"][0]["children"]

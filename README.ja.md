@@ -1,4 +1,4 @@
-# Herdr Pod 0.1.2
+# Herdr Pod 0.1.3
 
 [English](README.md) ・ **日本語**
 
@@ -28,6 +28,7 @@ Windows版Herdrで Herdr Pod 0.1.0 を撮影しました。会話と仕事は架
 
 | Herdr Pod | 参照した Orca と公開日（日本時間） | 取り込んだところ |
 | --- | --- | --- |
+| [0.1.3](https://github.com/microtaro/herdr-pod/compare/v0.1.2...v0.1.3)　2026-12-28 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324)　2026-12-27 | [オートメーションの表示切替](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/appearance/AppearanceSidebarAdvancedSettings.tsx#L84-L98)を反映。GitHub も個別に表示を変更できます。任意の [Bots Compact](#左欄の行間を詰める任意) では、Spaces・Agents・Bots の行の高さをまとめて調整できます。プロジェクト名の隣に Git のコミット数の差を表示します。 |
 | [0.1.2](https://github.com/microtaro/herdr-pod/compare/v0.1.1...v0.1.2)　2026-12-28 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324)　2026-12-27 | 作成・編集時に[ボットの絵を選ぶ](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/avatars/BotPicturePicker.tsx)操作を改善。初回の会話前から[実行先のモデル一覧を取得](https://github.com/stablyai/orca/blob/v1.4.324/src/main/runtime/agent-session/model-catalog/structured-agent-model-catalog-discovery.ts)して選択可能に |
 | [0.1.1](https://github.com/microtaro/herdr-pod/compare/v0.1.0...v0.1.1)　2026-12-28 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324)　2026-12-27 | [GitHub の仕事を新しい会話に渡す](https://github.com/stablyai/orca/blob/v1.4.324/src/shared/bots/bot-task-handoff.ts)、[最後に開いた仕事を復元する](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/items/bot-item-cold-restore.ts)、[日付付きの記憶を編集する前に元の行を照合する](https://github.com/stablyai/orca/blob/v1.4.324/src/main/runtime/rpc/methods/bots/soul-memory/bots-memory.ts#L104-L115) |
 | 0.1.1　2026-12-28 | [1.4.323](https://github.com/stablyai/orca/releases/tag/v1.4.323)　2026-12-26 から 1.4.324 | [複数ホストのボット一覧](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/lib/bot-host-listing.ts)、[GitHub の接続先と既定ボット](https://github.com/stablyai/orca/blob/v1.4.324/src/main/runtime/rpc/methods/bots/connectors/bots-github.ts)、コメントの受付と返信、イベントの一部 |
@@ -82,9 +83,9 @@ bash scripts/bots-mod.sh --install
 
 どちらも既定の配置先は `%USERPROFILE%\.config\herdr-app\mods\bots` です。既に同名のmodがある場合は上書きせずに止まります。
 
-### 0.1.0 または 0.1.1 から更新する場合
+### 0.1.0〜0.1.2 から更新する場合
 
-仕事を終え、タイマーを停止して Herdr と Bots の端末を閉じ、常駐処理の終了を待ちます。[記録の保存先](#記録と権限)と以前の mod をバックアップします。画面の mod と各実行先の Rust 版プログラムを両方更新してください。0.1.2 の保存形式は 0.1.1 と同じ v59 です。0.1.0 から更新する場合は初回起動で v58 から v59 に変わります。
+仕事を終え、タイマーを停止して Herdr と Bots の端末を閉じ、常駐処理の終了を待ちます。[記録の保存先](#記録と権限)と以前の mod をバックアップします。画面の mod と各実行先の Rust 版プログラムを両方更新してください。0.1.3 の保存形式は 0.1.1、0.1.2 と同じ v59 です。0.1.0 から更新する場合は初回起動で v58 から v59 に変わります。
 
 1. 新しいソースを別のフォルダーに取得し、上記のビルドとチェックまで進めます。
 2. 以前の `mods\bots` フォルダーを `mods` の外へ移します。WSL で実行していた場合は以前のソースも残します。
@@ -92,7 +93,7 @@ bash scripts/bots-mod.sh --install
 
 ## 最初のグループチャット
 
-1. Herdrを起動し、コマンドパレットから **「Bots を開く」** を選びます。左の「＋」から「実行環境を確認」を開き、実行先とAIのCLIを確認します。
+1. Windowsのスタートメニューから **Herdr** を起動し、コマンドパレットから **「Bots を開く」** を選びます。左の「＋」から「実行環境を確認」を開き、実行先とAIのCLIを確認します。
 2. 「＋ 新規ボット」で「設計」と「レビュー」を作ります。「絵を変更」からキャラクター・背景色・衣装を選び、使う AI を選んでから「既定のモデル」を開きます。
 3. 「＋ グループチャット」で二人を選んで、宛先を「全員」にします。最初はファイル操作のない短い相談から試せます。
 
@@ -101,6 +102,27 @@ bash scripts/bots-mod.sh --install
 新しい会話と Worker の設定でもモデルを選べます。Windows と WSL で Codex・Claude Code・agy の候補を取得できることを確認しました。候補は実行先の CLI とアカウントによって異なります。使いたいモデルが見つからないときは「再取得」を押すか、モデル ID を直接入力してください。
 
 左欄にも表示したい場合はレイアウト `bots` を選びます。通常のSpaces・AgentsとBotsの上下を矢印で入れ替えられます。標準レイアウトから `bots` を作れなかった場合も、タブで使えます。
+
+### 左下のボタンの表示を変える
+
+`bots` と **Bots Compact** では、**Settings → Look** の **Show Automations button** と **Show GitHub button** で、ボタンの表示を個別に変更できます。左下の各ボタンを右クリックしても設定が開きます。隠した機能は **Bots → ＋** から開けます。予定の実行と接続は続きます。設定はレイアウトごとに保存されます。
+
+以前の版で作った `bots` をそのまま使うと表示設定が出ません。以前のレイアウトを残したまま Bots Compact を追加するか、更新前に `layouts\bots.json` を別の場所に退避すると、更新時に新しい `bots` が作られます。
+
+## 左欄の行間を詰める（任意）
+
+**Bots Compact** で Bots の行の高さを変えるには、Herdr Pod 0.1.3 以降が必要です。元の `bots` を残して追加できるレイアウトです。PJ名の直後の緑の **↑** は手元だけにあるコミット数、赤の **↓** は追跡先だけにあるコミット数です。Gitが最後に取得した情報と比べます。未コミットのファイルは数えません。
+
+`bots` レイアウトの導入後、Herdrを開いたまま、リポジトリ直下で次のコマンドを実行して検査します。同じコマンドの末尾に `-Install` を付けると導入して切り替えます。
+
+| 実行環境 | 検査コマンド |
+|---|---|
+| Windows PowerShell | `./scripts/pod-side.ps1` |
+| WSL | `powershell.exe -NoProfile -File "$(wslpath -w "$PWD/scripts/pod-side.ps1")"` |
+
+**Settings → Look** の **Sidebar row height** でSpaces・Agents・Botsの行の高さを21・23・26・30pxから選べます。初期値はズーム前の23pxです。GitHubとオートメーションのボタンも同じ高さになります。各欄の広さは境界をドラッグして調整できます。**Color Git counts** で色分けを切り替えられます。元に戻すには `bots` を選びます。
+
+Herdr Desktop 0.1.21で検証しました。導入時にそのPCの `sheet-side` を複製して使います。複製にはHerdr本体の更新が自動反映されません。既存の `pod-side` と `bots-compact` は上書きしません。
 
 ## 複数のホストを一緒に表示する
 
