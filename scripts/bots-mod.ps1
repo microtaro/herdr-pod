@@ -37,7 +37,7 @@ $utf8 = [Text.UTF8Encoding]::new($false)
 try {
     [void][IO.Directory]::CreateDirectory($mod)
     Get-ChildItem -LiteralPath "$repo\mods\bots" -Filter '*.js' -File | Copy-Item -Destination $mod
-    foreach ($entry in 'faces','outfits','mod.json','ORCA-LICENSE') {
+    foreach ($entry in 'faces','outfits','icons','mod.json','ORCA-LICENSE') {
         Copy-Item -LiteralPath "$repo\mods\bots\$entry" -Destination $mod -Recurse
     }
     Copy-Item -LiteralPath "$repo\LICENSE" -Destination $mod

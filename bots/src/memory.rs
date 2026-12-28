@@ -135,6 +135,112 @@ fn edit(prev: &str, f: &V, new: &str) -> String {
     }
     memorylog::apply_edit(prev, &lines.join(nl))
 }
+// Use the same dated entries and line/source checks for edits in a
+// settings draft as for immediate owner actions in the records view.
+fn edited(prev: &str, rows: &[V], op: &str, p: &V) -> Result<Option<String>> {
+    let next = if op == "memory.forget" {
+        let request = p.field("fact", 6000)?.trim();
+        // A single request names one fact. A pasted block must not
+        // accidentally delete the fact on the first line of that block.
+        let wanted = request
+            .strip_prefix(['-', '*'])
+            .filter(|s| s.starts_with(char::is_whitespace))
+            .map_or(request, str::trim_start);
+        let key = if wanted.contains(['\r', '\n', '\u{2028}', '\u{2029}']) {
+            String::new()
+        } else {
+            facts(&format!("- {wanted}"))
+                .first()
+                .map(|f| memorylog::key(f.s("text")))
+                .unwrap_or_default()
+        };
+        if key.is_empty() {
+            prev.to_string()
+        } else {
+            memorylog::drop_keys(prev, &[key].into_iter().collect())
+        }
+    } else {
+        let new = single(p.field("text", 6000)?);
+        if p["fact"].is_string() {
+            let matches_line = |r: &&V| p["line"].is_null() || p["line"] == r["line"];
+            if let Some(f) = rows
+                .iter()
+                .filter(matches_line)
+                .find(|r| r["text"] == p["fact"])
+            {
+                edit(prev, f, &new)
+            } else {
+                // Older editors include the date in both the key and the replacement.
+                let requested = p.s("fact");
+                ensure!(
+                    !requested.contains(['\n', '\r']),
+                    "記憶は1行で指定してください"
+                );
+                ensure!(
+                    DATE_IN_WORDS.is_match(requested),
+                    "指定した記憶は変更されました"
+                );
+                let lines: Vec<_> = prev.lines().collect();
+                let asked = facts(requested)
+                    .into_iter()
+                    .next()
+                    .context("記憶を確認してください")?;
+                let mut found = rows
+                    .iter()
+                    .filter(matches_line)
+                    .find(|r| {
+                        r["text"] == asked["text"]
+                            && r["date"] == asked["date"]
+                            && lines
+                                .get(r.n("line") as usize)
+                                .is_some_and(|line| line.contains(requested))
+                    })
+                    .context("指定した記憶は変更されました")?
+                    .clone();
+                found["date"] = V::Null;
+                edit(prev, &found, &new)
+            }
+        } else {
+            let Some(next) = add(prev, rows, &new)? else {
+                return Ok(None);
+            };
+            next
+        }
+    };
+    Ok(Some(next))
+}
+
+pub fn draft(db: &Store, p: &V) -> Result<V> {
+    let prev = p["body"].as_str().context("記憶を確認してください")?;
+    ensure!(prev.len() <= 48000, "記憶は 48 KB 以内で入力してください");
+    let action = p.s("action");
+    let next = match action {
+        "parse" => prev.to_string(),
+        "add" | "edit" | "forget" => {
+            let op = if action == "forget" {
+                "memory.forget"
+            } else {
+                "memory.edit"
+            };
+            if action == "edit" {
+                p.field("fact", 6000)?;
+            }
+            edited(prev, &facts(prev), op, p)?.context("すでに記憶されています")?
+        }
+        "undo" => {
+            let b = db.profile(db.bot(p.s("bot"))?)?;
+            ensure!(
+                prev == b.s("memory") && p["memoryHash"] == b["memoryHash"],
+                "記憶を保存してから履歴を開き直してください"
+            );
+            memorylog::undo(db, &b, p.n("id"))?
+        }
+        _ => bail!("記憶の操作を確認してください"),
+    };
+    ensure!(next.len() <= 48000, "記憶は 48 KB 以内で入力してください");
+    Ok(json!({"body":next,"facts":facts(&next)}))
+}
+
 pub fn change(db: &Store, op: &str, p: &V) -> Result<V> {
     let b = db.profile(db.bot(p.s("bot"))?)?;
     let prev = b.s("memory");
@@ -182,76 +288,10 @@ pub fn change(db: &Store, op: &str, p: &V) -> Result<V> {
             next
         }
     } else {
-        let rows = b["facts"].as_array().unwrap();
-        if op == "memory.forget" {
-            let request = p.field("fact", 6000)?.trim();
-            // A single request names one fact. A pasted block must not
-            // accidentally delete the fact on the first line of that block.
-            let wanted = request
-                .strip_prefix(['-', '*'])
-                .filter(|s| s.starts_with(char::is_whitespace))
-                .map_or(request, str::trim_start);
-            let key = if wanted.contains(['\r', '\n', '\u{2028}', '\u{2029}']) {
-                String::new()
-            } else {
-                facts(&format!("- {wanted}"))
-                    .first()
-                    .map(|f| memorylog::key(f.s("text")))
-                    .unwrap_or_default()
-            };
-            if key.is_empty() {
-                prev.to_string()
-            } else {
-                memorylog::drop_keys(prev, &[key].into_iter().collect())
-            }
-        } else {
-            let new = single(p.field("text", 6000)?);
-            if p["fact"].is_string() {
-                let matches_line = |r: &&V| p["line"].is_null() || p["line"] == r["line"];
-                if let Some(f) = rows
-                    .iter()
-                    .filter(matches_line)
-                    .find(|r| r["text"] == p["fact"])
-                {
-                    edit(prev, f, &new)
-                } else {
-                    // Older editors include the date in both the key and the replacement.
-                    let requested = p.s("fact");
-                    ensure!(
-                        !requested.contains(['\n', '\r']),
-                        "記憶は1行で指定してください"
-                    );
-                    ensure!(
-                        DATE_IN_WORDS.is_match(requested),
-                        "指定した記憶は変更されました"
-                    );
-                    let lines: Vec<_> = prev.lines().collect();
-                    let asked = facts(requested)
-                        .into_iter()
-                        .next()
-                        .context("記憶を確認してください")?;
-                    let mut found = rows
-                        .iter()
-                        .filter(matches_line)
-                        .find(|r| {
-                            r["text"] == asked["text"]
-                                && r["date"] == asked["date"]
-                                && lines
-                                    .get(r.n("line") as usize)
-                                    .is_some_and(|line| line.contains(requested))
-                        })
-                        .context("指定した記憶は変更されました")?
-                        .clone();
-                    found["date"] = V::Null;
-                    edit(prev, &found, &new)
-                }
-            } else {
-                let Some(next) = add(prev, rows, &new)? else {
-                    return Ok(json!({"alreadyInMemory":true}));
-                };
-                next
-            }
-        }
+        let Some(next) = edited(prev, b["facts"].as_array().unwrap(), op, p)? else {
+            return Ok(json!({"alreadyInMemory":true}));
+        };
+        next
     };
     if next == prev {
         return Ok(

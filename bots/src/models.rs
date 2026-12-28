@@ -10,7 +10,46 @@ const TIMEOUT: Duration = Duration::from_secs(12);
 #[derive(Default)]
 struct Models(Vec<V>);
 
+pub(crate) fn valid_effort(agent: &str, effort: &str) -> bool {
+    matches!(effort, "" | "low" | "medium" | "high" | "xhigh" | "max")
+        || (agent == "codex" && matches!(effort, "minimal" | "ultra" | "persistent"))
+}
+
 impl Models {
+    // Older CLIs omit this field. An explicit empty list, on the other hand,
+    // means the selected model has no effort control.
+    fn capabilities(&mut self, start: usize, agent: &str, row: &V) {
+        let Some(model) = self.0.get_mut(start) else {
+            return;
+        };
+        let levels = if agent == "codex" {
+            row.get("supportedReasoningEfforts")
+                .or_else(|| row.get("supported_reasoning_levels"))
+        } else {
+            row.get("supportedEffortLevels")
+        };
+        if row["supportsEffort"] == false {
+            model["efforts"] = json!([]);
+        } else if let Some(list) = levels.and_then(V::as_array) {
+            let mut supported = Vec::new();
+            for entry in list {
+                if let Some(value) = entry
+                    .as_str()
+                    .or_else(|| entry["reasoningEffort"].as_str())
+                    .or_else(|| entry["effort"].as_str())
+                    && !value.is_empty()
+                    && valid_effort(agent, value)
+                    && !supported.contains(&value)
+                {
+                    supported.push(value);
+                }
+            }
+            model["efforts"] = json!(supported);
+        }
+        if row.yes("isDefault") {
+            model["isDefault"] = json!(true);
+        }
+    }
     fn add(&mut self, id: &str, label: &str) {
         let id = id.trim();
         if id.is_empty()
@@ -38,7 +77,9 @@ impl Models {
                     .into_iter()
                     .find(|s| !s.is_empty())
                     .unwrap_or("");
+                let start = self.0.len();
                 self.add(id, row.s("displayName"));
+                self.capabilities(start, "codex", row);
             }
         }
     }
@@ -47,7 +88,9 @@ impl Models {
             let id = row.s("value");
             if !id.is_empty() && id != "default" {
                 // Keep aliases, including those with a different context window.
+                let start = self.0.len();
                 self.add(id, row.s("displayName"));
+                self.capabilities(start, "claude", row);
             }
         }
     }
@@ -252,6 +295,30 @@ pub fn list(db: &Store, agent: &str) -> Result<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effort_choices_follow_the_model_and_ignore_hidden_or_duplicate_entries() {
+        let mut m = Models::default();
+        m.codex(&json!([
+            {"model":"x","isDefault":true,"supportedReasoningEfforts":[{"reasoningEffort":"high"},{"reasoningEffort":"ultra"},{"reasoningEffort":"persistent"}]},
+            {"model":"x","supportedReasoningEfforts":[]},
+            {"model":"h","hidden":true},
+            {"slug":"y","supported_reasoning_levels":[{"effort":"low"},{"effort":"max"},{"effort":"low"}]},
+            {"model":"old"}
+        ]));
+        m.claude(&json!([
+            {"value":"opus","supportedEffortLevels":["medium","high","max","unknown"]},
+            {"value":"haiku","supportsEffort":false}
+        ]));
+        assert_eq!(m.0.len(), 5);
+        assert_eq!(m.0[0]["efforts"], json!(["high", "ultra", "persistent"]));
+        assert!(m.0[0].yes("isDefault"));
+        assert_eq!(m.0[1]["efforts"], json!(["low", "max"]));
+        assert!(m.0[2].get("efforts").is_none());
+        assert_eq!(m.0[3]["efforts"], json!(["medium", "high", "max"]));
+        assert_eq!(m.0[4]["efforts"], json!([]));
+        assert!(!valid_effort("claude", "persistent"));
+    }
 
     #[test]
     fn codex_pages_preserve_order_skip_hidden_and_never_start_a_thread() {

@@ -1,4 +1,4 @@
-import { div, image } from "gpui-kit";
+import { div, image, svg } from "gpui-kit";
 import { h_flex, v_flex, Input, Textarea } from "gpui-base";
 import { outfits } from "./outfits.js";
 import { theme as appTheme } from "herdr";
@@ -9,6 +9,36 @@ export const theme = () => /** @type {Record<string, `#${string}`>} */ (appTheme
 export const col = (gap = 8) => v_flex().min_w(0).min_h(0).gap(gap);
 export const row = (gap = 6) => h_flex().min_w(0).items_center().gap(gap);
 export const fill = () => div().flex_1();
+export const icon = (name, size = 15) =>
+  svg("mods/bots/icons/" + name + ".svg")
+    .size(size)
+    .flex_none();
+// Program icons live in the desktop application's home, outside the mod.
+export function agentIcon(agent, size = 16) {
+  const key =
+    { agy: "antigravity", opencode2: "opencode", dsh: "dsh-tui", "qoder-cn": "qoder" }[agent] || agent;
+  const color = ["claude", "codex", "antigravity", "kimi", "kiro"].includes(key);
+  if (
+    !color &&
+    ![
+      "pi",
+      "copilot",
+      "hermes",
+      "opencode",
+      "grok",
+      "cursor",
+      "dsh-tui",
+      "qoder",
+      "gemini",
+      "muse",
+      "goose",
+      "omp",
+    ].includes(key)
+  )
+    return icon("agent", size);
+  const path = "icons/" + key + ".svg";
+  return color ? image(path).w(size).h(size).flex_none() : svg(path).size(size).flex_none();
+}
 export const line = () => div().h(1).flex_none().bg(theme().border);
 export const title = (s) => div().font_semibold().text_size(15).child(s);
 export const clip = (s) => div().flex_1().min_w(0).truncate().child(s);

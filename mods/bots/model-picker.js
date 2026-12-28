@@ -1,4 +1,19 @@
-import { col, row, small, clip, button, field, theme } from "./ui.js";
+import { div } from "gpui-kit";
+import { Slider, SliderIndicator, SliderState, SliderThumb, SliderTrack, Popup } from "gpui-base";
+import { changeControl, changeLaunch } from "./setting-changes.js";
+import { icon, agentIcon, col, row, fill, line, scroll, small, clip, button, field, theme } from "./ui.js";
+import {
+  agentName,
+  effortName,
+  effortLevels,
+  permissionRows,
+  modelRows,
+  searchModels,
+  botSetup,
+  chooseSetup,
+  setupParts,
+  saveChoice,
+} from "./launch-options.js";
 
 // Per panel (hence per host), per agent. A late answer never selects a model
 // or replaces the list the user is viewing for a different CLI.
@@ -13,60 +28,513 @@ function discover(v, agent, cx, refresh = false) {
       const { models, source } = await v.rpc.call("models.list", { agent });
       entry.rows = models;
       entry.note =
-        source === "cache" ? "CLI の保存済み一覧" :
-        source === "missing" ? "このホストで CLI が見つかりません。" :
-        !models.length ? "候補がありません。モデル ID を入力できます。" : "";
+        source === "cache"
+          ? "CLI の保存済み一覧"
+          : source === "missing"
+            ? "このホストで CLI が見つかりません。"
+            : !models.length
+              ? "候補がありません。モデル ID を入力できます。"
+              : "";
       entry.until = Date.now() + (models.length ? 300000 : 10000);
     } catch {
       entry.note = "一覧を取得できません。モデル ID を入力できます。";
     } finally {
       entry.loading = false;
+      syncSlider(v);
       c.notify();
     }
   });
 }
 
-export function modelPicker(v, key, agent, inherited = "", reveal = null) {
-  const state = v.inputs[key], current = state.value().trim();
-  const opened = v.openModels === key;
+// GPUI owns the drag. Allocate in an event, never in render, and persist
+// only a released value. Separate panels can have different CLI capabilities.
+function syncSlider(v) {
+  const key = v.openModels;
+  if (!key) return;
+  const picked = botSetup(v, key);
+  const agent = (key === "model" && v.mode === "edit" && v.modelBrowse) || picked.agent;
+  const id = agent === picked.agent ? v.inputs[key].value().trim() : "";
+  const levels = effortLevels(agent, v.modelLists?.get(agent)?.rows || [], id);
+  const value = Math.max(0, levels.indexOf(agent === picked.agent ? picked.effort : ""));
+  const tag = JSON.stringify([key, agent, id, levels]);
+  if (tag === v.effortBar?.tag) {
+    if (v.effortBar.value !== value) {
+      v.effortBar.value = value;
+      v.effortBar.state.set_value(value);
+    }
+    return;
+  }
+  v.effortBar?.state.release();
+  v.effortBar = null;
+  if (levels.length < 2) return;
+  const state = SliderState.new({ min: 0, max: levels.length - 1, step: 1, value });
+  v.effortBar = { tag, state, value };
+  state.on("change", (_, c) => c.notify());
+  state.on("release", (index, c) => {
+    if (key !== v.openModels || state !== v.effortBar?.state || levels[index] === undefined) return;
+    chooseSetup(v, key, agent, id, levels[index]);
+    if (key === "composerModel") saveChoice(v, c);
+    if (key === "model" && v.mode === "edit") {
+      v.modelBrowse = "";
+      changeLaunch(v, c);
+    }
+    syncSlider(v);
+    c.notify();
+  });
+}
+
+function effortSlider(bar, levels) {
+  const t = theme(),
+    { state } = bar;
+  const name = effortName(levels[state.value()]);
+  const marks = row(0).absolute().inset_0().justify_between();
+  levels.forEach(() => marks.child(div().size(4).rounded(2).bg(t.surface)));
+  const groove = SliderIndicator.new(state)
+    .relative()
+    .w_full()
+    .h(13)
+    .rounded(7)
+    .bg(t.muted)
+    .range_style((f) => f.rounded(7).bg(t.accent))
+    .child(marks)
+    .child(
+      SliderThumb.new(state).size(20).rounded(10).bg(t.foreground).border_1().border_color(t.border).ml(-10),
+    );
+  const slider = Slider.new(state)
+    .flex_1()
+    .min_w(0)
+    .max_w(200)
+    .mx(10)
+    .child(SliderTrack.new(state).flex().items_center().h(29).w_full().child(groove));
+  return row(5)
+    .flex_none()
+    .child(small(name, t.foreground).w(54))
+    .child(slider)
+    .id("effort-slider")
+    .tooltip("推論レベル　" + levels.map(effortName).join(" · "))
+    .accessibility_label("推論レベル " + name);
+}
+
+export function openModels(v, key, cx) {
+  v.openModels = key;
+  v.modelBrowse = "";
+  v.permissionMenu = v.allModels = v.manualModel = false;
+  v.popup = "";
+  v.inputs.modelSearch.set_value("");
+  v.inputs.roomModelSearch.set_value("");
+  v.inputs.customId.set_value("");
+  v.modelCursor = null;
+  v.modelScroll.scroll_to_item(0);
+  v.chooseDefault = false;
+  syncSlider(v);
+  discover(v, botSetup(v, key).agent, cx);
+  (key === "composerModel" && v.composerSetup?.room
+    ? v.inputs.roomModelSearch
+    : v.inputs.modelSearch
+  ).focus();
+}
+
+export function modelPicker(v, key, fallback = "") {
+  const { agent, name, level, label: summary } = setupParts(v, key);
+  const state = fallback && !v.inputs[key].value() ? " · " + fallback : "";
+  const label = summary + state;
+  const trigger = button(
+    key + "-picker",
+    row()
+      .flex_1()
+      .when(!!agent, (r) => r.child(agentIcon(agent)))
+      .child(clip(name + state))
+      .when(!!level, (r) => r.child(small(level, theme().foreground).flex_none()))
+      .child(small("⌄")),
+    (cx) => openModels(v, key, cx),
+    "raised",
+  )
+    .border_1()
+    .border_color(theme().border)
+    .h(36)
+    .accessibility_label(label)
+    .tooltip(label + "  /  Agent とモデルを選択");
+  if (key !== "model" || !["new", "edit"].includes(v.mode)) return trigger;
+  const popup = Popup.new("launch-options", trigger)
+    .anchor(v.mode === "edit" ? "top_left" : "bottom_left")
+    .w_full();
+  if (v.openModels === key)
+    popup.content(
+      modelPopup(v)
+        .id("launch-picker")
+        .on_mouse_down_out((e, c) => {
+          if (e.button !== "left") return;
+          closeModels(v);
+          c.stop_propagation();
+          c.notify();
+        }),
+    );
+  return popup;
+}
+
+export function closeModels(v) {
+  if (v.permissionMenu) v.permissionMenu = false;
+  else if (v.manualModel) v.manualModel = false;
+  else v.openModels = null;
+  v.editorFocus.focus();
+}
+
+export function permissionOptions(v, detailed) {
+  const block = col(0).flex_none().bg(theme().raised).rounded(9);
+  const options = permissionRows(v);
+  for (const [key, label, detail] of options) {
+    const chosen = key === v.permission;
+    if (detailed && key !== options[0][0]) block.child(line());
+    const text = col(3).flex_1().child(clip(label).font_semibold());
+    if (detailed) text.child(small(detail));
+    const cell = row(8)
+      .flex_1()
+      .child(icon(key === "ask" ? "ask" : key === "read" ? "look" : "shield", 14))
+      .child(text);
+    if (key === "standard") cell.child(small("デフォルト").px(5).rounded(4).bg(theme().surface));
+    cell.child(small(chosen ? "✓" : "", theme().accent).w(13));
+    block.child(
+      button(
+        "permission-" + key,
+        cell,
+        (c) => {
+          v.permission = key;
+          if (v.mode === "new") v.chatDefault = false;
+          else if (detailed && v.mode === "edit") changeControl(v, c, { permission: key });
+          v.permissionMenu = false;
+        },
+        chosen && !detailed ? "selected" : "quiet",
+      )
+        .tooltip(detail)
+        .py(detailed ? 10 : 7),
+    );
+  }
+  return block;
+}
+
+// Keep the models and effort controls mounted together. Selecting one does
+// not close the picker, and the permission menu only belongs to new bots.
+export function modelPopup(v) {
+  const t = theme(),
+    key = v.openModels,
+    i = v.inputs;
+  const picked = botSetup(v, key);
+  const editing = key === "model" && v.mode === "edit";
+  const agent = (editing && v.modelBrowse) || picked.agent;
+  const browsing = agent !== picked.agent;
+  const effort = browsing ? "" : picked.effort;
+  const launch = key === "model" && v.mode === "new";
+  const composer = key === "composerModel";
+  const fixed = composer && v.composerSetup?.room;
+  const wide = launch && v.width >= 430;
   const entry = v.modelLists?.get(agent);
-  const rows = entry?.rows?.slice() || [];
-  const used = v.agentOptions?.find((a) => a.agent === agent)?.models || [];
-  for (const id of [current, ...used]) {
-    if (id && !rows.some((row) => row.id === id)) rows.push({ id, label: id });
-  }
-  const blank = inherited ? "ボットの既定　" + inherited : "既定のモデル";
-  const selected = rows.find((r) => r.id === current)?.label || current || blank;
-  const wrap = col(5).flex_none();
-  wrap.child(row(8).flex_none().child(small("モデル")).child(
-    button(key + "-picker", row().flex_1().child(clip(selected)).child(small(opened ? "▲" : "▼")), (cx) => {
-      v.openModels = opened ? null : key;
-      if (!opened) {
-        v.looks = false;
-        discover(v, agent, cx);
-        reveal?.();
-      }
-    }, "raised").flex_1().min_w(0).tooltip(current || blank),
-  ));
-  if (!opened) return wrap;
-  const items = col(2).flex_none().id(key + "-options-" + agent)
-    .h(entry?.loading ? 178 : Math.min(178, (rows.length + 1) * 36)).overflow_y_scrollbar();
-  for (const { id, label } of [{ id: "", label: blank }, ...rows]) {
-    const active = id === current;
-    const content = row().flex_1().child(clip(label));
-    if (active) content.child(small("✓", theme().accent));
-    items.child(button(key + "-value-" + id, content, () => {
-      state.set_value(id);
-      v.openModels = null;
-    }, active ? "selected" : "quiet").tooltip(id || blank));
-  }
-  return wrap.child(
-    col(5).flex_none().bg(theme().background).rounded(8).p(7)
-      .child(row().flex_none()
-        .child(small(entry?.loading ? "取得中…" : (entry?.note || agent + " のモデル　" + rows.length + " 件")).flex_1())
-        .child(button(key + "-refresh", "再取得", (cx) => discover(v, agent, cx, true))))
-      .child(items)
-      .child(row(5).flex_none().child(field(state).flex_1().min_w(0))
-        .child(button(key + "-apply", "決定", () => { v.openModels = null; }, "raised"))),
+  const id = browsing ? "" : i[key].value().trim();
+  const used = v.agentOptions?.find((a) => a.agent === agent)?.models;
+  const rows = modelRows(entry, used, id);
+  const levels = effortLevels(agent, rows, id);
+  const search = fixed ? i.roomModelSearch : i.modelSearch;
+  const query = search.value().trim();
+  const selected = (on) => (on ? "selected" : "quiet");
+  const close = () => {
+    v.openModels = null;
+    v.permissionMenu = false;
+    v.editorFocus.focus();
+  };
+  const height = Math.min(v.height - 42, launch ? 404 : composer ? 344 : 386);
+  const dialog = col(6)
+    .relative()
+    .p(9)
+    .when(launch, (el) => el.w(Math.min(548, Math.max(275, v.width - 28))))
+    .when(composer || editing, (el) => el.w(Math.min(436, Math.max(271, v.width - 19))))
+    .when(!launch && !composer && !editing, (el) => el.w_full().max_w(436))
+    .h(Math.max(205, height))
+    .rounded(12)
+    .shadow_lg()
+    .bg(t.surface)
+    .border_1()
+    .border_color(t.border)
+    .overflow_hidden();
+  const choose = (a, cx) => {
+    v.modelCursor = null;
+    v.modelScroll.scroll_to_item(0);
+    if (editing) v.modelBrowse = a;
+    else chooseSetup(v, key, a);
+    v.allModels = v.manualModel = false;
+    syncSlider(v);
+    discover(v, a, cx);
+  };
+  if (launch)
+    dialog
+      .child(
+        button(
+          "chat-default",
+          row()
+            .flex_1()
+            .child(clip("●  チャット既定"))
+            .child(small(v.chatDefault ? "✓" : "", t.accent)),
+          (cx) => {
+            const a = v.defaultAgent || v.data.choices?.defaultAgent || agent;
+            chooseSetup(v, key, a, "", "");
+            v.permission = "standard";
+            v.chatDefault = true;
+            discover(v, a, cx);
+            close();
+          },
+        ).h(29),
+      )
+      .child(line());
+  dialog.child(
+    row(4)
+      .flex_none()
+      .child(field(search).flex_1().min_w(0).h(33))
+      .child(
+        query
+          ? button("models-clear", "×", () => {
+              search.set_value("");
+              search.focus();
+            }).tooltip("検索をクリア")
+          : button("models-refresh", "↻", (cx) => discover(v, agent, cx, true))
+              .tooltip("モデルを更新")
+              .text_size(17),
+      )
+      .child(button("models-close", "完了", close).tooltip("選択を閉じる")),
   );
+  const left = scroll("agent-rail").gap(1).flex_none().w(34);
+  const options = fixed ? [agent] : v.providers(agent);
+  for (const a of options) {
+    const info = v.agentOptions?.find((x) => x.agent === a);
+    const name = agentName(a);
+    const unavailable = info?.installed === false;
+    left.child(
+      button("pick-agent-" + a, agentIcon(a, 18), (cx) => choose(a, cx), selected(a === agent))
+        .p(0)
+        .size(30)
+        .justify_center()
+        .opacity(unavailable ? 0.52 : 1)
+        .accessibility_label(name)
+        .tooltip(name + (unavailable ? "  未検出" : "  " + (info?.path || ""))),
+    );
+  }
+  if (v.agentOptions?.some((a) => !a.installed)) {
+    const label = v.showAllAgents ? "検出した Agent だけを表示" : "未検出の Agent も表示";
+    left.child(
+      button("all-agents", v.showAllAgents ? "−" : "…", () => {
+        v.showAllAgents = !v.showAllAgents;
+      })
+        .p(0)
+        .size(30)
+        .justify_center()
+        .tooltip(label)
+        .accessibility_label(label),
+    );
+  }
+  const list = scroll("model-list-" + agent + (query ? "-filtered" : ""))
+    .track_scroll(v.modelScroll)
+    .gap(1)
+    .p(4)
+    .rounded(8)
+    .bg(t.background);
+  // Use the actual displayed order for both mouse and keyboard. A highlighted
+  // result is only a preview until Enter, including for the live chat picker.
+  const items = [];
+  let current = 0;
+  const add = (name, content, action, active = false, modelItem = false) => {
+    const index = items.push({ action, modelItem }) - 1;
+    if (active) current = index;
+    const highlight = v.modelCursor === index || (v.modelCursor == null && (query ? !index : active));
+    return button(name, content, action, selected(highlight));
+  };
+  const model = (a, r) => {
+    const active = !browsing && a === agent && r.id === id;
+    const cell = row(3)
+      .flex_1()
+      .when(!!query && !fixed, (el) => el.child(agentIcon(a, 15)))
+      .child(clip((agent === a ? "" : agentName(a) + " · ") + r.label));
+    if (active) cell.child(small("✓", t.accent));
+    list.child(
+      add(
+        "pick-" + a + "-" + r.id,
+        cell,
+        (cx) => {
+          v.modelCursor = null;
+          if (query) search.set_value("");
+          chooseSetup(v, key, a, r.id);
+          if (composer) saveChoice(v, cx);
+          if (editing) {
+            v.modelBrowse = "";
+            changeLaunch(v, cx);
+          }
+          syncSlider(v);
+          if (agent !== a) discover(v, a, cx);
+          v.manualModel = false;
+        },
+        active,
+        true,
+      )
+        .tooltip(r.id || r.label)
+        .h(31),
+    );
+  };
+  const filtered = searchModels(fixed ? "" : agent, rows, query);
+  if (!query)
+    model(agent, {
+      id: "",
+      label: !composer && key !== "model" && agent === v.bot?.agent ? "ボットの既定" : "既定のモデル",
+    });
+  for (const r of filtered.slice(0, query || v.allModels ? undefined : 6)) model(agent, r);
+  if (!query && filtered.length > 6 && !v.allModels)
+    list.child(
+      add("more-models", clip("その他のモデル (" + (filtered.length - 6) + ")  ›"), () => {
+        v.allModels = true;
+      }),
+    );
+  if (query) {
+    let found = filtered.length;
+    for (const a of options) {
+      if (a === agent) continue;
+      const group = searchModels(a, v.modelLists?.get(a)?.rows || [], query);
+      for (const r of group) model(a, r);
+      found += group.length;
+      if (!group.length && searchModels(a, [{ id: a }], query).length) {
+        list.child(
+          add("show-agent-" + a, clip(agentName(a) + "  ›"), (cx) => {
+            search.set_value("");
+            choose(a, cx);
+          }),
+        );
+        found++;
+      }
+    }
+    if (!found) list.child(small("該当するモデルがありません。").p(6));
+  }
+  if (entry?.loading || entry?.note) list.child(small(entry?.loading ? "取得中…" : entry.note).p(4));
+  dialog.on_key_down((event, c) => {
+    if (v.openModels !== key || v.manualModel || v.permissionMenu || !items.length) return;
+    const pos = Math.min(items.length - 1, v.modelCursor ?? (query ? 0 : current));
+    if (event.keystroke === "enter") {
+      const item = items[pos];
+      item.action(c);
+      if (item.modelItem && !v.confirm) close();
+    } else if (event.keystroke === "up" || event.keystroke === "down") {
+      v.modelCursor = Math.max(0, Math.min(items.length - 1, pos + (event.keystroke === "up" ? -1 : 1)));
+      v.modelScroll.scroll_to_item(v.modelCursor);
+    } else return;
+    c.stop_propagation();
+    c.notify();
+  });
+  list.child(
+    button("model-manual", small("＋ モデル ID を入力"), () => {
+      i.customId.set_value(query || id);
+      v.manualModel = true;
+      i.customId.focus();
+    }),
+  );
+  const group = row(4)
+    .items_stretch()
+    .flex_1()
+    .min_h(0)
+    .when(!fixed && !query, (el) => el.child(left))
+    .child(list);
+  const setLevel = (level, cx) => {
+    chooseSetup(v, key, agent, id, level);
+    if (composer) saveChoice(v, cx);
+    if (editing) {
+      v.modelBrowse = "";
+      changeLaunch(v, cx);
+    }
+    syncSlider(v);
+  };
+  if (levels.length && wide && !query) {
+    const side = scroll("effort-column-" + agent)
+      .gap(0)
+      .flex_none()
+      .w(v.width < 505 ? 95 : 134)
+      .bg(t.background)
+      .rounded(8)
+      .p(4);
+    side.child(small("推論レベル").px(5).py(3).flex_none());
+    for (const e of levels)
+      side.child(
+        button(
+          "effort-" + e,
+          row(2)
+            .flex_1()
+            .child(clip(effortName(e)))
+            .child(small(effort === e ? "✓" : "", t.accent)),
+          (cx) => setLevel(e, cx),
+          selected(e === effort),
+        )
+          .h(26)
+          .px(5)
+          .tooltip(effortName(e) + (e ? " · " + e : "")),
+      );
+    group.child(side);
+  }
+  dialog.child(group);
+  if (levels.length && !wide && (!launch || !query) && v.effortBar)
+    dialog.child(line()).child(effortSlider(v.effortBar, levels));
+  if (v.manualModel)
+    dialog.child(
+      row()
+        .flex_none()
+        .child(field(i.customId).flex_1().min_w(0))
+        .child(
+          button(
+            "model-apply",
+            "適用",
+            (cx) => {
+              chooseSetup(v, key, agent, i.customId.value().trim());
+              if (composer) saveChoice(v, cx);
+              if (editing) {
+                v.modelBrowse = "";
+                changeLaunch(v, cx);
+              }
+              syncSlider(v);
+              v.manualModel = false;
+              search.set_value("");
+            },
+            "raised",
+          ),
+        ),
+    );
+  if (launch && !query) {
+    const name = permissionRows(v).find(([k]) => k === v.permission)?.[1];
+    dialog.child(line()).child(
+      row()
+        .flex_none()
+        .child(small("権限"))
+        .child(fill())
+        .child(
+          button(
+            "permission-menu",
+            row(6)
+              .when(v.permission === "standard", (el) => el.child(small("デフォルト")))
+              .child(icon(v.permission === "ask" ? "ask" : v.permission === "read" ? "look" : "shield", 14))
+              .child((name || "選び直してください") + "  ⌄"),
+            () => {
+              v.permissionMenu = !v.permissionMenu;
+            },
+            "raised",
+          ),
+        ),
+    );
+    if (v.permissionMenu)
+      dialog.child(
+        col(3)
+          .id("permission-popover")
+          .absolute()
+          .right(8)
+          .bottom(49)
+          .w(Math.min(249, v.width - 42))
+          .rounded(10)
+          .bg(t.raised)
+          .shadow_lg()
+          .border_1()
+          .border_color(t.border)
+          .p(4)
+          .child(permissionOptions(v, false))
+          .on_mouse_down("left", (_, cx) => cx.stop_propagation()),
+      );
+  }
+  return dialog;
 }

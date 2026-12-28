@@ -1,56 +1,45 @@
+import { openFolder } from "./folders.js";
 // Row actions also work in the embedded rail, where there is no chat pane.
 import { openOverlay, closeOverlay, props, shared, setShared } from "herdr";
-import { row, col, button, small, fill, clip, scroll, theme, line } from "./ui.js";
+import { icon, row, col, button, small, fill, clip, scroll, theme, line } from "./ui.js";
+import { pinKey, pinState, movePin } from "./pins.js";
+import { setSort } from "./sidebar-options.js";
 import { dateTime } from "./model.js";
 
-const icons = ["▰", "◆", "●", "★", "✿", "⌂", "⚑", "✦", "☕", "✎", "☀", "⚙"];
-/** @type {Array<"" | `#${string}`>} */
-const hues = ["", "#4480d0", "#1d948a", "#aa70db", "#d6862c", "#bf536e", "#789c3d"];
-export function stylePicker(v) {
-  const icon = v.folderIcon || icons[0];
-  return col(3)
-    .flex_none()
-    .child(
-      row(2)
-        .flex_wrap()
-        .children(
-          icons.map((x, i) =>
-            button(
-              "icon" + i,
-              x,
-              () => {
-                v.folderIcon = x;
-              },
-              x === icon ? "selected" : "quiet",
-            ),
-          ),
-        ),
-    )
-    .child(
-      row(1)
-        .flex_wrap()
-        .children(
-          hues.map((x, i) =>
-            button(
-              "hue" + i,
-              small(x ? "●" : "自", x || theme().foreground),
-              () => {
-                v.folderColor = x;
-              },
-              x === v.folderColor ? "selected" : "quiet",
-            ),
-          ),
-        ),
-    );
+export function openFolderMenu(v, name) {
+  openOverlay({
+    kind: "popup",
+    mod: "bots",
+    width: 260,
+    height: 280,
+    props: {
+      host: v.host.key,
+      nav: { items: [{ id: name, kind: "folder", name }], folders: v.data.folders || [] },
+    },
+  });
 }
+
 export function openRowMenu(v, items) {
   if (!items.length) return;
   openOverlay({
     kind: "popup",
     mod: "bots",
     width: 248,
-    height: 354,
+    height: 365,
     props: { host: v.host.key, nav: { items, folders: v.data.folders || [] } },
+  });
+}
+export function pinsFor(v) {
+  return pinState(shared(v.key("pins")));
+}
+export function pinButton(v, item, action = button) {
+  const key = pinKey(item);
+  const pinned = pinsFor(v).keys.includes(key);
+  return action("toggle-pin", pinned ? "ピン留めを解除" : "ピン留め", () => {
+    const state = pinsFor(v);
+    const keys = pinned ? state.keys.filter((k) => k !== key) : [...new Set([...state.keys, key])];
+    setShared(v.key("pins"), { ...state, keys, folded: pinned && state.folded });
+    if (v.nav) closeOverlay(String(props().overlay));
   });
 }
 export function menu(v, call) {
@@ -77,11 +66,119 @@ export function menu(v, call) {
         }
       });
     };
-  box.child(small(items.length === 1 ? items[0].name : items.length + " 件を選択").truncate()).child(line());
+  const one = items.length === 1 ? items[0] : null;
+  const markers = {
+    window: "open",
+    rename: "edit",
+    "toggle-pin": "pin",
+    move: "folder",
+    profile: "gear",
+    pause: "pause",
+    resume: "resume",
+    path: "copy",
+    read: "read",
+    unread: "bell",
+    mute: "bell",
+    unmute: "bell",
+    remove: "trash",
+    members: "people",
+    dismiss: "read",
+  };
+  const pick = (id, label, action, kind = "quiet") =>
+    button(id, row(8).flex_1().child(icon(markers[id], 14)).child(clip(label)), action, kind).py(4);
+  const group =
+    (remove = false) =>
+    () => {
+      exit();
+      openOverlay({
+        kind: "window",
+        mod: "bots",
+        width: 665,
+        height: 634,
+        props: { initialHost: v.host.key, shortcut: "room", editRoom: one.id, removeRoom: remove },
+      });
+    };
+  const profile =
+    (initialPage = "") =>
+    () => {
+      exit();
+      openOverlay({
+        kind: "window",
+        mod: "bots",
+        width: 740,
+        height: 640,
+        props: { initialHost: v.host.key, shortcut: "profile", botId: one.id, initialPage },
+      });
+    };
+  if (one?.kind === "folder") {
+    const name = one.name;
+    const open = (action) => () => {
+      exit();
+      openFolder(v, action, name);
+    };
+    box
+      .child(pinButton(v, one, pick))
+      .child(
+        button("add-new", row(7).child(icon("agent")).child("新規ボット"), () => {
+          exit();
+          openOverlay({
+            kind: "window",
+            mod: "bots",
+            width: 760,
+            height: 620,
+            props: { initialHost: v.host.key, shortcut: "new", folderName: name },
+          });
+        }).py(4),
+      )
+      .child(pick("members", "ボットやグループチャットを追加", open("add")))
+      .child(pick("profile", "アイコンを変更", open("icon")))
+      .child(pick("rename", "フォルダー名を変更", open("rename")))
+      .child(line());
+    const at = folders.indexOf(name);
+    for (const dir of [-1, 1]) {
+      const available = at >= 0 && at + dir >= 0 && at + dir < folders.length;
+      box.child(
+        button("folder-shift" + dir, dir < 0 ? "↑　上へ移動" : "↓　下へ移動", (cx) => {
+          if (!available || v.busy) return;
+          v.busy = true;
+          cx.spawn(async (c) => {
+            try {
+              await call("sidebar.apply", {
+                action: "order",
+                entries: [one],
+                before: folders[dir < 0 ? at - 1 : at + 2] || "",
+              });
+              exit();
+            } catch (e) {
+              v.error = String(e);
+              v.busy = false;
+              c.notify();
+            }
+          });
+        })
+          .opacity(available ? 1 : 0.42)
+          .py(4),
+      );
+    }
+    return box.child(line()).child(pick("remove", "フォルダーを削除", open("delete"), "warn"));
+  }
+  if (!one || v.movePicker)
+    box.child(small(one ? one.name : items.length + " 件を選択").truncate()).child(line());
   if (v.movePicker) {
     box.child(
       button("back", "‹ 戻る", () => {
         v.movePicker = false;
+      }),
+    );
+    box.child(
+      button("new-subfolder", "＋ 新規フォルダー", () => {
+        exit();
+        openFolder(
+          v,
+          "new",
+          "",
+          items.map(({ kind, id, folder, revision }) => ({ kind, id, folder, revision })),
+        );
       }),
     );
     for (const f of ["", ...folders])
@@ -89,7 +186,7 @@ export function menu(v, call) {
     return box;
   }
   box.child(
-    button("window", "別ウィンドウで開く", () => {
+    pick("window", "新規ウィンドウで開く", () => {
       const tabs = items.map((x) => ({ chat: x.chat, name: x.name }));
       exit();
       openOverlay({
@@ -103,22 +200,40 @@ export function menu(v, call) {
       });
     }),
   );
+  box.child(line());
+  if (one && bots.length) box.child(pick("rename", "名前を変更", profile("rename")));
+  if (one?.kind === "room") box.child(pick("rename", "名前を変更", group()));
+  if (one) box.child(pinButton(v, one, pick));
   box.child(
-    button("move", "フォルダーへ移動　›", () => {
+    pick("move", "フォルダーに移動　›", () => {
       v.movePicker = true;
     }),
   );
-  if (bots.some((b) => !b.paused)) box.child(button("pause", "受付を一時停止", act("pause")));
-  if (bots.some((b) => b.paused)) box.child(button("resume", "受付を再開", act("resume")));
-  if (items.some((x) => !x.muted)) box.child(button("mute", "通知をオフ", act("mute")));
-  if (items.some((x) => x.muted)) box.child(button("unmute", "通知をオン", act("unmute")));
-  box.child(button("read", "既読にする", act("read"))).child(button("unread", "未読に戻す", act("unread")));
-  box.child(line()).child(
-    button("dismiss", "選択を解除", () => {
-      setShared(v.key("selectionReset"), Date.now());
-      exit();
-    }),
-  );
+  if (one?.kind === "room") box.child(pick("members", "メンバーを管理…", group()));
+  if (one && bots.length) box.child(pick("profile", "ボットの設定…", profile()));
+  if (bots.some((b) => !b.paused)) box.child(pick("pause", "ボットを一時停止", act("pause")));
+  if (bots.some((b) => b.paused)) box.child(pick("resume", "ボットを再開", act("resume")));
+  box.child(line());
+  if (one?.home && bots.length)
+    box.child(
+      pick("path", "パスをコピー", (cx) => {
+        cx.write_to_clipboard(one.home);
+        exit();
+      }),
+    );
+  if (!one || one.unread) box.child(pick("read", "既読にする", act("read")));
+  if (!one || !one.unread) box.child(pick("unread", "未読にする", act("unread")));
+  if (items.some((x) => !x.muted)) box.child(pick("mute", "通知をミュート", act("mute")));
+  if (items.some((x) => x.muted)) box.child(pick("unmute", "通知のミュートを解除", act("unmute")));
+  if (one && bots.length) box.child(line()).child(pick("remove", "ボットを削除", profile("remove"), "warn"));
+  if (one?.kind === "room") box.child(line()).child(pick("remove", "グループを削除…", group(true), "warn"));
+  if (!one)
+    box.child(line()).child(
+      pick("dismiss", "選択を解除", () => {
+        setShared(v.key("selectionReset"), Date.now());
+        exit();
+      }),
+    );
   return box;
 }
 export function windowBar(v) {
@@ -242,10 +357,20 @@ export function finishDrop(v, c) {
   if (!drag?.dest) return;
   const { before, folder } = drag.dest;
   // A change to the mute state need not invalidate an independent drag.
+  const state = pinsFor(v);
+  const pinned = drag.entries.map(pinKey).filter((k) => state.keys.includes(k));
+  if (pinned.length) {
+    v.noClick = Date.now() + 120;
+    const to = before
+      ? state.keys.find((k) => k === "room:" + before || k === "bot:" + before)
+      : "folder:" + folder;
+    if (pinned.length === drag.entries.length && to) setShared(v.key("pins"), movePin(state, pinned, to));
+    return;
+  }
   const moved = drag.entries.map(({ kind, id, folder }) => ({ kind, id, folder }));
   v.noClick = Date.now() + 120;
   if (drag.entries.some((x) => x.id === before)) return;
-  v.sort = false;
+  setSort(v, "manual");
   v.request(
     c,
     "sidebar.apply",
@@ -262,6 +387,8 @@ export function entry(v, b, home, kind, body, active, state, actionButton = butt
     kind,
     id: b.id,
     chat: home.id,
+    home: b.home,
+    unread: 0,
     name: b.name,
     folder: b.folder,
     muted: b.muted,
@@ -276,6 +403,7 @@ export function entry(v, b, home, kind, body, active, state, actionButton = butt
     .child(body);
   const related = v.data.chats.filter((c) => (kind === "room" ? c.room === b.id : !c.room && c.bot === b.id));
   const unread = related.reduce((n, c) => n + c.unread, 0);
+  item.unread = unread;
   const detail = [
     b.name + "　" + (state || "受付中"),
     (b.agent || "グループ") + "　" + (b.model || ""),

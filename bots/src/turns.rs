@@ -561,7 +561,7 @@ impl Sink for Turn<'_> {
 }
 fn claim(db: &Store, id: &str, token: &str) -> Result<Option<(V, V, V)>> {
     db.tx(true, || {
-        let c = db.chat(id)?;
+        let mut c = db.chat(id)?;
         ensure!(c["token"] == token && !c.yes("closed"), "この会話は終了しました");
         let b = db.bot(c.s("bot"))?;
         let flags = db.features()?;
@@ -571,6 +571,7 @@ fn claim(db: &Store, id: &str, token: &str) -> Result<Option<(V, V, V)>> {
         let Some(m) = db.rows("SELECT * FROM messages WHERE chat=? AND delivery='queued'
             AND (? OR role!='automation') AND (? OR purpose!='github') ORDER BY id LIMIT 1",
             params![id,flags.automations,flags.github])?.pop() else { return Ok(None) };
+        chats::follow_group_member(db,&mut c,&b)?;
         if !provider::background(&m) {
             db.exec("DELETE FROM continuations WHERE chat=?",[id])?;
             db.exec("UPDATE chats SET retry_at=NULL,retry_message=NULL WHERE id=?",[id])?;
@@ -610,7 +611,7 @@ fn run_turn(db: &Store, c: &V, b: &V, active: &mut V, slot: &mut Option<Live>) -
     if c["agent"] == "pi" {
         settings["sessionRoot"] = json!(db.root.join("pi"));
     }
-    if !settings.yes("quiet") && b.yes("host_mcp") {
+    if settings["permission"] != "read" && b.yes("host_mcp") {
         settings["tools"] = json!(mcp::resolve(db, b)?.to_string());
     }
     let quiet = settings.yes("quiet");

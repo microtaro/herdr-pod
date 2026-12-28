@@ -1,13 +1,30 @@
+import { memoryEditor } from "./editor-memory.js";
+import { changeControl, changeLaunch, changeSwitch } from "./setting-changes.js";
+import { div, Background, PathBuilder } from "gpui-kit";
+import { window as appWindow } from "herdr";
 import { openConnectors } from "./connectors.js";
-import { hostPath, hostName } from "./host.js";
-import { div } from "gpui-kit";
+import { hostName } from "./host.js";
 import { toolSettings } from "./tools.js";
-import { spaces, appHome, pickFiles } from "herdr";
-import { outfits } from "./outfits.js";
-import { templates } from "./catalog.js";
-import { modelPicker } from "./model-picker.js";
-import { colors, faces, dateTime } from "./model.js";
+import { notificationChoices } from "./notifications.js";
+import { dateTime } from "./model.js";
 import {
+  templateParts,
+  templateList,
+  editorPopup,
+  modal,
+  page,
+  popup,
+  settingBox,
+  inset,
+  toggle,
+  runsOn,
+  projectButton,
+} from "./editor-parts.js";
+import { importFields, importPreview, shareFields, skillFields } from "./editor-files.js";
+import { modelPicker, permissionOptions } from "./model-picker.js";
+import { setupLabel, permissionRows } from "./launch-options.js";
+import {
+  icon,
   col,
   row,
   fill,
@@ -20,722 +37,858 @@ import {
   line,
   scroll,
   avatar,
-  card,
   theme,
 } from "./ui.js";
 
-function templateList(v) {
-  const q = v.inputs.template.value().trim().toLowerCase();
-  const list = scroll("templates").gap(5).p(15);
-  let group = "";
-  for (const x of templates) {
-    if (!(x.name + x.category + x.line).toLowerCase().includes(q)) continue;
-    if (group !== x.category) {
-      group = x.category;
-      list.child(small(group).pt(10).font_semibold());
-    }
-    list.child(
-      button(
-        "tpl-" + x.id,
-        row(10)
-          .flex_1()
-          .child(avatar({ face: x.face, color: colors[0] }, 38))
-          .child(col(4).flex_1().child(div().font_semibold().child(x.name)).child(small(x.line))),
-        () => {
-          v.inputs.name.set_value(x.name);
-          v.inputs.role.set_value([x.line, x.watches, x.does, x.reports].filter(Boolean).join("\n"));
-          v.template = x.id;
-          v.face = x.face;
-          v.mode = "new";
-        },
-      ),
-    );
-  }
-  return col()
-    .w_full()
-    .h_full()
-    .child(
-      row()
-        .p(12)
-        .child(title("ボットテンプレート"))
-        .child(fill())
-        .child(
-          button("back", "戻る", () => {
-            v.mode = "new";
-          }),
-        ),
-    )
-    .child(col().px(15).child(field(v.inputs.template)))
-    .child(list);
+const pages = {
+  rename: "名前を変更",
+  agent: "Agent とモデル",
+  permission: "権限",
+  host: "コンピュータ",
+  project: "プロジェクト",
+  look: "見回り",
+  tidy: "メモリーのメンテナンス",
+  role: "ソウル",
+  memory: "メモリー",
+  people: "質問できる人",
+  tools: "ツール",
+  skills: "スキル",
+  sharing: "共有",
+  remove: "ボットを削除",
+  more: "その他の設定",
+  import: "別のアプリからインポート",
+  package: "ファイルから取り込む",
+};
+
+const scheduleNames = [
+  ["every-2h", "2 時間ごと"],
+  ["every-4h", "4 時間ごと"],
+  ["twice-daily", "朝と午後"],
+  ["mornings", "毎朝"],
+];
+const group = (key) => small(key).font_semibold().pl(10).pt(4).flex_none();
+const textFields = ["name", "role", "memory", "project", "model", "folder", "idle"];
+const flags = [
+  "emoji",
+  "portrait",
+  "face",
+  "outfit",
+  "color",
+  "agent",
+  "effort",
+  "permission",
+  "follow",
+  "hostMcp",
+  "delegate",
+  "greet",
+  "template",
+  "importFolder",
+  "includeParts",
+];
+
+// Shortcuts follow the desktop, including when the bot runs on another OS.
+export function editorShortcut() {
+  return appWindow()?.platform === "macos"
+    ? { key: "cmd-enter", label: "⌘" }
+    : { key: "ctrl-enter", label: "Ctrl" };
 }
 
-function looks(v) {
-  const custom = !!(v.portrait || v.emoji);
-  const mark = (b, selected) =>
-    b.border_1().border_color(selected && !custom ? theme().accent : theme().background);
-  function mascot() {
-    v.emoji = "";
-    v.portrait = "";
+export function editorChanges(v) {
+  if (!v.profile) return {};
+  const changes = {};
+  for (const key of ["paused", "muted", "notifications", "itemsStale", "lookAround", "tidyUp"]) {
+    const value = v.schedule[key];
+    if (JSON.stringify(value) !== JSON.stringify(v.initialSchedule[key])) changes[key] = value;
   }
-  return col(5).flex_none().bg(theme().background).p(8).rounded(9)
-    .child(
-      row().child(title("ボットの絵")).child(fill()).child(
-      button(
-        "portrait",
-        "画像ファイルを選択",
-        (cx) =>
-          cx.spawn(async (c) => {
-            try {
-              if (v.host.machine) throw Error("別のマシンでは付属の画像を選んでください。");
-              const [path] = (await pickFiles({ prompt: "画像を選択" })) || [];
-              if (path)
-                v.request(c, "portrait", { home: appHome(), path: hostPath(path, v.host) }, (r) => {
-                  v.portrait = r.portrait;
-                  v.emoji = "";
-                });
-            } catch (e) {
-              v.error = String(e);
-              c.notify();
-            }
-          }),
-        "raised",
-      )).child(button("close-looks", "完了", () => { v.looks = false; }, "raised")),
-    )
-    .child(small("背景色"))
-    .child(
-      row(4)
-        .flex_wrap()
-        .children(
-          colors.map((c) =>
-            mark(button(
-              "color-" + c,
-              div().size(19).rounded(10).bg(c),
-              () => {
-                mascot();
-                v.color = c;
-              },
-              v.color === c ? "selected" : "quiet",
-            ).px(6), v.color === c),
-          ),
-        ),
-    )
-    .child(small("キャラクター"))
-    .child(
-      row(3)
-        .flex_wrap()
-        .children(
-          faces.map((f) =>
-            mark(button(
-              "face-" + f,
-              avatar({ face: f, color: v.color, outfit: v.outfit }, 33),
-              () => {
-                mascot();
-                v.face = f;
-              },
-              v.face === f ? "selected" : "quiet",
-            ).px(5), v.face === f),
-          ),
-        ),
-    )
-    .child(small("衣装"))
-    .child(
-      row(3)
-        .flex_wrap()
-        .children(
-          ["", ...Object.keys(outfits)].map((outfit) =>
-            mark(button(
-              "wear-" + outfit,
-              avatar({ face: v.face, color: v.color, outfit }, 39),
-              () => {
-                mascot();
-                v.outfit = outfit;
-              },
-              v.outfit === outfit ? "selected" : "quiet",
-            ).px(5), v.outfit === outfit),
-          ),
-        ),
-    );
+  return changes;
+}
+function signature(v) {
+  // An acknowledged choice becomes the baseline only for that control.
+  // The name, role and memory can contain other unsaved changes.
+  const value = (key, raw) => {
+    if (!v.profile) return raw;
+    if (key === "delegate") return raw === !!v.profile.delegate ? null : raw;
+    return ["agent", "model", "effort", "permission", "project"].includes(key) &&
+      raw === (v.profile[key] || "")
+      ? null
+      : raw;
+  };
+  return JSON.stringify([
+    textFields.map((key) => value(key, v.inputs[key].value())),
+    flags.map((key) => value(key, v[key])),
+    editorChanges(v),
+    v.keptSkills,
+    v.inputs.lookFocus.value(),
+    v.inputs.tidyAt.value(),
+    v.inputs.newFact.value(),
+  ]);
+}
+export function startEditor(v, p) {
+  v.controlQueue = { saving: false, pending: {} };
+  const data = p?.maintenance;
+  const look = data?.look?.policy
+    ? JSON.parse(data.look.policy)
+    : { on: false, every: "every-4h", weekdaysOnly: true, focus: "" };
+  const tidy = data?.tidyUp?.setting || { on: !!p?.auto_tidy, every: "night", at: "03:00" };
+  v.schedule = {
+    paused: !!p?.paused,
+    muted: !!p?.muted,
+    notifications: notificationChoices(p),
+    itemsStale: p?.stale_days ?? "never",
+    lookAround: look,
+    tidyUp: tidy,
+  };
+  v.initialSchedule = JSON.parse(JSON.stringify(v.schedule));
+  v.inputs.lookFocus.set_value(look.focus || "");
+  v.inputs.tidyAt.set_value(tidy.at);
+  v.inputs.newFact.set_value("");
+  v.factRows = p?.facts || [];
+  v.factBody = v.inputs.memory.value();
+  v.topic = null;
+  v.editLine = v.factChanges = null;
+  v.factLimit = 20;
+  v.defaultAgent = v.data?.choices?.defaultAgent || v.agent;
+  v.chatDefault = !p;
+  v.editorPage = v.popup = v.category = v.browsing = "";
+  v.categories = v.allLooks = v.soulEdit = v.memoryHistory = v.memoryEdit = false;
+  v.showStale = v.showFrequency = v.submitted = false;
+  v.original = signature(v);
 }
 
-export function editor(v) {
-  const i = v.inputs,
-    isNew = v.mode === "new";
-  const t = theme();
-  const shell = col().flex_1().items_center().justify_center().p(12).bg("#00000052");
-  const box = col(0)
-    .w_full()
-    .max_w(480)
-    .shadow_lg()
-    .track_focus(v.editorFocus)
-    .on_key_down((event, cx) => {
-      if (event.keystroke === "escape") {
-        v.dismiss();
-        cx.stop_propagation();
-        cx.notify();
-      }
-      if (["cmd-enter", "ctrl-enter"].includes(event.keystroke) && ["edit", "new"].includes(v.mode)) {
-        cx.stop_propagation();
-        v.commit(cx);
-      }
-    })
-    .max_h(Math.max(220, v.height - 30))
-    .bg(t.surface)
-    .rounded(14)
-    .overflow_hidden()
-    .border_1()
-    .border_color(t.border);
-  if (v.mode === "templates") return shell.child(box.h_full().child(templateList(v)));
-  const panel = scroll("bot-settings").track_scroll(v.settingsScroll).gap(9).p(18);
-  panel
-    .child(
-      row()
-        .child(title(isNew ? "新規ボット" : "ボット設定"))
-        .child(fill())
-        .child(button("dismiss", "✕", () => v.dismiss())),
-    )
-    .child(
-      row(10)
-        .child(
-          button("face", col(3).items_center().child(avatar(v, 60))
-            .child(small(v.looks ? "閉じる ▲" : "絵を変更 ▼", t.foreground)), () => {
-            v.openModels = null;
-            v.looks = !v.looks;
-          }, "raised").tooltip("絵・背景色・衣装を選択"),
-        )
-        .child(col(4).flex_1()
-          .child(field(i.name).border_color(t.surface).text_size(20).font_semibold())
-          .when(isNew, (e) => e.child(small("作成後はホーム右上の「連携」から設定できます。")))),
-    );
-  if (!isNew && v.profile)
-    panel.child(button("connectors", row().flex_1().child(clip("連携")).child(small("接続先の追加・管理  ›")),
-      (c) => openConnectors(v, c, v.profile.id), "raised"));
-  if (v.looks) panel.child(looks(v));
-  panel.child(field(i.role, 5)).child(
-    col(6)
-      .flex_none()
-      .child(
-        row(8)
-          .child(small("ホスト"))
-          .child(badgeHost(v))
-          .child(fill())
-          .child(
-            button("all-agents", v.showAllAgents ? "利用できるものだけ" : "全 Agent を表示", () => {
-              v.showAllAgents = !v.showAllAgents;
-            }),
-          ),
-      )
-      .child(
-        row(3)
-          .flex_wrap()
-          .children(
-            v.providers(v.agent).map((a) => {
-              const opt = v.agentOptions?.find((o) => o.agent === a);
-              const label = (v.agent === a ? "✓ " : "") +
-                ({ codex: "Codex", claude: "Claude Code", agy: "agy" }[a] || a);
-              return button(
-                "agent-" + a,
-                opt && !opt.installed ? small(label + "  未検出") : label,
-                () => {
-                  v.chooseDefault = false;
-                  if (v.agent !== a) {
-                    i.model.set_value("");
-                    v.openModels = null;
-                    v.effort = "";
-                  }
-                  v.agent = a;
-                },
-                v.agent === a ? "selected" : "raised",
-              ).tooltip(opt?.path || opt?.command || a);
-            }),
-          ),
-      ),
-  );
-  // Direct children above the picker: header, name, optional connectors, role, agent.
-  panel.child(modelPicker(v, "model", v.agent, "", () =>
-    v.settingsScroll.scroll_to_item(isNew ? 4 : 5)));
-  panel.child(
-    button("more", v.more ? "設定を折りたたむ" : "＋ プロジェクトにリンク・詳細設定", () => {
-      v.more = !v.more;
-    }),
-  );
-  if (v.template)
-    panel
-      .child(small("付属スキルと予定があれば追加します。予定はオフで、外部サービスには接続しません。"))
-      .child(
-        button("unseed", "役割だけを使う", () => {
-          v.template = null;
-        }),
-      );
-  if (isNew && v.more) {
-    panel.child(
-      button("import", v.importing ? "取り込みを閉じる" : "別のボットから取り込む", () => {
-        v.importing = !v.importing;
-        v.more = true;
-      }),
-    );
-    if (v.importing) {
-      panel.child(
-        button("find-profiles", "OpenClaw・Hermes・OpenBot を探す", (cx) =>
-          v.request(cx, "import.sources", {}, (r) => {
-            v.sources = r.sources;
-          }),
-        ),
-      );
-      if (v.sources?.length === 0) panel.child(small("候補がありません。下にパスを指定できます。"));
-      for (const src of v.sources || []) {
-        panel.child(
-          button(
-            "source-" + src.path,
-            src.app + "   " + src.name + (src.imported?.length ? " ・取込済み" : ""),
-            () => {
-              i.source.set_value(src.path);
-              if (!i.name.value().trim()) i.name.set_value(src.name);
-            },
-            i.source.value() === src.path ? "selected" : "quiet",
-          ),
-        );
-      }
-      panel
-        .child(
-          small(
-            "ホーム、展開したパッケージ、または .tar.gz のパスを入力し、取り込む内容を確認してください。",
-          ),
-        )
-        .child(field(i.source))
-        .child(
-          button(
-            "read-profile",
-            "役割と記憶の下書きを置き換える",
-            (cx) =>
-              v.request(cx, "bots.share.review", { folder: hostPath(i.source.value(), v.host), shared: true }, (r) => {
-                v.importFolder = hostPath(i.source.value(), v.host);
-                v.importHash = r.importHash;
-                v.parts = r.package ? r : null;
-                v.includeParts = false;
-                if (r.package) {
-                  i.name.set_value(r.name);
-                  const hint = r.agentHint === "antigravity" ? "agy" : r.agentHint;
-                  if (v.agentOptions?.some((a) => a.agent === hint && a.installed)) {
-                    v.chooseDefault = false;
-                    if (v.agent !== hint) i.model.set_value("");
-                    v.openModels = null;
-                    v.agent = hint;
-                  }
-                  v.face = r.face || "A1";
-                  v.color = r.color || colors[0];
-                  v.outfit = r.outfit || "";
-                  v.portrait = "";
-                  v.template = null;
-                  v.greet = false;
-                }
-                if (r.role !== undefined) i.role.set_value(r.role);
-                if (r.memory !== undefined) i.memory.set_value(r.memory);
-                v.importing = false;
-                v.sources = null;
-              }),
-            "raised",
-          ),
-        );
-    }
+export function editorGuard(v, cx, next) {
+  const editing =
+    ["edit", "new", "templates"].includes(v.mode) ||
+    (["connectors", "github"].includes(v.mode) && v.connectors?.from === "edit");
+  if (editing && signature(v) !== v.original) {
+    v.confirm = {
+      message: "保存されていない変更を破棄しますか？",
+      yes: "破棄",
+      cancel: "キャンセル",
+      save: next,
+    };
+  } else next(cx);
+}
+
+export function closeEditor(v) {
+  if (v.busy || v.controlQueue?.saving) return;
+  if (v.popup) return popup(v, "");
+  if (v.mode === "templates") {
+    v.mode = "new";
+    page(v);
+    return;
   }
-  if (isNew && v.parts) {
-    const parts = v.parts;
-    for (const omitted of parts.notIncluded || []) panel.child(small("除外　" + omitted));
-    if (parts.setupNote) panel.child(small("配布元の説明")).child(div().child(parts.setupNote));
-    if (parts.avatarPng) panel.child(small("付属ファイルにアイコン画像があります。"));
-    if (parts.avatarPng || Object.keys(parts.contents).length || parts.jobs.length) {
-      const box = card().child(title("付属ファイルと予定の確認"));
-      for (const [path, body] of Object.entries(parts.contents))
-        box.child(small(path)).child(div().child(previewFile(body)));
-      for (const job of parts.jobs)
-        box.child(small(job.title + "　" + job.at)).child(div().child(job.prompt));
-      panel.child(
-        box.child(
-          button(
-            "include-parts",
-            (v.includeParts ? "☑ " : "☐ ") + "この内容も取り込む。予定はオフで追加",
-            () => {
-              v.includeParts = !v.includeParts;
-            },
-            "raised",
-          ),
-        ),
-      );
-    }
+  if (v.editorPage === "memory" && v.topic) {
+    v.topic = null;
+    return;
   }
-  if (isNew && v.more)
+  if (v.editorPage) {
+    page(v);
+    return;
+  }
+  // Escape or × explicitly closes a new bot. Navigation away from a draft
+  // and changes to an existing bot still have separate discard guards.
+  if (v.mode === "new") return v.dismiss();
+  if (signature(v) !== v.original) {
+    v.confirm = {
+      message: "保存されていない変更を破棄しますか？",
+      yes: "破棄",
+      cancel: "キャンセル",
+      save: () => v.dismiss(),
+    };
+  } else v.dismiss();
+}
+
+function face(v, size) {
+  const tile = col(0).relative().size(size).child(avatar(v, size));
+  if (size > 40)
+    tile.child(
+      row(0)
+        .absolute()
+        .right(-3)
+        .bottom(-3)
+        .size(22)
+        .justify_center()
+        .rounded(12)
+        .bg(theme().surface)
+        .border_1()
+        .border_color(theme().border)
+        .child(icon("edit", 12)),
+    );
+  return button("face", tile, () => popup(v, "looks"))
+    .p(1)
+    .tooltip("画像を変更")
+    .accessibility_label("画像を変更");
+}
+
+function extra(v, panel) {
+  const i = v.inputs;
+  if (v.mode === "new")
     panel.child(
-      button("greet", (v.greet ? "☑ " : "☐ ") + "作成したらボットと役割を相談する", () => {
+      button("greet", (v.greet ? "☑ " : "☐ ") + "作成したら役割を相談する", () => {
         v.greet = !v.greet;
       }),
     );
-  if (v.more) {
-    const choice = v.agentOptions?.find((a) => a.agent === v.agent);
-    if (choice)
-      panel.child(small(choice.installed ? "検出　" + choice.path : "実行環境の PATH に見つかりません。"));
-    panel.child(form("プロジェクト", i.project));
-    for (const s of spaces().filter((s) => v.matchesSpace(s) && s.folder))
-      panel.child(
-        button("link-" + s.id, clip(s.name + "  ·  " + s.folder), () => i.project.set_value(s.folder)),
-      );
-    panel
-      .child(
-        button(
-          "delegate",
-          v.delegate ? "☑ リンク先で Worker の自動起動を許可" : "☐ Worker の提案ごとに確認",
-          () => {
-            v.delegate = !v.delegate;
-          },
-          "raised",
-        ),
-      )
-      .child(small("自動起動を許可すると、ボットが専用のブランチと worktree を作り、作業を依頼できます。"));
-    panel
-      .child(form("フォルダー", i.folder))
-      .child(form("メモリー", i.memory, 5));
-    function options(key, name, choices) {
-      panel.child(small(name)).child(
-        row(3)
-          .flex_wrap()
-          .children(
-            choices.map(([id, label]) =>
-              button(
-                key + "-" + id,
-                label,
-                () => {
-                  v[key] = id;
-                },
-                v[key] === id ? "selected" : "quiet",
-              ),
-            ),
-          ),
-      );
-    }
-    panel.child(form("接続を保持する時間（分）　0 で無期限", i.idle));
-    if (["codex", "claude"].includes(v.agent)) {
-      options("effort", "推論量", [
-        ["", "既定"],
-        ["low", "低"],
-        ["medium", "中"],
-        ["high", "高"],
-        ["xhigh", "特に高い"],
-        ...(v.agent === "claude" ? [["max", "最大"]] : []),
-      ]);
-    }
-    if (choice?.readOnly !== false) {
-      options("permission", "権限", [
-        ["standard", "通常"],
-        ...(v.agent === "codex" ? [["ask", "未信頼のコマンドを確認"]] : []),
-        ["read", v.agent === "claude" ? "ツールなし" : "読み取り専用"],
-      ]);
-    }
-    if (v.agent === "codex")
-      options("follow", "実行中の追記", [
-        ["queue", "次の順番に入れる"],
-        ["steer", "実行中に伝える"],
-      ]);
-    if (isNew) {
-      panel.child(small("ボット作成後に設定画面で MCP サーバーを追加・診断できます。"));
-    } else if (v.profile) toolSettings(v, panel, v.profile);
-    if (v.data.folders?.length)
-      panel.child(
-        row()
-          .flex_wrap()
-          .children(
-            v.data.folders.map((f) => button("folder-" + f, f, () => i.folder.set_value(f), "raised")),
-          ),
-      );
-    if (!isNew && v.profile) {
-      panel
-        .child(small(v.profile.home))
-        .child(small("スキル  ·  " + (v.profile.skills.join("、") || "なし")));
-      const profile = v.profile;
-      panel
-        .child(
-          button(
-            "host-mcp",
-            (v.hostMcp ? "☑ " : "☐ ") + "Bots 共通の MCP サーバーも使う",
-            () => {
-              v.hostMcp = !v.hostMcp;
-            },
-            "raised",
-          ),
-        )
-        .child(
-          small(
-            "共通設定　" +
-              (profile.sharedNames?.join("、") || "なし") +
-              "　変更は保存後の次の応答から反映されます。",
-          ),
-        );
-      sharing(v, panel, profile);
-      if (v.savedFolder)
-        panel
-          .when(!!v.archive, (el) =>
-            el
-              .child(small(v.archive))
-              .child(
-                button("copy-archive", "圧縮ファイルのパスをコピー", (cx) =>
-                  cx.write_to_clipboard(v.archive),
-                ),
-              ),
-          )
-          .when(!!v.archiveWarning, (el) =>
-            el.child(small("フォルダーのみ保存しました　" + v.archiveWarning)),
-          )
-          .child(small(v.savedFolder))
-          .child(button("copy-export", "保存先をコピー", (cx) => cx.write_to_clipboard(v.savedFolder)));
-      function refresh(cx) {
-        v.request(cx, "skills", { bot: profile.id }, (p) => {
-          v.skills = p.skills;
-        });
-      }
-      panel.child(button("project-skills", "プロジェクトのスキルを選択", refresh));
-      if (v.skills) {
-        panel.child(
-          small("リンク先の変更は次回の起動時に反映されます。信頼できる内容だけを選択してください。"),
-        );
-        if (!v.skills.length) panel.child(small("リンクできるスキルがありません。"));
-        for (const entry of v.skills)
-          panel.child(
+  panel.child(form("フォルダー", i.folder));
+  if (v.data.folders?.length)
+    panel.child(
+      row()
+        .flex_wrap()
+        .flex_none()
+        .children(v.data.folders.map((f) => button("folder-" + f, f, () => i.folder.set_value(f), "raised"))),
+    );
+  if (v.mode === "new") {
+    panel.child(form("メモリー", i.memory, 4));
+    if (i.project.value()) delegate(v, panel);
+  }
+  panel.child(form("接続を保持する時間（分）　0 で無期限", i.idle));
+  if (v.agent === "codex")
+    panel.child(group("実行中の追記")).child(
+      row(4)
+        .flex_none()
+        .flex_wrap()
+        .children(
+          [
+            ["queue", "次の順番に入れる"],
+            ["steer", "実行中に伝える"],
+          ].map(([id, label]) =>
             button(
-              "skill-" + entry.name,
-              clip((entry.linked ? "リンクを解除　" : "リンクする　") + entry.name),
-              (cx) => {
-                v.confirm = {
-                  message: entry.source + " のリンクを" + (entry.linked ? "解除" : "作成") + "しますか？",
-                  save: (c) => {
-                    v.request(
-                      c,
-                      "skill.link",
-                      {
-                        bot: profile.id,
-                        revision: profile.revision,
-                        link: !entry.linked,
-                        name: entry.name,
-                        source: entry.source,
-                      },
-                      (r) => {
-                        profile.revision++;
-                        v.skills = r.skills;
-                        profile.skills = entry.linked
-                          ? profile.skills.filter((n) => n !== entry.name)
-                          : profile.skills.concat(entry.name);
-                      },
-                    );
-                  },
-                };
+              "follow-" + id,
+              label,
+              () => {
+                v.follow = id;
               },
-              "raised",
-            ).tooltip(entry.source),
-          );
-      }
-      for (const h of v.profile.history) {
-        panel.child(
-          button("rev-" + h.id, h.file + "  " + dateTime(h.created) + " を下書きに戻す", (cx) =>
-            v.request(cx, "history", { bot: v.profile.id, id: h.id }, (r) => {
-              i[h.file === "SOUL.md" ? "role" : "memory"].set_value(r.body);
-            }),
-          ),
-        );
-      }
-    }
-  }
-  const footer = row().px(15).py(12);
-  if (isNew)
-    footer.child(
-      button("import-toggle", "取り込む", () => {
-        v.more = true;
-        v.importing = true;
-      }),
-    );
-  footer.child(fill());
-  if (isNew)
-    footer.child(
-      button("templates", "▦  テンプレート", () => {
-        v.mode = "templates";
-      }),
-    );
-  footer.child(button("save", v.busy ? "保存中…" : isNew ? "作成" : "保存", (cx) => v.commit(cx), "primary"));
-  const wanted =
-    v.more || v.looks || v.openModels || v.template || v.showAllAgents || v.importing || v.parts ? v.height - 30 : 548;
-  return shell.child(
-    box
-      .h(Math.max(220, Math.min(v.height - 30, wanted)))
-      .child(panel)
-      .child(line())
-      .child(footer),
-  );
-}
-
-const badgeHost = (v) => row().h(32).px(9).bg(theme().raised).rounded(7).child(hostName(v.host));
-function previewFile(body) {
-  if (typeof body === "string") return body;
-  return (body.executable ? "実行可能ファイル　" : "") + (body.text ?? "バイナリ " + body.bytes + " バイト");
-}
-
-function sharing(v, panel, profile) {
-  const draft = v.shareDraft;
-  const fields = v.inputs;
-  const choices = draft?.choices || [];
-  function selection(keys) {
-    const chosen = choices.filter((opt) => keys.includes(opt.key));
-    return {
-      skills: chosen.filter((s) => s.kind === "skill").map((s) => s.name),
-      memory: chosen.filter((s) => s.kind === "memory").map((s) => s.name),
-      schedules: chosen.filter((s) => s.kind === "job").map((s) => s.automationId),
-      outsideSkills: chosen.filter((s) => s.optInKey).map((s) => ({ name: s.name, key: s.optInKey })),
-    };
-  }
-  function prepare(cx, keys, last = false) {
-    v.request(
-      cx,
-      "bots.share.prepare",
-      {
-        home: appHome(),
-        botId: profile.id,
-        skillsSession: v.shareSession,
-        reuseSkills: !!draft,
-        localOnly: true,
-        purpose: fields.sharePurpose.value(),
-        setupNote: fields.shareNote.value(),
-        ...(keys ? selection(keys) : {}),
-        last,
-      },
-      (out) => {
-        v.shareDraft = out;
-        v.shareView = null;
-        v.savedFolder = "";
-        fields.sharePurpose.set_value(out.manifest.purpose);
-        fields.shareNote.set_value(out.manifest.setupNote || "");
-      },
-    );
-  }
-  if (!draft) {
-    panel.child(button("share", "保存済みのボットを書き出す", (cx) => prepare(cx, null)));
-    return;
-  }
-  const d = draft,
-    review = d.candidate,
-    m = d.manifest;
-  const box = card()
-    .gap(7)
-    .child(title(m.name + "　" + m.agentHint))
-    .child(small("保存する資料を選び、内容を確認してください。外部への送信はありません。"))
-    .child(field(fields.sharePurpose))
-    .child(field(fields.shareNote, 2))
-    .child(
-      row()
-        .flex_wrap()
-        .child(button("share-refresh", "説明を反映", (cx) => prepare(cx, d.include)))
-        .child(button("share-last", "前回の選択", (cx) => prepare(cx, null, true))),
-    )
-    .child(small("役割　SOUL.md"))
-    .child(div().child(d.role || "役割なし"));
-  for (const opt of choices) {
-    const on = d.include.includes(opt.key);
-    const kind = { job: "予定", memory: "資料", skill: "スキル" }[opt.kind];
-    const part = opt.kind === "job" ? "schedule:" + opt.automationId : opt.kind + ":" + opt.name;
-    box.child(
-      row()
-        .flex_wrap()
-        .child(
-          button(
-            "export-" + opt.key,
-            (on ? "☑ " : "☐ ") + kind + "　" + opt.name,
-            (cx) => prepare(cx, on ? d.include.filter((x) => x !== opt.key) : d.include.concat(opt.key)),
-            on ? "selected" : "quiet",
-          ),
-        )
-        .child(
-          button("preview-" + opt.key, "内容", (cx) =>
-            v.request(
-              cx,
-              "bots.share.view",
-              { botId: profile.id, candidateId: d.candidateId, part },
-              (out) => {
-                v.shareView = { part, files: out.files };
-              },
+              v.follow === id ? "selected" : "quiet",
             ),
           ),
         ),
     );
-    if (opt.optInFrom) box.child(small("ホーム外のスキル　" + opt.optInFrom, theme().blocked));
-    if (v.shareView?.part === part) {
-      for (const file of v.shareView.files)
-        box.child(small(file.path)).child(div().child(file.text ?? "対象外"));
-      if (!v.shareView.files.length) box.child(small("パッケージに含められる文書がありません。"));
-      box.child(
-        button("close-part", "内容を閉じる", () => {
-          v.shareView = null;
-        }),
-      );
-    }
-  }
-  box
-    .child(line())
-    .child(small("保存対象　" + review.fileCount + " ファイル　" + review.totalBytes + " バイト"));
-  for (const f of review.files) box.child(small(f.path + "　" + f.size + " B"));
-  for (const entry of m.schedules)
-    box.child(small(entry.name + "　" + entry.rrule)).child(div().child(entry.prompt));
-  for (const entry of review.leftOut) box.child(small("除外　" + entry.name + "　" + entry.why));
-  for (const entry of review.notIncluded) box.child(small("除外　" + entry));
-  for (const file of review.rewritten) box.child(small("書き出し用に整形　" + file));
-  const risks = {
-    secret: "秘密情報の可能性",
-    sudo: "管理者権限",
-    "sends-file": "ファイルの送信",
-    "pipe-to-shell": "コマンドの実行",
-    runnable: "実行可能ファイル",
-  };
-  for (const f of review.flags)
-    box.child(
-      small(
-        (risks[f.kind] || f.kind) + "　" + f.where + (f.line ? "　" + f.line + "行目" : ""),
-        theme().blocked,
-      ),
-    );
-  if (review.blocked)
-    box.child(small("秘密情報の可能性がある行を確認し、除外してから再表示してください。", theme().blocked));
-  else
-    box.child(
+}
+
+function delegate(v, panel) {
+  panel
+    .child(
       button(
-        "export",
-        "確認した内容を " + hostName(v.host) + " に保存",
-        (cx) => {
-          if (fields.sharePurpose.value() !== m.purpose || fields.shareNote.value() !== (m.setupNote || "")) {
-            v.error = "説明を反映してから保存してください";
-            return;
-          }
-          v.request(
-            cx,
-            "share.export",
-            {
-              bot: profile.id,
-              home: appHome(),
-              candidateId: d.candidateId,
-              check: d.check,
-              include: d.include,
-              purpose: m.purpose,
-              setupNote: m.setupNote,
-              outsideSkills: selection(d.include).outsideSkills,
-            },
-            (r) => {
-              v.savedFolder = r.folder;
-              v.archive = r.archive;
-              v.archiveWarning = r.archiveWarning;
-              v.shareDraft = null;
-            },
-          );
+        "delegate",
+        (v.delegate ? "☑ " : "☐ ") + "Worker の自動起動を許可",
+        () => {
+          v.delegate = !v.delegate;
         },
         "raised",
       ),
+    )
+    .child(
+      small("オンにすると、リンクしたプロジェクトに専用ブランチと worktree を作って仕事を依頼できます。"),
     );
-  panel.child(
+}
+
+function createForm(v, box) {
+  const i = v.inputs,
+    t = theme();
+  const importing = ["import", "package"].includes(v.editorPage);
+  const extended = v.editorPage === "more";
+  const invalid = v.submitted && !i.name.value().trim();
+  const rect = PathBuilder.fill()
+    .move_to(0, 0)
+    .line_to("100%", 0)
+    .line_to("100%", "100%")
+    .line_to(0, "100%")
+    .close()
+    .build();
+  box.relative().child(
+    globalThis.window
+      .paint_path(
+        rect,
+        Background.linear_gradient(180, v.color.slice(0, 7) + "44", v.color.slice(0, 7) + "00"),
+      )
+      .absolute()
+      .top(0)
+      .left(0)
+      .w_full()
+      .h(122),
+  );
+  box.child(div().h(5).flex_none());
+  const head = row().px(17).pt(11).flex_none();
+  if (v.editorPage) head.child(button("creation-back", "‹", () => page(v)).tooltip("戻る"));
+  head
+    .child(title(pages[v.editorPage] || "新規ボット"))
+    .child(fill())
+    .when(!v.editorPage, (el) =>
+      el.child(button("more", "•••", () => page(v, "more")).tooltip("その他の設定")),
+    )
+    .child(button("dismiss", "×", () => closeEditor(v)).tooltip("閉じる"));
+  const panel = scroll("creation-" + v.editorPage)
+    .gap(12)
+    .px(18)
+    .py(9)
+    .track_scroll(v.editorPage ? v.pageScroll : v.settingsScroll);
+  box.child(head);
+  if (extended) extra(v, panel);
+  else {
+    if (v.editorPage !== "package")
+      panel.child(
+        row(10)
+          .flex_none()
+          .child(face(v, 62))
+          .child(
+            col(2)
+              .flex_1()
+              .child(
+                field(i.name)
+                  .h(40)
+                  .px(4)
+                  .bg("#00000000")
+                  .border_color(invalid ? t.blocked : "#00000000")
+                  .font_semibold()
+                  .text_size(20),
+              )
+              .when(invalid, (el) => el.child(small("名前を入力", t.blocked))),
+          ),
+      );
+    if (!importing) panel.child(field(i.role, 5).flex_none());
+    if (v.editorPage !== "package") panel.child(runsOn(v));
+    else panel.child(small("実行先　" + hostName(v.host)));
+    const choice = v.agentOptions?.find((a) => a.agent === v.agent);
+    if (choice && !choice.installed) panel.child(small("このホストで Agent が見つかりません。", t.blocked));
+    if (importing) {
+      panel.child(line());
+      importFields(v, panel);
+    } else {
+      panel.child(row().flex_none().child(projectButton(v)));
+      if (v.template) templateParts(v, panel);
+      importPreview(v, panel);
+    }
+  }
+  const foot = row(6).flex_none().px(15).pb(14).pt(4);
+  if (extended || importing)
+    foot
+      .child(fill())
+      .child(button("creation-return", importing ? "キャンセル" : "完了", () => page(v), "raised"));
+  else {
+    foot.child(fill());
+    if (v.template || (!v.importFolder && !i.name.value() && !i.role.value())) {
+      foot.child(
+        button("templates", v.template ? "‹ テンプレート" : "▦  テンプレート", () => {
+          const open = () => {
+            v.mode = "templates";
+          };
+          if (v.original !== signature(v) && !v.template)
+            v.confirm = {
+              message: "新規ボットの入力を破棄してテンプレートを開きますか？",
+              yes: "破棄",
+              cancel: "キャンセル",
+              save: () => {
+                v.edit(null);
+                open();
+              },
+            };
+          else open();
+        }),
+      );
+    }
+    foot.child(button("save", v.busy ? "作成中…" : "作成　" + editorShortcut().label + " ↵", (cx) => v.commit(cx), "primary"));
+  }
+  box.child(panel).child(foot);
+}
+
+function notificationSettings(v, s) {
+  const box = settingBox();
+  for (const [key, label, hint] of [
+    ["muted", "通知をミュート", "通知を停止します。未読の表示は残ります。"],
+    ["needsPermission", "許可が必要", "ボットや Worker に承認が必要なとき。"],
+    ["taskComplete", "タスク完了", "会話、自動化、Worker が完了したとき。"],
+    ["couldNotFinish", "完了できなかった場合", "自動化または Worker が失敗したとき。"],
+  ]) {
+    const target = key === "muted" ? s : s.notifications;
+    if (target !== s) box.child(line());
     box.child(
-      button("hide-export", "閉じる", () => {
-        v.shareDraft = null;
-      }),
+      row(6)
+        .px(10)
+        .py(8)
+        .child(col(2).flex_1().child(clip(label).font_semibold()).child(small(hint)))
+        .child(
+          toggle("notify-" + key, target[key], label, (c) => {
+            if (key === "muted") return changeSwitch(v, c, key);
+            target[key] = !target[key];
+            changeControl(v, c, { notifications: target });
+          }),
+        ),
+    );
+  }
+  return box;
+}
+
+function rootSettings(v, body) {
+  const p = v.profile,
+    s = v.schedule,
+    i = v.inputs;
+  const allowed = v.agentOptions?.find((a) => a.agent === v.agent)?.readOnly !== false;
+  const nav = (key, value = "") => inset("edit-" + key, pages[key], value, () => page(v, key));
+  const pin = permissionRows(v).find(([key]) => key === v.permission)?.[1];
+  const switchRow = (id, label, key, invert) =>
+    row(4)
+      .px(10)
+      .h(37)
+      .flex_none()
+      .child(icon("active", 14))
+      .child(clip(label).font_semibold())
+      .child(toggle(id, invert ? !s[key] : s[key], label, (c) => changeSwitch(v, c, key)));
+  body
+    .child(
+      settingBox().child(
+        row(7)
+          .p(9)
+          .child(face(v, 32))
+          .child(
+            field(i.name).flex_1().min_w(0).bg(theme().raised).border_0().px(4).font_semibold().text_size(15),
+          )
+          .child(
+            button("share-bot", icon("sharing"), () => page(v, "sharing"))
+              .tooltip("共有")
+              .accessibility_label("共有"),
+          ),
+      ),
+    )
+    .child(group("Agent"))
+    .child(
+      settingBox()
+        .child(nav("agent", setupLabel(v, "model")))
+        .child(line())
+        .child(nav("permission", !pin ? "要確認" : (v.permission === "standard" ? "デフォルト　" : "") + pin))
+        .child(line())
+        .child(nav("host", hostName(v.host)))
+        .child(line())
+        .child(switchRow("active", "アクティブ", "paused", true)),
+    );
+  const project = settingBox()
+    .p(10)
+    .gap(6)
+    .child(
+      row()
+        .child(icon("folder", 14))
+        .child(clip("プロジェクト").font_semibold())
+        .when(!!i.project.value(), (el) =>
+          el.child(button("project-settings", "Worker  ›", () => page(v, "project")).py(1)),
+        ),
+    );
+  body.child(project.child(row().child(projectButton(v))));
+  if (p.maintenance && allowed) {
+    const entry = (key, tab, label) =>
+      row(3)
+        .h(37)
+        .child(
+          inset("edit-" + tab, pages[tab], label, () => page(v, tab), false)
+            .flex_1()
+            .min_w(0),
+        )
+        .child(toggle("enable-" + tab, s[key].on, pages[tab], (c) => changeSwitch(v, c, key)))
+        .pr(6);
+    body.child(group("スケジュール")).child(
+      settingBox()
+        .child(
+          entry("lookAround", "look", scheduleNames.find(([id]) => id === s.lookAround.every)?.[1] || ""),
+        )
+        .child(line())
+        .child(entry("tidyUp", "tidy", s.tidyUp.every === "week" ? "毎週" : "毎日")),
+    );
+  }
+  const stale = (n) => (n === "never" ? "なし" : n + " 日");
+  if (p.maintenance)
+    body.child(
+      settingBox()
+        .gap(5)
+        .p(10)
+        .child(
+          row(7)
+            .child(icon("stale", 14))
+            .child(div().flex_1().font_semibold().child("項目を停滞とみなすまでの期間")),
+        )
+        .child(
+          row().child(
+            button(
+              "stale-choose",
+              stale(s.itemsStale) + "  ⌄",
+              () => {
+                v.showStale = !v.showStale;
+              },
+              "selected",
+            ),
+          ),
+        )
+        .when(v.showStale, (el) =>
+          el.child(
+            row(1)
+              .flex_wrap()
+              .children(
+                [3, 5, 7, 14, "never"].map((n) =>
+                  button(
+                    "stale-" + n,
+                    stale(n),
+                    (c) => {
+                      s.itemsStale = n;
+                      v.showStale = false;
+                      changeControl(v, c, { itemsStale: n });
+                    },
+                    n === s.itemsStale ? "selected" : "quiet",
+                  ),
+                ),
+              ),
+          ),
+        ),
+    );
+  body
+    .child(group("ソウルとメモリー"))
+    .child(
+      settingBox()
+        .child(nav("role"))
+        .child(line())
+        .child(
+          nav(
+            "memory",
+            p.topicFiles
+              ? p.topicFiles.filter((n) => n !== "archive.md").length + 1 + " ファイル"
+              : "MEMORY.md",
+          ),
+        ),
+    )
+    .child(group("アクセス"))
+    .child(
+      settingBox()
+        .child(inset("connectors", "コネクター（連携）", "", (c) => openConnectors(v, c, p.id)))
+        .child(line())
+        .child(nav("people"))
+        .child(line())
+        .child(nav("tools", p.toolState?.servers.length ? p.toolState.servers.length + " 件" : "なし"))
+        .child(line())
+        .child(nav("skills", p.skills.length ? p.skills.length + " 件" : "なし")),
+    )
+    .child(settingBox().child(nav("sharing")))
+    .child(group("通知"))
+    .child(notificationSettings(v, s))
+    .child(settingBox().child(nav("more", i.folder.value())))
+    .child(button("delete-options", "ボットを削除…", () => page(v, "remove"), "warn"));
+}
+
+function soulPage(v, panel) {
+  const p = v.profile,
+    state = v.inputs.role;
+  const box = settingBox().p(10).gap(9);
+  box
+    .child(
+      row(2)
+        .child(clip("SOUL.md"))
+        .children(
+          ["閲覧", "編集"].map((x, n) =>
+            button(
+              "soul-" + n,
+              x,
+              () => {
+                v.soulEdit = !!n;
+              },
+              v.soulEdit === !!n ? "selected" : "quiet",
+            ),
+          ),
+        ),
+    )
+    .child(line());
+  if (v.soulEdit) box.child(field(state, 10));
+  else box.child(state.value() ? div().child(state.value()) : small("人物像はまだありません。"));
+  panel.child(box);
+  const revisions = p.history.filter((h) => h.file === "SOUL.md");
+  if (revisions.length) panel.child(group("変更履歴"));
+  for (const h of revisions)
+    panel.child(
+      button("rev-" + h.id, clip(dateTime(h.created) + " を下書きに戻す"), (cx) =>
+        v.request(cx, "history", { bot: p.id, id: h.id }, (r) => {
+          if (v.profile === p) {
+            state.set_value(r.body);
+            v.soulEdit = true;
+          }
+        }),
+      ),
+    );
+}
+
+function schedulePage(v, panel, look) {
+  const data = look ? v.schedule.lookAround : v.schedule.tidyUp;
+  const name = pages[v.editorPage];
+  const key = look ? "lookAround" : "tidyUp";
+  panel
+    .child(
+      row()
+        .flex_none()
+        .child(clip(name).font_semibold())
+        .child(toggle("enabled", data.on, name, (c) => changeSwitch(v, c, key))),
+    )
+    .child(
+      small(
+        look
+          ? "実行先で、選択した間隔ごとに仕事の候補を探します。"
+          : "新しいチャットがあるときにメモリーを整理します。",
+      ),
+    );
+  if (data.on) {
+    const choices = look
+      ? scheduleNames
+      : [
+          ["night", "毎日"],
+          ["week", "毎週"],
+        ];
+    panel.child(group(look ? "頻度" : "スケジュール")).child(
+      inset(
+        "frequency",
+        choices.find(([id]) => id === data.every)?.[1] || data.every,
+        "⌄",
+        () => {
+          v.showFrequency = !v.showFrequency;
+        },
+        false,
+      ).bg(theme().raised),
+    );
+    if (v.showFrequency)
+      for (const [id, label] of choices)
+        panel.child(
+          button(
+            "schedule-" + id,
+            label,
+            (c) => {
+              data.every = id;
+              v.showFrequency = false;
+              changeControl(v, c, { [key]: data });
+            },
+            data.every === id ? "selected" : "quiet",
+          ),
+        );
+    if (look)
+      panel
+        .child(
+          row()
+            .child(clip("平日のみ"))
+            .child(
+              toggle("weekdays", data.weekdaysOnly, "平日のみ", (c) => {
+                data.weekdaysOnly = !data.weekdaysOnly;
+                changeControl(v, c, { [key]: data });
+              }),
+            ),
+        )
+        .child(form("確認する内容", v.inputs.lookFocus));
+    else panel.child(form("実行先の時刻", v.inputs.tidyAt));
+  }
+  panel.child(line()).child(
+    button(
+      "run-now",
+      look ? "今すぐ見回り" : "今すぐ整理",
+      (cx) => {
+        v.confirmAction(
+          cx,
+          look ? "bots.lookAround.lookNow" : "bots.tidyUp.now",
+          { bot: v.profile.id },
+          "保存済みの設定で " + name + " を実行しますか？",
+        );
+      },
+      "raised",
     ),
   );
+}
+
+function settingsContent(v, body) {
+  const p = v.profile;
+  switch (v.editorPage) {
+    case "rename":
+      body.child(form("ボット名", v.inputs.name));
+      break;
+    case "agent":
+      body.child(
+        settingBox()
+          .p(12)
+          .gap(7)
+          .child(title("Agent"))
+          .child(
+            small(
+              "ボットのチャットと自動実行に適用します。ホームとグループでは次のメッセージから反映されます。",
+            ),
+          )
+          .child(modelPicker(v, "model"))
+          .when(!!(v.inputs.model.value() || v.effort), (el) =>
+            el.child(
+              button("reset-launch", "チャットのデフォルトを使用", (cx) => {
+                v.inputs.model.set_value("");
+                v.effort = "";
+                changeLaunch(v, cx);
+              }).py(1),
+            ),
+          )
+          .child(small("個別の会話や Worker に指定したモデルは維持されます。")),
+      );
+      break;
+    case "permission":
+      body.child(permissionOptions(v, true));
+      if (v.permission !== "standard")
+        body.child(
+          button("reset-permission", "デフォルトに戻す", (c) => {
+            v.permission = "standard";
+            changeControl(v, c, { permission: v.permission });
+          }),
+        );
+      body.child(
+        small("新しい会話と既存のホーム、グループに適用します。見回りと自動整理は読み取り専用です。"),
+      );
+      break;
+    case "host": {
+      const info = v.agentOptions?.find((a) => a.agent === v.agent);
+      body
+        .child(
+          settingBox()
+            .p(11)
+            .gap(7)
+            .child(title(hostName(v.host)))
+            .child(small("このボットの実行先"))
+            .child(line())
+            .child(small("Agent"))
+            .child(div().child(info?.path || info?.command || v.agent))
+            .child(line())
+            .child(
+              row()
+                .child(clip("フォルダー"))
+                .child(button("copy-home", "コピー", (cx) => cx.write_to_clipboard(p.home))),
+            )
+            .child(small(p.home)),
+        )
+        .child(small("コネクター、ツール、ファイルはこのコンピュータにあります。"));
+      break;
+    }
+    case "project":
+      body.child(projectButton(v)).child(small(v.inputs.project.value()));
+      if (v.inputs.project.value()) delegate(v, body);
+      break;
+    case "look":
+    case "tidy":
+      schedulePage(v, body, v.editorPage === "look");
+      break;
+    case "role":
+      soulPage(v, body);
+      break;
+    case "memory":
+      memoryEditor(v, body);
+      break;
+    case "people":
+      body
+        .child(small("GitHub から質問できる人は、リポジトリごとの接続設定で確認できます。"))
+        .child(button("permissions-links", "コネクターを見る", (c) => openConnectors(v, c, p.id), "raised"));
+      break;
+    case "tools":
+      toolSettings(v, body, p);
+      body.child(
+        settingBox()
+          .p(10)
+          .child(
+            row()
+              .child(clip("自分の MCP サーバー"))
+              .child(
+                toggle("host-mcp", v.hostMcp, "Bots 共通の MCP サーバー", () => {
+                  v.hostMcp = !v.hostMcp;
+                }),
+              ),
+          )
+          .child(small("共通設定　" + (p.sharedNames?.join("、") || "なし"))),
+      );
+      break;
+    case "skills":
+      skillFields(v, body);
+      break;
+    case "sharing":
+      shareFields(v, body);
+      break;
+    case "remove":
+      body
+        .child(title(p.name + " を削除"))
+        .child(small("ボットと個人の会話を削除します。グループに投稿した発言は残ります。"))
+        .child(
+          button(
+            "remove-records",
+            "専用ホームを残す…",
+            (cx) => v.removeRecords(cx, "bots.delete", { botId: p.id, deleteFolder: false }),
+            "warn",
+          ),
+        )
+        .child(
+          button(
+            "remove-bot",
+            "専用ホームも退避する…",
+            (cx) => v.removeRecords(cx, "bots.delete", { botId: p.id, deleteFolder: true }),
+            "warn",
+          ),
+        );
+      break;
+    case "more":
+      extra(v, body);
+      break;
+    default:
+      rootSettings(v, body);
+  }
+}
+
+export function editor(v, inline = false) {
+  const t = theme();
+  const isNew = v.mode === "new",
+    browse = v.mode === "templates";
+  const shell = col(0).flex_1().min_h(0);
+  if (inline) shell.bg(t.chrome);
+  else shell.items_center().justify_center().p(12).bg("#00000052");
+  const box = col(0).w_full().h_full().bg(t.surface).overflow_hidden();
+  if (!inline) {
+    box
+      .max_w(browse ? 954 : isNew ? 480 : 510)
+      .max_h(
+        Math.max(175, Math.min(v.height - 28, !isNew || v.editorPage || v.template || v.parts ? 820 : 452)),
+      )
+      .shadow_lg()
+      .rounded(13)
+      .border_1()
+      .border_color(t.border);
+  }
+  if (browse) return shell.child(box.child(templateList(v)));
+  if (isNew) createForm(v, box);
+  else {
+    const head = row(4)
+      .flex_none()
+      .px(7)
+      .h(43)
+      .child(
+        button("back-page", "‹", () => closeEditor(v))
+          .tooltip(v.editorPage ? "設定に戻る" : "戻る")
+          .text_size(17),
+      )
+      .child(
+        button("root-page", small(v.profile.name).truncate(), () => page(v))
+          .max_w(110)
+          .px(3),
+      )
+      .child(small("/"))
+      .child(button("edit-root", "設定", () => page(v)).px(2));
+    if (v.editorPage) head.child(small("/")).child(clip(pages[v.editorPage]).font_semibold());
+    else head.child(fill());
+    const dirty = signature(v) !== v.original;
+    if (v.controlQueue.saving) head.child(small("保存中…"));
+    else if (dirty)
+      head.child(
+        button("save", v.busy ? "保存中" : "保存", (cx) => v.commit(cx), "primary").tooltip(
+          "変更を保存  " + editorShortcut().label + "+Enter",
+        ),
+      );
+    const body = scroll("settings-" + v.editorPage)
+      .gap(11)
+      .p(12)
+      .track_scroll(v.editorPage ? v.pageScroll : v.settingsScroll);
+    settingsContent(v, body);
+    box.child(head).child(line()).child(body);
+  }
+  return shell.child(box);
+}
+
+export function editorLayer(v, root) {
+  if (v.popup) {
+    const layer = editorPopup(v);
+    if (layer) root.child(modal(v, layer, () => popup(v, "")));
+  }
+  return root;
 }

@@ -320,6 +320,7 @@ fn edit_room(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
 pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
     let id = p.s("chat");
     match op {
+        "chat.configure" => return chats::configure(db, p),
         "room.create" | "room.update" | "room.thread" => return edit_room(db, op, p, fx),
         "room.folder" => {
             let name = p.s("folder").trim();
@@ -433,7 +434,7 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
                         p.field("title", 400)?
                     },
                     "chat",
-                    &json!({"cwd":cwd,"agent":p["agent"],"model":p["model"]}),
+                    &json!({"cwd":cwd,"agent":p["agent"],"model":p["model"],"effort":p["effort"]}),
                 )?
             };
             db.ready(&db.chat(&cid)?)?;
@@ -466,7 +467,7 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
                 &db.bot(p.s("bot"))?,
                 p.s("title"),
                 "chat",
-                &json!({"agent":p["agent"],"model":p["model"]}),
+                &json!({"agent":p["agent"],"model":p["model"],"effort":p["effort"]}),
             )?;
             return Ok(json!({"chat":cid}));
         }

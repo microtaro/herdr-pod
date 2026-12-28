@@ -188,9 +188,8 @@ pub fn listing(db: &Store, p: &V, bot: &V) -> Result<V> {
             b["itemsCleared"] = row["cleared"].clone();
         }
         if b["notifications"].is_null() {
-            let on = !b.yes("muted");
             b["notifications"] =
-                json!({"needsPermission":on,"taskComplete":on,"couldNotFinish":on});
+                json!({"needsPermission":true,"taskComplete":true,"couldNotFinish":true});
         }
         if b.n("needsYou") > 0 {
             needs[b.s("id")] = b["needsYou"].clone();
@@ -498,6 +497,18 @@ pub fn input(db: &Store, op: &str, mut p: V) -> Result<V> {
         if let Some(v) = change.get(k) {
             if v.is_null() {
                 pref.as_object_mut().unwrap().remove(k);
+            } else if k == "notifications" {
+                for (key, value) in v.as_object().context("通知の種類を確認してください")?
+                {
+                    ensure!(
+                        matches!(
+                            key.as_str(),
+                            "needsPermission" | "taskComplete" | "couldNotFinish"
+                        ) && value.is_boolean(),
+                        "通知の種類を確認してください"
+                    );
+                    pref[k][key] = value.clone();
+                }
             } else if k == "tidyUp" {
                 for (field, x) in v
                     .as_object()
@@ -635,6 +646,9 @@ pub fn apply(db: &Store, p: &V, info: &V, fx: &mut Effects) -> Result<()> {
             ensure!(pos >= 0, "表示順を確認してください");
             db.exec("UPDATE bots SET position=? WHERE id=?", params![pos, id])?;
         }
+        if let Some(muted) = change["muted"].as_bool() {
+            db.exec("UPDATE bots SET muted=? WHERE id=?", params![muted, id])?;
+        }
         if let Some(paused) = change["paused"].as_bool() {
             if paused && !b.yes("paused") {
                 for c in db.rows(
@@ -645,6 +659,11 @@ pub fn apply(db: &Store, p: &V, info: &V, fx: &mut Effects) -> Result<()> {
                 }
             }
             db.exec("UPDATE bots SET paused=? WHERE id=?", params![paused, id])?;
+            if !paused && b.yes("paused") {
+                for c in db.rows("SELECT DISTINCT c.id FROM chats c JOIN messages m ON m.chat=c.id WHERE c.bot=? AND m.delivery='queued' AND c.closed=0", [id])? {
+                    fx.wake.push(c.s("id").into());
+                }
+            }
         }
         if let Some(dirs) = p["manageSkills"].as_array() {
             relink(db, &b, dirs)?;

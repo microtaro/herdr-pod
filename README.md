@@ -1,4 +1,4 @@
-# Herdr Pod 0.1.4
+# Herdr Pod 0.1.5
 
 **English** · [日本語](README.ja.md)
 
@@ -29,6 +29,7 @@ The interface runs in Herdr on Windows. Rust and [herdr-core (hc)](https://githu
 
 | Herdr Pod | Orca reference and release date (JST) | What we adopted |
 | --- | --- | --- |
+| [0.1.5](https://github.com/microtaro/herdr-pod/compare/v0.1.4...v0.1.5) · Dec 29, 2026 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324) · Dec 27, 2026 | Choose the agent, model, [reasoning effort](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/agent/AgentLaunchEffortColumn.tsx) and [permissions](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/agent/AgentLaunchSetupFooter.tsx) in the [new bot dialog](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/create/NewBotDialog.tsx). Group chats flag [messages with no recipient](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/groups/BotGroupUnaskedLine.tsx) and show settings for a single recipient. Picking a bot or [folder](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/folders/BotFolderIconPopover.tsx) image preserves the name you typed. If a remote host rejects a request, Pod shows its reason. |
 | [0.1.4](https://github.com/microtaro/herdr-pod/compare/v0.1.3...v0.1.4) · Dec 28, 2026 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324) · Dec 27, 2026 | We followed Orca’s [settings categories](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/navigation/settings-pages.ts), [accounts and computers](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/bots/BotSettingsGroups.tsx), [connectors for each bot](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/bots/BotConnectorsSection.tsx) and [service picker](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/connectors/AddConnectorDialog.tsx). In Pod, [Mods settings](#mods-settings) lets you control visibility and execution separately. GitHub is built in. Other Herdr mods can [register connectors](#bot-connectors). |
 | [0.1.3](https://github.com/microtaro/herdr-pod/compare/v0.1.2...v0.1.3) · Dec 28, 2026 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324) · Dec 27, 2026 | [Show or hide Automations](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/appearance/AppearanceSidebarAdvancedSettings.tsx#L84-L98). Herdr Pod adds a separate GitHub switch. The optional [Bots Compact layout](#optional-compact-sidebar) lets you set one row height for Spaces, Agents and Bots. Git ahead and behind counts appear next to each project name. |
 | [0.1.2](https://github.com/microtaro/herdr-pod/compare/v0.1.1...v0.1.2) · Dec 28, 2026 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324) · Dec 27, 2026 | [Pick a bot picture](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/avatars/BotPicturePicker.tsx) while creating or editing a bot. [Load model choices from the execution host](https://github.com/stablyai/orca/blob/v1.4.324/src/main/runtime/agent-session/model-catalog/structured-agent-model-catalog-discovery.ts) even before the first chat. |
@@ -85,9 +86,9 @@ bash scripts/bots-mod.sh --install
 
 Both installers default to `%USERPROFILE%\.config\herdr-app\mods\bots`. They stop if that folder already exists.
 
-### Upgrade from 0.1.0 through 0.1.3
+### Upgrade from 0.1.0 through 0.1.4
 
-Finish any work, stop the timer, close Herdr and the Bots terminals, and wait for the background processes to exit. Back up the [data directory](#data-and-permissions) and the old mod. Update both the mod and the Rust executable on each host. Version 0.1.4 uses the same v59 storage format as 0.1.1 through 0.1.3. Upgrading from 0.1.0 converts v58 to v59 on first launch.
+Finish any work, stop the timer, close Herdr and the Bots terminals, and wait for the background processes to exit. Back up the [data directory](#data-and-permissions) and the old mod. Update both the mod and the Rust executable on each host. Version 0.1.5 uses the same v59 storage format as 0.1.1 through 0.1.4. Upgrading from 0.1.0 converts v58 to v59 on first launch.
 
 1. Get the new source in a separate folder. Run the build and checks above.
 2. Move `mods\bots` and `layouts\bots.json` out of `%USERPROFILE%\.config\herdr-app` on Windows. If you use Bots Compact, move `mods\pod-side` and `layouts\bots-compact.json` as well. Keeping an old layout leaves the old controls in Look. Keep the old WSL checkout if you used one.
@@ -96,13 +97,20 @@ Finish any work, stop the timer, close Herdr and the Bots terminals, and wait fo
 
 ## Start a group chat
 
-1. Open **Herdr** from the Windows Start menu. In the command palette, choose **Bots を開く** (Open Bots). In the left sidebar choose **＋ → 実行環境を確認** to check the host and AI tools.
-2. Choose **＋ 新規ボット** to create a designer and a reviewer. Use **絵を変更** to pick a character, background color and outfit. Select an AI tool, then open **既定のモデル** to choose its default model for the bot.
-3. Choose **＋ グループチャット**, select both bots and address **全員** (everyone). Try a short request that needs no file access.
+1. Start **Herdr** on Windows and choose **Bots を開く** (Open Bots) in the command palette. To check the host and its AI tools, open **… → その他 → 実行環境を確認** in the Bots sidebar.
+2. Use **＋ → 新規ボット** (New bot) to create a designer and a reviewer. Click the picture to choose a character, background color and outfit. Enter a name and role, then choose a host.
+3. Open **チャット既定** (Chat defaults) under **Agent**. Pick an agent and model. Supported models show **推論レベル** (Reasoning effort) in the right column or on a slider at the bottom in narrow windows. Choose **権限** (Permissions) at the bottom, then **完了 → 作成** (Done → Create).
+4. Choose **＋ → 新規グループチャット**, select both bots and name the group. Open **返信 → すべてのボット** (Reply → All bots) in the composer, or type `@everyone` in your message.
 
 > We’re building a timer. Designer, suggest three essential features. Reviewer, identify one interaction we might overlook.
 
-The model picker also works in new chats and Worker settings. We checked model discovery with Codex, Claude Code and agy on Windows and WSL. Choices depend on the CLI and account on the execution host. If a model is missing, use **再取得** to refresh the list or enter its ID manually.
+Start a separate thread with **＋** above the group chat. Click the group name on the right to reopen closed threads. When a message addresses one bot, the composer shows that member’s model and permissions. These controls disappear for multiple recipients.
+
+### Change the model, reasoning effort and permissions
+
+- Click the gear on a bot’s home panel. Open **Agent とモデル** (Agent and model) to choose the model and adjust the effort slider. **権限** (Permissions) is the next row in settings. Changes to the model, permissions, project and switches save immediately. Use **保存** (Save) for text such as the name and role.
+- Choosing a model in Home also changes the bot’s default. A side chat keeps its own model. In a group, the choice applies to one member in that conversation. Chat permissions stay within the bot’s allowed access.
+- Choices depend on the CLI and account on the execution host. Click **↻** to refresh the list or enter a model ID manually. You can also pick a model for a new chat or Worker.
 
 To see Bots in the sidebar, switch to the `bots` layout. Use the arrows to swap Bots and the usual Spaces and Agents sections. If the installer could not derive that layout from your default, you can still use the Bots tab.
 
@@ -155,8 +163,8 @@ export const hosts = [
 
 ## Bot connectors
 
-1. Under **Mods 設定 → Bots**, find the host, click the bot name and choose **連携** (Connectors). If you have no bots, choose **＋ 新規ボット** first. The bot’s home chat also offers **連携** and **設定 → 連携**.
-2. Click **＋ 追加**, search for a service and confirm the connection. GitHub is built in. Trusted Herdr mods can register additional services.
+1. Under **Mods 設定 → Bots**, find the host, click the bot name and choose **コネクター（連携）** (Connectors). If you have no bots, choose **＋ 新規ボット** first. You can also open the **コネクター** tab at the top right of a conversation.
+2. Click **＋ コネクターを追加** (or **＋** for an additional connection), search for a service and confirm the connection. GitHub is built in. Trusted Herdr mods can register additional services.
 3. Each connection has **設定** (Settings) and **外す** (Remove). Removing a connection affects only this bot on the selected host. GitHub removal clears the local inbox for that repository and bot. Conversations, posts and account sign-in remain intact. Hiding a sidebar button leaves connections active.
 
 The [standalone example](tests/desktop/pod-example/main.js) demonstrates registration and setup without contacting an external service. It is excluded from the normal install. A connector mod registers display information under `herdr-pod.connectors.v1` and handles setup in its own dialog. Shared values are visible to other mods. Keep credentials in the provider. The host stores a connection ID, destination ID and label for each bot. A provider can send events to that connection with `bots.connectors.emit`. For example, a bot can run an automation on `pod-example.ready`.
@@ -176,12 +184,12 @@ This integration is optional. On the execution host, check your [GitHub CLI](htt
 - Checks run about once a minute while the Bots tab is open. Use **今すぐ受信** to check immediately. Under automations, **タブを閉じても実行する** enables the hc timer to keep checking with the tab closed. Disconnecting leaves existing chats and posted comments in place.
 - Supported automation events are `github.comment`, `github.review_comment`, `github.mentioned`, `github.issue_opened`, `github.issue_closed`, `github.pr_opened`, `github.pr_closed`, `github.pr_merged`, `github.workflow_finished`, `github.ci_passed`, `github.ci_failed` and `github.ci_finished`. Each bot listens on its connected repositories. Comment and issue or PR events cover items authored by the connected user. Actions checks cover the latest 100 completed runs from the same repository. CI events refer to individual PR workflows. Polling can miss rapid changes.
 
-### What we tested in 0.1.1
+### What we tested with hosts and GitHub
 
 | Feature | Coverage |
 | --- | --- |
 | Hosts | Windows and WSL bots appeared in the same Windows Herdr window. Drafts stayed separate when switching. We tested hc machine reads, writes and reconnection between sessions on one PC. A second physical PC remains untested. |
-| GitHub | We verified sign-in, user lookup, PR lists, connection settings and disconnection against GitHub. We used simulated responses for Projects, incoming comments, replies and events. We did not post a live comment. |
+| GitHub | We verified sign-in, user lookup, PR lists, connection settings and disconnection against GitHub. Pod posted one reply to a private issue. We checked the text and the comment count on GitHub. We used test data for incoming mentions, Projects, events and automatic posting. |
 
 ## Data and permissions
 

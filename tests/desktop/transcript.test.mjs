@@ -1,6 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { GroupTranscripts, groupPeerLine, groupMessageId } from "../../mods/bots/model.js";
+import { GroupTranscripts, groupPeerLine, groupMessageId, unaskedGroupPost } from "../../mods/bots/model.js";
+
+test("a note belongs to the room, even though its history uses the first bot's chat", () => {
+  const note = { role: "owner", purpose: "note", delivery: "saved", chat: "first-seat" };
+  assert.equal(unaskedGroupPost(note), true);
+  assert.equal(unaskedGroupPost({ ...note, role: "notice" }), false);
+  for (const delivery of ["queued", "running", "failed", "sent"]) {
+    assert.equal(unaskedGroupPost({ role: "owner", chat: note.chat, delivery }), false);
+  }
+});
 
 test("a new group post gets its own UUID", () => {
   const ids = new Set(Array.from({length: 128}, groupMessageId));

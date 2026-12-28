@@ -25,7 +25,9 @@ export function roster(data) {
     if (home) rows.push({ name: b.name, chat: home.id, unread: own.some((c) => c.unread), bot: b });
   }
   for (const room of data.rooms) {
-    const seats = chats.filter((c) => c.room === room.id && bots.has(c.bot));
+    if (room.main)continue;
+    const ids=new Set(data.rooms.filter(x=>x.main===room.id).map(x=>x.id));
+    const seats = chats.filter((c) => (c.room === room.id || ids.has(c.room)) && bots.has(c.bot)).sort((a,b)=>Number(a.room!==room.id)-Number(b.room!==room.id));
     if (seats.length) rows.push({ name: room.name, chat: seats[0].id, unread: seats.some((c) => c.unread) });
   }
   return rows;
@@ -102,4 +104,13 @@ export class MachineRuntime {
     this.watches.clear();
     this.local.close();
   }
+}
+
+// Native pickers can return a WSL UNC path for a Linux project. Only map
+// shares belonging to the selected distribution.
+export function distributionPath(path, distro) {
+  const match=/^\\\\(?:wsl\.localhost|wsl\$)\\([^\\]+)(\\.*)?$/i.exec(path);
+  if(!match || !distro)return null;
+  if(match[1].toLowerCase()!==distro.toLowerCase())throw Error("選択中の WSL 環境のフォルダーを指定してください。");
+  return (match[2] || "\\").replaceAll("\\","/");
 }

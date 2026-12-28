@@ -60,6 +60,13 @@ fn forward(p: &V) -> Result<V> {
     let write = serde_json::to_writer(child.stdin.take().unwrap(), &p["request"]);
     let out = child.wait_with_output()?;
     if !out.status.success() {
+        // machine-request reports a rejected request on stdout and exits 1.
+        // Keep that distinct from hc failing to reach the machine.
+        if let Ok(body) = serde_json::from_slice::<V>(&out.stdout)
+            && let Some(message) = body["error"].as_str()
+        {
+            bail!("{}", cut(message, 1200))
+        }
         bail!(
             "{} に接続できません。{}",
             machine,

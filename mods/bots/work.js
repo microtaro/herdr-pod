@@ -1,3 +1,7 @@
+import { threadSwitch } from "./thread-tabs.js";
+import { openSchedule } from "./automation-editor.js";
+import { rightFrame, fileList, chatList } from "./panel-tabs.js";
+import { groupFace, groupMembers } from "./groups.js";
 import { div } from "gpui-kit";
 import { modelPicker } from "./model-picker.js";
 
@@ -14,6 +18,7 @@ import {
   status,
 } from "./model.js";
 import {
+  icon,
   col,
   row,
   fill,
@@ -210,8 +215,8 @@ function workers(v, pane) {
             : v.data.workerSettings?.orchestrationWorkerAutoReleaseEnabled === false
               ? "自動終了はオフ"
               : d.release_at
-              ? "端末の終了予定　" + dateTime(d.release_at)
-              : "端末　" + c.address,
+                ? "端末の終了予定　" + dateTime(d.release_at)
+                : "端末　" + c.address,
         ),
       );
     const actions = row(2).flex_wrap();
@@ -504,51 +509,126 @@ function plans(v, pane) {
   }
 }
 
-function list(v, pane) {
-  const b = v.bot,
-    i = v.inputs;
-  const data = v.data,
-    room = v.room;
-  if (!room) {
-    const state = status(b, data, v.terms);
+function visibleItems(v) {
+  const { data, room, bot } = v;
+  const query = v.inputs.filter.value().trim().toLowerCase();
+  const members = room && v.groupAll ? groupMembers(v) : [];
+  return data.items.filter((x) => {
+    const visible = room
+      ? members.some((b) => b.id === x.bot) || data.chats.some((c) => c.room === room.id && c.id === x.chat)
+      : x.bot === bot.id;
+    return visible && [x.title, x.goal, "#" + x.id].join(" ").toLowerCase().includes(query);
+  });
+}
+
+function panelHeader(v, pane) {
+  const { data, room, bot: b } = v;
+  const people = room ? groupMembers(v) : [];
+  const state = !room
+    ? status(b, data, v.terms)
+    : data.approvals.some((a) => data.chats.some((c) => c.id === a.chat && c.room === room.id))
+      ? "needs_you"
+      : people.some((actor) => status(actor, data, v.terms) === "working")
+        ? "working"
+        : "idle";
+  const stateText =
+    {
+      working: names.working,
+      needs_you: names.needs_you,
+      failed: "実行失敗",
+      quota: "利用上限",
+      paused: "一時停止中",
+      missing: "接続を確認",
+      queued: "送信待ち",
+      idle: "アイドル",
+    }[state] ||
+    names[state] ||
+    "";
+  const subjects = people.map((actor) => actor.name).join("、");
+  const picture = room ? groupFace(people, 36) : avatar(b, 36);
+  const face = button("profile-picture", picture, (cx) =>
+    room ? v.beginGroup("room.update") : v.loadEditor(cx, "looks"),
+  )
+    .p(0)
+    .tooltip(room ? "メンバー　" + subjects : "画像を変更");
+  const head = row(3)
+    .w_full()
+    .flex_none()
+    .child(face)
+    .child(
+      col(1)
+        .flex_1()
+        .w(0)
+        .pl(4)
+        .child(room ? threadSwitch(v) : clip(b.name).font_semibold())
+        .child(small(stateText + (room ? " · " + subjects : ""), statusColor(state)).truncate()),
+    )
+    .child(
+      button("filter-items", icon("filter"), () => {
+        v.searchItems = !v.searchItems;
+        if (!v.searchItems) v.inputs.filter.set_value("");
+      })
+        .px(5)
+        .tooltip("項目をフィルター"),
+    )
+    .child(
+      button("open-settings", icon("gear"), (cx) => {
+        if (room) v.beginGroup("room.update");
+        else v.loadEditor(cx);
+      })
+        .px(5)
+        .text_size(16)
+        .tooltip(room ? "グループ設定…" : "ボット設定…"),
+    )
+    .child(
+      button("options", "…", () => {
+        v.options = !v.options;
+      })
+        .px(5)
+        .tooltip("その他"),
+    );
+  pane.child(head);
+  if (v.searchItems)
     pane.child(
-      row(9)
-        .child(avatar(b, 40))
+      row(3)
+        .child(field(v.inputs.filter).flex_1().h(30))
         .child(
-          col(2)
-            .flex_1()
-            .child(title(b.name))
-            .child(
-              small(
-                {
-                  working: names.working,
-                  needs_you: names.needs_you,
-                  failed: "実行失敗",
-                  quota: "利用上限",
-                  paused: "一時停止中",
-                  missing: "接続を確認",
-                  queued: "送信待ち",
-                  idle: "受付中",
-                }[state] || names[state],
-                statusColor(state),
-              ),
-            ),
-        )
-        .child(
-          button("options", "•••", () => {
-            v.options = !v.options;
+          button("clear-filter", "×", () => {
+            v.searchItems = false;
+            v.inputs.filter.set_value("");
           }),
         ),
     );
+  if (room && v.searchItems)
     pane.child(
-      row(3)
-        .child(button("memory", "記憶", (cx) => v.openRecords(cx, "memory")))
-        .child(button("mail", "担当間の連絡", (cx) => v.openRecords(cx, "mail")))
-        .child(button("manage", "管理", (cx) => v.openRecords(cx, "manage"))),
+      button("group-scope", v.groupAll ? "このグループのみ" : "すべての場所から表示", () => {
+        v.groupAll = !v.groupAll;
+      }),
     );
-    if (v.options) {
+  if (!v.options) return;
+  pane.child(line());
+  pane.child(
+    button("new-item", v.adding ? "追加を閉じる" : "＋ 項目を追加", () => {
+      v.adding = !v.adding;
+      v.options = false;
+    }),
+  );
+  pane.child(
+    button("plans-open", v.plans ? "計画を閉じる" : "計画と承認", () => {
+      v.plans = !v.plans;
+      v.options = false;
+    }),
+  );
+  if (room) {
+    pane.child(button("edit-members", "メンバーを編集", () => v.beginGroup("room.update")));
+  } else {
+    pane
+      .child(button("share-bot", "共有…", (cx) => v.loadEditor(cx, "sharing")))
+      .child(button("memory", "メモリーと履歴", (cx) => v.openRecords(cx, "memory")))
+      .child(button("mail", "担当間の連絡", (cx) => v.openRecords(cx, "mail")))
+      .child(button("manage", "管理", (cx) => v.openRecords(cx, "manage")));
+    {
       pane
-        .child(button("edit", "ボット設定", (cx) => v.loadEditor(cx)))
         .when(v.chat.kind === "home", (e) =>
           e.child(
             button("reset", "新しいホームで始める", () => {
@@ -598,20 +678,64 @@ function list(v, pane) {
           ),
         );
     }
-    pane.child(line());
   }
+  pane.child(line());
+}
+
+function jobRows(v, pane) {
+  if (v.room || v.data.features?.automations === false) return;
+  const b = v.bot;
+  const jobs = v.data.jobs.filter((j) => v.data.chats.some((c) => c.bot === b.id && c.id === j.chat));
   pane.child(
     row()
-      .child(title("仕事"))
-      .child(fill())
+      .mt(12)
       .child(
-        button("new-item", v.adding ? "閉じる" : "＋ 追加", () => {
-          v.adding = !v.adding;
-        }),
-      ),
+        button("automation-list", small("オートメーション").font_semibold(), () => {
+          v.mode = "auto";
+          v.panel = 1;
+          v.autoPage = "list";
+          v.focusJob = null;
+        }).px(3),
+      )
+      .child(fill())
+      .child(button("new-job", "＋", () => openSchedule(v)).tooltip("オートメーションを作成")),
   );
-  workers(v, pane);
-  plans(v, pane);
+  pane
+    .child(button("tidy", "☾　メモリーを整理", (cx) => v.loadEditor(cx, "tidy")).h(28))
+    .child(button("look", "◎　見回り", (cx) => v.loadEditor(cx, "look")).h(28));
+  for (const job of jobs) {
+    pane.child(
+      button(
+        "job-" + job.id,
+        row()
+          .flex_1()
+          .child(clip("◷　" + job.title))
+          .child(small(job.enabled ? (job.next_run ? dateTime(job.next_run) : job.at || "有効") : "オフ")),
+        () => {
+          v.mode = "auto";
+          v.panel = 1;
+          v.autoPage = "list";
+          v.focusJob = job.id;
+          v.jobStatus = "all";
+          v.inputs.jobSearch.set_value("");
+        },
+      ).tooltip(job.enabled && job.next_run ? "次回　" + dateTime(job.next_run) : job.title),
+    );
+  }
+  if (!jobs.length)
+    pane.child(
+      small(
+        "チャットで " + b.name + " に、スケジュールやイベント発生時に何かを実行するよう頼んでください。",
+      ).px(10),
+    );
+}
+
+function list(v, pane) {
+  const b = v.bot,
+    i = v.inputs;
+  const data = v.data,
+    room = v.room;
+  panelHeader(v, pane);
   if (v.adding) {
     const current = data.runs.find((r) => r.id === v.runId && !["done", "canceled"].includes(r.state));
     const seats = data.chats.filter(
@@ -689,39 +813,68 @@ function list(v, pane) {
         ),
     );
   }
-  if (!room) {
-    const choices = row(1).child(small("停滞"));
-    for (const days of [3, 5, 7, 14, null])
-      choices.child(
-        button(
-          "stale-" + days,
-          days == null ? "なし" : days + "日",
-          (cx) => v.request(cx, "bots.update", { botId: b.id, updates: { itemsStale: days ?? "never" } }),
-          b.stale_days === days ? "primary" : "quiet",
-        ),
-      );
-    pane.child(choices);
-  }
-  pane.child(field(i.filter).h(30));
   const search = i.filter.value().trim().toLowerCase();
-  const tasks = data.items.filter(
-    (x) =>
-      (room ? data.chats.some((c) => c.room === room.id && c.id === x.chat) : x.bot === b.id) &&
-      (x.title + " " + x.goal + " #" + x.id).toLowerCase().includes(search),
-  );
+  const tasks = visibleItems(v);
+  const approvals = data.approvals.flatMap((a) => {
+    const chat = data.chats.find((c) => c.id === a.chat);
+    if (!chat || (room ? chat.room !== room.id : chat.bot !== b.id)) return [];
+    const detail = a.questions ? "回答待ち" : "操作の許可";
+    if (search && ![chat.title, detail, a.description].join(" ").toLowerCase().includes(search)) return [];
+    return [{ a, chat, detail }];
+  });
+  if (!tasks.length && !approvals.length) {
+    if (search) pane.child(small("一致する項目はありません。").py(12));
+    else if (room) {
+      const empty = col(7)
+        .pt(42)
+        .items_center()
+        .child(small("☷").text_size(18))
+        .child(small("このグループの項目はまだありません", theme().foreground).font_semibold())
+        .child(
+          button(
+            "show-all",
+            v.groupAll ? "このグループのみ" : "すべての場所から表示",
+            () => {
+              v.groupAll = !v.groupAll;
+            },
+            "raised",
+          ),
+        );
+      pane.child(empty);
+    } else
+      pane.child(
+        col(7)
+          .pt(17)
+          .px(4)
+          .child(small("☷  項目はまだありません", theme().foreground).font_semibold())
+          .child(
+            small(
+              b.name +
+                " があなたのために何かを引き受けると、ここに表示されます。ボットが何をしているか、あなたに何をしてほしいかがわかります。",
+            ),
+          ),
+      );
+  } else if (room && v.groupAll)
+    pane.child(
+      button("this-group", "このグループのみ", () => {
+        v.groupAll = false;
+      }),
+    );
   const now = Date.now();
   const groups = groupItems(tasks, now);
   for (const group of sections) {
     const matches = groups[group];
-    if (!matches.length && (search || group === "snoozed" || group === "stale")) continue;
+    const prompts = group === "needs_you" ? approvals : [];
+    const count = matches.length + prompts.length;
+    if (!count) continue;
     const key = (room?.id || b.id) + "/" + group;
     const folded = !search && (v.foldItems[key] ?? defaultFolded.includes(group));
     pane.child(
       button(
         "section-" + group,
         small(
-          (folded ? "▸  " : "▾  ") + names[group] + "   " + matches.length,
-          group === "needs_you" && matches.length ? theme().blocked : theme().muted,
+          (folded ? "▸  " : "▾  ") + names[group] + "   " + count,
+          group === "needs_you" ? theme().blocked : theme().muted,
         ).font_semibold(),
         () => {
           v.foldItems[key] = !folded;
@@ -729,6 +882,21 @@ function list(v, pane) {
       ),
     );
     if (folded) continue;
+    for (const { a, chat, detail } of prompts)
+      pane.child(
+        button(
+          "approval-" + a.id,
+          row(5)
+            .flex_1()
+            .child(icon("shield"))
+            .child(
+              col(3).flex_1().child(clip(chat.title).font_semibold()).child(small(detail, theme().blocked)),
+            )
+            .child(small("開く")),
+          (cx) => v.select(cx, chat.id),
+          "raised",
+        ).tooltip(a.description || detail),
+      );
     for (const x of matches) {
       const question = data.questions.find((q) => q.item === x.id);
       const proposal = data.requests?.find((r) => r.item === x.id);
@@ -758,18 +926,17 @@ function list(v, pane) {
       pane.child(button("task-" + x.id, entry, (cx) => v.detail(cx, x.id)).tooltip(x.goal || x.title));
     }
   }
-  pane.child(line()).child(
-    button("automation-list", "◷  オートメーション", () => {
-      v.mode = "auto";
-      v.panel = 1;
-    }),
-  );
-  for (const job of data.jobs.filter((j) => data.chats.some((c) => c.bot === b.id && c.id === j.chat)))
-    pane.child(
-      row()
-        .child(clip(job.title))
-        .child(small(job.enabled ? job.at : "オフ")),
-    );
+  workers(v, pane);
+  if (
+    v.plans ||
+    data.runs.some(
+      (r) =>
+        r.chat === (v.chat.parent || v.cid) ||
+        (room && data.chats.some((c) => c.id === r.chat && c.room === room.id)),
+    )
+  )
+    plans(v, pane);
+  jobRows(v, pane);
   return pane;
 }
 
@@ -850,7 +1017,9 @@ function detail(v, pane, x) {
   const data = v.data,
     i = v.inputs;
   const bot = data.bots.find((b) => b.id === x.bot);
-  const targets = data.items.filter((y) => y.bot === x.bot);
+  const grouped = groupItems(visibleItems(v));
+  const targets = sections.flatMap((key) => grouped[key]);
+  if (!targets.includes(x)) targets.unshift(x);
   const index = targets.indexOf(x);
   const navigate = (offset, cx) =>
     v.detail(cx, targets[(index + targets.length + offset) % targets.length].id);
@@ -1134,44 +1303,8 @@ function detail(v, pane, x) {
               : worktreeFields(v, i, bot, x.chat, project),
           )
           .child(field(i.worker))
-          .child(
-            row(3)
-              .flex_wrap()
-              .children(
-                v.providers(v.workerAgent || bot.agent).map((a) =>
-                  button(
-                    "worker-" + a,
-                    a,
-                    () => {
-                      if (a !== (v.workerAgent || bot.agent)) {
-                        i.workerModel.set_value("");
-                        v.openModels = null;
-                        v.workerEffort = "";
-                      }
-                      v.workerAgent = a;
-                    },
-                    a === (v.workerAgent || bot.agent) ? "selected" : "quiet",
-                  ),
-                ),
-              ),
-          )
-          .child(modelPicker(v, "workerModel", v.workerAgent || bot.agent))
-          .child(
-            row(3)
-              .flex_wrap()
-              .children(
-                ["", "low", "medium", "high", "xhigh", "max"].map((e) =>
-                  button(
-                    "effort-" + e,
-                    e || "既定",
-                    () => {
-                      v.workerEffort = e;
-                    },
-                    e === v.workerEffort ? "selected" : "quiet",
-                  ),
-                ),
-              ),
-          )
+          .child(small("Agent"))
+          .child(modelPicker(v, "workerModel"))
           .child(field(i.spec, 4))
           .child(
             button(
@@ -1198,7 +1331,7 @@ function detail(v, pane, x) {
                       project && v.workerPlacement !== "current"
                         ? i.branchName.value() || undefined
                         : undefined,
-                    effort: v.workerEffort || undefined,
+                    effort: v.workerEffortChosen ? v.workerEffort : undefined,
                   },
                   (r, c) => v.select(c, r.chat, x.id),
                 ),
@@ -1254,14 +1387,11 @@ function detail(v, pane, x) {
 }
 
 export function work(v) {
-  const t = theme();
-  const pane = scroll("work-" + (v.item || "home"))
-    .flex_none()
-    .w(v.right)
-    .p(13)
-    .bg(t.chrome)
-    .border_l_1()
-    .border_color(t.border);
+  const key = v.room ? "home" : v.sideTab || "home";
+  const pane = scroll("work-" + key + "-" + (v.item || v.room?.id || v.bot.id)).p(13);
+  if (key === "files") return rightFrame(v, fileList(v, pane));
+  if (key === "chats") return rightFrame(v, chatList(v, pane));
   const x = v.data.items.find((x) => x.id === v.item);
-  return x ? detail(v, pane, x) : list(v, pane);
+  if (x) v.workerDefault = v.data.bots.find((b) => b.id === x.bot)?.agent || v.bot.agent;
+  return rightFrame(v, x ? detail(v, pane, x) : list(v, pane));
 }

@@ -3,7 +3,7 @@ import { connect } from "net";
 import { Runtime } from "./rpc.js";
 import { cli, prefix } from "./config.js";
 import { hosts } from "./hosts.js";
-import { catalog, MachineRuntime } from "./fleet.js";
+import { catalog, MachineRuntime, distributionPath } from "./fleet.js";
 
 export const nativeWindows = /\.exe$/i.test(cli);
 export function hostName(target = null) {
@@ -23,6 +23,8 @@ export function hostPath(file, target = null) {
     if (drive || /^\\\\[^\\]+\\[^\\]+/.test(file)) return file;
     throw Error("Windows の絶対パスを指定してください。");
   }
+  const inside=distributionPath(file,target?.wsl || (!target && settings().wsl));
+  if(inside)return inside;
   if (drive) return "/mnt/" + drive[1].toLowerCase() + file.slice(2).replaceAll("\\", "/");
   if (file.startsWith("/")) return file;
   throw Error("実行環境から読めるファイルを指定してください。");

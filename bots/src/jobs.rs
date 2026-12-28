@@ -64,6 +64,10 @@ pub fn normalize(db: &Store, op: &str, p: &mut V) -> Result<()> {
     let mut def = json!({});
     let patch = if editing {
         let row = db.one("SELECT * FROM schedules WHERE id=?", [p.n("job")])?;
+        ensure!(
+            p["expectedVersion"].is_null() || p["expectedVersion"] == row["version"],
+            "予定が更新されています。開き直してください"
+        );
         def = definition(&row)?;
         if let Some(mode) = p["expectedWorkspaceMode"].as_str() {
             ensure!(
@@ -110,7 +114,14 @@ pub fn normalize(db: &Store, op: &str, p: &mut V) -> Result<()> {
         if def.yes("timezoneExplicit") && !patch.yes("timezoneExplicit") {
             p["timezone"] = row["timezone"].clone();
         }
-        p["reschedule"] = json!(patch["rrule"].is_string() || patch["dtstart"].is_number());
+        p["reschedule"] = json!(
+            patch["rrule"].is_string()
+                || patch["dtstart"].is_number()
+                || ["days", "at", "timezone"]
+                    .iter()
+                    .any(|key| p[*key] != row[*key])
+                || p.yes("enabled") != row.yes("enabled")
+        );
         if patch["name"].is_string() {
             p["title"] = V::Null;
             p["name"] = patch["name"].clone();
@@ -495,8 +506,8 @@ pub fn destination(db: &Store, j: &V, c: &V) -> Result<String> {
     };
     let launch = launch::choices(&def, c, &b)?;
     if def.yes("reuseSession") && let Some(prev)=db.rows(
-      "SELECT c.id FROM executions e JOIN chats c ON c.id=e.chat WHERE e.job=? AND c.bot=? AND c.kind='auto' AND c.closed=0 AND c.cwd=? AND c.agent=? AND c.model=? ORDER BY e.id DESC LIMIT 1",
-      params![j["id"],b["id"],cwd.to_string_lossy(),launch["agent"],launch["model"]])?.first(){
+      "SELECT c.id FROM executions e JOIN chats c ON c.id=e.chat WHERE e.job=? AND c.bot=? AND c.kind='auto' AND c.closed=0 AND c.cwd=? AND c.agent=? AND c.model=? AND coalesce(c.agent_effort,'')=? ORDER BY e.id DESC LIMIT 1",
+      params![j["id"],b["id"],cwd.to_string_lossy(),launch["agent"],launch["model"],launch["effort"]])?.first(){
          return Ok(prev.s("id").to_owned());
     }
     let id = db.new_chat(

@@ -87,6 +87,7 @@ export function status(b, data, terms) {
   if (data.requests?.some((r) => data.items.some((i) => i.id === r.item && i.bot === b.id)))
     return "needs_you";
   if (
+    data.approvals?.some(a=>chats.some(c=>a.chat===c.id)) ||
     data.items.some((x) => x.bot === b.id && section(x) === "needs_you") ||
     live.some((t) => t.status === "blocked")
   )
@@ -118,6 +119,12 @@ export function groupMessageId() {
     const digit = Math.floor(Math.random() * 16);
     return (key === "x" ? digit : (digit & 3) | 8).toString(16);
   });
+}
+
+// rooms::post stores an unaddressed post on the first seat for history only.
+// The current reply mode and the absence of a finished reply say nothing about its recipients.
+export function unaskedGroupPost(message) {
+  return message.role === "owner" && message.purpose === "note";
 }
 
 export function groupPeerLine(message) {

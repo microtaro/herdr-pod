@@ -199,7 +199,7 @@ function memory(v, pane, d) {
     row()
       .child(title("長期記憶　" + d.facts.length + " 件"))
       .child(fill())
-      .child(button("open-profile", "全文と編集履歴", (cx) => v.loadEditor(cx), "raised"))
+      .child(button("open-profile", "全文と編集履歴", (cx) => v.loadEditor(cx,"memory"), "raised"))
       .when(v.agentOptions?.find((a) => a.agent === v.bot.agent)?.readOnly !== false, (e) =>
         e.child(
           button(

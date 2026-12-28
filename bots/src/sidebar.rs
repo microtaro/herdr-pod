@@ -33,7 +33,9 @@ pub fn folder(db: &Store, p: &V) -> Result<V> {
         "色を選んでください"
     );
     ensure!(
-        !icon.is_empty() && icon.chars().count() <= 3 && !icon.contains(char::is_control),
+        !icon.is_empty()
+            && ((icon.chars().count() <= 3 && !icon.contains(char::is_control))
+                || files::valid_portrait(icon)),
         "アイコンを選んでください"
     );
     ensure!(
@@ -48,6 +50,15 @@ pub fn folder(db: &Store, p: &V) -> Result<V> {
             "INSERT INTO folders(name,color,icon) VALUES(?,?,?)",
             [name, color, icon],
         )?;
+        // The context menu's "New folder" also moves the selection.
+        // Keep both within the same transaction if an entry has gone stale.
+        if !p["entries"].is_null() {
+            apply(
+                db,
+                &json!({"action":"move","folder":name,"entries":p["entries"]}),
+                &mut Effects::default(),
+            )?;
+        }
     } else {
         db.exec(
             "UPDATE folders SET name=?,color=?,icon=? WHERE name=?",
@@ -142,6 +153,12 @@ pub fn apply(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
                     &format!("UPDATE {table} SET folder=?{rev} WHERE id=? AND folder<>?"),
                     params![folder, id, folder],
                 )?;
+                if !bot {
+                    db.exec(
+                        "UPDATE rooms SET folder=? WHERE main=?",
+                        params![folder, id],
+                    )?;
+                }
             }
             "order" => {}
             _ => bail!("操作を選んでください"),

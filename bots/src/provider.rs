@@ -71,9 +71,22 @@ pub fn background(msg: &V) -> bool {
 }
 pub fn settings(c: &V, b: &V, msg: &V) -> V {
     let quiet = background(msg);
-    json!({"agent":c["agent"],"bot":c["bot"],"cwd":c["cwd"],"model":c["model"],"effort":c["agent_effort"].as_str().unwrap_or(b.s("effort")),
+    // A chat can ask for stricter access. Never weaken a bot policy or an
+    // unattended maintenance turn, even if the bot policy changed later.
+    let permission = match (b.s("permission"), c.s("permission_choice")) {
+        _ if quiet => "read",
+        ("read", _) | (_, "read") => "read",
+        ("ask", _) | (_, "ask") => "ask",
+        (default, _) => default,
+    };
+    let inherited = if c["agent"] == b["agent"] && c["model"] == b["model"] {
+        b.s("effort")
+    } else {
+        ""
+    };
+    json!({"agent":c["agent"],"bot":c["bot"],"cwd":c["cwd"],"model":c["model"],"effort":c["agent_effort"].as_str().unwrap_or(inherited),
  "launchArgs": if quiet {"[]"} else { c.s("launch_arguments") },
- "permission":if quiet{"read"}else{b.s("permission")},"tools":if quiet{"{}"}else{b.s("tools")},"quiet":quiet})
+ "permission":permission,"tools":if permission=="read"{"{}"}else{b.s("tools")},"quiet":quiet})
 }
 impl Live {
     pub fn pid(&self) -> u32 {

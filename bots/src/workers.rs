@@ -381,10 +381,7 @@ pub fn launch(db: &Store, parent: &V, bot: &V, input: &V, fx: &mut Effects) -> R
     text(title, 400)?;
     let timeout = timeout(p)?;
     ensure!(
-        matches!(
-            p.s("effort"),
-            "" | "low" | "medium" | "high" | "xhigh" | "max"
-        ),
+        models::valid_effort(input.s("agent"), p.s("effort")),
         "推論量を確認してください"
     );
     ensure!(

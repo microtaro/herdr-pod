@@ -1,4 +1,4 @@
-# Herdr Pod 0.1.4
+# Herdr Pod 0.1.5
 
 [English](README.md) ・ **日本語**
 
@@ -28,6 +28,7 @@ Windows版Herdrで Herdr Pod 0.1.0 を撮影しました。会話と仕事は架
 
 | Herdr Pod | 参照した Orca と公開日（日本時間） | 取り込んだところ |
 | --- | --- | --- |
+| [0.1.5](https://github.com/microtaro/herdr-pod/compare/v0.1.4...v0.1.5)　2026-12-29 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324)　2026-12-27 | [新規ボット](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/create/NewBotDialog.tsx)で Agent、モデル、[推論レベル](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/agent/AgentLaunchEffortColumn.tsx)、[権限](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/agent/AgentLaunchSetupFooter.tsx)をまとめて選べます。グループでは[宛先がない投稿](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/groups/BotGroupUnaskedLine.tsx)に案内を表示し、1体を指名するとそのメンバーの設定を変更できます。ボットや[フォルダー](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/folders/BotFolderIconPopover.tsx)の画像を選んでも入力中の名前が残ります。別ホストで依頼を拒否された場合は、その理由を表示します。 |
 | [0.1.4](https://github.com/microtaro/herdr-pod/compare/v0.1.3...v0.1.4)　2026-12-28 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324)　2026-12-27 | Orca の[設定の分類](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/navigation/settings-pages.ts)、[アカウントと実行先](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/bots/BotSettingsGroups.tsx)、[ボット別の連携一覧](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/bots/BotConnectorsSection.tsx)、[検索と追加](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/connectors/AddConnectorDialog.tsx)を参考にしました。Pod では [Mods 設定](#mods-設定) で表示と実行を別々に切り替えられます。標準の GitHub に加えて[別の Herdr mod から連携を登録](#ボットごとの連携)できます。 |
 | [0.1.3](https://github.com/microtaro/herdr-pod/compare/v0.1.2...v0.1.3)　2026-12-28 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324)　2026-12-27 | [オートメーションの表示切替](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/appearance/AppearanceSidebarAdvancedSettings.tsx#L84-L98)を反映。GitHub も個別に表示を変更できます。任意の [Bots Compact](#左欄の行間を詰める任意) では、Spaces・Agents・Bots の行の高さをまとめて調整できます。プロジェクト名の隣に Git のコミット数の差を表示します。 |
 | [0.1.2](https://github.com/microtaro/herdr-pod/compare/v0.1.1...v0.1.2)　2026-12-28 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324)　2026-12-27 | 作成・編集時に[ボットの絵を選ぶ](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/avatars/BotPicturePicker.tsx)操作を改善。初回の会話前から[実行先のモデル一覧を取得](https://github.com/stablyai/orca/blob/v1.4.324/src/main/runtime/agent-session/model-catalog/structured-agent-model-catalog-discovery.ts)して選択可能に |
@@ -84,9 +85,9 @@ bash scripts/bots-mod.sh --install
 
 どちらも既定の配置先は `%USERPROFILE%\.config\herdr-app\mods\bots` です。既に同名のmodがある場合は上書きせずに止まります。
 
-### 0.1.0〜0.1.3 から更新する場合
+### 0.1.0〜0.1.4 から更新する場合
 
-仕事を終え、タイマーを停止して Herdr と Bots の端末を閉じ、常駐処理の終了を待ちます。[記録の保存先](#記録と権限)と以前の mod をバックアップします。画面の mod と各実行先の Rust 版プログラムを両方更新してください。0.1.4 の保存形式は 0.1.1〜0.1.3 と同じ v59 です。0.1.0 から更新する場合は初回起動で v58 から v59 に変わります。
+仕事を終え、タイマーを停止して Herdr と Bots の端末を閉じ、常駐処理の終了を待ちます。[記録の保存先](#記録と権限)と以前の mod をバックアップします。画面の mod と各実行先の Rust 版プログラムを両方更新してください。0.1.5 の保存形式は 0.1.1〜0.1.4 と同じ v59 です。0.1.0 から更新する場合は初回起動で v58 から v59 に変わります。
 
 1. 新しいソースを別のフォルダーに取得し、上記のビルドとチェックまで進めます。
 2. Windows の `%USERPROFILE%\.config\herdr-app` から `mods\bots` と `layouts\bots.json` を退避します。Bots Compact を使っていたら `mods\pod-side` と `layouts\bots-compact.json` も退避します。古いレイアウトを残すと Look に以前の項目が残ります。WSL の以前のソースも残してください。
@@ -95,13 +96,20 @@ bash scripts/bots-mod.sh --install
 
 ## 最初のグループチャット
 
-1. Windowsのスタートメニューから **Herdr** を起動し、コマンドパレットから **「Bots を開く」** を選びます。左の「＋」から「実行環境を確認」を開き、実行先とAIのCLIを確認します。
-2. 「＋ 新規ボット」で「設計」と「レビュー」を作ります。「絵を変更」からキャラクター・背景色・衣装を選び、使う AI を選んでから「既定のモデル」を開きます。
-3. 「＋ グループチャット」で二人を選んで、宛先を「全員」にします。最初はファイル操作のない短い相談から試せます。
+1. Windows のスタートメニューから **Herdr** を起動し、コマンドパレットで **Bots を開く** を選びます。左の Bots 見出しの **… → その他 → 実行環境を確認** で、実行先と CLI を確認します。
+2. **＋ → 新規ボット** から「設計」と「レビュー」を作ります。画像を押すと顔、背景色、衣装を選べます。名前と役割を入力し、ホストを選びます。
+3. **Agent → チャット既定** を開きます。Agent とモデルを選んだら、対応モデルでは右列の **推論レベル** と一番下の **権限** を選べます。幅が狭いときの推論レベルは下のスライダーです。**完了 → 作成** で確定します。
+4. **＋ → 新規グループチャット** で2体を選び、グループ名を付けます。入力欄の **返信 → すべてのボット** を選ぶか、本文で `@everyone` と指定します。
 
 > タイマーアプリを作ります。設計さんは最小限の機能を三つ、レビューさんは見落としやすい操作を一つ挙げてください。
 
-新しい会話と Worker の設定でもモデルを選べます。Windows と WSL で Codex・Claude Code・agy の候補を取得できることを確認しました。候補は実行先の CLI とアカウントによって異なります。使いたいモデルが見つからないときは「再取得」を押すか、モデル ID を直接入力してください。
+グループ上部の **＋ → 新規スレッド** で別の会話を始めます。閉じたスレッドは右上のグループ名から開き直せます。入力中の宛先が1体なら、入力欄にそのボットのモデルと権限が表示されます。複数宛てのときは両方が隠れます。
+
+### モデル、推論レベルと権限を変更する
+
+- ボットの右上の歯車から **Agent とモデル** を開き、モデルと下段のスライダーで推論量を選びます。**権限** は設定一覧の次の行です。モデル、権限、プロジェクト、スイッチの変更はその場で保存します。名前や役割などの文章は **保存** で確定します。
+- ホームの入力欄でモデルを変更すると、ボットの既定にも反映されます。サイドチャットでの指定はその会話に、グループではそのスレッドの選択中の1体に適用されます。会話ごとの権限はボットに許可した範囲で変更できます。
+- 候補は実行ホストの CLI とアカウントによって異なります。**↻** で再取得するか、モデル ID を直接入力します。新しい会話と Worker でもモデルを選べます。
 
 左欄にも表示したい場合はレイアウト `bots` を選びます。通常のSpaces・AgentsとBotsの上下を矢印で入れ替えられます。標準レイアウトから `bots` を作れなかった場合も、タブで使えます。
 
@@ -154,8 +162,8 @@ export const hosts = [
 
 ## ボットごとの連携
 
-1. **Mods 設定 → Bots** で実行先を探し、**ボット名 → 連携** を選びます。ボットがなければ **＋ 新規ボット** で作成します。既存のボットはホームチャット右上の **連携** または **設定 → 連携** からも開けます。
-2. **＋ 追加** でサービスを探し、接続先を確認して追加します。標準で選べるのは GitHub です。信頼できる別の Herdr mod からも候補を登録できます。
+1. **Mods 設定 → Bots** で実行先を探し、**ボット名 → コネクター（連携）** を選びます。ボットがなければ **＋ 新規ボット** で作成します。既存のボットは会話右上の **コネクター** タブからも開けます。
+2. **＋ コネクターを追加**（接続済みなら **＋**）でサービスを探し、接続先を確認して追加します。標準で選べるのは GitHub です。信頼できる別の Herdr mod からも候補を登録できます。
 3. 接続ごとに **設定** と **外す** を選べます。解除は選んだホストのそのボットだけに適用されます。GitHub を外すと対応する受信一覧が消えます。会話、投稿、アカウントのログイン状態は残ります。左下のボタンを隠しても接続は続きます。
 
 [連携 mod の例](tests/desktop/pod-example/main.js)で外部と通信せずに登録と設定を試せます。通常の導入には含まれません。連携 mod は `herdr-pod.connectors.v1` に表示情報を登録し、自分の画面で接続先を選びます。共有値はほかの mod にも見えるので、認証情報は連携元で管理します。実行先にはボットごとに接続 ID、接続先の識別子と表示名を保存します。連携元が `bots.connectors.emit` でイベントを届けると、たとえば `pod-example.ready` を条件にオートメーションを動かせます。
@@ -175,12 +183,12 @@ export const hosts = [
 - Bots タブを開いている間は約1分ごとに確認します。「今すぐ受信」でも取得できます。オートメーションの「タブを閉じても実行する」を有効にすると hc のタイマーが確認を続けます。解除しても既存の会話や投稿は残ります。
 - オートメーションの「イベント」には `github.comment`、`github.review_comment`、`github.mentioned`、`github.issue_opened`、`github.issue_closed`、`github.pr_opened`、`github.pr_closed`、`github.pr_merged`、`github.workflow_finished`、`github.ci_passed`、`github.ci_failed`、`github.ci_finished` を指定できます。対象はそのボットの接続先です。コメントと Issue・PR は接続者自身が書いたもの、Actions は同じリポジトリの直近100件の完了分を見ます。CI は PR の各ワークフロー単位です。短時間に変わった状態をすべて取得できる保証はありません。
 
-### 0.1.1 の確認範囲
+### 複数ホストと GitHub の確認範囲
 
 | 機能 | 確認した範囲 |
 | --- | --- |
 | 複数ホスト | Windows 版 Herdr に Windows と WSL のボットを同時表示し、切り替えた後も下書きが分かれることを確認しました。`hc machine` 経由の読み書きと再接続は同じ PC の別セッションで確認しました。別の PC との通信は未確認です。 |
-| GitHub | 実際の GitHub でサインイン、ユーザー検索、PR 一覧の取得、接続設定と解除を確認しました。Projects、コメントからの依頼、返信、イベントは試験用の応答で確認しました。実際の GitHub へのコメント投稿は未確認です。 |
+| GitHub | 実際の GitHub でサインイン、ユーザー検索、PR 一覧の取得、接続設定と解除を確認しました。非公開 Issue に Pod から返信を1件投稿し、GitHub で本文と件数を確認しました。受信メンション、Projects、イベント、自動投稿の確認には試験データを使いました。 |
 
 ## 記録と権限
 

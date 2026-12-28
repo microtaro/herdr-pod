@@ -1,7 +1,13 @@
 use super::*;
 pub(super) mod changes;
 const CHAT_ROWS:&str="SELECT c.*, (SELECT due FROM continuations WHERE chat=c.id) AS resume_at, (SELECT MAX(id) FROM messages WHERE chat=c.id) AS latest,
+ (SELECT value FROM settings WHERE name='chat.permission/'||c.id) AS permission_choice,
+ (SELECT created FROM messages WHERE chat=c.id ORDER BY id DESC LIMIT 1) AS latest_at,
  (SELECT CASE WHEN manual_stop=1 AND delivery='failed' THEN 'stopped' ELSE delivery END FROM messages WHERE chat=c.id AND delivery!='saved' ORDER BY id DESC LIMIT 1) AS last_delivery,
+ (SELECT CASE WHEN m.delivery IN ('sent','failed') AND m.manual_stop=0 AND m.purpose NOT IN ('look','tidy','checkback')
+             AND (m.delivery='failed' OR coalesce(m.error,'')='')
+             THEN m.id || ':' || CASE WHEN m.role='automation' THEN 'automation' ELSE c.kind END END
+   FROM messages m WHERE m.chat=c.id AND m.delivery!='saved' ORDER BY m.id DESC LIMIT 1) AS result_key,
  (SELECT COUNT(*) FROM messages WHERE chat=c.id AND id>c.seen AND role IN ('agent','peer','report','answer','failure')) AS unread,
  (SELECT COUNT(*) FROM messages WHERE chat=c.id AND delivery='running') AS running,
  (SELECT COUNT(*) FROM messages WHERE chat=c.id AND delivery='queued') AS queued FROM chats c";
@@ -189,7 +195,7 @@ impl Store {
         Ok(b)
     }
     pub fn chat(&self, k: &str) -> Result<V> {
-        self.one("SELECT * FROM chats WHERE id=?", [k])
+        self.one("SELECT c.*, (SELECT value FROM settings WHERE name='chat.permission/'||c.id) AS permission_choice FROM chats c WHERE c.id=?", [k])
     }
     pub fn ready(&self, c: &V) -> Result<()> {
         ensure!(self.features()?.bots, "この実行先の Bots はオフです");
@@ -215,9 +221,14 @@ impl Store {
             model.len() <= 160 && !model.starts_with('-'),
             "モデル名を確認してください"
         );
+        let effort = p["effort"].as_str();
+        ensure!(
+            effort.is_none_or(|e| models::valid_effort(a, e)),
+            "推論量を確認してください"
+        );
         self.exec(
-            "INSERT INTO chats(id,bot,title,kind,parent,room,item,cwd,agent,model,created) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-            params![id, b["id"], text(title, 400)?, kind, p["parent"], p["room"], p["item"], p["cwd"].as_str().unwrap_or(b.s("home")), a, model, now()],
+            "INSERT INTO chats(id,bot,title,kind,parent,room,item,cwd,agent,model,agent_effort,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            params![id, b["id"], text(title, 400)?, kind, p["parent"], p["room"], p["item"], p["cwd"].as_str().unwrap_or(b.s("home")), a, model, effort, now()],
         )?;
         Ok(id)
     }
@@ -303,7 +314,7 @@ impl Store {
         for (k, sql) in [
             (
                 "bots",
-                "SELECT id,name,home,face,outfit,color,folder,project,agent,model,paused,muted,archived,created,revision,delegate,effort,permission,idle,follow,position,portrait,emoji,avatar_revision,auto_tidy,stale_days FROM bots ORDER BY position,created,rowid",
+                "SELECT id,name,home,face,outfit,color,folder,project,agent,model,paused,muted,archived,created,revision,delegate,effort,permission,idle,follow,position,portrait,emoji,avatar_revision,auto_tidy,stale_days,CASE WHEN json_valid(preferences) THEN json_extract(preferences,'$.notifications') END AS notification_prefs FROM bots ORDER BY position,created,rowid",
             ),
             (
                 "chats",
@@ -417,6 +428,20 @@ impl Store {
                 out["book"] = queries::book(self, &c, &p["book"])?;
             }
             out["messages"] = self.transcript(&c, p)?;
+            if p.yes("persona")
+                && matches!(c.s("kind"), "home" | "chat")
+                && out["messages"].as_array().is_some_and(Vec::is_empty)
+            {
+                let file = files::browse(self, &json!({"bot":c["bot"],"parts":["SOUL.md"]}))
+                    .unwrap_or_default();
+                let soul = file.s("text").replace("\r\n", "\n");
+                let summary = soul
+                    .split("\n\n")
+                    .map(str::trim)
+                    .find(|p| !p.is_empty() && !p.starts_with('#'))
+                    .unwrap_or_default();
+                out["persona"] = json!({"chat":id,"text":cut(summary,320)});
+            }
         }
         if p.yes("editor") {
             out["choices"] = queries::agents(self)?;
@@ -468,6 +493,15 @@ impl Store {
             "portrait" => return files::portrait(p),
             "models.list" => return models::list(self, p.field("agent", 80)?),
             "skills" => return files::skills(self, p, None),
+            "home.browse" => return files::browse(self, p),
+            "memory.draft" => return memory::draft(self, p),
+            "template.parts" => {
+                let packages: V = serde_json::from_str(include_str!("../templates/packages.json"))?;
+                return packages
+                    .get(p.field("id", 128)?)
+                    .cloned()
+                    .context("テンプレートが見つかりません");
+            }
             "doctor" => return runtime::doctor(self),
             "recover" => return runtime::recover(self),
             "snapshot" => return self.tx(false, || self.snapshot(p)),
@@ -494,6 +528,18 @@ impl Store {
                 );
                 if p.yes("toolSummary") {
                     profile["toolState"] = mcp::info(self, p, "bots.tools.list")?;
+                    profile["maintenance"] = tidy::view(self, p.s("bot"))?;
+                    let topics = files::browse(self, &json!({"bot":p["bot"],"parts":["memory"]}))
+                        .unwrap_or_default();
+                    profile["topicFiles"] = json!(
+                        topics["entries"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|e| !e.yes("directory") && e.s("name").ends_with(".md"))
+                            .map(|e| e.s("name"))
+                            .collect::<Vec<_>>()
+                    );
                     profile.as_object_mut().unwrap().remove("tools");
                 }
                 return Ok(profile);
@@ -605,10 +651,102 @@ impl Store {
                 return dock::change(self, op, p, fx);
             }
             "skill.link" => return files::skills(self, p, Some(p.yes("link"))),
+            "bot.controls" => {
+                // Don't submit unrelated text, tool or project drafts with a switch.
+                let id = p.field("bot", 128)?;
+                let mut updates = p["updates"].clone();
+                let values = updates.as_object_mut().context("設定の項目がありません")?;
+                ensure!(
+                    !values.is_empty()
+                        && values.keys().all(|key| matches!(
+                            key.as_str(),
+                            "agent"
+                                | "launch"
+                                | "projectId"
+                                | "permission"
+                                | "muted"
+                                | "paused"
+                                | "notifications"
+                                | "itemsStale"
+                                | "lookAround"
+                                | "tidyUp"
+                        )),
+                    "設定の項目を確認してください"
+                );
+                if let Some(project) = values.get("projectId") {
+                    ensure!(
+                        project.is_string() || project.is_null(),
+                        "プロジェクトを確認してください"
+                    );
+                    values.insert("projectSecretGrants".to_owned(), json!([]));
+                }
+                let permission = values.remove("permission");
+                if let Some(level) = &permission {
+                    ensure!(
+                        matches!(level.as_str(), Some("standard" | "ask" | "read")),
+                        "権限設定を確認してください"
+                    );
+                    values.insert(
+                        "permissionMode".to_string(),
+                        if level == "ask" {
+                            level.clone()
+                        } else {
+                            V::Null
+                        },
+                    );
+                }
+                let mut edit =
+                    catalog::input(self, "bots.update", json!({"bot":id,"updates":updates}))?;
+                ensure!(
+                    edit["revision"] == p["revision"],
+                    "ほかの画面で設定が更新されました。開き直してください"
+                );
+                if let Some(level) = permission {
+                    edit["permission"] = level;
+                }
+                let info = self.save_bot(&edit)?;
+                catalog::apply(self, &edit, &info, fx)?;
+                let row = self.bot(id)?;
+                return Ok(
+                    json!({"bot":id,"revision":row["revision"],"project":row["project"],"delegate":row.yes("delegate")}),
+                );
+            }
             "bot.save" => {
                 if let Some(existing) = catalog::claimed(self, p)? {
                     return Ok(existing);
                 }
+                // Keep the profile revision, file hashes and the owner's schedule
+                // choices in one transaction. Only the edited rows are applied.
+                let edit;
+                let p = if let Some(changes) = p.get("editorUpdates") {
+                    ensure!(
+                        p["bot"].is_string()
+                            && changes
+                                .as_object()
+                                .is_some_and(|m| m.keys().all(|k| matches!(
+                                    k.as_str(),
+                                    "paused"
+                                        | "muted"
+                                        | "itemsStale"
+                                        | "lookAround"
+                                        | "tidyUp"
+                                        | "notifications"
+                                ))),
+                        "ボット設定の項目を確認してください"
+                    );
+                    let options = catalog::input(
+                        self,
+                        "bots.update",
+                        json!({"bot":p["bot"],"updates":changes}),
+                    )?;
+                    let mut merged = p.clone();
+                    merged["newPreferences"] = options["newPreferences"].clone();
+                    merged["changedFields"] = changes.clone();
+                    edit = merged;
+                    &edit
+                } else {
+                    p
+                };
                 let info = self.save_bot(p)?;
                 catalog::apply(self, p, &info, fx)?;
                 if !p.s("importFolder").is_empty() && p["bot"].is_null() {
@@ -910,10 +1048,7 @@ impl Store {
             "役割または記憶が長すぎます"
         );
         let e = p.s("effort");
-        ensure!(
-            matches!(e, "" | "low" | "medium" | "high" | "xhigh" | "max"),
-            "推論量を確認してください"
-        );
+        ensure!(models::valid_effort(a, e), "推論量を確認してください");
         let perm = p["permission"].as_str().unwrap_or("standard");
         ensure!(
             matches!(perm, "standard" | "ask" | "read"),
@@ -987,6 +1122,14 @@ impl Store {
                     "UPDATE chats SET agent=?,model=?,session=NULL WHERE bot=? AND kind='home'",
                     params![a, model, id],
                 )?;
+            }
+            if old.s("agent") != a || old.s("model") != model || old.s("effort") != e {
+                chats::reset_group_choices(self, id)?;
+            }
+            // A change on the bot page replaces the Home and group choices.
+            // An unrelated profile edit must leave that choice intact.
+            if old.s("permission") != perm || old.s("agent") != a {
+                self.exec("DELETE FROM settings WHERE name IN (SELECT 'chat.permission/'||id FROM chats WHERE bot=? AND kind IN ('home','group'))",[id])?;
             }
             self.exec("UPDATE bots SET name=?,face=?,color=?,folder=?,project=?,agent=?,model=?,delegate=?,revision=revision+1 WHERE id=?", params![name, face, color, folder, project, a, model, delegate, id])?;
             self.update_note(&old, "SOUL.md", role)?;

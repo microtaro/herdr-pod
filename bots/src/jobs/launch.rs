@@ -221,7 +221,11 @@ pub(super) fn choices(d: &V, c: &V, b: &V) -> Result<V> {
         } else {
             c["model"].clone()
         };
-        out["effort"] = b["effort"].clone();
+        out["effort"] = if bot {
+            b["effort"].clone()
+        } else {
+            provider::settings(c, b, &V::Null)["effort"].clone()
+        };
     } else {
         out["model"] = json!("");
         out["effort"] = json!("");
@@ -234,6 +238,9 @@ pub(super) fn choices(d: &V, c: &V, b: &V) -> Result<V> {
         &d["launchSetupPatch"]["choices"]
     };
     if let Some(v) = prefs["model"].as_str().or(setup["model"].as_str()) {
+        if out["model"] != v {
+            out["effort"] = json!("");
+        }
         out["model"] = json!(v);
     }
     if let Some(v) = prefs["options"]["effort"]
@@ -253,6 +260,12 @@ pub(super) fn choices(d: &V, c: &V, b: &V) -> Result<V> {
             );
             extras(a, raw, &mut out)?;
         }
+    }
+    if matches!(a, "codex" | "claude") {
+        ensure!(
+            models::valid_effort(a, out.s("effort")),
+            "推論量を確認してください"
+        );
     }
     Ok(out)
 }

@@ -1,11 +1,20 @@
+import { firstMessage } from "./first-message.js";
+import { groupAudience } from "./mentions.js";
+import { groupStart, mentionMenu } from "./group-mentions.js";
+import { threadTabs, tabChoices } from "./thread-tabs.js";
+import { composerOptions } from "./composer-options.js";
+import { groupFace, groupMembers, replyLabel, replyPicker } from "./groups.js";
+import { agentName } from "./launch-options.js";
 import { hostPath, hostName } from "./host.js";
 import { modelPicker } from "./model-picker.js";
 import { openConnectors } from "./connectors.js";
 import { div } from "gpui-kit";
-import { TextView } from "gpui-base";
+import { Popup, TextView } from "gpui-base";
 import { run, pickFiles, spaces } from "herdr";
-import { termFor, dateTime, stamp, eventNames, names, groupPeerLine } from "./model.js";
+import { termFor, dateTime, stamp, eventNames, names, groupPeerLine, unaskedGroupPost } from "./model.js";
 import {
+  agentIcon,
+  icon,
   col,
   row,
   fill,
@@ -69,13 +78,7 @@ export function lastIndex(v) {
   const d = v.data;
   const here = (event) =>
     event.chat === v.cid || (v.room && d.chats.find((c) => c.id === event.chat)?.room === v.room.id);
-  return Math.max(
-    0,
-    d.messages.length -
-      pairedMessages(v, d.messages).size +
-      d.streams.filter(here).length +
-      d.approvals.filter(here).length,
-  );
+  return Math.max(0, d.messages.length - pairedMessages(v, d.messages).size + d.streams.filter(here).length);
 }
 // ACP may repeat the command in title, args and rawInput. Keep the full request accessible.
 function approvalText(v, a) {
@@ -114,6 +117,65 @@ function approvalText(v, a) {
   return panel;
 }
 
+function setupStatus(v, setup) {
+  const t = theme(),
+    agent = agentName(v.chat.agent),
+    b = v.bot;
+  const panel = col(12).px(14).py(14).w_full().max_w(398).rounded(12).bg(t.raised);
+  const heading = col(3)
+    .flex_1()
+    .child(clip(b.name).font_semibold())
+    .child(
+      small(setup.failed ? "セットアップを完了できませんでした" : "新しいボット · " + agent + " を使用"),
+    );
+  panel.child(row(10).child(avatar(b, 44)).child(heading)).child(line());
+  const step = (name, state) =>
+    row(8)
+      .child(
+        small(
+          { done: "✓", waiting: "○", working: "◌", error: "!" }[state],
+          state === "error" ? t.blocked : state === "waiting" ? t.muted : t.accent,
+        ).w(13),
+      )
+      .child(clip(name));
+  const launched = setup.started || setup.activities.length;
+  panel
+    .child(step("ボットを作成", "done"))
+    .child(
+      step(
+        agent + " を起動",
+        launched ? "done" : setup.failed ? "error" : setup.pending ? "waiting" : "working",
+      ),
+    )
+    .child(
+      step(
+        "最初のメッセージ",
+        setup.failed && launched ? "error" : setup.failed || !launched ? "waiting" : "working",
+      ),
+    );
+  if (setup.activities.length) {
+    panel.child(line()).child(small(setup.failed ? "実行環境の確認" : "実行環境を確認しています…"));
+    for (const name of setup.activities) panel.child(small("・" + name, t.foreground));
+  }
+  if (setup.failed) {
+    if (setup.detail) {
+      panel
+        .child(small(setup.detail, t.blocked))
+        .child(button("copy-setup-error", "詳細をコピー", (c) => c.write_to_clipboard(setup.detail)));
+    }
+    if (setup.retry && !b.paused)
+      panel.child(
+        button(
+          "retry-greeting",
+          "再試行",
+          (cx) => v.request(cx, "bots.kickoff.retry", { bot: b.id }),
+          "primary",
+        ),
+      );
+  }
+  return row().justify_center().py(15).child(panel);
+}
+
 function entries(v) {
   const d = v.data,
     t = theme();
@@ -122,23 +184,25 @@ function entries(v) {
     .px(18)
     .pt(12)
     .gap(14);
-  const messages = d.messages || [];
-
-  if (!messages.length) {
-    body.child(
-      col(10)
-        .pt(38)
-        .items_center()
-        .child(avatar(v.bot, 62))
-        .child(title(v.room?.name || v.bot.name))
-        .child(
-          small(
-            v.room?.mode === "mention"
-              ? "宛先を選択するか @ で呼びかけてください。"
-              : "最初のメッセージで会話を始めます。",
+  const { messages, setup } = firstMessage(d.messages || []);
+  if (setup) body.child(setupStatus(v, setup));
+  else if (!messages.length) {
+    if (v.room) groupStart(v, body);
+    else if (["home", "chat"].includes(v.chat.kind)) {
+      const description = d.persona?.chat === v.cid ? d.persona.text : "";
+      body.justify_center().child(
+        col(10)
+          .items_center()
+          .child(avatar(v.bot, 56))
+          .child(title(v.bot.name + " とチャットを開始する"))
+          .child(
+            small(
+              description ||
+                v.bot.name + " に何でも聞いてください。大切なことはチャットをまたいで覚えています。",
+            ).max_w(449),
           ),
-        ),
-    );
+      );
+    }
   }
   const paired = pairedMessages(v, messages);
   for (const m of messages) {
@@ -153,7 +217,11 @@ function entries(v) {
           : d.bots.find((bot) => bot.id === actor?.bot) || v.bot;
     const group = col(5).flex_none();
     if (m.roomLine) {
-      group.child(row().justify_center().child(small(m.roomLine === true ? m.body : groupPeerLine(m.roomLine))));
+      group.child(
+        row()
+          .justify_center()
+          .child(small(m.roomLine === true ? m.body : groupPeerLine(m.roomLine))),
+      );
     } else if (m.card?.botImportPlan) {
       const plan = m.card.botImportPlan,
         key = "import-" + m.id;
@@ -238,7 +306,8 @@ function entries(v) {
       );
     } else if (m.role === "owner") {
       group.items_end();
-      if (v.room) group.child(small("宛先  " + [b.name, ...(m.copies || []).map((x) => x.name)].join("、")));
+      if (v.room && !unaskedGroupPost(m))
+        group.child(small("宛先  " + [b.name, ...(m.copies || []).map((x) => x.name)].join("、")));
       group
         .child(
           div()
@@ -274,7 +343,10 @@ function entries(v) {
           div()
             .pl(1)
             .child(
-              TextView.markdown("message-" + m.id + (expanded ? "-full" : ""), expanded ? v.fullTurn.body : m.body)
+              TextView.markdown(
+                "message-" + m.id + (expanded ? "-full" : ""),
+                expanded ? v.fullTurn.body : m.body,
+              )
                 .raw_html(false)
                 .selectable(true),
             ),
@@ -288,17 +360,22 @@ function entries(v) {
               return;
             }
             const room = v.room.id;
-            v.request(cx, "bots.groups.turnRows", {
-              groupId: v.room.main || room,
-              threadId: v.room.main ? room : undefined,
-              operationId: m.turnId,
-            }, (response) => {
-              if (v.room?.id !== room) return;
-              const item = response.items.find((row) => row.itemId === "message-" + m.id);
-              const body = item?.body?.blocks?.find((block) => block.type === "text")?.text;
-              if (body) v.fullTurn = { operation: m.turnId, body };
-              else v.error = "この返信の詳細を取得できませんでした";
-            });
+            v.request(
+              cx,
+              "bots.groups.turnRows",
+              {
+                groupId: v.room.main || room,
+                threadId: v.room.main ? room : undefined,
+                operationId: m.turnId,
+              },
+              (response) => {
+                if (v.room?.id !== room) return;
+                const item = response.items.find((row) => row.itemId === "message-" + m.id);
+                const body = item?.body?.blocks?.find((block) => block.type === "text")?.text;
+                if (body) v.fullTurn = { operation: m.turnId, body };
+                else v.error = "この返信の詳細を取得できませんでした";
+              },
+            );
           }),
         );
     }
@@ -371,6 +448,10 @@ function entries(v) {
         );
     }
     body.child(group);
+    if (v.room && unaskedGroupPost(m))
+      body.child(
+        small("どのボットにも依頼していません。@名前 でボットをメンションするか、「返信」の設定を変更してください。").flex_none(),
+      );
   }
   if (!v.page) {
     const here = (c) => c && (c.id === v.cid || (v.room && c.room === v.room.id));
@@ -390,6 +471,24 @@ function entries(v) {
           .child(div().child(stream.body)),
       );
     }
+  }
+  // ScrollHandle reveals a direct child, excluding the container's padding.
+  // An end marker keeps the end test true when the next streamed row arrives.
+  if (messages.length) body.child(div().flex_none().h(1));
+  return body;
+}
+
+function approvalDock(v, container) {
+  const d = v.data;
+  const here = (c) => c && (c.id === v.cid || (v.room && c.room === v.room.id));
+  const body = col(4)
+    .id("approval-dock")
+    .px(14)
+    .pb(5)
+    .flex_none()
+    .max_h(Math.max(100, Math.round(v.height * 0.42)))
+    .overflow_y_scroll();
+  if ((d.approvals || []).some((a) => here(d.chats.find((c) => c.id === a.chat)))) {
     for (const a of d.approvals || []) {
       const c = d.chats.find((c) => c.id === a.chat);
       if (!here(c)) continue;
@@ -491,73 +590,124 @@ function entries(v) {
           ),
       );
     }
+    container.child(body);
   }
-  // ScrollHandle reveals a direct child, excluding the container's padding.
-  // An end marker keeps the end test true when the next streamed row arrives.
-  if (messages.length) body.child(div().flex_none().h(1));
-  return body;
 }
 
-function recipient(v, bot) {
-  return button(
-    "member-" + bot.id,
-    row().child(avatar(bot, 20)).child(bot.name),
-    () => {
-      if (v.mode === "home" && !v.members.length) v.targetRevision = v.room?.revision;
-      if (v.members.includes(bot.id)) v.members = v.members.filter((id) => id !== bot.id);
-      else v.members.push(bot.id);
-      if (!v.members.length) v.targetRevision = null;
-      if (
-        v.mode === "room" &&
-        v.roomAction !== "room.update" &&
-        (!v.replyMode || (!["all", "mention"].includes(v.replyMode) && !v.members.includes(v.replyMode)))
-      )
-        v.replyMode = v.members[0] || "";
-    },
-    v.members.includes(bot.id) ? "selected" : "quiet",
-  );
-}
-
-export function newChat(v) {
-  const group = v.mode === "room";
-  const body = scroll("new-chat")
-    .p(20)
-    .child(
-      title(
-        !group
-          ? "新しい会話"
-          : v.roomAction === "room.update"
-            ? "グループ設定"
-            : v.roomAction === "room.thread"
-              ? "新しいスレッド"
-              : "グループチャット",
-      ),
-    )
-    .child(form("名前", v.inputs.title));
-  if (!group && v.bot) {
-    const chosen = v.nextAgent || v.bot.agent;
-    body
+export function newChat(v, anchored = false) {
+  const t = theme();
+  const frame = col().flex_1().items_center().justify_center().p(10).bg(t.background);
+  if (!v.chatExtra) {
+    const sheet = col(4)
+      .when(anchored, (el) => el.w(Math.min(316, Math.max(232, v.width - 16))))
+      .when(!anchored, (el) => el.w_full().max_w(325))
+      .max_h(Math.max(166, v.height - 24))
+      .bg(t.surface)
+      .rounded(12)
+      .p(9)
+      .border_1()
+      .border_color(t.border)
+      .shadow_lg();
+    sheet.child(
+      row(3)
+        .child(field(v.inputs.chatAgentSearch).flex_1())
+        .child(button("abort", "×", () => v.dismiss())),
+    );
+    sheet.child(line()).child(
+      small(v.bot.name + " · サイドチャット")
+        .px(8)
+        .pt(6),
+    );
+    const q = v.inputs.chatAgentSearch.value().trim().toLowerCase();
+    const choice = tabChoices(v, sheet, q);
+    const list = col(1)
+      .id("agents-for-chat")
+      .overflow_y_scrollbar()
+      .max_h(286)
+      .track_scroll(v.tabSearchScroll);
+    const matches = q
+      ? v.data.chats.filter((c) => c.bot === v.bot.id && !c.room && c.title.toLowerCase().includes(q))
+      : [];
+    for (const chat of matches)
+      list.child(
+        choice(
+          "find-" + chat.id,
+          row()
+            .flex_1()
+            .child(icon("chats", 14))
+            .child(clip(chat.title))
+            .child(small(chat.closed ? "履歴" : "開く")),
+          (c) => v.select(c, chat.id),
+        ),
+      );
+    const entries = (v.agentOptions || []).filter((a) =>
+      !q
+        ? a.installed || a.agent === v.bot.agent
+        : (agentName(a.agent) + " " + a.agent).toLowerCase().includes(q),
+    );
+    if (!entries.length && !matches.length)
+      list.child(small(q ? "該当する会話や Agent がありません。" : "利用可能な Agent がありません。").p(8));
+    for (const a of entries) {
+      const name = a.agent === "claude" ? "Claude Code" : agentName(a.agent);
+      const info = row().flex_1().child(agentIcon(a.agent)).child(clip(name));
+      if (!a.installed) info.child(small("未検出"));
+      list.child(
+        choice(
+          "create-chat-" + a.agent,
+          info,
+          (cx) => {
+            if (!a.installed || v.busy) return;
+            v.request(cx, "chat.new", { bot: v.bot.id, agent: a.agent, title: name + " Chat" }, (r, c) =>
+              v.select(c, r.chat),
+            );
+          },
+          !!a.installed,
+        )
+          .opacity(a.installed ? 1 : 0.56)
+          .tooltip(a.path || "実行環境で未検出"),
+      );
+    }
+    sheet
+      .child(list)
+      .child(line())
       .child(
-        row()
-          .flex_wrap()
-          .children(
-            v.providers(chosen).map((agent) =>
-              button(
-                "ag-" + agent,
-                agent,
-                () => {
-                  if (agent !== chosen) {
-                    v.inputs.chatModel.set_value("");
-                    v.openModels = null;
-                  }
-                  v.nextAgent = agent;
-                },
-                chosen === agent ? "selected" : "quiet",
-              ),
-            ),
-          ),
+        button("extended", "モデル・名前・作業場所を指定…", () => {
+          v.chatExtra = true;
+          v.editorFocus.focus();
+        }),
       )
-      .child(modelPicker(v, "chatModel", chosen, chosen === v.bot.agent ? v.bot.model : ""));
+      .child(
+        button("settings-chat", row().child(icon("gear")).child("Agent 設定…"), (cx) =>
+          v.loadEditor(cx, "agent"),
+        ),
+      );
+    return anchored
+      ? sheet.id("chat-picker").on_mouse_down_out((e, c) => {
+          if (e.button === "left") {
+            v.dismiss();
+            c.stop_propagation();
+            c.notify();
+          }
+        })
+      : frame.child(sheet);
+  }
+  const wrapper = col()
+    .w_full()
+    .max_w(500)
+    .max_h(Math.max(220, v.height - 32))
+    .h(532)
+    .bg(t.surface)
+    .rounded(12)
+    .border_1()
+    .border_color(t.border)
+    .overflow_hidden();
+  const body = scroll("new-chat")
+    .p(16)
+    .child(title("新しい会話"))
+    .child(form("名前（任意）", v.inputs.title));
+  if (v.bot) {
+    const chosen = v.nextAgent || v.bot.agent;
+    body.child(small("Agent")).child(modelPicker(v, "chatModel", chosen === v.bot.agent ? v.bot.model : ""));
     body.child(small("作業場所"));
     body.child(
       button(
@@ -580,7 +730,9 @@ export function newChat(v) {
           () => {
             v.takeFolder = sp.folder;
             v.takeSpace = v.host.machine ? sp.id.slice(v.host.machine.length + 1) : sp.id;
-            v.takeFrom = v.data.workspaces?.find((w) => w.folder === sp.folder || v.spaceId(w.space) === sp.id);
+            v.takeFrom = v.data.workspaces?.find(
+              (w) => w.folder === sp.folder || v.spaceId(w.space) === sp.id,
+            );
             v.confirmTransfer = false;
           },
           v.takeSpace === sp.id && v.takeFolder === sp.folder ? "selected" : "quiet",
@@ -612,111 +764,38 @@ export function newChat(v) {
         )
         .child(small(v.takeHome ? "ホームに作業場所と依頼文を送ります。" : "新しい会話で作業を開始します。"));
   }
-  if (group) {
-    body.child(form("フォルダー", v.inputs.folder)).child(small("メンバーを1〜32人選択"));
-    const bots = v.data.bots.filter((b) => !b.archived);
-    body.child(
-      row()
-        .flex_wrap()
-        .children(bots.map((b) => recipient(v, b))),
-    );
-    body.child(small("宛先の指定がないときに応答する人"));
-    const modes = [
-      ["mention", "@ 指定のみ"],
-      ["all", "全員"],
-      ...bots.filter((b) => v.members.includes(b.id)).map((b) => [b.id, b.name]),
-    ];
-    body.child(
-      row()
-        .flex_wrap()
-        .children(
-          modes.map(([id, label]) =>
-            button(
-              "default-" + id,
-              label,
-              () => {
-                v.replyMode = id;
-              },
-              v.replyMode === id ? "selected" : "quiet",
-            ),
-          ),
-        ),
-    );
-    if (v.roomAction === "room.update") {
-      body.child(
-        row().children(
-          [-1, 1].map((dir) =>
-            button("shift-room-" + dir, dir < 0 ? "上へ" : "下へ", (cx) => {
-              const ids = v.data.rooms.map((r) => r.id);
-              const i = ids.indexOf(v.room.id);
-              if (i + dir < 0 || i + dir >= ids.length) return;
-              ids.splice(i, 1);
-              ids.splice(i + dir, 0, v.room.id);
-              v.request(cx, "order", { kind: "room", ids });
-            }),
-          ),
-        ),
-      );
-      body.child(
-        button(
-          "delete-room",
-          "グループを閉じる",
-          (cx) =>
-            v.confirmAction(
-              cx,
-              "room.delete",
-              { room: v.room.id },
-              "グループの実行を止めて一覧から取り除きますか？ 履歴は残ります。",
-            ),
-          "warn",
-        ),
-      );
-      body.child(
-        button(
-          "purge-room",
-          "グループと履歴を削除",
-          (cx) => v.removeRecords(cx, "bots.groups.delete", { room: v.room.id }),
-          "warn",
-        ),
-      );
-    }
-  }
-  return body.child(
+  body.child(
     row()
-      .child(button("return", "戻る", () => v.dismiss()))
+      .child(
+        button("return", "戻る", () => {
+          v.chatExtra = false;
+        }),
+      )
       .child(fill())
       .child(
         button(
           "start",
-          group && v.roomAction === "room.update"
-            ? "保存"
-            : !group && v.takeFolder
-              ? "作業を引き継ぐ"
-              : "作成",
+          v.takeFolder ? "作業を引き継ぐ" : "作成",
           (cx) => {
-            if (!group && v.takeFolder && v.takeFrom && !v.confirmTransfer) {
+            if (v.takeFolder && v.takeFrom && !v.confirmTransfer) {
               v.error = "担当の移動を確認してください";
               return;
             }
             v.request(
               cx,
-              group ? v.roomAction || "room.create" : v.takeFolder ? "chat.take" : "chat.new",
+              v.takeFolder ? "chat.take" : "chat.new",
               {
                 bot: v.bot?.id,
-                room: v.room?.id,
-                revision: group && v.roomAction === "room.update" ? v.editRevision : undefined,
-                mode: v.replyMode,
-                name: v.inputs.title.value(),
-                title: v.inputs.title.value(),
-                members: v.members,
-                folder: group ? v.inputs.folder.value() : v.takeFolder,
-                space: !group && v.takeFolder ? v.takeSpace : undefined,
+                title: v.inputs.title.value().trim() || agentName(v.nextAgent || v.bot.agent) + " Chat",
+                folder: v.takeFolder,
+                space: v.takeFolder ? v.takeSpace : undefined,
                 from: v.takeFrom?.chat,
                 fromStamp: v.takeFrom?.created,
                 body: v.inputs.takeover.value(),
                 home: !!v.takeHome,
                 agent: v.nextAgent || undefined,
                 model: v.inputs.chatModel.value().trim() || undefined,
+                effort: v.chatEffortChosen ? v.chatEffort : undefined,
               },
               (r, c) => v.select(c, r.chat),
             );
@@ -725,6 +804,64 @@ export function newChat(v) {
         ),
       ),
   );
+  return frame.child(wrapper.child(body));
+}
+
+function chatTabs(v, head) {
+  const t = theme(),
+    current = v.chat;
+  const chats = v.data.chats
+    .filter(
+      (ch) =>
+        ch.bot === v.bot.id && ["home", "chat"].includes(ch.kind) && (!ch.closed || current.id === ch.id),
+    )
+    .sort((a, b) => Number(b.kind === "home") - Number(a.kind === "home") || a.created - b.created);
+  const home = chats.find((c) => c.kind === "home");
+  const tabs = row(3).id("bot-chat-tabs").min_w(0).overflow_x_scroll();
+  for (const ch of chats) {
+    const active = ch.id === current.id;
+    const name = ch.kind === "home" ? "ホーム" : ch.title;
+    const tab = row(0)
+      .flex_none()
+      .rounded(7)
+      .when(active, (e) => e.bg(t.selected));
+    tab.child(
+      button(
+        "to-chat-" + ch.id,
+        row(5)
+          .child(avatar(v.bot, 16))
+          .child(
+            clip(name)
+              .max_w(128)
+              .when(active, (e) => e.font_semibold()),
+          )
+          .when(!active && !!ch.unread, (e) => e.child(small("●", t.accent))),
+        (cx) => {
+          if (!active) v.switchChat(cx, (c) => v.select(c, ch.id));
+        },
+      )
+        .py(4)
+        .tooltip(name),
+    );
+    if (ch.kind === "chat" && !ch.closed)
+      tab.child(
+        button("close-tab-" + ch.id, "×", (cx) =>
+          v.switchChat(cx, (c) =>
+            v.request(c, "chat.close", { chat: ch.id }, (_, a) => {
+              if (ch.id === v.cid && home) v.select(a, home.id);
+            }),
+          ),
+        )
+          .px(5)
+          .py(3)
+          .tooltip("チャットを閉じる"),
+      );
+    tabs.child(tab);
+  }
+  const add = button("add-tab", "＋", (c) => v.switchChat(c, () => v.beginChat())).tooltip("新しいチャット");
+  const picker = Popup.new("add-chat-popup", add).anchor("top_left");
+  if (v.mode === "chat" && !v.chatExtra) picker.content(newChat(v, true));
+  head.child(tabs).child(picker).child(fill());
 }
 
 export function conversation(v) {
@@ -741,43 +878,20 @@ export function conversation(v) {
       .child(button("start-first", "＋ 新規ボット", () => v.edit(null), "primary"));
   const term = termFor(ch, v.terms);
   const body = col(0).flex_1().bg(t.surface);
-  const head = bar().child(clip(v.room?.name || ch.title).font_semibold());
+  const head = bar();
+  if (!v.room && ["home", "chat"].includes(ch.kind)) chatTabs(v, head);
+  else if (v.room) threadTabs(v, head);
+  else head.child(clip(ch.title).font_semibold());
   if (term && !v.room)
     head.child(button("peek", "端末", () => run("terminal.peek", { terminal: term.remote || term.address })));
   if (!v.room && (term || ch.running || ch.queued))
     head.child(
-        button("stop", "停止", (cx) =>
-          v.confirmAction(cx, "stop", { chat: v.cid }, "この端末を停止し、保留中の依頼を取り消しますか？"),
-        ),
-      );
-  if (v.room) {
-    const edit = (action) => {
-      v.roomAction = action;
-      v.editRevision = v.room.revision;
-      v.replyMode = v.room.mode;
-      v.members = v.data.chats
-        .filter(
-          (c) => c.room === v.room.id && !c.closed && v.data.bots.some((b) => b.id === c.bot && !b.archived),
-        )
-        .map((c) => c.bot);
-      i.folder.set_value(v.room.folder);
-      i.title.set_value(action === "room.update" ? v.room.name : "");
-      v.mode = "room";
-    };
-    head
-      .child(button("room-edit", "設定", () => edit("room.update")))
-      .child(button("room-thread", "＋ スレッド", () => edit("room.thread")))
-      .child(
-        button("room-stop", "全員停止", (cx) =>
-          v.confirmAction(
-            cx,
-            "room.stop",
-            { room: v.room.id },
-            "このグループの全員の処理と保留中の依頼を停止しますか？",
-          ),
-        ),
-      );
-  }
+      button("stop", "停止", (cx) =>
+        v.confirmAction(cx, "stop", { chat: v.cid }, "この端末を停止し、保留中の依頼を取り消しますか？"),
+      ),
+    );
+  if (v.room && v.narrow)
+    head.child(button("room-edit", icon("gear"), () => v.beginGroup("room.update")).tooltip("グループ設定…"));
   if (!v.room && ch.kind !== "home")
     head.child(
       button("rename", "名前", () => {
@@ -785,13 +899,13 @@ export function conversation(v) {
         v.renaming = !v.renaming;
       }),
     );
-  if (!v.room && ch.kind !== "home")
+  if (!v.room && ch.kind !== "home" && (ch.kind !== "chat" || ch.closed))
     head.child(
       button("close", ch.closed ? "再開" : "閉じる", (cx) => v.request(cx, "chat.close", { chat: v.cid })),
     );
-  if (!v.room && ch.kind === "home")
+  if (v.narrow && !v.room && ch.kind === "home")
     head.child(button("connectors", "連携", (cx) => openConnectors(v, cx, b.id)));
-  if (!v.room) head.child(button("settings", "設定", (cx) => v.loadEditor(cx)));
+  if (v.narrow && !v.room) head.child(button("settings", "設定", (cx) => v.loadEditor(cx)));
   body.child(head);
   if (ch.kind === "chat" && ch.cwd !== b.home)
     body.child(
@@ -834,9 +948,11 @@ export function conversation(v) {
             "worktree",
             "作業場所を開く",
             () =>
-              !v.host.primary && !v.host.machine ? v.error = "この作業場所は " + v.host.name + " で開いてください。" : space
-                ? run("space.select", { id: space.id })
-                : run("space.new", { name: ch.title, folder: ch.cwd, machine: v.host.machine || "" }),
+              !v.host.primary && !v.host.machine
+                ? (v.error = "この作業場所は " + v.host.name + " で開いてください。")
+                : space
+                  ? run("space.select", { id: space.id })
+                  : run("space.new", { name: ch.title, folder: ch.cwd, machine: v.host.machine || "" }),
             "raised",
           ).tooltip(ch.cwd),
         )
@@ -844,30 +960,28 @@ export function conversation(v) {
     );
   }
   if (v.room) {
-    const main = v.room.main;
-    if (main) {
-      const parent = v.data.chats.find((c) => c.room === main && !c.closed);
-      if (parent) body.child(button("room-main", "‹ 元のグループ", (cx) => v.select(cx, parent.id)));
-    }
-    const seats = v.data.chats.filter(
-      (c) => !c.closed && c.room === v.room.id && !v.data.bots.find((b) => b.id === c.bot).archived,
-    );
     body.child(
-      row()
-        .flex_wrap()
-        .px(10)
-        .children(
-          seats.map((c) =>
-            recipient(
-              v,
-              v.data.bots.find((b) => b.id === c.bot),
-            ),
+      row(5)
+        .h(38)
+        .flex_none()
+        .justify_center()
+        .child(groupFace(groupMembers(v), 24))
+        .child(small(v.parentRoom.name, t.foreground).font_semibold().truncate()),
+    );
+    const seats = v.data.chats.filter(
+      (c) => !c.closed && c.room === v.room.id && v.data.bots.some((b) => b.id === c.bot && !b.archived),
+    );
+    if (seats.some((s) => s.running || s.queued || termFor(s, v.terms)))
+      body.child(
+        button("room-stop", "全員停止", (cx) =>
+          v.confirmAction(
+            cx,
+            "room.stop",
+            { room: v.room.id },
+            "このグループの実行と保留中の依頼を停止しますか？",
           ),
         ),
-    );
-    const audience =
-      v.room.mode === "all" ? "全員" : v.data.bots.find((b) => b.id === v.room.mode)?.name || "@名前で指定";
-    body.child(small("既定の宛先　" + audience).px(13));
+      );
     for (const seat of seats) {
       const b = v.data.bots.find((b) => b.id === seat.bot),
         term = termFor(seat, v.terms);
@@ -882,7 +996,11 @@ export function conversation(v) {
           ),
         );
       if (term)
-        line.child(button("peek-" + b.id, "端末", () => run("terminal.peek", { terminal: term.remote || term.address })));
+        line.child(
+          button("peek-" + b.id, "端末", () =>
+            run("terminal.peek", { terminal: term.remote || term.address }),
+          ),
+        );
       if (term || seat.running || seat.queued)
         line.child(
           button("stop-" + b.id, "停止", (cx) =>
@@ -936,6 +1054,7 @@ export function conversation(v) {
         .truncate(),
     );
   body.child(entries(v));
+  if (v.data.approvals?.length) approvalDock(v, body);
   if (!v.room && (ch.queued || (ch.running && !term && !v.data.separateCore)))
     body.child(button("wake", "保留中の依頼を確認・再開", (cx) => v.request(cx, "wake", { chat: v.cid })));
   if (ch.closed || (b.paused && !v.room))
@@ -955,7 +1074,7 @@ export function conversation(v) {
       }
       cx.notify();
     })
-    .child(field(i.message, 3).border_0().bg(t.surface));
+    .child(field(i.message, 2).border_0().bg(t.surface));
   for (const [ix, file] of v.files.entries())
     box.child(button("file-" + ix, clip("×   " + file), () => v.files.splice(ix, 1)));
   const foot = row()
@@ -977,607 +1096,112 @@ export function conversation(v) {
         }),
       ),
     )
-    .child(clip(v.room ? "グループ" : ch.agent + (ch.model ? " · " + ch.model : "")))
-    .child(
-      button(
-        "send",
-        v.busy
-          ? "処理中…"
-          : ch.running
-            ? ch.agent === "codex" && b.follow === "steer"
-              ? "実行中に追記"
-              : "順番待ちに追加"
-            : "送信 ↑",
-        (cx) => v.send(cx),
-        "primary",
-      ),
+    .gap(3);
+  if (v.room) {
+    const bots = groupMembers(v);
+    const audience = groupAudience(i.message.value(), v.room.mode, bots, v.members, v.files.length > 0);
+    const target = replyLabel(v, bots, audience);
+    const moveTarget = audience.bot && v.middle < 455;
+    const targetRow = moveTarget ? row(0) : foot;
+    targetRow.child(
+      button("reply-to", clip(target + (v.replyPopup ? "  ﹀" : "  ▾")), () => {
+        v.replyPopup = v.replyPopup ? "" : "target";
+        if (v.replyPopup) v.editorFocus.focus();
+      })
+        .tooltip(target)
+        .max_w(Math.min(240, Math.max(75, v.middle - (moveTarget ? 60 : audience.bot ? 284 : 145)))),
     );
-  return body.child(col().px(14).pb(12).child(box.child(foot)));
-}
-
-export function automations(v) {
-  const i = v.inputs;
-  const pane = scroll("automations")
-    .p(18)
-    .gap(13)
-    .child(
-      row()
-        .child(title("オートメーション"))
-        .child(fill())
-        .child(button("back", "戻る", () => v.dismiss())),
-    );
-  if (v.bot) {
-    const b = v.bot,
-      bot = b.id;
-    const saved = v.data.lookPolicies?.find((r) => r.bot === bot);
-    const policy = saved
-      ? JSON.parse(saved.policy)
-      : { every: "every-4h", weekdaysOnly: true, on: false, focus: "" };
-    const look = card().child(
-      row()
-        .child(avatar(b, 30))
-        .child(clip(b.name + "　·　仕事の提案と記憶"))
-        .child(button("history-all", "実行履歴", (cx) => v.openRecords(cx, "jobs"), "raised")),
-    );
-    if (v.agentOptions?.find((a) => a.agent === b.agent)?.readOnly === false)
-      look.child(small("この実行環境では、この Agent の読み取り専用実行を利用できません。"));
-    else {
-      look.child(
-        row()
-          .flex_wrap()
-          .child(
-            button(
-              "look-now",
-              "仕事を探す",
-              (cx) => v.request(cx, "bots.lookAround.lookNow", { bot }),
-              "raised",
-            ),
-          )
-          .child(
-            button(
-              "tidy-now",
-              "記憶の整理案を作る",
-              (cx) => v.request(cx, "bots.tidyUp.now", { bot }),
-              "raised",
-            ),
-          )
-          .child(
-            button("look-config", saved?.enabled ? "自動提案　オン" : "自動提案　オフ", () => {
-              v.lookBot = v.lookBot === bot ? null : bot;
-              v.lookEvery = policy.every;
-              v.lookWeekdays = policy.weekdaysOnly;
-              i.focus.set_value(policy.focus);
-            }),
-          ),
-      );
-      if (v.lookBot === bot) {
-        look
-          .child(field(i.focus))
-          .child(
-            row()
-              .flex_wrap()
-              .children(
-                [
-                  ["every-2h", "2時間おき"],
-                  ["every-4h", "4時間おき"],
-                  ["twice-daily", "朝と午後"],
-                  ["mornings", "毎朝"],
-                ].map(([key, label]) =>
-                  button(
-                    "look-" + key,
-                    label,
-                    () => {
-                      v.lookEvery = key;
-                    },
-                    v.lookEvery === key ? "selected" : "quiet",
-                  ),
-                ),
-              ),
-          )
-          .child(
-            row()
-              .child(
-                button("weekday", (v.lookWeekdays ? "☑ " : "☐ ") + "平日だけ", () => {
-                  v.lookWeekdays = !v.lookWeekdays;
-                }),
-              )
-              .child(fill())
-              .children(
-                [false, true].map((on) =>
-                  button(
-                    "policy-" + on,
-                    on ? "有効にする" : "オフにする",
-                    (cx) =>
-                      v.request(
-                        cx,
-                        "bots.lookAround.set",
-                        { bot, on, every: v.lookEvery, weekdaysOnly: v.lookWeekdays, focus: i.focus.value() },
-                        () => {
-                          v.lookBot = null;
-                        },
-                      ),
-                    on ? "primary" : "quiet",
-                  ),
-                ),
-              ),
-          );
-      }
-    }
-    pane.child(look);
-  }
-  const proposals = v.fleet.settings ? [] : v.data.suggestions || [];
-  if (proposals.length)
-    pane.child(
-      row()
-        .child(title("次の候補　" + proposals.length + " 件"))
-        .child(fill())
-        .child(
-          button("proposals", v.foldProposals ? "表示する" : "たたむ", () => {
-            v.foldProposals = !v.foldProposals;
-          }),
-        ),
-    );
-  if (!v.foldProposals) {
-    for (const proposal of proposals) {
-      const bot = v.data.bots.find((b) => b.id === proposal.bot);
-      pane.child(
-        card()
-          .child(title(bot.name + (proposal.kind === "tidy" ? " · 記憶の更新案" : " · 仕事の提案")))
-          .when(!!proposal.title, (e) => e.child(title(proposal.title)))
-          .when(!!proposal.why, (e) => e.child(small(proposal.why)))
-          .when(!!proposal.link, (e) => e.child(small(proposal.link)))
-          .child(div().child(proposal.body))
-          .when(!proposal.seen, (e) =>
-            e.child(
-              button("read-" + proposal.id, "ここまで確認済みにする", (cx) =>
-                v.request(cx, "bots.upNext.seen", { bot: proposal.bot, through: proposal.id }),
-              ),
-            ),
-          )
-          .when(proposal.kind !== "tidy", (e) =>
-            e.child(
-              button(
-                "start-" + proposal.id,
-                "開始",
-                (cx) => {
-                  const home = v.data.chats.find((c) => c.kind === "home" && c.bot === proposal.bot);
-                  if (!home) return;
-                  v.request(
-                    cx,
-                    "bots.suggestions.start",
-                    { botId: bot.id, suggestionId: String(proposal.id) },
-                    (r, c) => {
-                      v.select(c, home.id);
-                      const prev = i.message.value();
-                      i.message.set_value(prev ? prev + "\n" + r.ask : r.ask);
-                    },
-                  );
-                },
-                "primary",
-              ),
-            ),
-          )
-          .child(
-            row()
-              .child(
-                button("dismiss-" + proposal.id, "見送る", (cx) =>
-                  v.request(
-                    cx,
-                    proposal.kind === "tidy" ? "suggestion.dismiss" : "bots.suggestions.dismiss",
-                    { id: proposal.id, bot: proposal.bot },
-                  ),
-                ),
-              )
-              .child(
-                button(
-                  "accept-" + proposal.id,
-                  "採用",
-                  (cx) =>
-                    v.confirmAction(
-                      cx,
-                      "suggestion.accept",
-                      { id: proposal.id },
-                      proposal.kind === "tidy"
-                        ? "元の記憶を履歴に残し、新しい内容に更新しますか？"
-                        : "予定の仕事として登録しますか？",
-                    ),
-                  "raised",
-                ),
-              ),
-          ),
-      );
-    }
-  }
-  const timer = v.data.timer;
-  const active =
-    timer &&
-    (v.data.separateCore || v.terms.some(
-      (t) => t.address === timer.address && t.state === "live" && t.labels?.bots_timer === timer.token,
-    ));
-  pane.child(
-    small(
-      v.data.features?.automations === false || v.data.features?.bots === false
-        ? "予定の実行は停止中です。「Mods 設定」で Bots とオートメーションを有効にしてください。"
-        : active
-        ? "hc で実行中。タブを閉じてもオンの予定が動きます。"
-        : "Bots タブが開いている間に 実行環境の時刻で実行します。作成時はオフです。",
-    ),
-  );
-  if (
-    active || v.data.github?.connected ||
-    v.data.chats.some((c) => c.resume_at) ||
-    v.data.bots.some((b) => b.auto_tidy && !b.paused && !b.archived) ||
-    v.data.jobs.some((j) => j.enabled && j.days !== "event") ||
-    v.data.items.some((x) => x.state === "waiting" && !x.checked)
-  )
-    pane.child(
-      button(
-        "timer",
-        active ? "タブを開いている間だけに戻す" : "タブを閉じても実行する",
-        (cx) =>
-          v.confirmAction(
-            cx,
-            "timer.set",
-            { enabled: !active },
-            active
-              ? "予定を確認する専用端末を停止しますか？"
-              : "hc で端末を1つ起動し、オンの予定をタブを閉じた後も実行しますか？",
-          ),
-        "raised",
-      ),
-    );
-  const options = v.data.chats.filter(
-    (c) =>
-      !c.closed &&
-      ["home", "chat", "group"].includes(c.kind) &&
-      v.data.bots.some((b) => b.id === c.bot && !b.archived),
-  );
-  const target =
-    options.find((c) => c.id === (v.jobChat || v.cid)) ||
-    options.find((c) => c.id === v.chat?.parent) ||
-    options.find((c) => c.kind === "home" && c.bot === v.bot?.id) ||
-    options[0];
-  const agent = v.data.bots.find((b) => b.id === target?.bot);
-  if (!target || !agent) {
-    pane.child(small("予定を追加するには、実行するボットと会話が必要です。"))
-      .child(button("auto-new-bot", "＋ 新規ボット", () => v.edit(null), "raised"));
+    if (moveTarget) box.child(targetRow);
+    if (audience.bot) composerOptions(v, foot, audience.bot);
+    else foot.child(fill());
   } else {
-    if (!v.editJob) {
-      pane.child(
-        button(
-          "change-job-chat",
-          "実行する会話　" + agent.name + "  ·  " + target.title + (v.pickJobChat ? "  ▴" : "  ▾"),
-          () => {
-            v.pickJobChat = !v.pickJobChat;
-          },
+    composerOptions(v, foot);
+  }
+  foot.child(
+    button(
+      "send",
+      v.busy
+        ? "処理中…"
+        : ch.running
+          ? ch.agent === "codex" && b.follow === "steer"
+            ? "実行中に追記"
+            : "順番待ちに追加"
+          : "↑",
+      (cx) => v.send(cx),
+      "primary",
+    )
+      .tooltip("送信")
+      .accessibility_label("送信")
+      .when(!ch.running && !v.busy, (el) =>
+        el
+          .size(32)
+          .rounded(16)
+          .p(0)
+          .justify_center()
+          .text_size(17)
+          .opacity(i.message.value().trim() || v.files.length ? 1 : 0.44),
+      ),
+  );
+  const composer = col(3).px(14).pb(12).child(box.child(foot));
+  if (v.room) {
+    composer.child(
+      row(4)
+        .px(6)
+        .flex_none()
+        .child(icon("host", 12))
+        .child(small(hostName(v.host)))
+        .child(icon("folder", 12))
+        .child(
+          small(v.parentRoom.name)
+            .truncate()
+            .tooltip(v.parentRoom.home || v.parentRoom.name),
         ),
-      );
-      if (v.pickJobChat)
-        pane.child(
-          row(3)
-            .flex_wrap()
-            .children(
-              options.map((c) =>
-                button(
-                  "target-" + c.id,
-                  v.data.bots.find((b) => b.id === c.bot).name + "  ·  " + c.title,
-                  () => {
-                    v.jobChat = c.id;
-                    v.jobKind = "normal";
-                    v.jobItem = null;
-                    v.pickJobChat = false;
-                  },
-                  target.id === c.id ? "selected" : "quiet",
-                ),
-              ),
-            ),
-        );
-    } else
-      pane.child(
-        button("cancel-job-edit", "編集を取り消す", () => {
-          v.editJob = null;
-          v.jobKind = "normal";
-          v.jobItem = null;
-          i.job.set_value("");
-          i.prompt.set_value("");
-        }),
-      );
-    pane.child(
-      card()
-        .child(title(agent.name + "  ·  " + target.title))
+    );
+    mentionMenu(v, composer);
+  } else {
+    const folder = ch.cwd === b.home ? b.name : ch.cwd?.split(/[\\/]/).filter(Boolean).pop();
+    composer.child(
+      row(4)
+        .px(6)
+        .flex_none()
+        .child(icon("host", 12))
+        .child(small(hostName(v.host)))
+        .child(icon("folder", 12))
         .child(
-          row(4)
-            .flex_wrap()
-            .children(
-              [
-                ["normal", "定期実行"],
-                ...(target.kind === "home" &&
-                v.agentOptions?.find((a) => a.agent === target.agent)?.readOnly !== false
-                  ? [
-                      ["look", "仕事の提案"],
-                      ["tidy", "記憶の整理"],
-                    ]
-                  : []),
-              ].map(([k, label]) =>
-                button(
-                  "kind-" + k,
-                  label,
-                  () => {
-                    v.jobKind = k;
-                    v.jobItem = null;
-                  },
-                  v.jobKind === k ? "selected" : "quiet",
-                ),
-              ),
-            ),
-        )
-        .when(v.jobKind !== "normal", (e) => e.child(small("提案は確認して採用するまで反映されません。")))
-        .child(form("名前", i.job))
-        .child(form("実行内容", i.prompt, 3))
-        .child(
-          form(
-            {
-              cron: "分 時 日 月 曜日（例 0 9 * * 1-5）",
-              rrule: "RRULE（例 FREQ=WEEKLY;BYDAY=MO,WE;BYHOUR=9）",
-              once: "実行日時　YYYY-MM-DD HH:MM",
-              event: "イベント名（例 github.workflow_finished）",
-            }[v.days] || "時刻",
-            i.at,
-          ),
-        )
-        .child(
-          row()
-            .flex_wrap()
-            .children(
-              [
-                ["hourly", "毎時（分のみ使用）"],
-                ["daily", "毎日"],
-                ["weekdays", "平日"],
-                ["weekly", "月曜"],
-                ["cron", "cron"],
-                ["rrule", "RRULE"],
-                ["once", "1回だけ"],
-                ["event", "イベント"],
-              ].map(([id, name]) =>
-                button(
-                  id,
-                  name,
-                  () => {
-                    v.days = id;
-                  },
-                  v.days === id ? "selected" : "quiet",
-                ),
-              ),
-            ),
-        )
-        .child(form("タイムゾーン（例 Asia/Tokyo）", i.timezone))
-        .child(
-          button(
-            "catchup",
-            v.catchup ? "☑ 過去24時間の実行漏れを1回補う" : "☐ 過去24時間の実行漏れを1回補う",
-            () => {
-              v.catchup = !v.catchup;
-            },
-          ),
-        )
-        .when(v.jobKind === "normal", (e) =>
-          e.child(
-            row()
-              .flex_wrap()
-              .children(
-                v.data.items
-                  .filter(
-                    (x) => x.chat === target.id && !x.personal && !["done", "canceled"].includes(x.state),
-                  )
-                  .map((x) =>
-                    button(
-                      "jobitem-" + x.id,
-                      clip("#" + x.id + " " + x.title),
-                      () => {
-                        v.jobItem = v.jobItem === x.id ? null : x.id;
-                      },
-                      x.id === v.jobItem ? "selected" : "quiet",
-                    ),
-                  ),
-              ),
-          ),
-        )
-        .child(
-          button(
-            "job-create",
-            v.editJob ? "変更を保存" : "追加",
-            (cx) =>
-              v.request(
-                cx,
-                v.editJob ? "job.edit" : "job.add",
-                {
-                  chat: target.id,
-                  title: i.job.value(),
-                  prompt: i.prompt.value(),
-                  at: i.at.value(),
-                  days: v.days,
-                  timezone: i.timezone.value().trim(),
-                  timezoneExplicit: !!i.timezone.value().trim(),
-                  catchup: !!v.catchup,
-                  job: v.editJob,
-                  kind: v.jobKind,
-                  item: v.jobItem,
-                },
-                () => {
-                  v.editJob = null;
-                  v.jobItem = null;
-                  i.job.set_value("");
-                  i.prompt.set_value("");
-                },
-              ),
-            "primary",
-          ),
+          small(folder || b.name)
+            .truncate()
+            .tooltip(ch.cwd || b.home),
         ),
     );
   }
-  for (const j of v.data.jobs) {
-    const ch = v.data.chats.find((c) => c.id === j.chat);
-    const b = v.data.bots.find((b) => b.id === ch.bot);
-    pane.child(
-      card()
-        .child(
-          row()
-            .child(avatar(b))
-            .child(clip(b.name + " / " + j.title))
-            .child(
-              badge(
-                ["cron", "rrule", "event", "once"].includes(j.days)
-                  ? j.at
-                  : j.days === "hourly"
-                    ? "毎時 " + j.at.slice(3) + " 分"
-                    : j.at + " " + { daily: "毎日", weekdays: "平日", weekly: "毎週月曜" }[j.days],
-              ),
-            ),
-        )
-        .child(div().child(j.prompt))
-        .child(button("history-" + j.id, "過去の実行をすべて見る", (cx) => v.openRecords(cx, "jobs", j.id)))
-        .children(
-          (v.data.executions || [])
-            .filter((x) => x.job === j.id && ["sent", "failed", "canceled"].includes(x.delivery))
-            .slice(0, 3)
-            .map((x) =>
-              button("rerun-" + x.id, "実行 #" + x.id + " の依頼文で再実行", (cx) =>
-                v.confirmAction(
-                  cx,
-                  "job.rerun",
-                  { job: j.id, execution: x.id },
-                  "次の依頼を同じ会話で再実行しますか？　" + x.prompt.slice(0, 180),
-                ),
-              ),
-            ),
-        )
-        .children(
-          (v.data.executions || [])
-            .filter((x) => x.job === j.id && ["running", "queued"].includes(x.delivery))
-            .map((x) =>
-              button(
-                "job-cancel-" + x.id,
-                "実行 #" + x.id + " を取り消す",
-                (cx) =>
-                  v.confirmAction(
-                    cx,
-                    "job.cancel",
-                    { job: j.id, execution: x.id },
-                    "実行を取り消しますか？ 反映された操作は元に戻りません。",
-                  ),
-                "warn",
-              ),
-            ),
-        )
-        .child(
-          small(
-            (j.timezone || hostName(v.host)) + (j.catchup ? " · 実行漏れを補う" : "") + (j.item ? " · #" + j.item : ""),
-          ),
-        )
-        .when(
-          options.some((c) => c.id === j.chat),
-          (e) =>
-            e.child(
-              button("edit-job-" + j.id, "編集", () => {
-                v.jobChat = j.chat;
-                v.pickJobChat = false;
-                v.editJob = j.id;
-                i.job.set_value(j.title);
-                i.prompt.set_value(j.prompt);
-                i.at.set_value(j.at);
-                v.days = j.days;
-                i.timezone.set_value(j.timezone);
-                v.catchup = !!j.catchup;
-                v.jobKind = j.kind;
-                v.jobItem = j.item;
-              }),
-            ),
-        )
-        .children(
-          (v.data.executions || [])
-            .filter((x) => x.job === j.id)
-            .slice(0, 4)
-            .map((x) =>
-              small(
-                dateTime(x.created) +
-                  "　" +
-                  ({ skipped_missed: "猶予時間を超過", skipped_precheck: "事前確認で保留" }[x.status] ||
-                    { sent: "終了", canceled: "取消", failed: "失敗", queued: "待機中", running: "実行中" }[
-                      x.delivery
-                    ] ||
-                    x.delivery) +
-                  (x.error ? "　" + x.error : ""),
-              ),
-            ),
-        )
-        .child(
-          small(
-            j.last_run
-              ? "前回の予定  " +
-                  (j.last_run.startsWith("at-") ? dateTime(Number(j.last_run.slice(3))) : j.last_run)
-              : "定時実行なし",
-          ),
-        )
-        .when(!!j.enabled && !!j.next_run, (e) =>
-          e.child(
-            small(
-              "次回の予定　" +
-                dateTime(j.next_run) +
-                (j.wake_at > j.next_run
-                  ? "　開始予定　" +
-                    stamp(j.wake_at) +
-                    ":" +
-                    String(new Date(j.wake_at).getSeconds()).padStart(2, "0")
-                  : ""),
-            ),
-          ),
-        )
-        .child(
-          row()
-            .flex_wrap()
-            .child(
-              button(
-                "toggle-" + j.id,
-                j.enabled ? "オン" : "オフ",
-                (cx) => v.request(cx, "job.toggle", { job: j.id }),
-                j.enabled ? "selected" : "raised",
-              ),
-            )
-            .child(button("run-" + j.id, "今すぐ実行", (cx) => v.request(cx, "job.run", { job: j.id })))
-            .child(button("view-" + j.id, "会話へ", (cx) => v.select(cx, j.chat)))
-            .child(
-              button(
-                "remove-" + j.id,
-                "削除",
-                (cx) =>
-                  v.confirmAction(
-                    cx,
-                    "job.remove",
-                    { job: j.id },
-                    "この予定を削除しますか？ 会話は残ります。",
-                  ),
-                "warn",
-              ),
-            ),
-        ),
+  body.child(composer);
+  if (v.room && v.replyPopup)
+    body.relative().child(
+      col(0)
+        .absolute()
+        .left(50)
+        .bottom(v.middle < 455 ? 119 : 80)
+        .shadow_lg()
+        .child(replyPicker(v)),
     );
-  }
-  return pane;
+  return body;
 }
 
 function openActivity(v, cx, before = null) {
   v.mode = "activity";
+  v.editorFocus.focus();
   v.activityPage = before;
   v.reload(cx);
 }
 
 function activity(v) {
   const result = v.data.activity;
-  const pane = scroll("activity").p(20).gap(10);
+  const pane = scroll("activity").p(16).gap(9);
   const rows = result?.events || [];
   const unread = rows.filter((x) => x.seen < x.updated);
   const bar = row()
-    .child(title("仕事の履歴"))
+    .flex_wrap()
+    .child(title("アクティビティ"))
     .child(fill())
     .child(
       button("activity-back", "要対応・自分の仕事", () => {
@@ -1592,7 +1216,8 @@ function activity(v) {
       ),
     );
   pane.child(bar);
-  if (!rows.length) pane.child(small(result ? "表示する履歴がありません。" : "読み込み中…"));
+  if (!rows.length)
+    pane.child(small(result ? "すべて確認済みです。表示する履歴はありません。" : "読み込み中…"));
   if (v.activityPage) pane.child(button("latest", "最新の履歴", (cx) => openActivity(v, cx)));
   for (const e of rows) {
     const who = e.personal ? "自分" : v.data.bots.find((b) => b.id === e.bot)?.name;
@@ -1646,8 +1271,9 @@ export function inbox(v) {
     .gap(10)
     .child(
       row()
+        .flex_wrap()
         .child(title("対応が必要な仕事"))
-        .child(button("activity-view", "仕事の履歴", (cx) => openActivity(v, cx), "raised"))
+        .child(button("activity-view", "アクティビティ", (cx) => openActivity(v, cx), "raised"))
         .child(fill())
         .child(button("leave", "戻る", () => v.dismiss())),
     );

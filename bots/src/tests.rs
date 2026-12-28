@@ -1,5 +1,47 @@
 use super::*;
 
+#[test]
+fn portrait_files_leave_mod_drafts_intact() -> Result<()> {
+    let lab = Lab::new()?;
+    let home = lab.db.root.join("app");
+    let folder = home.join("mods/bots");
+    fs::create_dir_all(&folder)?;
+    fs::write(folder.join("mod.json"), "{}")?;
+    let data = fs::read(assets(false).join("faces/A1.webp"))?;
+    let input = json!({"home":home});
+    let name = files::store_portrait(&input, &data)?;
+    let old = name.strip_prefix('.').context("watched asset")?;
+    let dir = files::portraits(&input)?;
+    fs::write(dir.join(old), &data)?;
+    for key in [&name[..], old] {
+        assert!(files::valid_portrait(key));
+        assert_eq!(files::verify(&dir.join(key))?, data);
+        let b = lab
+            .db
+            .call("bot.save", &json!({"name":key,"portrait":key}))?;
+        assert_eq!(lab.db.call("profile", &b)?["portrait"], key);
+        lab.db
+            .call("folder.save", &json!({"name":key,"icon":key}))?;
+        assert!(
+            lab.db.call("snapshot", &json!({}))?["folderStyles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["name"] == key && f["icon"] == key)
+        );
+    }
+    assert_eq!(files::store_portrait(&input, &data)?, name);
+    assert!(!files::valid_portrait(&format!(".{name}")));
+    assert!(!files::valid_portrait(&format!("../{old}")));
+    fs::write(
+        dir.join(&name),
+        fs::read(assets(false).join("faces/B1.webp"))?,
+    )?;
+    assert!(files::verify(&dir.join(&name)).is_err());
+    assert!(files::store_portrait(&input, &data).is_err());
+    Ok(())
+}
+
 // Isolate storage and examine pending terminal actions without starting a subscription client.
 struct Lab {
     db: Store,
@@ -992,5 +1034,502 @@ fn group_pages_fit_the_orca_byte_budget() -> Result<()> {
                 < screen["messages"][0].n("id")
         );
     }
+    Ok(())
+}
+
+#[test]
+fn browse_is_relative_to_this_bot_without_links_or_binary_preview() -> Result<()> {
+    let lab = Lab::new()?;
+    let bot = lab.db.bot(lab.a.s("bot"))?;
+    let home = Path::new(bot.s("home"));
+    let inspect = |parts: &[&str]| {
+        lab.db
+            .call("home.browse", &json!({"bot":bot["id"],"parts":parts}))
+    };
+    assert!(
+        inspect(&[])?["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "memory" && e["directory"] == true)
+    );
+    fs::write(home.join("memory").join("note.md"), "設計図")?;
+    assert_eq!(inspect(&["memory", "note.md"])?["text"], "設計図");
+    for parts in [
+        &[".."][..],
+        &["memory/note.md"],
+        &[".claude"],
+        &[r"..\private"],
+        &["C:"],
+        &["bot.json:alt"],
+    ] {
+        assert!(inspect(parts).is_err());
+    }
+    fs::write(home.join("binary"), [0, 1, 0])?;
+    assert!(inspect(&["binary"]).is_err());
+    fs::write(home.join("big"), vec![b'x'; 128 * 1024 + 1])?;
+    assert!(inspect(&["big"]).is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(lab.db.bot(lab.b.s("bot"))?.s("home"), home.join("linked"))?;
+        assert!(inspect(&["linked", "MEMORY.md"]).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn edit_profile_preserves_hash_checks_and_per_chat_effort() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let id = lab.a.s("bot");
+    let old = db.call("profile", &json!({"bot":id,"toolSummary":true}))?;
+    let mut save = json!({"bot":id,"name":"統括","role":old["role"],"memory":old["memory"],
+      "agent":"codex","model":"demo","effort":"ultra","permission":"read","revision":old["revision"],
+      "roleHash":old["roleHash"],"memoryHash":old["memoryHash"],
+      "editorUpdates":{"muted":true,"notifications":{"needsPermission":true,"taskComplete":false,"couldNotFinish":true},"itemsStale":7,"tidyUp":{"on":false,"every":"night","at":"03:00"}}});
+    let mut rejected = save.clone();
+    rejected["editorUpdates"]["permission"] = json!("bypass");
+    assert!(db.call("bot.save", &rejected).is_err());
+    rejected = save.clone();
+    rejected["editorUpdates"]["notifications"]["taskComplete"] = json!("false");
+    assert!(db.call("bot.save", &rejected).is_err());
+    rejected = save.clone();
+    rejected["memoryHash"] = json!("stale");
+    assert!(db.call("bot.save", &rejected).is_err());
+    assert!(!db.bot(id)?.yes("muted"));
+    db.call("bot.save", &save)?;
+    let b = db.call("profile", &json!({"bot":id,"toolSummary":true}))?;
+    assert!(b.yes("muted"));
+    assert_eq!(b.n("stale_days"), 7);
+    assert_eq!(b["maintenance"]["tidyUp"]["setting"]["on"], false);
+    let snapshot = db.call("snapshot", &json!({"rail":true}))?;
+    for chat in snapshot["chats"].as_array().unwrap() {
+        let newest = db.rows(
+            "SELECT created FROM messages WHERE id=? AND chat=?",
+            params![chat["latest"], chat["id"]],
+        )?;
+        assert_eq!(
+            chat["latest_at"],
+            newest.first().unwrap_or(&V::Null)["created"]
+        );
+    }
+    let row = snapshot["bots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == id)
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<V>(row.s("notification_prefs"))?,
+        save["editorUpdates"]["notifications"]
+    );
+    save["editorUpdates"]["muted"] = json!(false);
+    assert!(db.call("bot.save", &save).is_err());
+    assert!(db.bot(id)?.yes("muted"));
+    let chat = db.chat(lab.a.s("chat"))?;
+    assert_eq!(provider::settings(&chat, &b, &V::Null)["effort"], "ultra");
+    for other in [
+        json!({"agent":"codex","model":"other"}),
+        json!({"agent":"claude","model":"demo"}),
+    ] {
+        assert_eq!(provider::settings(&other, &b, &V::Null)["effort"], "");
+    }
+    let added = db.call(
+        "chat.new",
+        &json!({"bot":id,"title":"Draft","agent":"codex","model":"demo","effort":"low"}),
+    )?;
+    let c = db.chat(added.s("chat"))?;
+    assert_eq!(provider::settings(&c, &b, &V::Null)["effort"], "low");
+    Ok(())
+}
+
+#[test]
+fn schedule_editor_keeps_target_and_rearms_on_time_change() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let saved = call_owner(
+        db,
+        "automation.create",
+        json!({
+            "chat":lab.a["chat"],"title":"起床","prompt":"点検","days":"weekdays","at":"09:00",
+            "timezone":"UTC","enabled":false,"missedRunGraceMinutes":720,
+            "bot":{"botId":lab.a["bot"],"runsIn":"new","resultsTo":"owner"}
+        }),
+    )?;
+    let get = || db.one("SELECT * FROM schedules WHERE id=?", [saved.n("job")]);
+    let old = get()?;
+    assert!(!old.yes("enabled"));
+    assert_eq!(old.n("grace"), 720);
+    let edit = |row: &V, patch: V| {
+        call_owner(
+            db,
+            "automation.update",
+            json!({
+                "id":row["id"],"expectedVersion":row["version"],"updates":patch
+            }),
+        )
+    };
+    edit(
+        &old,
+        json!({"title":"朝の点検","enabled":true,"at":"10:00"}),
+    )?;
+    let active = get()?;
+    assert_eq!(active["chat"], old["chat"]);
+    assert_eq!(active.n("next_run") % 86400000, 36000000);
+    assert!(edit(&old, json!({"title":"古い下書き"})).is_err());
+    edit(&active, json!({"at":"14:00","missedRunGraceMinutes":60}))?;
+    let later = get()?;
+    assert_eq!(later.n("next_run") % 86400000, 50400000);
+    assert_eq!(later.n("grace"), 60);
+    assert_eq!(later["title"], "朝の点検");
+    assert_eq!(
+        serde_json::from_str::<V>(later.s("definition"))?["bot"]["runsIn"],
+        "new"
+    );
+    edit(&later, json!({"enabled":false}))?;
+    assert!(get()?["next_run"].is_null());
+    Ok(())
+}
+
+#[test]
+fn settings_drafts_keep_dates_sources_and_templates() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let original = "# Facts\r\n- 2026-12-01 alpha · from: room\r\n";
+    let draft = db.call(
+        "memory.draft",
+        &json!({"action":"add","body":original,"text":"beta"}),
+    )?;
+    assert!(
+        draft
+            .s("body")
+            .ends_with("- 2026-12-01 alpha · from: room\r\n")
+    );
+    assert_eq!(draft["facts"][0]["text"], "beta");
+    assert!(
+        db.call(
+            "memory.draft",
+            &json!({"action":"add","body":draft["body"],"text":"beta"})
+        )
+        .is_err()
+    );
+    let change = db.call(
+        "memory.draft",
+        &json!({"action":"edit","body":draft["body"],"line":2,"fact":"alpha","text":"gamma"}),
+    )?;
+    assert!(change.s("body").contains("2026-12-01 gamma · from: room"));
+    let gone = db.call(
+        "memory.draft",
+        &json!({"action":"forget","body":change["body"],"fact":"gamma"}),
+    )?;
+    assert_eq!(gone["facts"].as_array().unwrap().len(), 1);
+    let template = db.call("template.parts", &json!({"id":"support"}))?;
+    assert_eq!(template["skills"], json!(["issue-triage"]));
+    assert_eq!(template["jobs"][0]["days"], "cron");
+    assert!(
+        db.call("template.parts", &json!({"id":"../template"}))
+            .is_err()
+    );
+    Ok(())
+}
+
+fn compose_expected(db: &Store, id: &str) -> Result<V> {
+    let c = db.chat(id)?;
+    let b = db.bot(c.s("bot"))?;
+    Ok(
+        json!({"bot":b["id"],"revision":b["revision"],"agent":c["agent"],"model":c["model"],
+        "effort":c["agent_effort"],"permission":c["permission_choice"]}),
+    )
+}
+
+#[test]
+fn composer_updates_are_scoped_to_chat_and_keep_bot_safety_limits() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let bot_id = lab.a.s("bot");
+    let home = lab.a.s("chat");
+    let other = db.call(
+        "chat.new",
+        &json!({"bot":bot_id,"agent":"codex","title":"Test"}),
+    )?;
+    let side = other.s("chat");
+    let first = json!({"chat":home,"expected":compose_expected(db,home)?,"agent":"codex","model":"First","effort":"high"});
+    db.call("chat.configure", &first)?;
+    assert!(db.call("chat.configure", &first).is_err());
+    db.call("chat.configure",&json!({"chat":side,"expected":compose_expected(db,side)?,"agent":"codex","model":"Second","effort":"low"}))?;
+    db.call(
+        "chat.configure",
+        &json!({"chat":home,"expected":compose_expected(db,home)?,"permission":"ask"}),
+    )?;
+    let current = db.bot(bot_id)?;
+    assert_eq!(current["model"], "First");
+    assert_eq!(current["effort"], "high");
+    assert_eq!(current["permission"], "standard");
+    let settings = |id| {
+        Ok::<_, anyhow::Error>(provider::settings(
+            &db.chat(id)?,
+            &db.bot(bot_id)?,
+            &V::Null,
+        ))
+    };
+    assert_eq!(settings(home)?["permission"], "ask");
+    assert_eq!(settings(side)?["permission"], "standard");
+    assert_eq!(settings(side)?["model"], "Second");
+    assert_eq!(settings(side)?["effort"], "low");
+    let silent = provider::settings(&db.chat(home)?, &current, &json!({"purpose":"tidy"}));
+    assert_eq!(silent["permission"], "read");
+    assert_eq!(silent["tools"], "{}");
+    let save = |permission| -> Result<V> {
+        let p = db.call("profile", &json!({"bot":bot_id}))?;
+        db.call("bot.save",&json!({"bot":bot_id,"name":"統括","role":p["role"],"memory":p["memory"],
+            "agent":"codex","model":"First","effort":"high","permission":permission,"revision":p["revision"],
+            "roleHash":p["roleHash"],"memoryHash":p["memoryHash"]}))
+    };
+    save("standard")?;
+    assert_eq!(settings(home)?["permission"], "ask");
+    save("read")?;
+    assert!(db.chat(home)?["permission_choice"].is_null());
+    for id in [home, side] {
+        assert_eq!(settings(id)?["permission"], "read");
+        for choice in ["full-access", "standard", "ask"] {
+            assert!(
+                db.call(
+                    "chat.configure",
+                    &json!({"chat":id,"expected":compose_expected(db,id)?,"permission":choice})
+                )
+                .is_err()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn composer_never_changes_a_pending_turn_or_non_owner_chat() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let id = lab.a.s("chat");
+    let update = |key| -> Result<V> {
+        db.call(
+            "chat.configure",
+            &json!({"chat":key,"expected":compose_expected(db,key)?,"permission":"read"}),
+        )
+    };
+    let seat = &lab.room()?[0];
+    assert!(update(seat.s("id")).is_err());
+    let current = compose_expected(db, id)?;
+    assert!(
+        db.call(
+            "chat.configure",
+            &json!({"chat":id,"expected":current,"agent":"codex","model":"--arg","effort":"high"})
+        )
+        .is_err()
+    );
+    db.add(id, "owner", "draft", true, &V::Null)?;
+    assert!(update(id).is_err());
+    assert_eq!(compose_expected(db, id)?, current);
+    Ok(())
+}
+
+#[test]
+fn individual_bot_controls_do_not_save_unrelated_drafts_or_replace_worker_choices() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let id = lab.a.s("bot");
+    let mut group = lab.room()?.into_iter().find(|c| c.s("bot") == id).unwrap();
+    let original = db.profile(db.bot(id)?)?;
+    let apply = |b: &V, changes: V| {
+        db.call(
+            "bot.controls",
+            &json!({"bot":id,"revision":b["revision"],"updates":changes}),
+        )
+    };
+    assert!(apply(&original, json!({"role":"not allowed"})).is_err());
+    assert!(apply(&original, json!({"permission":"full-access"})).is_err());
+    let before = db.new_chat(
+        &original,
+        "Separate",
+        "chat",
+        &json!({"agent":"codex","model":"private","effort":"low"}),
+    )?;
+    let mut ack = apply(
+        &original,
+        json!({"agent":"codex","launch":{"model":"picked","options":{"effort":"high"}}}),
+    )?;
+    assert!(apply(&original, json!({"paused":true})).is_err());
+    ack = apply(&ack, json!({"permission":"ask"}))?;
+    ack = apply(
+        &ack,
+        json!({"notifications":{"taskComplete":false},"muted":true,"itemsStale":7}),
+    )?;
+    let after = db.profile(db.bot(id)?)?;
+    assert_eq!(after["model"], "picked");
+    assert_eq!(after["permission"], "ask");
+    assert!(after.yes("muted"));
+    assert_eq!(after["stale_days"], 7);
+    for key in [
+        "name",
+        "roleHash",
+        "memoryHash",
+        "tools",
+        "project",
+        "portrait",
+    ] {
+        assert_eq!(after[key], original[key]);
+    }
+    chats::follow_group_member(db, &mut group, &after)?;
+    assert_eq!(db.chat(group.s("id"))?["model"], "picked");
+    assert_eq!(
+        provider::settings(&group, &after, &V::Null)["effort"],
+        "high"
+    );
+    let mut separate = db.chat(&before)?;
+    chats::follow_group_member(db, &mut separate, &after)?;
+    assert_eq!(separate["model"], "private");
+    assert_eq!(db.chat(lab.a.s("chat"))?["model"], "picked");
+    ack = apply(&ack, json!({"permission":"read","paused":true}))?;
+    assert!(db.bot(id)?.yes("paused"));
+    apply(&ack, json!({"paused":false}))?;
+    assert_eq!(db.bot(id)?["permission"], "read");
+    Ok(())
+}
+
+#[test]
+fn group_composer_targets_one_member_in_one_room_and_follows_later_bot_changes() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let seats = lab.room()?;
+    let seat = &seats[0];
+    let room = seat.s("room");
+    let id = seat.s("id");
+    let revision = db.one("SELECT revision FROM rooms WHERE id=?", [room])?["revision"].clone();
+    let t = db.call("room.thread", &json!({"room":room,"name":"子"}))?;
+    let sibling = db.chat(t.s("chat"))?;
+    let other = db.chat(seats[1].s("id"))?;
+    let original = db.bot(seat.s("bot"))?;
+    let mut req = json!({"chat":id,"expected":compose_expected(db,id)?,"room":room,"groupRevision":revision,
+        "agent":seat["agent"],"model":"local","effort":""});
+    for (key, bad) in [
+        ("room", t["room"].clone()),
+        ("groupRevision", json!(-1)),
+        ("agent", json!("agy")),
+    ] {
+        let mut stale = req.clone();
+        stale[key] = bad;
+        assert!(db.call("chat.configure", &stale).is_err());
+    }
+    db.call("chat.configure", &req)?;
+    req["expected"] = compose_expected(db, id)?;
+    req["permission"] = json!("read");
+    db.call("chat.configure", &req)?;
+    let mut current = db.chat(id)?;
+    chats::follow_group_member(db, &mut current, &original)?;
+    assert_eq!(current["model"], "local");
+    assert_eq!(
+        provider::settings(&current, &original, &V::Null)["permission"],
+        "read"
+    );
+    assert_eq!(db.chat(sibling.s("id"))?, sibling);
+    assert_eq!(db.chat(other.s("id"))?, other);
+    assert_eq!(db.bot(seat.s("bot"))?, original);
+    db.call("bot.controls",&json!({"bot":seat["bot"],"revision":original["revision"],"updates":{"agent":"codex","launch":{"model":"new-default","options":{"effort":"low"}}}}))?;
+    let changed = db.bot(seat.s("bot"))?;
+    current = db.chat(id)?;
+    chats::follow_group_member(db, &mut current, &changed)?;
+    assert_eq!(current["model"], "new-default");
+    assert_eq!(
+        provider::settings(&current, &changed, &V::Null)["effort"],
+        "low"
+    );
+    Ok(())
+}
+
+#[test]
+fn new_folder_moves_whole_group_and_rejects_a_stale_selection_atomically() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let seats = lab.room()?;
+    let root = seats[0].s("room");
+    let thread = db.call("room.thread", &json!({"room":root,"name":"topic"}))?;
+    let entries =
+        json!([{"kind":"room","id":root,"folder":""},{"kind":"bot","id":lab.a["bot"],"folder":""}]);
+    let photo = format!("{}.webp", "a".repeat(64));
+    db.call(
+        "folder.save",
+        &json!({"name":"work","icon":photo,"entries":entries}),
+    )?;
+    assert!(db.has(
+        "SELECT 1 FROM folders WHERE name='work' AND icon=?",
+        [photo]
+    )?);
+    assert!(db.has(
+        "SELECT 1 FROM rooms WHERE id=? AND folder='work'",
+        [thread.s("room")]
+    )?);
+    assert!(
+        db.call("folder.save", &json!({"name":"stale","entries":entries}))
+            .is_err()
+    );
+    assert!(!db.has("SELECT 1 FROM folders WHERE name='stale'", [])?);
+    assert!(
+        db.call("folder.save", &json!({"name":"bad","icon":"../photo.png"}))
+            .is_err()
+    );
+    db.call("folder.save", &json!({"old":"work","name":""}))?;
+    assert_eq!(db.bot(lab.a.s("bot"))?["folder"], "");
+    assert!(db.has("SELECT 1 FROM rooms WHERE main=? AND folder=''", [root])?);
+    Ok(())
+}
+
+#[test]
+fn blank_bot_chat_exposes_only_the_first_description_on_request() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let bot = db.bot(lab.a.s("bot"))?;
+    let chat = db.new_chat(&bot, "New", "chat", &json!({}))?;
+    let file = Path::new(bot.s("home")).join("SOUL.md");
+    atomic(
+        &file,
+        "# Bot\r\n\r\n試験担当。\r\n読みます。\r\n\r\n## 後続\r\n別の指示",
+    )?;
+    let snapshot = |show| db.call("snapshot", &json!({"chat":chat,"persona":show}));
+    assert!(snapshot(false)?["persona"].is_null());
+    assert_eq!(snapshot(true)?["persona"]["text"], "試験担当。\n読みます。");
+    db.add(&chat, "owner", "hello", false, &V::Null)?;
+    assert!(snapshot(true)?["persona"].is_null());
+    Ok(())
+}
+
+#[test]
+fn project_selection_is_an_independent_update_and_clears_prior_grants() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let id = lab.a.s("bot");
+    let old = db.bot(id)?;
+    let path = db.root.join("demo");
+    fs::create_dir_all(&path)?;
+    db.exec(
+        "UPDATE bots SET preferences=? WHERE id=?",
+        params![json!({"projectSecretGrants":["old"]}), id],
+    )?;
+    let apply = |v: &V, path: V| {
+        db.call(
+            "bot.controls",
+            &json!({"bot":id,"revision":v["revision"],"updates":{"projectId":path}}),
+        )
+    };
+    assert!(apply(&old, json!(path.join("missing"))).is_err());
+    let linked = apply(&old, json!(path))?;
+    assert_eq!(linked["project"], json!(path.resolved()?));
+    assert!(!linked.yes("delegate"));
+    let updated = db.bot(id)?;
+    assert_eq!(updated["name"], old["name"]);
+    assert_eq!(
+        serde_json::from_str::<V>(updated.s("preferences"))?["projectSecretGrants"],
+        json!([])
+    );
+    assert!(apply(&old, V::Null).is_err());
+    let detached = apply(&linked, V::Null)?;
+    assert_eq!(detached["project"], "");
     Ok(())
 }

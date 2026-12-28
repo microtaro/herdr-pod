@@ -1,5 +1,150 @@
 //! Owner chat actions, local session addressing and grouped search.
 use super::*;
+
+/// Change the next turn in an owner's composer, without sending a prompt.
+/// Selecting a model in Home also changes the bot's default launch choice.
+/// A permission picked here belongs to that chat or that group seat alone.
+pub fn configure(db: &Store, p: &V) -> Result<V> {
+    let id = p.field("chat", 128)?;
+    let mut c = db.chat(id)?;
+    db.ready(&c)?;
+    let group = c["kind"] == "group";
+    if group {
+        ensure!(
+            p["room"].is_string()
+                && c["room"] == p["room"]
+                && db.has(
+                    "SELECT 1 FROM rooms WHERE id=? AND revision=? AND archived=0",
+                    params![c["room"], p["groupRevision"]]
+                )?,
+            "参加者が変わりました。宛先を確認してください"
+        );
+    } else {
+        ensure!(
+            p["room"].is_null() && matches!(c.s("kind"), "home" | "chat"),
+            "チャットと宛先を選び直してください"
+        );
+    }
+    let b = db.bot(c.s("bot"))?;
+    let current = json!({"bot":b["id"], "revision":b["revision"],"agent":c["agent"],
+        "model":c["model"],"effort":c["agent_effort"],"permission":c["permission_choice"]});
+    ensure!(
+        p["expected"] == current,
+        "会話か設定が更新されました。選び直してください"
+    );
+    ensure!(
+        !db.has(
+            "SELECT 1 FROM messages WHERE chat=? AND delivery IN ('running','queued')",
+            [id]
+        )?,
+        "会話の処理が終わってから変更してください"
+    );
+    if group {
+        follow_group_member(db, &mut c, &b)?;
+    }
+    if let Some(value) = p.get("permission") {
+        let choice = value.as_str().context("権限を選び直してください")?;
+        ensure!(
+            choice == b.s("permission")
+                || (choice == "read" && agents::readable(c.s("agent")))
+                || (choice == "ask"
+                    && b.s("permission") == "standard"
+                    && matches!(c.s("agent"), "codex" | "claude")),
+            "ボットの権限の範囲内で選んでください"
+        );
+        let key = format!("chat.permission/{id}");
+        if choice == b.s("permission") {
+            db.exec("DELETE FROM settings WHERE name=?", [key])?;
+        } else {
+            db.exec(
+                "INSERT OR REPLACE INTO settings(name,value) VALUES(?,?)",
+                params![key, choice],
+            )?;
+        }
+    } else {
+        let agent = p.field("agent", 64)?;
+        ensure!(
+            !group || c["agent"] == agent,
+            "グループの Agent はボット設定で変更してください"
+        );
+        provider::validate(agent)?;
+        let model = p["model"].as_str().context("モデルを指定してください")?;
+        let effort = p["effort"]
+            .as_str()
+            .context("推論レベルを選び直してください")?;
+        ensure!(
+            model.len() <= 160 && !model.starts_with('-') && !model.chars().any(char::is_control),
+            "モデル名を確認してください"
+        );
+        ensure!(
+            models::valid_effort(agent, effort),
+            "推論量を確認してください"
+        );
+        let setting = provider::settings(&c, &b, &V::Null);
+        ensure!(
+            setting["permission"] != "read" || agents::readable(agent),
+            "この Agent は読み取り専用で起動できません"
+        );
+        ensure!(
+            setting["permission"] != "ask"
+                || matches!(agent, "codex" | "claude")
+                || agent == c.s("agent"),
+            "この Agent では承認を求める設定を引き継げません"
+        );
+        let home = c["kind"] == "home";
+        if home {
+            if b.s("agent") != agent || b.s("model") != model || b.s("effort") != effort {
+                reset_group_choices(db, b.s("id"))?;
+            }
+            let mut pref: V = serde_json::from_str(b.s("preferences"))?;
+            pref["launch"] = json!({"model":model,"options":{"effort":effort}});
+            db.exec(
+                "UPDATE bots SET agent=?, model=?, effort=?, preferences=?, revision=revision+1 WHERE id=?",
+                params![agent, model, effort, pref, b["id"]],
+            )?;
+        }
+        // An existing CLI session is only meaningful to the same provider.
+        db.exec("UPDATE chats SET session=CASE WHEN agent=?1 THEN session END,agent=?1,model=?2,agent_effort=?3,
+            retry_at=NULL,retry_message=NULL WHERE id=?4",
+            params![agent,model,(!home).then_some(effort),id])?;
+    }
+    let next = db.chat(id)?;
+    let bot = db.bot(c.s("bot"))?;
+    Ok(
+        json!({"chat":id,"bot":bot["id"],"revision":bot["revision"],"agent":next["agent"],
+        "model":next["model"],"effort":next["agent_effort"],"permission":next["permission_choice"]}),
+    )
+}
+
+/// A bot launch change takes effect when a seat starts its next turn.
+/// NULL follows the bot, an empty string explicitly picks the CLI default.
+pub fn reset_group_choices(db: &Store, bot: &str) -> Result<()> {
+    db.exec("UPDATE chats SET agent_effort=NULL WHERE bot=? AND kind='group' AND agent_effort IS NOT NULL",[bot])?;
+    Ok(())
+}
+
+/// A group's seat follows the member unless a model was selected for this
+/// seat in this room. Side chats and workers never participate.
+pub fn follow_group_member(db: &Store, c: &mut V, bot: &V) -> Result<()> {
+    if c["kind"] != "group"
+        || (c["agent"] == bot["agent"]
+            && (c["model"] == bot["model"] || !c["agent_effort"].is_null()))
+    {
+        return Ok(());
+    }
+    if c["agent"] != bot["agent"] {
+        c["session"] = V::Null;
+    }
+    c["model"] = bot["model"].clone();
+    c["agent"] = bot["agent"].clone();
+    c["agent_effort"] = V::Null;
+    db.exec(
+        "UPDATE chats SET agent=?, model=?, session=?,agent_effort=NULL WHERE id=?",
+        params![c["agent"], c["model"], c["session"], c["id"]],
+    )?;
+    Ok(())
+}
+
 pub fn input(db: &Store, op: &str, p: &mut V) -> Result<()> {
     if let Some(key) = p["bot"].as_str().filter(|_| op.starts_with("bots.chats.")) {
         let rows = db.rows(

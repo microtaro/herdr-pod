@@ -1,3 +1,17 @@
+import { folderDialog, submitFolder, initFolderStyle, stylePicker } from "./folders.js";
+import {
+  activeMention,
+  selectMention,
+  rememberMention,
+  mentionChanged,
+  mentionKeyUp,
+} from "./group-mentions.js";
+import { notifications } from "./notifications.js";
+import { renameFolderPin, pinState } from "./pins.js";
+import { automations } from "./automations.js";
+import { endSchedule, commitSchedule } from "./automation-editor.js";
+import { rightFrame } from "./panel-tabs.js";
+import { groupDialog, groupKey } from "./groups.js";
 import { View } from "gpui-kit";
 import { h_flex, InputState, TextareaState, ScrollHandle } from "gpui-base";
 import {
@@ -22,10 +36,15 @@ import { executionHosts, openRuntime } from "./host.js";
 import { WorkerSubscriptions } from "./rpc.js";
 import { colors, nonce, groupMessageId, GroupTranscripts } from "./model.js";
 import { col, row, fill, small, button, theme } from "./ui.js";
-import { editor } from "./editor.js";
+import { editor, editorLayer, editorChanges, editorGuard, editorShortcut, startEditor, closeEditor } from "./editor.js";
+import { page, popup, modal } from "./editor-parts.js";
+import { closeModels, modelPopup } from "./model-picker.js";
+import { permissionRows } from "./launch-options.js";
 import { menu, windowBar } from "./selection.js";
 import { sidebar, embedded } from "./sidebar.js";
-import { inbox, automations, conversation, newChat, lastIndex } from "./conversation.js";
+import { receiveNew, newMenu } from "./sidebar-menu.js";
+import { initOptions, windowChats } from "./sidebar-options.js";
+import { inbox, conversation, newChat, lastIndex } from "./conversation.js";
 import { work } from "./work.js";
 import { github, openGitHub, refreshInbox } from "./github.js";
 import { connectors, openConnectors } from "./connectors.js";
@@ -39,13 +58,21 @@ export default class Bots extends View {
     const all = executionHosts();
     const fixed = props()?.host;
     this.settings = !!props()?.overlay && !props()?.nav && !props()?.tabs;
+    // The platform normally uses Tab to leave an input. Override it only
+    // inside a group name with a visible suggestion, in either kind of view.
+    if (!checking() && !props()?.rail && !props()?.nav && (!this.settings || props()?.shortcut === "room"))
+      cx.bind_keys([{ keystroke: "tab", action: "pod_accept_group_name", context: "PodGroupName" }]);
     if (this.settings) {
       this.folded = new Set();
       this.shortcut = props()?.shortcut;
-      this.section = {github:"github",auto:"automations",new:"bots"}[this.shortcut] || "appearance";
+      this.shortcutId = props()?.botId;
+      this.section =
+        props()?.section ||
+        { github: "github", auto: "automations", new: "bots" }[this.shortcut] ||
+        "appearance";
     }
     this.panels = all.filter((h) => !fixed || h.key === fixed).map((h) => new Panel(this, h));
-    const last = localStorage.getItem("activeHost");
+    const last = props()?.initialHost || localStorage.getItem("activeHost");
     this.active = this.panels.find((p) => p.host.key === last) || this.panels[0];
     for (const p of this.panels) p.init(cx);
   }
@@ -78,13 +105,6 @@ export default class Bots extends View {
   render(cx) {
     if (!this.active) return small("このウィンドウのホストは設定から外れました。");
     if (this.settings) return this.active.mode === "settings" ? modSettings(this) : this.active.render(cx);
-    const req = shared("bots.open");
-    const dest = req?.host && this.panels.find((p) => p.host.key === req.host);
-    if (dest && dest.ready && !dest.offline && !this.active.rail && !this.active.nav &&
-        !this.active.tabs && req.at + 20000 > Date.now() && req.space === focused()?.space &&
-        (!req.pane || req.pane === props()?.pane) && props()?.pane === focused()?.pane) {
-      this.switchHost(dest, cx);
-    }
     return this.active.render(cx);
   }
 }
@@ -98,15 +118,24 @@ class Panel {
     this.cacheKey = "roster:" + host.key;
     this.savedRows = kept(localStorage.getItem(this.cacheKey));
   }
-  get active() { return this.fleet.active === this; }
-  key(name) { return "bots." + name + ":" + this.host.key; }
+  get active() {
+    return this.fleet.active === this;
+  }
+  key(name) {
+    return "bots." + name + ":" + this.host.key;
+  }
   init(cx) {
     this.nav = props()?.nav;
     if (this.nav) {
-      if (!checking()) this.connect(cx);
+      if (this.nav.folderStyle) initFolderStyle(this, cx);
+      if (!checking() && !this.nav.add) this.connect(cx);
       return;
     }
     this.tabs = props()?.tabs;
+    if (this.tabs && !checking()) {
+      this.windowKey = nonce();
+      windowChats(this, true);
+    }
     this.rail = !!props()?.rail;
     this.editorFocus = cx.focus_handle();
     this.healthFocus = cx.focus_handle();
@@ -115,13 +144,14 @@ class Panel {
     this.panel = 1;
     this.mode = "home";
     this.error = "";
-    this.days = "weekdays";
-    this.jobKind = "normal";
+    this.autoPage = "list";
     this.replyMode = "";
     this.projectsFirst = localStorage.getItem("projectsFirst") === "yes";
     this.projectSize = Number(localStorage.getItem("projectSize")) || 0.29;
     this.deps = [];
     this.fold = Object.create(null);
+    this.foldBots = Object.create(null);
+    initOptions(this);
     this.foldItems = Object.create(null);
     this.files = [];
     this.members = [];
@@ -134,23 +164,45 @@ class Panel {
     this.archive = null;
     this.seq = 0;
     this.scroll = ScrollHandle.new();
+    this.mentionScroll = ScrollHandle.new();
+    this.modelScroll = ScrollHandle.new();
+    this.tabSearchScroll = ScrollHandle.new();
     this.navScroll = ScrollHandle.new();
     this.settingsScroll = ScrollHandle.new();
+    this.pageScroll = ScrollHandle.new();
     this.data = { bots: [], chats: [], items: [], questions: [], jobs: [], rooms: [] };
     const labels = {
       name: "名前",
       role: "このボットの役割と実行内容",
       memory: "共有する長期記憶",
       model: "モデル ID を手入力",
+      composerModel: "モデル ID",
+      modelSearch: "すべてのモデルと Agent を検索…",
+      roomModelSearch: "モデルを検索…",
+      customId: "モデル ID を入力",
+      projectSearch: "プロジェクトを検索…",
+      customPath: "絶対パス",
+      hex: "#b3dbf4",
+      newFact: "＋ 新しく覚えておくこと…",
+      lookFocus: "確認したいこと（任意）",
+      tidyAt: "03:00",
+      chatSearch: "チャットとワーカーを検索",
+      fileSearch: "ファイルを検索",
+      chatAgentSearch: "開いているチャット、履歴、Agent を検索…",
+      groupSearch: "ボットを検索…",
       folder: "一覧のフォルダー名",
       project: "プロジェクトの絶対パス（任意）",
       template: "テンプレートを検索",
-      message: "メッセージを送信",
+      message: "何でも聞いてください",
+      groupMessage: "グループに送信、@ でメンション",
       title: "名前",
+      groupName: "グループに名前を付ける",
       task: "仕事の名前",
       goal: "完了の条件",
       filter: "仕事を検索",
       folderName: "フォルダー名",
+      folderMarker: "1〜3 文字",
+      folderSearch: "ボットとグループチャットを検索",
       source: "取り込み元の絶対パス",
       sharePurpose: "このボットの用途（200文字まで）",
       shareNote: "受け取る人への使い方（任意）",
@@ -159,6 +211,12 @@ class Panel {
       reason: "理由（待機中は必須）",
       worker: "Worker の名前",
       spec: "作業内容",
+      jobSearch: "オートメーションを検索",
+      jobModel: "モデル ID",
+      jobCheck: "コマンド",
+      jobTimeout: "60",
+      jobBranch: "ブランチ名",
+      jobArgs: "Agent の追加引数",
       job: "オートメーションの名前",
       prompt: "ボットへの依頼",
       at: "09:00",
@@ -185,6 +243,9 @@ class Panel {
       toolConfig: "接続の設定（JSON）",
       connectorSearch: "連携先を検索",
       ghRepo: "owner/repo",
+      ghTaskRepo: "owner/repo",
+      ghProject: "owner/projects/番号",
+      ghQuery: "このページを検索",
       ghUser: "GitHub のユーザー名",
       ghHandle: "呼び名（例 mina）",
       ghLink: "https://github.com/owner/repo/issues/123",
@@ -198,6 +259,7 @@ class Panel {
         "role",
         "memory",
         "message",
+        "groupMessage",
         "goal",
         "note",
         "spec",
@@ -208,19 +270,88 @@ class Panel {
         "toolSource",
         "shareNote",
         "prompt",
+        "jobCheck",
         "tools",
         "description",
       ].includes(k)
         ? TextareaState
         : InputState;
       const input = type.new({ placeholder, value: k === "at" ? "09:00" : "" });
-      if (["template", "find", "filter", "model", "chatModel", "workerModel", "connectorSearch"].includes(k))
+      if (
+        [
+          "folderName",
+          "folderMarker",
+          "folderSearch",
+          "template",
+          "find",
+          "filter",
+          "jobSearch",
+          "jobModel",
+          "model",
+          "chatModel",
+          "workerModel",
+          "connectorSearch",
+          "ghQuery",
+          "ghHandle",
+          "chatSearch",
+          "fileSearch",
+          "projectSearch",
+          "groupSearch",
+          "groupName",
+          "title",
+          "name",
+          "role",
+          "memory",
+          "idle",
+          "lookFocus",
+          "tidyAt",
+          "folder",
+          "project",
+        ].includes(k)
+      )
         input.on("change", (_, c) => c.notify());
-      if (k === "message")
-        input.on("submit", (event, c) => {
-          if (!event.shift && this.mode === "home" && this.chat && !this.confirm) this.send(c);
+      if (k === "modelSearch" || k === "roomModelSearch") {
+        input.on("change", (_, c) => {
+          this.modelCursor = null;
+          this.modelScroll.scroll_to_item(0);
+          c.notify();
         });
+      }
+      if (k === "chatAgentSearch")
+        input.on("change", (_, c) => {
+          this.tabSearchIndex = 0;
+          this.tabSearchScroll.scroll_to_item(0);
+          c.notify();
+        });
+      if (k === "message" || k === "groupMessage") {
+        input.on("change", (_, c) => {
+          if (k === "groupMessage" && input === this.inputs.message) mentionChanged(this, input);
+          this.ignoreMention = null;
+          this.mentionIndex = 0;
+          c.notify();
+        });
+        input.on("submit", (event, c) => {
+          if (input !== this.inputs.message || this.threadMenu || this.replyPopup || this.composerPermissions)
+            return;
+          if (k === "groupMessage" && this.pendingMention?.key === "enter") return;
+          if (!event.shift && k === "groupMessage" && activeMention(this)) {
+            selectMention(this);
+            c.notify();
+            return;
+          }
+          if (
+            !event.shift &&
+            ["home", "edit", "connectors"].includes(this.mode) &&
+            this.chat &&
+            !this.confirm &&
+            !this.openModels &&
+            !this.popup
+          )
+            this.send(c);
+        });
+      }
       this.inputs[k] = input;
+      if (k === "message") this.singleMessage = input;
     }
     if (checking()) {
       this.edit(null);
@@ -236,7 +367,11 @@ class Panel {
     this.connect(cx);
     this.showRecovery(cx);
     this.toEnd = true;
-    this.cid = this.tabs?.[0]?.chat || shared(this.key("selected")) || localStorage.getItem(this.key("selected")) || (this.host.primary && localStorage.getItem("selected"));
+    this.cid =
+      this.tabs?.[0]?.chat ||
+      shared(this.key("selected")) ||
+      localStorage.getItem(this.key("selected")) ||
+      (this.host.primary ? localStorage.getItem("selected") : null);
     this.reload(cx);
     cx.timer.every(20000, (c) => {
       this.armSchedule(c);
@@ -274,7 +409,8 @@ class Panel {
     if (!github && flags?.automations === false) return;
     if (
       !this.rail &&
-      (github || this.data.bots.some((b) => b.auto_tidy && !b.paused && !b.archived) ||
+      (github ||
+        this.data.bots.some((b) => b.auto_tidy && !b.paused && !b.archived) ||
         this.data.chats.some((c) => c.resume_at) ||
         this.data.jobs.some((j) => j.enabled && j.days !== "event") ||
         this.data.items.some((x) => x.state === "waiting" && !x.checked)) &&
@@ -323,6 +459,19 @@ class Panel {
   get bot() {
     return this.data.bots.find((b) => b.id === this.chat?.bot);
   }
+  get parentRoom() {
+    const room = this.room;
+    return room?.main ? this.data.rooms.find((r) => r.id === room.main) || room : room;
+  }
+  showThread(room) {
+    const key = this.key("closed-threads"),
+      hidden = shared(key);
+    if (Array.isArray(hidden) && hidden.includes(room))
+      setShared(
+        key,
+        hidden.filter((id) => id !== room),
+      );
+  }
   get room() {
     return this.data.rooms.find((r) => r.id === this.chat?.room);
   }
@@ -341,22 +490,27 @@ class Panel {
   }
 
   connect(cx) {
-    this.rpc = openRuntime(cx, (c, revision) => {
-      if (this.nav || (revision !== null && revision === this.data.revision && !this.offline)) return;
-      if (this.error === this.disconnectError) this.error = "";
-      if (revision === null) {
-        if (!this.fleet.settings) this.showRecovery(c);
-        if (this.dock) this.watchWorkers(c);
-      }
-      this.reload(c, revision !== null);
-    }, (c, error) => {
-      this.workerUpdates?.close();
-      this.workerUpdates = null;
-      this.offline = true;
-      this.disconnectError = "Bots に再接続します。" + String(error);
-      this.error = this.disconnectError;
-      c.notify();
-    }, this.host);
+    this.rpc = openRuntime(
+      cx,
+      (c, revision) => {
+        if (this.nav || (revision !== null && revision === this.data.revision && !this.offline)) return;
+        if (this.error === this.disconnectError) this.error = "";
+        if (revision === null) {
+          if (!this.fleet.settings) this.showRecovery(c);
+          if (this.dock) this.watchWorkers(c);
+        }
+        this.reload(c, revision !== null);
+      },
+      (c, error) => {
+        this.workerUpdates?.close();
+        this.workerUpdates = null;
+        this.offline = true;
+        this.disconnectError = "Bots に再接続します。" + String(error);
+        this.error = this.disconnectError;
+        c.notify();
+      },
+      this.host,
+    );
   }
 
   watchWorkers(cx) {
@@ -366,10 +520,15 @@ class Panel {
     const parent = this.chat.parent || this.cid;
     cx.spawn(async (c) => {
       if (!this.dock || !this.chat || (this.chat.parent || this.cid) !== parent || this.workerUpdates) return;
-      const updates = new WorkerSubscriptions(this.rpc, parent, () => c.notify(), (e) => {
-        this.error = String(e);
-        c.notify();
-      });
+      const updates = new WorkerSubscriptions(
+        this.rpc,
+        parent,
+        () => c.notify(),
+        (e) => {
+          this.error = String(e);
+          c.notify();
+        },
+      );
       this.workerUpdates = updates;
       await updates.start();
     });
@@ -378,14 +537,24 @@ class Panel {
   close() {
     this.workerUpdates?.close();
     this.rpc?.close();
+    windowChats(this, false);
   }
 
   reload(cx, changed = false) {
+    if (this.nav) return;
     if (this.fleet.settings) return loadSettings(this, cx);
     // Render the first result during a stream, then fetch the latest revision once.
     // A change of chat, item or page must still bypass the previous request.
     const compact = this.rail || !this.active;
-    const key = JSON.stringify([compact, this.cid, this.item, this.page, this.mode, this.book, this.activityPage]);
+    const key = JSON.stringify([
+      compact,
+      this.cid,
+      this.item,
+      this.page,
+      this.mode,
+      this.book,
+      this.activityPage,
+    ]);
     if (this.loadingKey === key) {
       this.pendingChange = this.reloadPending ? this.pendingChange && changed : changed;
       this.reloadPending = true;
@@ -396,11 +565,14 @@ class Panel {
     const seq = ++this.seq;
     cx.spawn(async (c) => {
       try {
-        const since = changed && this.loadedKey === key && (this.rail || this.mode === "home")
-          ? this.data.revision : undefined;
+        const since =
+          changed && this.loadedKey === key && (this.rail || this.mode === "home")
+            ? this.data.revision
+            : undefined;
         const update = await this.rpc.call("snapshot", {
           since,
           chat: compact ? undefined : this.cid,
+          persona: !compact,
           rail: compact,
           activity:
             this.mode === "activity" ? { latest: true, before: this.activityPage, limit: 24 } : undefined,
@@ -416,6 +588,14 @@ class Panel {
         this.loadedKey = key;
         const data = this.transcripts.merge(old, update);
         this.data = data;
+        // Restored tabs can receive their first group snapshot without select().
+        if (!this.rail && this.chat) {
+          const target = this.chat.room ? this.inputs.groupMessage : this.singleMessage;
+          if (this.inputs.message !== target) {
+            target.set_value(this.inputs.message.value());
+            this.inputs.message = target;
+          }
+        }
         data.separateCore = !this.host.primary && !this.host.machine;
         this.offline = false;
         if (this.fleet.panels.length > 1) {
@@ -423,15 +603,20 @@ class Panel {
           if (cache !== this.lastCache) {
             this.lastCache = cache;
             this.savedRows = kept(cache);
-            try { localStorage.setItem(this.cacheKey, cache); } catch {}
+            try {
+              localStorage.setItem(this.cacheKey, cache);
+            } catch {}
           }
         }
+        if (!this.tabs && !this.fleet.settings && this.ready && (this.rail || !embedded()))
+          for (const n of notifications(old, data)) notify(n);
         if (!this.active) {
           this.ready = true;
           c.notify();
           return;
         }
-        if (data.features?.github !== false && this.mode === "github" && this.github?.page === "inbox") refreshInbox(this, c);
+        if (data.features?.github !== false && this.mode === "github" && this.github?.page === "inbox")
+          refreshInbox(this, c);
         if (update.changedRooms && !update.messages) {
           // The rail still needs to repaint unread counts for other rooms.
           c.notify();
@@ -442,7 +627,7 @@ class Panel {
         this.armSchedule(c);
         if (data.choices) this.agentOptions = data.choices.agents;
         if (this.mode === "new" && this.chooseDefault && data.choices) {
-          this.agent = data.choices.defaultAgent || this.agent;
+          this.agent = this.defaultAgent = data.choices.defaultAgent || this.agent;
           this.chooseDefault = false;
         }
         for (const id of Object.keys(this.prompts))
@@ -480,9 +665,16 @@ class Panel {
           const b = data.bots.find((b) => !b.archived);
           const home = data.chats.find((ch) => ch.bot === b?.id && ch.kind === "home");
           if (home) {
-            if (this.rail) {
+            // A newly activated host may have no selected chat yet. Selecting
+            // its first chat normally also dismisses an open creation form.
+            if (
+              this.rail ||
+              this.fleet.settings ||
+              ["new", "templates", "auto", "github", "connectors"].includes(this.mode)
+            ) {
               this.cid = home.id;
               this.ready = true;
+              if (!this.rail && !this.fleet.settings) this.reload(c);
               c.notify();
               return;
             }
@@ -490,32 +682,10 @@ class Panel {
             return;
           }
           this.cid = null;
-          if (!this.ready && !data.bots.length && !this.rail) this.edit(null);
         }
         if (!this.ready && this.restoreItem()) {
           this.reload(c);
           return;
-        }
-        if (!this.tabs && this.ready && (this.rail || !embedded())) {
-          for (const req of data.approvals.filter((a) => !old.approvals?.some((r) => r.id === a.id))) {
-            const chat = data.chats.find((c) => c.id === req.chat);
-            const bot = data.bots.find((b) => b.id === chat?.bot);
-            if (bot && !bot.muted && !data.rooms.some((r) => r.id === chat?.room && r.muted))
-              notify({ title: bot.name + "  ·  操作の許可", body: chat.title, level: "info" });
-          }
-          const notified = new Set();
-          for (const q of data.questions.filter((q) => !old.questions.some((prev) => prev.id === q.id))) {
-            if (notified.has(q.item)) continue;
-            notified.add(q.item);
-            const x = data.items.find((item) => item.id === q.item);
-            const bot = data.bots.find((b) => b.id === x?.bot);
-            if (
-              bot &&
-              !bot.muted &&
-              !data.rooms.some((r) => r.id === data.chats.find((c) => c.id === x.chat)?.room && r.muted)
-            )
-              notify({ title: bot.name + "  ·  対応が必要", body: q.label || q.prompt, level: "info" });
-          }
         }
         this.ready = true;
         if (
@@ -593,7 +763,14 @@ class Panel {
       try {
         const r = await this.rpc.call(op, params);
         if (r.errors?.length) this.error = "記録済み・配送を確認してください。" + r.errors.join("\n");
+        if (op === "folder.save" && params.old && params.old !== params.name)
+          setShared(
+            this.key("pins"),
+            renameFolderPin(pinState(shared(this.key("pins"))), params.old, params.name),
+          );
         if (after) after(r, c);
+        if (this.removingGroup && (op === "room.delete" || (op === "bots.groups.delete" && params.confirm)))
+          this.dismiss();
       } catch (e) {
         this.error = String(e);
       } finally {
@@ -700,6 +877,7 @@ class Panel {
   }
   openRecords(cx, tab, job = null, before = null) {
     this.mode = "records";
+    this.editorFocus.focus();
     this.panel = 1;
     this.book = { tab, job, before };
     this.memoryHistory = false;
@@ -751,7 +929,7 @@ class Panel {
         save: (c) =>
           this.request(c, op, { ...params, confirm: r.confirm }, (result) => {
             this.book = null;
-            this.mode = "home";
+            this.mode = this.fleet.settings ? "settings" : "home";
             this.item = null;
             this.options = false;
             this.page = 0;
@@ -761,15 +939,23 @@ class Panel {
     });
   }
   confirmAction(cx, op, params, message) {
-    this.confirm = { op, params, message };
+    this.confirm = { op, params, message, yes: op === "approval.answer" ? "許可する" : undefined };
+    this.editorFocus.focus();
   }
 
   openPanel(mode, id = this.cid, before = 0) {
     const space = spaces().find((s) => s.active);
     if (!space) {
-      if (this.rail && ["github", "auto", "new"].includes(mode)) {
-        openOverlay({ kind:"dialog", mod:"bots", width:760, height:620,
-          props:{host:this.host.key, shortcut:mode} });
+      if (this.rail && ["github", "auto", "room", "new", "templates", "import", "package"].includes(mode)) {
+        // Native dialog Esc closes even when a nested picker owns focus.
+        // A temporary window lets the editor handle back and dirty drafts.
+        openOverlay({
+          kind: "window",
+          mod: "bots",
+          width: 760,
+          height: 620,
+          props: { initialHost: this.host.key, shortcut: mode },
+        });
         return;
       }
       this.error = "先に Herdr のプロジェクトを開いてください。";
@@ -779,7 +965,15 @@ class Panel {
     this.health = null;
     this.menu = false;
     if (id) this.cid = id;
-    setShared("bots.open", { host: this.host.key, mode, id, before, at: Date.now(), space: space.id, pane: target?.pane });
+    setShared("bots.open", {
+      host: this.host.key,
+      mode,
+      id,
+      before,
+      at: Date.now(),
+      space: space.id,
+      pane: target?.pane,
+    });
     if (target) run("tab.select", { id: target.tab });
     else run("tab.new", { name: "Bots", mod: "bots" });
     if (this.fleet.settings) closeOverlay(String(props().overlay));
@@ -789,15 +983,23 @@ class Panel {
       /** @type {{at:number,mode:string,host?:string,id?:string,pane?:string,space:string,before?:number}|null} */ (
         shared("bots.open")
       );
-    if (!this.ready || !req || (req.host && req.host !== this.host.key) || req.at === this.handled || Date.now() - req.at > 20000) return;
+    if (!this.active || !req || Date.now() - req.at > 20000) return;
     const focus = focused();
     if (!focus || focus.space !== req.space || (req.pane && req.pane !== focus.pane)) return;
     if (props()?.pane && focus.pane !== props().pane) return;
     if (!panes().some((p) => p.pane === focus.pane && p.mod === "bots")) return;
-    this.handled = req.at;
-    localStorage.setItem("activeHost", this.host.key);
-    const c = cx;
+    // Only the focused tab consumes the sidebar request. Switch here, after
+    // rendering, so the destination doesn't drop the pending open action.
+    const dest = req.host ? this.fleet.panels.find((p) => p.host.key === req.host) : this;
+    if (!dest?.ready || dest.offline || req.at === dest.handled) return;
+    this.fleet.switchHost(dest, cx);
+    dest.handled = req.at;
+    localStorage.setItem("activeHost", dest.host.key);
     setShared("bots.open", null);
+    editorGuard(dest, cx, (ctx) => dest.openRequest(ctx, req));
+    cx.notify();
+  }
+  openRequest(c, req) {
     if (req.id) {
       this.select(c, req.id);
       if (req.before) {
@@ -809,12 +1011,15 @@ class Panel {
       openConnectors(this, c);
     } else if (req.mode === "github") {
       openGitHub(this, c);
-    } else if (req.mode === "new") {
-      this.edit(null);
+    } else if (["new", "templates", "import", "package"].includes(req.mode)) {
+      this.createFrom(req.mode);
       this.reload(c);
-    } else if (req.mode === "records" && req.id) this.openRecords(c, "memory");
+    } else if (req.mode === "room") this.beginGroup();
+    else if (req.mode === "chat") this.beginChat();
+    else if (req.mode === "records" && req.id) this.openRecords(c, "memory");
     else if (req.mode !== "home") {
       this.mode = req.mode;
+      if (["auto", "inbox"].includes(this.mode)) this.editorFocus.focus();
       this.panel = 1;
       this.roomAction = "";
       this.replyMode = "";
@@ -826,6 +1031,8 @@ class Panel {
   }
   select(cx, id, item = null) {
     if (this.rail || this.fleet.settings) return this.openPanel("home", id);
+    this.composerPermissions = false;
+    if (id !== this.cid) this.composerSetup = null;
     this.confirm = null;
     this.book = null;
     this.activityPage = null;
@@ -836,10 +1043,17 @@ class Panel {
     const i = this.inputs;
     if (this.cid) this.drafts[this.cid] = { body: i.message.value(), files: this.files };
     this.cid = id;
+    this.threadMenu = "";
+    if (this.room?.main) this.showThread(this.room.id);
     this.roomAction = "";
     this.moveRoom = false;
     this.renaming = false;
     this.nextAgent = "";
+    this.replyPopup = "";
+    this.chatEffort = "";
+    this.chatEffortChosen = false;
+    this.inputs.groupSearch.set_value("");
+    this.popup = "";
     this.openModels = null;
     this.takeFolder = "";
     this.takeSpace = "";
@@ -849,11 +1063,10 @@ class Panel {
     this.lookBot = null;
     this.inputs.takeover.set_value("");
     this.inputs.chatModel.set_value("");
-    this.editJob = null;
-    this.jobChat = null;
-    this.pickJobChat = false;
-    this.jobKind = "normal";
-    this.jobItem = null;
+    this.autoPage = "list";
+    this.jobStatus = "all";
+    this.focusJob = this.automation = null;
+    this.inputs.jobSearch.set_value("");
     this.runId = this.data.runs?.find((r) => r.chat === id && r.selected)?.id || null;
     this.planChat = null;
     this.fullTurn = null;
@@ -870,6 +1083,10 @@ class Panel {
     this.adding = false;
     this.item = item;
     this.options = false;
+    this.sideTab = "home";
+    this.searchItems = this.groupAll = false;
+    this.browse = this.connectors = null;
+    this.inputs.chatSearch.set_value("");
     this.picker = "";
     this.moveRoom = false;
     this.mode = "home";
@@ -880,6 +1097,10 @@ class Panel {
     this.members = [];
     this.targetRevision = null;
     this.files = this.drafts[id]?.files || [];
+    this.shownMention = this.pendingMention = null;
+    this.ignoreMention = null;
+    this.mentionIndex = 0;
+    i.message = this.room ? i.groupMessage : this.singleMessage;
     i.message.set_value(this.drafts[id]?.body || "");
     for (const key of ["filter", "note", "task", "goal", "spec", "worker", "reason"]) i[key].set_value("");
     this.data.messages = this.chat?.closed ? [] : this.transcripts.read(this.data, this.room);
@@ -910,9 +1131,11 @@ class Panel {
     const id = Number(localStorage.getItem(this.itemKey));
     if (!id) return false;
     const target = this.data.items.find((x) => x.id === id);
-    const belongs = target && (this.room
-      ? this.data.chats.some((c) => c.room === this.room.id && c.id === target.chat)
-      : target.bot === this.bot.id);
+    const belongs =
+      target &&
+      (this.room
+        ? this.data.chats.some((c) => c.room === this.room.id && c.id === target.chat)
+        : target.bot === this.bot.id);
     if (!belongs) {
       this.rememberItem(null);
       return false;
@@ -925,6 +1148,8 @@ class Panel {
     this.rememberItem(id);
     this.item = id;
     this.workerAgent = "";
+    this.workerDefault = "";
+    this.workerEffortChosen = false;
     this.openModels = null;
     this.inputs.workerModel.set_value("");
     this.inputs.branchName.set_value("");
@@ -939,9 +1164,57 @@ class Panel {
     this.reload(cx);
   }
 
+  beginChat() {
+    this.nextAgent = "";
+    this.chatEffort = "";
+    this.chatEffortChosen = this.chatExtra = this.confirmTransfer = false;
+    this.takeFolder = this.takeSpace = "";
+    this.takeFrom = null;
+    this.takeHome = false;
+    this.openModels = null;
+    for (const key of ["takeover", "chatModel", "title", "chatAgentSearch"]) this.inputs[key].set_value("");
+    this.mode = "chat";
+    this.panel = 1;
+    this.tabSearchIndex = 0;
+    this.inputs.chatAgentSearch.focus();
+  }
+  switchChat(cx, next) {
+    editorGuard(this, cx, (c) => {
+      if (this.mode === "edit" || this.mode === "connectors") this.dismiss();
+      next(c);
+    });
+  }
+  beginGroup(action = "room.create") {
+    const room = action === "room.create" ? null : this.parentRoom;
+    this.roomAction = action;
+    this.editRevision = room?.revision;
+    this.replyMode = room?.mode || "";
+    this.members = room
+      ? this.data.chats
+          .filter(
+            (c) =>
+              c.room === room.id && !c.closed && this.data.bots.some((b) => b.id === c.bot && !b.archived),
+          )
+          .sort((a, b) => a.seat - b.seat)
+          .map((c) => c.bot)
+      : [];
+    this.savedMembers = this.members.slice();
+    const name = this.inputs.groupName;
+    name.set_value(action === "room.update" ? room.name : "");
+    this.inputs.folder.set_value(room?.folder || "");
+    this.inputs.groupSearch.set_value("");
+    this.editingRemoval = this.removingGroup = this.roomExtras = this.menu = false;
+    this.targetRevision = null;
+    this.replyPopup = "";
+    this.mode = "room";
+    this.panel = 1;
+    name.focus();
+    name.set_selected_range({ start: 0, end: name.value().length });
+  }
   edit(profile) {
     this.settingsScroll.scroll_to_item(0);
     this.template = null;
+    this.keptSkills = this.templateParts = null;
     this.profile = profile;
     this.toolEdit = false;
     this.toolDetails = null;
@@ -981,23 +1254,100 @@ class Panel {
     this.inputs.idle.set_value(String(profile?.idle ?? 30));
     this.inputs.tools.set_value(profile?.tools || "{}");
     this.mode = profile ? "edit" : "new";
-    this.more = !!profile;
-    this.looks = false;
     this.menu = false;
     this.panel = 1;
     for (const k of ["name", "role", "memory", "project", "model", "folder", "template"])
       this.inputs[k].set_value(profile?.[k] || "");
+    startEditor(this, profile);
+    if (!profile && !checking()) this.inputs.name.focus();
+  }
+  createFrom(mode) {
+    this.edit(null);
+    if (mode !== "new") this.editorFocus.focus();
+    if (mode === "templates") this.mode = mode;
+    if (mode === "import" || mode === "package") page(this, mode);
+  }
+  moveDraft(target, cx) {
+    if (this === target) return popup(this, "");
+    if (this.importFolder || this.parts || this.portrait) {
+      this.error = "取り込んだ資料や画像は元のホストでのみ使えます。";
+      return popup(this, "");
+    }
+    if (["edit", "new", "templates"].includes(target.mode)) {
+      this.error = "移動先の編集中の設定を閉じてください。";
+      return popup(this, "");
+    }
+    const source = this;
+    target.request(cx, "snapshot", { editor: true }, (snapshot, c) => {
+      if (source.mode !== "new" || !source.active || source.popup !== "host") return;
+      target.data.choices = snapshot.choices;
+      target.data.folders = snapshot.folders;
+      target.agentOptions = snapshot.choices.agents;
+      target.createFrom(source.editorPage || "new");
+      for (const k of ["name", "role", "memory", "idle"])
+        target.inputs[k].set_value(source.inputs[k].value());
+      for (const k of [
+        "face",
+        "emoji",
+        "outfit",
+        "color",
+        "template",
+        "templateParts",
+        "keptSkills",
+        "greet",
+        "follow",
+      ])
+        target[k] = source[k];
+      if (!source.chatDefault && target.agentOptions.some((a) => a.agent === source.agent && a.installed)) {
+        target.agent = source.agent;
+        target.inputs.model.set_value(source.inputs.model.value());
+        target.effort = source.effort;
+        target.chatDefault = target.chooseDefault = false;
+      }
+      target.permission = source.permission;
+      source.popup = "";
+      source.mode = source.fleet.settings ? "settings" : "home";
+      source.fleet.switchHost(target, c);
+      target.editorFocus.focus();
+    });
   }
 
-  loadEditor(cx) {
+  loadEditor(cx, section = "") {
+    if (this.mode === "edit" && this.profile?.id === this.bot?.id) {
+      if (section === "looks") popup(this, section);
+      else page(this, section);
+      return;
+    }
     const cid = this.cid;
     this.request(cx, "profile", { bot: this.bot.id, toolSummary: true }, (p) => {
-      if (this.cid === cid) this.edit(p);
+      if (this.cid !== cid) return;
+      this.edit(p);
+      this.editorFocus.focus();
+      if (section === "looks") popup(this, section);
+      else if (section) page(this, section);
     });
   }
   dismiss() {
+    this.threadMenu = "";
+    this.composerPermissions = false;
+    if (this.mode === "room") {
+      this.members = [];
+      this.targetRevision = null;
+      this.roomAction = "";
+    }
+    this.popup = "";
+    this.openModels = null;
     if (this.fleet.settings && this.fleet.shortcut) {
-      closeOverlay(String(props().overlay));
+      const { returnSection, overlay } = props();
+      if (returnSection)
+        openOverlay({
+          kind: "dialog",
+          mod: "bots",
+          width: 760,
+          height: 620,
+          props: { initialHost: this.host.key, section: returnSection },
+        });
+      closeOverlay(String(overlay));
       return;
     }
     this.setRecipients([]);
@@ -1009,7 +1359,25 @@ class Panel {
     this.request(cx, "bot.toggle", { bot: b.id, field });
   }
   commit(cx) {
+    if (this.busy || this.controlQueue?.saving) return;
     const p = this.profile;
+    this.submitted = true;
+    if (!this.inputs.name.value().trim()) {
+      page(this);
+      this.error = p ? "名前を入力してください。" : "";
+      cx.notify();
+      return;
+    }
+    if (!permissionRows(this).some(([id]) => id === this.permission)) {
+      this.error = "Agent が変わりました。対応する権限を選び直してください。";
+      if (p) page(this, "permission");
+      cx.notify();
+      return;
+    }
+    if ((this.initialSchedule.lookAround.focus || "") !== this.inputs.lookFocus.value())
+      this.schedule.lookAround.focus = this.inputs.lookFocus.value();
+    this.schedule.tidyUp.at = this.inputs.tidyAt.value().trim();
+    const updates = editorChanges(this);
     const data = {
       home: this.importFolder ? appHome() : undefined,
       importFolder: this.importFolder,
@@ -1022,6 +1390,7 @@ class Panel {
       roleHash: p?.roleHash,
       memoryHash: p?.memoryHash,
       template: this.template,
+      fromTemplate: this.template && this.keptSkills ? { skills: this.keptSkills } : undefined,
       model: this.inputs.model.value().trim(),
       emoji: this.emoji,
       face: this.face,
@@ -1032,7 +1401,8 @@ class Panel {
       agent: this.agent,
       delegate: this.delegate,
       effort: ["codex", "claude"].includes(this.agent) ? this.effort : "",
-      permission: this.permission === "ask" && this.agent !== "codex" ? "standard" : this.permission,
+      permission: this.permission,
+      editorUpdates: Object.keys(updates).length ? updates : undefined,
       follow: this.follow,
       idle: Number(this.inputs.idle.value()),
       tools: p ? undefined : this.inputs.tools.value() || "{}",
@@ -1042,10 +1412,11 @@ class Panel {
       this.error = "接続の保持時間は0～1440分で入力してください。";
       return;
     }
-    const save = (c) => this.request(c, "bot.save", data, (r, a) => {
-      if (this.fleet.settings) this.dismiss();
-      else this.select(a, p ? this.cid : r.chat);
-    });
+    const save = (c) =>
+      this.request(c, "bot.save", data, (r, a) => {
+        if (this.fleet.settings) this.dismiss();
+        else this.select(a, p ? this.cid : r.chat);
+      });
     if (data.importFolder && !data.importHash) {
       this.error = "取り込み元を再確認してください";
       return;
@@ -1066,6 +1437,8 @@ class Panel {
           "追加した MCP サーバーをこのボットから利用できるようにします。設定内容と実行先を確認しましたか？",
         save,
       };
+    } else if (updates.paused) {
+      this.confirm = { message: "受付を一時停止して実行中の仕事を停止しますか？", yes: "一時停止", save };
     } else if (p && (p.agent !== data.agent || p.model !== data.model)) {
       this.confirm = {
         message:
@@ -1076,6 +1449,7 @@ class Panel {
   }
 
   send(cx) {
+    if (this.composerPermissions || this.composerSetup?.saving) return;
     const room = this.room,
       id = this.cid,
       raw = this.inputs.message.value();
@@ -1104,10 +1478,138 @@ class Panel {
   }
 
   render(cx) {
+    const root = this.content(cx);
+    if (this.fleet.settings && this.fleet.shortcut && this.mode !== "folder")
+      root.on_mouse_down("left", (_, c) => c.stop_propagation());
+    if (this.nav || (this.rail && !this.confirm)) return root;
+    root.relative();
+    const editing = ["edit", "new", "templates"].includes(this.mode);
+    const mentions = activeMention(this);
+    const groupInput = this.room && this.mode === "home";
+    rememberMention(this, mentions);
+    if (this.mode === "room")
+      root.on_key_up((event, c) => {
+        // The native single-line field may consume Tab before key_down bubbles.
+        if (event.keystroke === "tab" && !this.confirm && groupKey(this, "tab", c)) {
+          c.stop_propagation();
+          c.notify();
+        }
+      });
+    else if (groupInput)
+      root.on_key_up((event, c) => {
+        if (mentionKeyUp(this, event.keystroke)) {
+          c.stop_propagation();
+          c.notify();
+        }
+      });
+    if (
+      (editing ||
+        groupInput ||
+        this.threadMenu ||
+        this.openModels ||
+        this.composerPermissions ||
+        this.confirm ||
+        ["folder", "room", "chat", "auto", "github", "records", "inbox", "activity"].includes(this.mode) ||
+        this.replyPopup) &&
+      this.mode !== "connectors"
+    ) {
+      root.track_focus(this.editorFocus).on_key_down((event, c) => {
+        if (mentions && ["tab", "up", "down", "escape", "enter"].includes(event.keystroke)) {
+          c.stop_propagation();
+          return;
+        }
+        if (event.keystroke === "escape") {
+          if (this.confirm) this.confirm = null;
+          else if (this.threadMenu) this.threadMenu = "";
+          else if (this.composerPermissions) this.composerPermissions = false;
+          else if (this.openModels) closeModels(this);
+          else if (this.mode === "folder") this.dismiss();
+          else if (this.mode === "activity") this.mode = "inbox";
+          else if (["records", "inbox"].includes(this.mode)) this.dismiss();
+          else if (this.mode === "github") {
+            const g = this.github;
+            if (g.review) g.review = null;
+            else if (g.assign || g.pick) g.assign = g.pick = false;
+            else if (g.scope) g.scope.back(c);
+            else this.dismiss();
+          } else if (this.mode === "auto") {
+            if (this.autoPage === "create") endSchedule(this);
+            else if (this.focusJob || this.autoPage !== "list") {
+              this.focusJob = null;
+              this.autoPage = "list";
+            } else this.dismiss();
+          } else if (this.mode === "chat" && this.chatExtra) {
+            this.chatExtra = false;
+            this.inputs.chatAgentSearch.focus();
+          } else if (this.mode === "room" && this.editingRemoval)
+            this.removingGroup = this.editingRemoval = false;
+          else if (["room", "chat"].includes(this.mode)) this.dismiss();
+          else if (this.replyPopup) this.replyPopup = "";
+          else if (editing) closeEditor(this);
+          else return;
+        } else if (
+          this.mode === "auto" &&
+          this.autoPage === "create" &&
+          !this.confirm &&
+          !this.openModels &&
+          ["ctrl-enter", "cmd-enter"].includes(event.keystroke)
+        ) {
+          commitSchedule(this, c);
+        } else if (this.mode === "folder" && !this.confirm && event.keystroke === "enter") {
+          submitFolder(this, c);
+          c.stop_propagation();
+          c.notify();
+        } else if (this.mode === "room" && !this.confirm && groupKey(this, event.keystroke, c)) {
+          // The group dialog handled this keystroke.
+        } else if (
+          editing &&
+          event.key === "enter" &&
+          event.keystroke === editorShortcut().key &&
+          !this.confirm &&
+          !this.popup &&
+          !this.openModels &&
+          this.mode !== "templates" &&
+          !["import", "package"].includes(this.editorPage)
+        ) {
+          if (!event.is_held) this.commit(c);
+        } else return;
+        c.stop_propagation();
+        c.notify();
+      });
+    }
+    if (this.confirm) return root;
+    if (
+      this.threadMenu ||
+      this.popup === "project" ||
+      (this.openModels === "model" && ["new", "edit"].includes(this.mode)) ||
+      this.openModels === "composerModel" ||
+      this.composerPermissions ||
+      (this.mode === "chat" && !this.chatExtra && ["home", "chat"].includes(this.chat?.kind))
+    ) {
+      root.child(
+        col(0)
+          .id("launch-shield")
+          .absolute()
+          .inset_0()
+          .on_mouse_down("left", (_, c) => c.stop_propagation()),
+      );
+    } else if (this.openModels)
+      root.child(
+        modal(this, modelPopup(this), () => closeModels(this), this.mode === "edit" && !this.fleet.settings),
+      );
+    else if (editing) editorLayer(this, root);
+    return root;
+  }
+
+  content(cx) {
     const t = theme();
-    this.terms = this.host.primary ? terminals().filter((t) => !t.address?.includes("/")) :
-      this.host.machine ? terminals().filter((t) => t.address?.startsWith(this.host.machine + "/"))
-        .map((t) => ({ ...t, address: t.address.slice(this.host.machine.length + 1), remote: t.address })) : [];
+    this.terms = this.host.primary
+      ? terminals().filter((t) => !t.address?.includes("/"))
+      : this.host.machine
+        ? terminals()
+            .filter((t) => t.address?.startsWith(this.host.machine + "/"))
+            .map((t) => ({ ...t, address: t.address.slice(this.host.machine.length + 1), remote: t.address }))
+        : [];
     const root = col(0)
       .id(this.key("root"))
       .size_full()
@@ -1121,7 +1623,14 @@ class Panel {
       });
     // spawn starts synchronously. Leave the render phase before consuming
     // a request from the rail or notifying the target pane.
-    if (!this.fleet.settings && !this.nav && !this.rail && !this.tabs && this.ready && shared("bots.open") && !this.receiving) {
+    if (
+      !this.fleet.settings &&
+      !this.nav &&
+      !this.rail &&
+      !this.tabs &&
+      shared("bots.open") &&
+      !this.receiving
+    ) {
       this.receiving = true;
       cx.spawn(async (c) => {
         try {
@@ -1163,65 +1672,110 @@ class Panel {
             }),
           ),
       );
-    if (this.nav) return root.child(menu(this, (op, p) => this.rpc.call(op, p)));
+    if (this.nav?.folderStyle)
+      return root.child(
+        stylePicker(this, this.folderStyle).flex_1().id("folder-appearance").overflow_y_scrollbar(),
+      );
+    if (this.nav)
+      return root.child(this.nav.add ? newMenu(this) : menu(this, (op, p) => this.rpc.call(op, p)));
+    if (this.addToken) receiveNew(this, cx);
     if (this.tabs) root.child(windowBar(this));
     if (this.fleet.panels.length > 1 && !this.rail && !this.fleet.settings) {
       const hosts = row(3).px(8).flex_wrap().child(small("実行先"));
       for (const [n, p] of this.fleet.panels.entries()) {
         if (p.offline || !p.ready) hosts.child(small(p.host.name + (p.offline ? " · 切断" : " · 接続中")));
-        else hosts.child(button("host-" + n, p.host.name, (c) => this.fleet.activate(p, c),
-          p === this ? "selected" : "quiet"));
+        else
+          hosts.child(
+            button(
+              "host-" + n,
+              p.host.name,
+              (c) => this.fleet.activate(p, c),
+              p === this ? "selected" : "quiet",
+            ),
+          );
       }
       root.child(hosts);
     }
     if (this.rail && !this.confirm) {
       const selected = shared(this.key("selected"));
       if (this.data.chats.some((c) => c.id === selected)) this.cid = selected;
-      return root.child(sidebar(this));
+      return root.child(sidebar(this, cx));
     }
     const integrated = !!this.tabs || embedded();
 
     if (this.confirm) {
       const q = this.confirm;
       return root.child(
-        col(18)
+        col(0)
           .flex_1()
+          .bg("#00000065")
           .items_center()
           .justify_center()
-          .child(q.message)
+          .p(12)
           .child(
-            row()
+            col(18)
+              .p(19)
+              .rounded(12)
+              .bg(t.surface)
+              .border_1()
+              .border_color(t.border)
+              .shadow_lg()
+              .w_full()
+              .max_w(430)
+              .items_center()
+              .child(q.message)
               .child(
-                button("cancel", "戻る", () => {
-                  this.confirm = null;
-                }),
-              )
-              .child(
-                button(
-                  "yes",
-                  "実行",
-                  (cx) => {
-                    this.confirm = null;
-                    if (q.save) q.save(cx);
-                    else this.request(cx, q.op, q.params);
-                  },
-                  "primary",
-                ),
+                row()
+                  .child(
+                    button("cancel", q.cancel || "戻る", () => {
+                      this.confirm = null;
+                    }),
+                  )
+                  .child(
+                    button(
+                      "yes",
+                      q.yes || "実行",
+                      (cx) => {
+                        this.confirm = null;
+                        if (q.save) q.save(cx);
+                        else this.request(cx, q.op, q.params);
+                      },
+                      "primary",
+                    ),
+                  ),
               ),
           ),
       );
     }
     if (this.fleet.settings && this.offline)
       return root.child(button("settings-back", "Mods 設定に戻る", () => this.dismiss()));
-    if (this.mode === "connectors" && !this.offline) return root.child(connectors(this, this.connectors));
+    if (this.mode === "folder") return root.child(folderDialog(this));
+    if (this.mode === "room") return root.child(groupDialog(this));
+    if (
+      this.mode === "chat" &&
+      this.chat &&
+      (this.chatExtra || this.room || this.chat.kind === "worker" || this.chat.kind === "auto")
+    )
+      return root.child(newChat(this));
+    const connecting = this.mode === "connectors" && !this.offline;
+    if (connecting && (this.fleet.settings || this.width < 708 || !this.chat || this.connectors.add))
+      return root.child(connectors(this, this.connectors));
     if (this.mode === "github" && !this.offline) return root.child(github(this));
-    if (this.fleet.settings && this.mode === "auto") return root.child(automations(this));
-    if (this.offline && this.fleet.panels.length > 1) return root.child(sidebar(this));
-    if (["edit", "new", "templates"].includes(this.mode)) return root.child(editor(this));
+    if (this.mode === "auto") return root.child(automations(this));
+    if (this.offline && this.fleet.panels.length > 1) return root.child(sidebar(this, cx));
+    if (
+      ["new", "templates"].includes(this.mode) ||
+      (this.mode === "edit" && (this.fleet.settings || !this.chat || this.width < 708))
+    )
+      return root.child(editor(this));
     if (this.data.features?.bots === false && this.mode !== "auto")
-      root.child(small("Bots はオフです。新しい依頼は「Mods 設定」で有効にしてから送信してください。", t.blocked).p(8));
+      root.child(
+        small("Bots はオフです。新しい依頼は「Mods 設定」で有効にしてから送信してください。", t.blocked).p(8),
+      );
     const narrow = this.width < (integrated ? 610 : 780);
-    this.right = narrow ? this.width : this.width >= 1120 ? 340 : 280;
+    this.narrow = narrow;
+    this.right = narrow ? this.width : this.width >= 910 ? 342 : 278;
+    if (this.mode === "edit" || connecting) this.right = Math.min(380, Math.floor(this.width * 0.46));
     this.middle = narrow
       ? this.width
       : this.width - (integrated ? 0 : this.width >= 1120 ? 260 : 210) - this.right;
@@ -1244,20 +1798,19 @@ class Panel {
           ),
       );
     const body = h_flex().items_stretch().flex_1().min_h(0);
-    if ((!integrated && !narrow) || (narrow && this.panel === 0)) body.child(sidebar(this));
+    if ((!integrated && !narrow) || (narrow && this.panel === 0)) body.child(sidebar(this, cx));
     if (!narrow || this.panel === 1)
       body.child(
         this.mode === "records" && this.chat
           ? records(this)
           : this.mode === "inbox" || this.mode === "activity"
             ? inbox(this)
-            : this.mode === "auto"
-              ? automations(this)
-              : ["chat", "room"].includes(this.mode)
-                ? newChat(this)
-                : conversation(this),
+            : conversation(this),
       );
-    if ((!narrow || this.panel === 2) && this.bot && this.mode === "home") body.child(work(this));
+    if ((!narrow || this.panel === 2) && this.bot && ["home", "chat"].includes(this.mode))
+      body.child(work(this));
+    if (this.mode === "edit") body.child(rightFrame(this, editor(this, true)));
+    if (connecting) body.child(rightFrame(this, connectors(this, this.connectors, true)));
     return root.child(
       this.tabs ? body.id("floating-content").on_mouse_down("left", (_, c) => c.stop_propagation()) : body,
     );

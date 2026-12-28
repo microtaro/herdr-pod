@@ -26,7 +26,7 @@ mkdir -p "$home"
 stage=$(mktemp -d "$home/.bots-stage.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 mkdir "$stage/bots"
-cp -R LICENSE mods/bots/{*.js,mod.json,faces,outfits,ORCA-LICENSE} "$stage/bots/"
+cp -R LICENSE mods/bots/{*.js,mod.json,faces,outfits,icons,ORCA-LICENSE} "$stage/bots/"
 "$cli" config > "$stage/bots/config.js"
 "$app" check "$(wslpath -w "$stage/bots")"
 rm -f "$stage/bots/gpui-kit.d.ts" "$stage/bots/jsconfig.json"

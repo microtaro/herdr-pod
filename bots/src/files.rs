@@ -31,9 +31,12 @@ fn bytes(path: &Path) -> Result<Vec<u8>> {
     ensure!(data.len() <= 10_000_000, "画像が大きすぎます");
     Ok(data)
 }
-fn keep(folder: &Path, data: &[u8]) -> Result<PathBuf> {
+fn keep(folder: &Path, data: &[u8], portrait: bool) -> Result<PathBuf> {
     let ext = image_type(data)?;
-    let name = format!("{:x}.{ext}", Sha256::digest(data));
+    // Herdr reloads the whole mod if it sees a new asset under mods/.
+    // A dot-prefixed, content-addressed file leaves open drafts intact.
+    let prefix = if portrait { "." } else { "" };
+    let name = format!("{prefix}{:x}.{ext}", Sha256::digest(data));
     ensure!(!folder.is_symlink(), "保存先がリンクです");
     fs::create_dir_all(folder)?;
     let dst = folder.join(&name);
@@ -52,7 +55,14 @@ pub fn verify(path: &Path) -> Result<Vec<u8>> {
     let data = bytes(path)?;
     let name = format!("{:x}.{}", Sha256::digest(&data), image_type(&data)?);
     ensure!(
-        path.file_name().is_some_and(|n| n == name.as_str()),
+        path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+            n == name
+                || (path
+                    .parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|p| p == "portraits")
+                    && n.strip_prefix('.') == Some(name.as_str()))
+        }),
         "添付画像の内容が一致しません"
     );
     Ok(data)
@@ -83,7 +93,7 @@ pub fn preserve(db: &Store, p: &V) -> Result<V> {
         let data = bytes(path)?;
         size += data.len();
         ensure!(size <= 20000000, "画像は合計20 MBまでです");
-        saved.push(keep(&db.root.join("attachments"), &data)?);
+        saved.push(keep(&db.root.join("attachments"), &data, false)?);
     }
     out["attachments"] = json!(saved);
     Ok(out)
@@ -106,21 +116,24 @@ pub fn portraits(p: &V) -> Result<PathBuf> {
     Ok(folder.join("portraits"))
 }
 pub fn store_portrait(p: &V, data: &[u8]) -> Result<String> {
-    let dst = keep(&portraits(p)?, data)?;
+    let dst = keep(&portraits(p)?, data, true)?;
     Ok(dst.file_name().unwrap().to_str().context("画像名")?.into())
 }
 pub fn portrait(p: &V) -> Result<V> {
     let data = bytes(Path::new(p.field("path", 4096)?))?;
-    let dst = keep(&portraits(p)?, &data)?;
-    Ok(json!({"portrait":dst.file_name().unwrap().to_str()}))
+    Ok(json!({"portrait":store_portrait(p,&data)?}))
 }
 pub fn valid_portrait(name: &str) -> bool {
     name.is_empty()
-        || name.split_once('.').is_some_and(|(id, ext)| {
-            id.len() == 64
-                && id.bytes().all(|b| b.is_ascii_hexdigit())
-                && matches!(ext, "jpg" | "gif" | "png" | "webp")
-        })
+        || name
+            .strip_prefix('.')
+            .unwrap_or(name)
+            .split_once('.')
+            .is_some_and(|(id, ext)| {
+                id.len() == 64
+                    && id.bytes().all(|b| b.is_ascii_hexdigit())
+                    && matches!(ext, "jpg" | "gif" | "png" | "webp")
+            })
 }
 // Skills are explicit, reversible links. Never overwrite local or template material.
 pub fn sources(b: &V) -> Result<BTreeMap<String, PathBuf>> {
@@ -524,4 +537,71 @@ fn own_skills(home: &Path) -> V {
         dir
     };
     json!({"skillsDir":display,"skills":own,"agentOnly":agent_only})
+}
+
+// File tab. The caller supplies components relative to the selected bot on
+// its own host. Do not turn a remote selection into a UI-host path.
+pub fn browse(db: &Store, p: &V) -> Result<V> {
+    use std::io::Read;
+    let bot = db.bot(p.field("bot", 128)?)?;
+    let parts = p["parts"]
+        .as_array()
+        .context("フォルダーを確認してください")?;
+    ensure!(parts.len() <= 20, "階層が深すぎます");
+    let valid = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('.')
+            && !s.ends_with([' ', '.'])
+            && !s.contains(['/', '\\', ':'])
+            && !s.chars().any(char::is_control)
+    };
+    let mut path = PathBuf::from(bot.s("home"));
+    for k in parts {
+        let name = k
+            .as_str()
+            .filter(|s| valid(s))
+            .context("ファイル名を確認してください")?;
+        path.push(name);
+        ensure!(
+            !path.is_symlink() && path.resolved()? == path,
+            "リンク先は表示できません"
+        );
+    }
+    if !path.is_dir() {
+        let file = platform::read_regular(&path, true)?;
+        let mut bytes = Vec::new();
+        file.take(128 * 1024 + 1).read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() <= 128 * 1024,
+            "128 KiB までのファイルを表示できます"
+        );
+        ensure!(!bytes.contains(&0), "テキストのみ表示できます");
+        let content = String::from_utf8(bytes).context("UTF-8 のテキストのみ表示できます")?;
+        return Ok(json!({"parts":parts, "text":content}));
+    }
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(&path)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !valid(&name) {
+            continue;
+        }
+        let kind = entry.file_type()?;
+        if kind.is_symlink() || !(kind.is_dir() || kind.is_file()) {
+            continue;
+        }
+        entries.push((!kind.is_dir(), name));
+        ensure!(
+            entries.len() <= 5000,
+            "1つのフォルダーに表示できるのは5000件までです"
+        );
+    }
+    entries.sort_unstable();
+    let rows = entries
+        .into_iter()
+        .map(|(file, name)| json!({"name":name, "directory":!file}))
+        .collect::<Vec<_>>();
+    Ok(json!({"parts":parts,"entries":rows}))
 }

@@ -35,6 +35,7 @@ UPDATE items SET bot=NULL,chat=NULL WHERE personal=1 AND chat IN del_chat;
 UPDATE items SET run=NULL,revision=revision+1 WHERE run IN del_run;
 DELETE FROM gates WHERE run IN del_run;
 DELETE FROM settings WHERE name IN (SELECT 'run/'||id FROM del_chat) OR (name LIKE 'run/%' AND CAST(value AS INTEGER) IN del_run);
+DELETE FROM settings WHERE name IN (SELECT 'chat.permission/'||id FROM del_chat);
 DELETE FROM runs WHERE id IN del_run;
 DELETE FROM chats WHERE id IN del_chat AND id NOT IN del_retired;
 DELETE FROM rooms WHERE id IN del_room;
