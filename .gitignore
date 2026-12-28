@@ -29,6 +29,7 @@ mods/*/jsconfig.json
 /reports/
 *.md
 !/README.md
+!/README.ja.md
 !/bots/templates/*.md
 *.tsv
 *.jsonl

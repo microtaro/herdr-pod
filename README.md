@@ -1,55 +1,56 @@
 # Herdr Pod 0.1.1
 
-**Windows版 [Herdr Desktop](https://github.com/herdrdev/herdr-app) で、役割の違うAIボットを同じ会話に招き、仕事を分担できる非公式modです。**
+**English** · [日本語](README.ja.md)
 
-それぞれのボットが専用のホームと記憶を持ち、必要なときにチームを組む。Herdr Podは、[Orca Bots](https://github.com/stablyai/orca) の**発想や仕組みをHerdr上でできる限り忠実に再現すること**を目指しています。画面や操作感から、記憶の残し方、ボット同士の連絡、Workerへの仕事の引き継ぎまで、Orca Botsをお手本にしています。
+**Give each AI bot a role, bring the team into a group chat and share work in [Herdr Desktop](https://github.com/herdrdev/herdr-app) for Windows.**
 
-シャチの群れを表す「Pod」という名前にも、Orca Botsへの敬意を込めました。設計やコード、ボットたちの表情まで公開してくださったOrcaの開発チームに感謝します。
+Herdr Pod is an independent mod. We aim to reproduce the ideas and inner workings of [Orca Bots](https://github.com/stablyai/orca) as faithfully as possible in Herdr. That includes the interface, how bots remember things, how they talk to one another and how they hand work to Workers.
 
-Herdr Pod 0.1.1 is an independent mod that aims to reproduce the user experience and inner workings of Orca Bots as faithfully as possible on [Herdr Desktop](https://github.com/herdrdev/herdr-app). It runs on Windows or WSL using Rust and [herdr-core (`hc`)](https://github.com/herdrdev/herdr-core). You can use it without installing Orca. [Release history and differences from Orca Bots](https://microtaro.github.io/herdr-pod/#changes) cover multi-host support and the limits of GitHub integration.
+The name is a tribute to Orca Bots. A group of orcas is called a pod. Thank you to the Orca team for sharing your designs, code and expressive cast of bots.
 
-**[English](https://microtaro.github.io/herdr-pod/) ・ [日本語](https://microtaro.github.io/herdr-pod/ja.html)** ・ [メモリ使用量と応答時間](https://microtaro.github.io/herdr-pod/ja.html#performance) ・ [ボット設定](site/images/faces.png) ・ [担当別の依頼](site/images/assign.png) ・ [仕事の詳細](site/images/task.png)
+[Website](https://microtaro.github.io/herdr-pod/) · [Release history](https://microtaro.github.io/herdr-pod/#changes) · [Memory use and response time](https://microtaro.github.io/herdr-pod/#performance) · [Bot settings](site/images/en/faces.png) · [Assign work](site/images/en/assign.png) · [Task details](site/images/en/task.png)
 
-![タイマーの設計について4人のボットが相談し、右欄に仕事の一覧が表示された画面](site/images/group.png)
+![Four bots discuss a focus timer. Their tasks and pending decisions are visible on the right.](site/images/en/group.png)
 
-Windows版Herdrで Herdr Pod 0.1.0 を撮影しました。会話と仕事は架空の例です。
+Captured in Herdr on Windows with Herdr Pod 0.1.0. The mod’s controls are in Japanese. The conversations and tasks are fictional examples.
 
-## できること
+## What you can do
 
-- **一人ずつに相談する**　ボットごとに役割、AI、記憶、スキルを設定し、いつものホームと個別の会話を使い分けます。
-- **チームで話す**　グループで全員に聞いたり、名前で指名したりできます。ボット同士も質問を送り、返答を待って作業を引き継げます。
-- **仕事を分ける**　ボットにGitリポジトリを関連付けると、仕事ごとにWorkerを起動できます。Workerは専用のブランチと作業フォルダーを使います。実行順、承認待ち、定期実行も設定できます。
+- **Work with one bot.** Give it a role, AI tool, skills and memory. Keep a home chat and open separate conversations for individual tasks.
+- **Bring a team together.** Ask everyone or address individual bots by name. Bots can ask one another questions, wait for answers and pass work along.
+- **Delegate to Workers.** Connect a Git repository and start a Worker in its own branch and working directory. Set the order of work, review requests for approval and schedule tasks.
+- **See multiple hosts in one sidebar.** Switch between Windows, WSL and machines registered with hc. Send a GitHub issue or pull request to a bot.
 
-画面は Windows の Herdr に表示し、Rust と `hc` で会話や Worker を動かします。複数のホストを同じ左欄に並べ、GitHub の Issue や PR をボットに渡せます。
+The interface runs in Herdr on Windows. Rust and [herdr-core (hc)](https://github.com/herdrdev/herdr-core) run the conversations and Workers on each host. You can use Herdr Pod without installing Orca.
 
-## Orca Bots との違いと更新履歴
+## Release history and differences from Orca Bots
 
-**外部連携は一部のみ対応しています。** GitHub は実行先の `gh` を使います。Orca Cloud のアカウント共有、招待、GitHub App の即時配信、Slack・Linear・Discord・Google などの専用連携は未対応です。複数ホストは一覧と操作先をまとめる機能です。ホストをまたいだグループや Worker の派遣はできません。
+**External integrations are partial.** Herdr Pod uses the GitHub CLI on each execution host. Orca Cloud account sharing and invitations, instant delivery via the GitHub App, and dedicated integrations for Slack, Linear, Discord and Google are unavailable. A group and its Workers stay on one host.
 
-| Herdr Pod | 参照した Orca と公開日（日本時間） | 取り込んだところ |
+| Herdr Pod | Orca reference and release date (JST) | What we adopted |
 | --- | --- | --- |
-| [0.1.1](https://github.com/microtaro/herdr-pod/compare/v0.1.0...v0.1.1)　2026-12-28 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324)　2026-12-27 | [GitHub の仕事を新しい会話に渡す](https://github.com/stablyai/orca/blob/v1.4.324/src/shared/bots/bot-task-handoff.ts)、[最後に開いた仕事を復元する](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/items/bot-item-cold-restore.ts) |
-| 0.1.1　2026-12-28 | [1.4.323](https://github.com/stablyai/orca/releases/tag/v1.4.323)　2026-12-26 から 1.4.324 | [複数ホストのボット一覧](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/lib/bot-host-listing.ts)、[GitHub の接続先と既定ボット](https://github.com/stablyai/orca/blob/v1.4.324/src/main/runtime/rpc/methods/bots/connectors/bots-github.ts)、コメントの受付と返信、イベントの一部 |
-| [0.1.0](https://github.com/microtaro/herdr-pod/tree/v0.1.0)　2026-12-28 | [2026-12-25 のソース](https://github.com/stablyai/orca/tree/60ac12c0b0e40c0b127aac61536b5382fc04daa7) と [1.4.323](https://github.com/stablyai/orca/tree/v1.4.323)　2026-12-26 | 専用ホーム、記憶、グループ、ボット同士の連絡、仕事と Worker、オートメーション。ホーム変更時の引き継ぎ、Worker を人が閉じたときの扱い、承認直後の再起動なども反映 |
+| [0.1.1](https://github.com/microtaro/herdr-pod/compare/v0.1.0...v0.1.1) · Dec 28, 2026 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324) · Dec 27, 2026 | [Send a GitHub task to a new bot conversation](https://github.com/stablyai/orca/blob/v1.4.324/src/shared/bots/bot-task-handoff.ts), [reopen the last task](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/items/bot-item-cold-restore.ts) and [check the original line before editing a dated memory](https://github.com/stablyai/orca/blob/v1.4.324/src/main/runtime/rpc/methods/bots/soul-memory/bots-memory.ts#L104-L115). |
+| 0.1.1 · Dec 28, 2026 | [1.4.323](https://github.com/stablyai/orca/releases/tag/v1.4.323) · Dec 26, 2026 through 1.4.324 | [Multi-host lists](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/lib/bot-host-listing.ts), [GitHub accounts and default bots](https://github.com/stablyai/orca/blob/v1.4.324/src/main/runtime/rpc/methods/bots/connectors/bots-github.ts), comment requests, replies and selected events. |
+| [0.1.0](https://github.com/microtaro/herdr-pod/tree/v0.1.0) · Dec 28, 2026 | [Dec 25 source](https://github.com/stablyai/orca/tree/60ac12c0b0e40c0b127aac61536b5382fc04daa7) and [1.4.323](https://github.com/stablyai/orca/tree/v1.4.323) · Dec 26, 2026 | Bot homes, memory, group chats, messages between bots, tasks, Workers and automations. Fixes for home changes, closing Workers and recovering approvals after a restart. |
 
-今後も Orca Bots の更新を定期的に確認し、取り込んだ範囲と違いをこの履歴に追記する予定です。参照版は全機能の互換性を保証するものではありません。
+We plan to check new Orca Bots releases regularly and record what we adopt and where the products differ. The reference versions describe the features we studied. Other features may differ or be missing.
 
-## 導入
+## Install
 
-WindowsにHerdr Desktopを用意し、**Settings → Machines → This computer** で実行先を選び、Herdrを再起動します。初回は標準の画面が開くことを確認してからHerdrを閉じます。
+In Herdr Desktop for Windows, go to **Settings → Machines → This computer**, choose the execution host and restart Herdr. Once the main window opens, close Herdr.
 
-| 準備するもの | Windowsで実行 | WSLで実行 |
+| Requirements | Run on Windows | Run in WSL |
 | --- | --- | --- |
-| This computer | Windows | UbuntuなどのWSL環境 |
-| ビルド | Windows版RustとCargo、Visual StudioのC++ビルドツール | WSL側のRustとCargo、Cコンパイラー |
-| コマンド | Windows版の `hc` とGit | WSL側の `hc` とGit |
-| AI | Windows側でCLIにログイン | WSL側でCLIにログイン |
+| This computer | Windows | A WSL distribution such as Ubuntu |
+| Build tools | Rust with Cargo and the Visual Studio C++ Build Tools | Rust with Cargo and a C compiler in WSL |
+| Commands | Windows versions of `hc` and Git | WSL versions of `hc` and Git |
+| AI tools | Sign in on Windows | Sign in inside WSL |
 
-RustはEdition 2024対応の安定版を使ってください。AIはCodex、Claude Code、Antigravity CLI（`agy`）などから使いたいものを選べます。AIの利用条件や料金は各サービスの契約に従います。
+Use stable Rust with support for Edition 2024. You can use tools such as Codex, Claude Code and Antigravity CLI (`agy`). The terms and pricing of each service apply.
 
-### Windowsで実行する場合
+### Run on Windows
 
-WindowsのPowerShellで以下を実行します。`herdr-app.exe`、`hc.exe`、`git.exe`、`cargo.exe` がコマンドとして使えることを確認してください。
+In Windows PowerShell, make sure `herdr-app.exe`, `hc.exe`, `git.exe` and `cargo.exe` are on PATH.
 
 ```powershell
 git clone https://github.com/microtaro/herdr-pod.git
@@ -57,15 +58,15 @@ cd herdr-pod
 .\scripts\bots-mod.ps1
 ```
 
-ビルドと `herdr-app check` が成功し、表示された配置先でよければ、次を実行します。
+Check that the build and `herdr-app check` succeeded and that the destination is correct. Then install the mod.
 
 ```powershell
 .\scripts\bots-mod.ps1 -Install
 ```
 
-### WSLで実行する場合
+### Run in WSL
 
-WSLのホームディレクトリで実行します。配置後もこのフォルダーの実行ファイルとテンプレートを使うので、移動や削除は避けてください。
+Start in your WSL home directory. Keep the checkout in place after installation. Herdr Pod continues to use the executable and templates there.
 
 ```bash
 git clone https://github.com/microtaro/herdr-pod.git
@@ -73,37 +74,37 @@ cd herdr-pod
 bash scripts/bots-mod.sh --check
 ```
 
-ビルドと画面のチェックが成功したら、次を実行します。
+After the build and checks pass, verify the destination and install.
 
 ```bash
 bash scripts/bots-mod.sh --install
 ```
 
-どちらも既定の配置先は `%USERPROFILE%\.config\herdr-app\mods\bots` です。既に同名のmodがある場合は上書きせずに止まります。
+Both installers default to `%USERPROFILE%\.config\herdr-app\mods\bots`. They stop if that folder already exists.
 
-### 0.1.0 から更新する場合
+### Upgrade from 0.1.0
 
-仕事を終え、タイマーを停止して Herdr と Bots の端末を閉じ、常駐処理の終了を待ちます。[記録の保存先](#記録と権限)と以前の mod をバックアップします。0.1.1 の初回起動で保存形式が v58 から v59 に変わります。
+Finish any work, stop the timer, close Herdr and the Bots terminals, and wait for the background processes to exit. Back up the [data directory](#data-and-permissions) and the old mod. The first launch of 0.1.1 upgrades the storage format from v58 to v59.
 
-1. 新しいソースを別のフォルダーに取得し、上記のビルドとチェックまで進めます。
-2. 以前の `mods\bots` フォルダーを `mods` の外へ移します。WSL で実行していた場合は以前のソースも残します。
-3. 新しい版を配置して Herdr を開き、ボットと会話を確認します。以前の版に戻す場合は、Herdr と常駐処理を終了し、以前の mod と更新前の記録を一緒に戻します。
+1. Get the new source in a separate folder. Run the build and checks above.
+2. Move the previous `mods\bots` folder outside `mods`. Keep the old WSL checkout if you used one.
+3. Install the new mod, start Herdr and check your bots and conversations. To roll back, close Herdr, stop background processes and restore the old mod and the pre-upgrade data together.
 
-## 最初のグループチャット
+## Start a group chat
 
-1. Herdrを起動し、コマンドパレットから **「Bots を開く」** を選びます。左の「＋」から「実行環境を確認」を開き、実行先とAIのCLIを確認します。
-2. 「＋ 新規ボット」で「設計」と「レビュー」を作り、それぞれに使うAIを選びます。
-3. 「＋ グループチャット」で二人を選んで、宛先を「全員」にします。最初はファイル操作のない短い相談から試せます。
+1. Open the command palette and choose **Bots を開く** (Open Bots). In the left sidebar choose **＋ → 実行環境を確認** to check the host and AI tools.
+2. Choose **＋ 新規ボット** to create a designer and a reviewer. Select an AI tool for each.
+3. Choose **＋ グループチャット**, select both bots and address **全員** (everyone). Try a short request that needs no file access.
 
-> タイマーアプリを作ります。設計さんは最小限の機能を三つ、レビューさんは見落としやすい操作を一つ挙げてください。
+> We’re building a timer. Designer, suggest three essential features. Reviewer, identify one interaction we might overlook.
 
-左欄にも表示したい場合はレイアウト `bots` を選びます。通常のSpaces・AgentsとBotsの上下を矢印で入れ替えられます。標準レイアウトから `bots` を作れなかった場合も、タブで使えます。
+To see Bots in the sidebar, switch to the `bots` layout. Use the arrows to swap Bots and the usual Spaces and Agents sections. If the installer could not derive that layout from your default, you can still use the Bots tab.
 
-## 複数のホストを一緒に表示する
+## Add more hosts
 
-たとえば Windows を主にして、Ubuntu のボットも同じ左欄に並べられます。各実行先に `hc` と AI の CLI、同じ版の Herdr Pod を用意してください。追加先ではソースを取得して `cargo build --release --locked` を実行します。追加先で画面用の mod をもう一つ配置する必要はありません。
+For example, keep Windows as your primary host and list Ubuntu bots in the same sidebar. Each host needs hc, your chosen AI tools and the same version of Herdr Pod. On an additional host, get the source and run `cargo build --release --locked`. You only need the UI mod on the desktop.
 
-Herdr を閉じ、Windows の `%USERPROFILE%\.config\herdr-app\mods\bots\hosts.js` に**追加する実行先だけ**を書きます。次の例では Ubuntu を直接起動し、もう一台は `hc machine ls` にある `build` を使います。使わない行は削除し、名前とパスは自分の環境に合わせてください。
+Close Herdr and edit `%USERPROFILE%\.config\herdr-app\mods\bots\hosts.js` on Windows. List **additional hosts only**. This example uses Ubuntu directly and a second machine registered as `build` in `hc machine ls`. Remove any unused entry and adjust the names and paths.
 
 ```js
 export const hosts = [
@@ -112,48 +113,47 @@ export const hosts = [
 ];
 ```
 
-- `name` は表示名、`wsl` はディストリビューション名、`machine` は主な実行先の hc に登録したマシン名です。`cli` はその実行先で起動するプログラムの絶対パスです。信頼するマシンと実行ファイルだけを指定してください。同じ保存先を二重に登録しないでください。
-- Herdr を開き、左欄のボットかグループを選びます。作成時には先に実行先を選びます。切断したホストの名前は前回の一覧から表示します。会話と下書きはホストごとに分かれます。
-- グループの参加者と Worker は同じ実行先に置きます。別のマシンへのファイル転送や、そのホストの端末を直接開く機能には制限があります。
+- Set `name` to the display label. Use either `wsl` for a distribution or `machine` for an hc machine known to the primary host. Set `cli` to the absolute path on the target. Only use trusted machines and executables. Avoid listing the same data directory twice.
+- Start Herdr and select a bot or group from the sidebar. Select a host before creating a bot. The last list of names stays visible while a host is offline. Conversations and drafts are separate for each host.
+- All participants in a group and its Workers run on one host. File transfers and direct access to terminals on other machines are limited.
 
-## GitHub 連携
+## GitHub
 
-ボットを動かすホストで [GitHub CLI](https://cli.github.com/) の `gh auth status --hostname github.com` を確認してください。連携は任意です。Orca Cloud や Orca の GitHub App は使いません。
+This integration is optional. On the execution host, check your [GitHub CLI](https://cli.github.com/) sign-in with `gh auth status --hostname github.com`.
 
-**Issue や PR をボットに渡す**　左欄の「GitHub」→「仕事」で `owner/repo` または `owner/projects/番号` を入力し、「一覧を取得」から行を選びます。GitHub Projects では閲覧権限（`read:project`）が必要です。Issue や PR の URL を直接貼ることもできます。ボットを選び、必要ならメモを記入して「ボットに送る」を押します。新しい会話の最初の発言は URL とメモだけです。この操作で GitHub に投稿することはありません。
+**Send a task to a bot.** Under **GitHub → 仕事**, enter `owner/repo` or `owner/projects/number`, click **一覧を取得** and choose a row. GitHub Projects requires read access (`read:project`). You can also paste a GitHub issue or pull request URL directly. Choose a bot, add an optional note and click **ボットに送る**. The new conversation starts with just the link and note. This action does not post to GitHub.
 
-**コメントから依頼する**　「GitHub」→「接続設定」で担当、リポジトリ、呼び名を設定します。接続後の Issue、PR、行単位のレビューコメントを受信します。たとえば行頭に `@herdr-pod mina テストの観点を整理して` と書きます。既定のボットには `@herdr-pod: テストの観点を整理して` と書けます。呼び名は Herdr Pod が読み取る合図です。ほかのアカウントへの通知を伴う場合があります。
+**Receive requests in comments.** Under **GitHub → 接続設定**, choose a bot, repository and handle. Herdr Pod checks new issue, pull request and inline review comments after you connect. Start a comment with `@herdr-pod mina Please review the tests` or use `@herdr-pod: Please review the tests` for the default bot. GitHub mentions can notify other accounts.
 
-- 最初は自分からの依頼だけを受け取ります。依頼者を追加する場合はユーザーを検索し、GitHub の数値 ID を確認して登録します。別人の依頼を自動実行する機能はありません。
-- 初期設定では「受信箱」で内容を確認してからボットに依頼します。回答を編集し、返信先と本文を確認して投稿できます。投稿者は実行先の `gh` のアカウントです。自分からの依頼だけ「自動実行」または「自動実行と自動投稿」を選べます。後者は回答がそのまま外部に出るため、対象のリポジトリと権限を確認してください。
-- Bots タブを開いている間は約1分ごとに確認します。「今すぐ受信」でも取得できます。オートメーションの「タブを閉じても実行する」を有効にすると hc のタイマーが確認を続けます。解除しても既存の会話や投稿は残ります。
-- オートメーションの「イベント」には `github.comment`、`github.review_comment`、`github.mentioned`、`github.issue_opened`、`github.issue_closed`、`github.pr_opened`、`github.pr_closed`、`github.pr_merged`、`github.workflow_finished`、`github.ci_passed`、`github.ci_failed`、`github.ci_finished` を指定できます。対象はそのボットの接続先です。コメントと Issue・PR は接続者自身が書いたもの、Actions は同じリポジトリの直近100件の完了分を見ます。CI は PR の各ワークフロー単位です。短時間に変わった状態をすべて取得できる保証はありません。
+- By default only your own requests are accepted. To add a requester, look up the user and check their numeric ID. You must review requests from other people before running them.
+- Open **受信箱** (Inbox) to review a request. Edit the answer and check the destination and text before posting. Replies appear under the account signed in to gh. For your own new requests you can opt into automatic execution or automatic execution and posting. Check the repository and permissions before enabling automatic posting.
+- Checks run about once a minute while the Bots tab is open. Use **今すぐ受信** to check immediately. Under automations, **タブを閉じても実行する** enables the hc timer to keep checking with the tab closed. Disconnecting leaves existing chats and posted comments in place.
+- Supported automation events are `github.comment`, `github.review_comment`, `github.mentioned`, `github.issue_opened`, `github.issue_closed`, `github.pr_opened`, `github.pr_closed`, `github.pr_merged`, `github.workflow_finished`, `github.ci_passed`, `github.ci_failed` and `github.ci_finished`. Each bot listens on its connected repositories. Comment and issue or PR events cover items authored by the connected user. Actions checks cover the latest 100 completed runs from the same repository. CI events refer to individual PR workflows. Polling can miss rapid changes.
 
-### 0.1.1 の確認範囲
+### What we tested in 0.1.1
 
-| 機能 | 確認した範囲 |
+| Feature | Coverage |
 | --- | --- |
-| 複数ホスト | Windows 版 Herdr に Windows と WSL のボットを同時表示し、切り替えた後も下書きが分かれることを確認しました。`hc machine` 経由の読み書きと再接続は同じ PC の別セッションで確認しました。別の PC との通信は未確認です。 |
-| GitHub | 実際の GitHub でサインイン、ユーザー検索、PR 一覧の取得、接続設定と解除を確認しました。Projects、コメントからの依頼、返信、イベントは試験用の応答で確認しました。実際の GitHub へのコメント投稿は未確認です。 |
+| Hosts | Windows and WSL bots appeared in the same Windows Herdr window. Drafts stayed separate when switching. We tested hc machine reads, writes and reconnection between sessions on one PC. A second physical PC remains untested. |
+| GitHub | We verified sign-in, user lookup, PR lists, connection settings and disconnection against GitHub. We used simulated responses for Projects, incoming comments, replies and events. We did not post a live comment. |
 
-## 記録と権限
+## Data and permissions
 
-会話、記憶、添付、仕事の記録は実行先に平文で保存します。既定の保存先はWindowsでは `%USERPROFILE%\.herdr-bots`、WSLでは `~/.herdr-bots` です。`HERDR_BOTS_HOME` で変更できます。プロフィール画像はWindowsのmodフォルダーにも保存されます。複数ホストでは切断時の表示用にボットとグループの名前を画面側に保存します。GitHub の接続設定、依頼者、受信した依頼、返信の記録は実行先のDBに残ります。認証は gh に任せます。
+Herdr Pod stores conversations, memories, attachments and tasks as plaintext on the execution host. The default is `%USERPROFILE%\.herdr-bots` on Windows or `~/.herdr-bots` in WSL. Set `HERDR_BOTS_HOME` to change it. The Windows mod folder also stores profile images. In multi-host mode the desktop caches the names of bots and groups for offline display. Each host’s database holds GitHub connections, requesters, received requests and replies. The gh CLI handles authentication.
 
-AIには役割、記憶、関連する発言、添付、仕事の情報が渡ります。ボットとWorkerは実行先のユーザー権限を共有します。信頼できるリポジトリを選び、利用するCLIの権限設定を確認してください。
+AI tools receive roles, memories, relevant messages, attachments and task details. Bots and Workers share the execution host user’s permissions. Choose trusted repositories and check the permissions of each CLI.
 
-
-## 謝辞とライセンス
+## Credits and license
 
 <p>
-  <img src="mods/bots/faces/A1.webp" width="60" alt="Orcaのボット A1">
-  <img src="mods/bots/faces/B1.webp" width="60" alt="Orcaのボット B1">
-  <img src="mods/bots/faces/H1.webp" width="60" alt="Orcaのボット H1">
+  <img src="mods/bots/faces/A1.webp" width="60" alt="Orca bot A1">
+  <img src="mods/bots/faces/B1.webp" width="60" alt="Orca bot B1">
+  <img src="mods/bots/faces/H1.webp" width="60" alt="Orca bot H1">
 </p>
 
-[Orca](https://github.com/stablyai/orca) の [マスコットと衣装](https://github.com/stablyai/orca/tree/60ac12c0b0e40c0b127aac61536b5382fc04daa7/src/shared/bot-mascots) を使っています。[衣装の位置](mods/bots/outfits.js)、[ボットのテンプレート](mods/bots/catalog.js)、[付属スキル](bots/templates) にもOrcaの成果を取り入れ、Herdr向けに調整しました。上の三つは実際に選べる顔です。
+We use [Orca’s mascots and outfits](https://github.com/stablyai/orca/tree/60ac12c0b0e40c0b127aac61536b5382fc04daa7/src/shared/bot-mascots). We adapted [outfit placement](mods/bots/outfits.js), [bot templates](mods/bots/catalog.js) and [bundled skills](bots/templates) for Herdr. The three faces above are available in the mod.
 
-- Orca由来の部分　Copyright (c) 2026 Lovecast Inc. — [OrcaのMITライセンス](mods/bots/ORCA-LICENSE) ・ [テンプレートの同梱表記](bots/templates/LICENSE)
-- Herdr Podの独自部分　Copyright (c) 2026 microtaro — [MITライセンス](LICENSE)
+- Orca contributions © 2026 Lovecast Inc. — [Orca MIT license](mods/bots/ORCA-LICENSE) · [Bundled templates license](bots/templates/LICENSE)
+- Original Herdr Pod work © 2026 microtaro — [MIT license](LICENSE)
 
-modとして拡張できるデスクトップと、端末を管理する仕組みを提供してくださった[Herdr](https://github.com/herdrdev/herdr-app) の開発チームにも感謝します。Herdr PodはOrcaおよびHerdrの公式製品ではありません。
+Thank you to the [Herdr](https://github.com/herdrdev/herdr-app) team for the desktop mod system and terminal management. Herdr Pod is independent of Orca and Herdr.

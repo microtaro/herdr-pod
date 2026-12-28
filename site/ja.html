@@ -349,6 +349,7 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
       <ul>
         <li><a href="https://github.com/stablyai/orca/blob/v1.4.324/src/shared/bots/bot-task-handoff.ts">ボットに送る</a>では、GitHub の一覧で選んだ Issue や PR のリンクと、任意のメモだけを新しい会話に渡します。URL を直接貼ることもできます。</li>
         <li><a href="https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/items/bot-item-cold-restore.ts">最後に開いた仕事を復元</a>します。Herdr の再起動後も、ボットやグループごとに続きから作業できます。</li>
+        <li>古い画面で<a href="https://github.com/stablyai/orca/blob/v1.4.324/src/main/runtime/rpc/methods/bots/soul-memory/bots-memory.ts#L104-L115">日付付きの記憶を編集</a>するときは、元の行に日付と本文がそのまま残っているかを確認します。</li>
       </ul>
       <p>次の機能は <a href="https://github.com/stablyai/orca/releases/tag/v1.4.323">Orca 1.4.323</a>（2026年12月26日）でも確認</p>
       <ul>
@@ -375,7 +376,7 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
       <summary>0.1.1 の使い方と確認範囲</summary>
       <p>追加のホストには同じ版の Herdr Pod を用意し、Windows の mod にある <code>hosts.js</code> に実行先と実行ファイルのパスを書きます。Windows と WSL を同じ画面で切り替えました。hc 経由の再接続は同じ PC 内で確認し、別の PC との接続は未確認です。</p>
       <p>左欄の「GitHub」から「仕事」を開き、Issue や PR を選んで「ボットに送る」を押します。「接続設定」でコメントの受信を設定できます。初期設定では実行前と返信前に内容を確認します。</p>
-      <p>実際の GitHub で PR 一覧の取得と接続設定を確認しました。Projects、コメントの受信・返信、イベントは試験用の応答を使いました。実際のコメント投稿は未確認です。 <a href="https://github.com/microtaro/herdr-pod/tree/v0.1.1#readme">設定方法と確認範囲</a></p>
+      <p>実際の GitHub で PR 一覧の取得と接続設定を確認しました。Projects、コメントの受信・返信、イベントは試験用の応答を使いました。実際のコメント投稿は未確認です。 <a href="https://github.com/microtaro/herdr-pod/blob/v0.1.1/README.ja.md">設定方法と確認範囲</a></p>
     </details>
   </aside>
 </section>

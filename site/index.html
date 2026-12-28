@@ -349,6 +349,7 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
       <ul>
         <li><a href="https://github.com/stablyai/orca/blob/v1.4.324/src/shared/bots/bot-task-handoff.ts">Send to bot</a> starts a new chat with just the GitHub issue or pull request link and your optional note. Pick a task from a repository or project, or paste its URL.</li>
         <li><a href="https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/items/bot-item-cold-restore.ts">Reopen the last task</a> for each bot or group when you return to Herdr.</li>
+        <li>When an older client <a href="https://github.com/stablyai/orca/blob/v1.4.324/src/main/runtime/rpc/methods/bots/soul-memory/bots-memory.ts#L104-L115">edits a dated memory</a>, Herdr Pod checks that the original date and wording are still on the same line.</li>
       </ul>
       <p>Also present in <a href="https://github.com/stablyai/orca/releases/tag/v1.4.323">Orca 1.4.323</a> (December 26, 2026)</p>
       <ul>
@@ -375,7 +376,7 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
       <summary>How to use 0.1.1 and what we tested</summary>
       <p>Build the same version of Herdr Pod on each additional host. Add the host and the executable path to <code>hosts.js</code> in the Windows mod folder. We switched between Windows and WSL on one screen. We tested hc reconnection between sessions on one PC. A second physical PC remains untested.</p>
       <p>Open GitHub in the sidebar. Select a task under <span lang="ja">仕事</span> and click <span lang="ja">ボットに送る</span> to send it to a bot. Use <span lang="ja">接続設定</span> to receive requests in comments. By default you review each request before it runs and each reply before it goes out.</p>
-      <p>We used live GitHub accounts for pull request lists and connection settings. We used simulated responses for Projects, comments, replies and events. We did not post a live comment. <a href="https://github.com/microtaro/herdr-pod/tree/v0.1.1#readme">Setup and testing notes (Japanese)</a></p>
+      <p>We used live GitHub accounts for pull request lists and connection settings. We used simulated responses for Projects, comments, replies and events. We did not post a live comment. <a href="https://github.com/microtaro/herdr-pod/tree/v0.1.1#readme">Setup and testing notes</a></p>
     </details>
   </aside>
 </section>
