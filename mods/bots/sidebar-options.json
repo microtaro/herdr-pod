@@ -1,14 +1,12 @@
 {
-  "pod_show_automations": {
+  "pod_show_mods": {
     "kind": "switch",
-    "label": "Show Automations button",
-    "description": "Hiding this button leaves schedules running.",
-    "default": true
-  },
-  "pod_show_github": {
-    "kind": "switch",
-    "label": "Show GitHub button",
-    "description": "Hiding this button keeps GitHub connected.",
-    "default": true
+    "label": "Show Mods",
+    "description": "Show the Herdr Pod sidebar. Hiding it keeps jobs and connections active.",
+    "default": true,
+    "set": {
+      "on": { "bots-list": { "hidden": false } },
+      "off": { "bots-list": { "hidden": true } }
+    }
   }
 }

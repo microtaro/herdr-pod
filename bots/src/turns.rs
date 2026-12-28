@@ -500,6 +500,7 @@ impl Sink for Turn<'_> {
             || self.steer_pending
             || !matches!(self.m.s("role"), "owner" | "copy")
             || (self.c["room"].is_null() && self.b["follow"] != "steer")
+            || !self.db.features()?.bots
         {
             return Ok(None);
         }
@@ -563,10 +564,13 @@ fn claim(db: &Store, id: &str, token: &str) -> Result<Option<(V, V, V)>> {
         let c = db.chat(id)?;
         ensure!(c["token"] == token && !c.yes("closed"), "この会話は終了しました");
         let b = db.bot(c.s("bot"))?;
-        if b.yes("paused") || b.yes("archived") {
+        let flags = db.features()?;
+        if !flags.bots || b.yes("paused") || b.yes("archived") {
             return Ok(None);
         }
-        let Some(m) = db.rows("SELECT * FROM messages WHERE chat=? AND delivery='queued' ORDER BY id LIMIT 1", [id])?.pop() else { return Ok(None) };
+        let Some(m) = db.rows("SELECT * FROM messages WHERE chat=? AND delivery='queued'
+            AND (? OR role!='automation') AND (? OR purpose!='github') ORDER BY id LIMIT 1",
+            params![id,flags.automations,flags.github])?.pop() else { return Ok(None) };
         if !provider::background(&m) {
             db.exec("DELETE FROM continuations WHERE chat=?",[id])?;
             db.exec("UPDATE chats SET retry_at=NULL,retry_message=NULL WHERE id=?",[id])?;

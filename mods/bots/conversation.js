@@ -1,5 +1,6 @@
 import { hostPath, hostName } from "./host.js";
 import { modelPicker } from "./model-picker.js";
+import { openConnectors } from "./connectors.js";
 import { div } from "gpui-kit";
 import { TextView } from "gpui-base";
 import { run, pickFiles, spaces } from "herdr";
@@ -788,6 +789,8 @@ export function conversation(v) {
     head.child(
       button("close", ch.closed ? "再開" : "閉じる", (cx) => v.request(cx, "chat.close", { chat: v.cid })),
     );
+  if (!v.room && ch.kind === "home")
+    head.child(button("connectors", "連携", (cx) => openConnectors(v, cx, b.id)));
   if (!v.room) head.child(button("settings", "設定", (cx) => v.loadEditor(cx)));
   body.child(head);
   if (ch.kind === "chat" && ch.cwd !== b.home)
@@ -1102,7 +1105,7 @@ export function automations(v) {
     }
     pane.child(look);
   }
-  const proposals = v.data.suggestions || [];
+  const proposals = v.fleet.settings ? [] : v.data.suggestions || [];
   if (proposals.length)
     pane.child(
       row()
@@ -1115,7 +1118,7 @@ export function automations(v) {
         ),
     );
   if (!v.foldProposals) {
-    for (const proposal of v.data.suggestions || []) {
+    for (const proposal of proposals) {
       const bot = v.data.bots.find((b) => b.id === proposal.bot);
       pane.child(
         card()
@@ -1193,7 +1196,9 @@ export function automations(v) {
     ));
   pane.child(
     small(
-      active
+      v.data.features?.automations === false || v.data.features?.bots === false
+        ? "予定の実行は停止中です。「Mods 設定」で Bots とオートメーションを有効にしてください。"
+        : active
         ? "hc で実行中。タブを閉じてもオンの予定が動きます。"
         : "Bots タブが開いている間に 実行環境の時刻で実行します。作成時はオフです。",
     ),
@@ -1233,7 +1238,10 @@ export function automations(v) {
     options.find((c) => c.kind === "home" && c.bot === v.bot?.id) ||
     options[0];
   const agent = v.data.bots.find((b) => b.id === target?.bot);
-  if (target && agent) {
+  if (!target || !agent) {
+    pane.child(small("予定を追加するには、実行するボットと会話が必要です。"))
+      .child(button("auto-new-bot", "＋ 新規ボット", () => v.edit(null), "raised"));
+  } else {
     if (!v.editJob) {
       pane.child(
         button(

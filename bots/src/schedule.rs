@@ -538,6 +538,7 @@ pub fn save(db: &Store, p: &V) -> Result<i64> {
     Ok(id)
 }
 fn enqueue(db: &Store, j: &V, slot: Option<&str>, fx: &mut Effects) -> Result<()> {
+    ensure!(db.features()?.automations, "オートメーションはオフです");
     let cid = j.s("chat");
     let id = j.n("id");
     let c = db.chat(cid)?;
@@ -575,10 +576,15 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
             let event = p.field("event", 180)?;
             let key = p.field("key", 512)?;
             let payload = p.field("body", 12000)?;
+            let flags = db.features()?;
+            if !flags.bots || !flags.automations || (!flags.github && event.starts_with("github."))
+            {
+                return Ok(json!({"queued":0}));
+            }
             let slot = format!("event-{}", hash(&format!("{event}\n{key}")));
             let mut count = 0;
             for mut j in db.rows("SELECT s.* FROM schedules s JOIN chats c ON c.id=s.chat JOIN bots b ON b.id=c.bot WHERE s.enabled=1 AND s.days='event' AND s.at=? AND c.closed=0 AND b.archived=0 AND b.paused=0", [event])? {
-                if let Some(bot)=p["_githubBot"].as_str() && db.chat(j.s("chat"))?["bot"] != bot { continue; }
+                if let Some(bot)=p["_eventBot"].as_str() && db.chat(j.s("chat"))?["bot"] != bot { continue; }
                 if db.has("SELECT 1 FROM executions WHERE job=? AND slot=?", params![j["id"], slot])? {
                     continue;
                 }
@@ -757,6 +763,10 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
     Ok(json!({}))
 }
 pub fn tick(db: &Store, fx: &mut Effects) -> Result<()> {
+    let flags = db.features()?;
+    if !flags.bots || !flags.automations {
+        return Ok(());
+    }
     limit::tick(db, fx)?;
     let ms = now();
     tidy::tick(db, ms, fx)?;

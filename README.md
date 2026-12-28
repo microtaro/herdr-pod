@@ -1,4 +1,4 @@
-# Herdr Pod 0.1.3
+# Herdr Pod 0.1.4
 
 **English** · [日本語](README.ja.md)
 
@@ -29,6 +29,7 @@ The interface runs in Herdr on Windows. Rust and [herdr-core (hc)](https://githu
 
 | Herdr Pod | Orca reference and release date (JST) | What we adopted |
 | --- | --- | --- |
+| [0.1.4](https://github.com/microtaro/herdr-pod/compare/v0.1.3...v0.1.4) · Dec 28, 2026 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324) · Dec 27, 2026 | We followed Orca’s [settings categories](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/navigation/settings-pages.ts), [accounts and computers](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/bots/BotSettingsGroups.tsx), [connectors for each bot](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/bots/BotConnectorsSection.tsx) and [service picker](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/connectors/AddConnectorDialog.tsx). In Pod, [Mods settings](#mods-settings) lets you control visibility and execution separately. GitHub is built in. Other Herdr mods can [register connectors](#bot-connectors). |
 | [0.1.3](https://github.com/microtaro/herdr-pod/compare/v0.1.2...v0.1.3) · Dec 28, 2026 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324) · Dec 27, 2026 | [Show or hide Automations](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/appearance/AppearanceSidebarAdvancedSettings.tsx#L84-L98). Herdr Pod adds a separate GitHub switch. The optional [Bots Compact layout](#optional-compact-sidebar) lets you set one row height for Spaces, Agents and Bots. Git ahead and behind counts appear next to each project name. |
 | [0.1.2](https://github.com/microtaro/herdr-pod/compare/v0.1.1...v0.1.2) · Dec 28, 2026 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324) · Dec 27, 2026 | [Pick a bot picture](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/avatars/BotPicturePicker.tsx) while creating or editing a bot. [Load model choices from the execution host](https://github.com/stablyai/orca/blob/v1.4.324/src/main/runtime/agent-session/model-catalog/structured-agent-model-catalog-discovery.ts) even before the first chat. |
 | [0.1.1](https://github.com/microtaro/herdr-pod/compare/v0.1.0...v0.1.1) · Dec 28, 2026 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324) · Dec 27, 2026 | [Send a GitHub task to a new bot conversation](https://github.com/stablyai/orca/blob/v1.4.324/src/shared/bots/bot-task-handoff.ts), [reopen the last task](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/items/bot-item-cold-restore.ts) and [check the original line before editing a dated memory](https://github.com/stablyai/orca/blob/v1.4.324/src/main/runtime/rpc/methods/bots/soul-memory/bots-memory.ts#L104-L115). |
@@ -84,13 +85,14 @@ bash scripts/bots-mod.sh --install
 
 Both installers default to `%USERPROFILE%\.config\herdr-app\mods\bots`. They stop if that folder already exists.
 
-### Upgrade from 0.1.0, 0.1.1 or 0.1.2
+### Upgrade from 0.1.0 through 0.1.3
 
-Finish any work, stop the timer, close Herdr and the Bots terminals, and wait for the background processes to exit. Back up the [data directory](#data-and-permissions) and the old mod. Update both the mod and the Rust executable on each host. Version 0.1.3 uses the same v59 storage format as 0.1.1 and 0.1.2. Upgrading from 0.1.0 converts v58 to v59 on first launch.
+Finish any work, stop the timer, close Herdr and the Bots terminals, and wait for the background processes to exit. Back up the [data directory](#data-and-permissions) and the old mod. Update both the mod and the Rust executable on each host. Version 0.1.4 uses the same v59 storage format as 0.1.1 through 0.1.3. Upgrading from 0.1.0 converts v58 to v59 on first launch.
 
 1. Get the new source in a separate folder. Run the build and checks above.
-2. Move the previous `mods\bots` folder outside `mods`. Keep the old WSL checkout if you used one.
-3. Install the new mod, start Herdr and check your bots and conversations. To roll back, close Herdr, stop background processes and restore the old mod and the pre-upgrade data together.
+2. Move `mods\bots` and `layouts\bots.json` out of `%USERPROFILE%\.config\herdr-app` on Windows. If you use Bots Compact, move `mods\pod-side` and `layouts\bots-compact.json` as well. Keeping an old layout leaves the old controls in Look. Keep the old WSL checkout if you used one.
+3. Install the new version. Transfer any additional host entries from your old `hosts.js` to the new file. Open Herdr, check your bots and conversations and reinstall [Bots Compact](#optional-compact-sidebar) if needed.
+4. To roll back, close Herdr, stop background processes and restore the old mods, layouts and pre-upgrade data together.
 
 ## Start a group chat
 
@@ -104,11 +106,20 @@ The model picker also works in new chats and Worker settings. We checked model d
 
 To see Bots in the sidebar, switch to the `bots` layout. Use the arrows to swap Bots and the usual Spaces and Agents sections. If the installer could not derive that layout from your default, you can still use the Bots tab.
 
-### Show or hide sidebar buttons
+## Mods settings
 
-In the `bots` and **Bots Compact** layouts, go to **Settings → Look** and toggle **Show Automations button** or **Show GitHub button**. You can also right-click a button to open Look. Hidden actions remain under **Bots → ＋**. Schedules and connections stay active. Each layout saves its own choices.
+Click **Mods 設定** in the sidebar. **Ctrl+Shift+P → Mods 設定** opens the same dialog even if you have hidden the sidebar or have no project open.
 
-If you kept the `bots` layout from an earlier release, the new switches are missing. You can keep your layout and add Bots Compact, or back up and move `layouts\bots.json` out of the layouts folder before installing the update to generate a fresh layout.
+| Page | Controls |
+|---|---|
+| 表示 (Appearance) | Set compact mode and row height. Bots Compact also offers Git colors. |
+| Bots | Show or hide the list, create and edit bots, or stop new requests on a host. Work already underway continues. |
+| オートメーション (Automations) | Show or hide the button, manage schedules, or pause scheduled and event runs, automatic GitHub requests and automatic replies. |
+| 連携 (Integrations) | Show or hide GitHub, check sign-in and set the default bot. Disabling GitHub keeps saved connections and the host’s `gh` sign-in. |
+
+**To change visibility**, use **サイドバーに表示**. The choice applies across hosts on this desktop. In the `bots` and **Bots Compact** layouts, Herdr’s **Settings → Look → Show Mods** hides the whole Pod section. Hiding controls leaves schedules and connections active.
+
+**To stop a feature**, turn off **有効にする** on the chosen host. This affects all clients of that host. With Bots off and GitHub on, you can still browse issues and pull requests under **連携 → Issue・PR を開く**. Assigning work and automatically checking for requests in comments require Bots.
 
 ## Optional compact sidebar
 
@@ -121,7 +132,7 @@ With Herdr open and the `bots` layout installed, run the check from the reposito
 | Windows PowerShell | `./scripts/pod-side.ps1` |
 | WSL | `powershell.exe -NoProfile -File "$(wslpath -w "$PWD/scripts/pod-side.ps1")"` |
 
-In **Settings → Look**, use **Sidebar row height** for Spaces, Agents and Bots (21, 23, 26 or 30 px before zoom, default 23). This also sizes the GitHub and automation buttons. Drag the dividers to size each section independently. **Color Git counts** toggles the colors. Choose `bots` to go back.
+Under **Mods 設定 → 表示 → コンパクトモード**, choose a row height for Spaces, Agents and Bots (21, 23, 26 or 30 px before zoom, default 23). This also sizes the GitHub and automation buttons. Drag the dividers to size each section independently. **Git の差分を色分け** toggles the colors. Choose `bots` to return to the original layout.
 
 The installer uses a local copy of Herdr's `sheet-side` files. We tested Herdr Desktop 0.1.21. This copy does not update automatically with Herdr. The installer leaves existing `pod-side` and `bots-compact` installations untouched.
 
@@ -142,13 +153,23 @@ export const hosts = [
 - Start Herdr and select a bot or group from the sidebar. Select a host before creating a bot. The last list of names stays visible while a host is offline. Conversations and drafts are separate for each host.
 - All participants in a group and its Workers run on one host. File transfers and direct access to terminals on other machines are limited.
 
+## Bot connectors
+
+1. Under **Mods 設定 → Bots**, find the host, click the bot name and choose **連携** (Connectors). If you have no bots, choose **＋ 新規ボット** first. The bot’s home chat also offers **連携** and **設定 → 連携**.
+2. Click **＋ 追加**, search for a service and confirm the connection. GitHub is built in. Trusted Herdr mods can register additional services.
+3. Each connection has **設定** (Settings) and **外す** (Remove). Removing a connection affects only this bot on the selected host. GitHub removal clears the local inbox for that repository and bot. Conversations, posts and account sign-in remain intact. Hiding a sidebar button leaves connections active.
+
+The [standalone example](tests/desktop/pod-example/main.js) demonstrates registration and setup without contacting an external service. It is excluded from the normal install. A connector mod registers display information under `herdr-pod.connectors.v1` and handles setup in its own dialog. Shared values are visible to other mods. Keep credentials in the provider. The host stores a connection ID, destination ID and label for each bot. A provider can send events to that connection with `bots.connectors.emit`. For example, a bot can run an automation on `pod-example.ready`.
+
 ## GitHub
 
 This integration is optional. On the execution host, check your [GitHub CLI](https://cli.github.com/) sign-in with `gh auth status --hostname github.com`.
 
 **Send a task to a bot.** Under **GitHub → 仕事**, enter `owner/repo` or `owner/projects/number`, click **一覧を取得** and choose a row. GitHub Projects requires read access (`read:project`). You can also paste a GitHub issue or pull request URL directly. Choose a bot, add an optional note and click **ボットに送る**. The new conversation starts with just the link and note. This action does not post to GitHub.
 
-**Receive requests in comments.** Under **GitHub → 接続設定**, choose a bot, repository and handle. Herdr Pod checks new issue, pull request and inline review comments after you connect. Start a comment with `@herdr-pod mina Please review the tests` or use `@herdr-pod: Please review the tests` for the default bot. GitHub mentions can notify other accounts.
+**Connect a repository.** Open **連携 → ＋ 追加 → GitHub** on the bot and set its repository and handle. Under **Mods 設定 → 連携**, choose a default from the connected bots on each host. **接続を解除** removes all connections and inbox entries for that account on the selected host. Other hosts and your `gh` sign-in are unaffected.
+
+**Receive requests in comments.** Herdr Pod checks new issue, pull request and inline review comments after you connect. Start a comment with `@herdr-pod mina Please review the tests` or use `@herdr-pod: Please review the tests` for the default bot. GitHub mentions can notify other accounts.
 
 - By default only your own requests are accepted. To add a requester, look up the user and check their numeric ID. You must review requests from other people before running them.
 - Open **受信箱** (Inbox) to review a request. Edit the answer and check the destination and text before posting. Replies appear under the account signed in to gh. For your own new requests you can opt into automatic execution or automatic execution and posting. Check the repository and permissions before enabling automatic posting.

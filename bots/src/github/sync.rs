@@ -7,6 +7,11 @@ pub(super) fn poll(db: &Store, id: i64, background: bool) -> Result<V> {
     if background && !due(db)? {
         return Ok(json!({}));
     }
+    let flags = db.features()?;
+    ensure!(
+        flags.github && flags.bots,
+        "GitHub 連携または Bots がオフです"
+    );
     let rows = db.rows(
         &format!("{ROUTES} WHERE (?1=0 OR r.id=?1) AND (?2=0 OR r.next_check<=?2) ORDER BY r.id"),
         params![id, if background { now() } else { 0 }],
@@ -38,7 +43,9 @@ pub(super) fn poll(db: &Store, id: i64, background: bool) -> Result<V> {
                 "UPDATE github_routes SET since=max(since,?) WHERE id=?",
                 params![cutoff, route["id"]],
             )?;
-            posted += delivery::auto_replies(db, route.n("id"))?;
+            if flags.automations {
+                posted += delivery::auto_replies(db, route.n("id"))?;
+            }
             Ok(())
         })();
         let error = result
@@ -173,6 +180,7 @@ fn receive(db: &Store, r: &V, kind: &str, row: &V) -> Result<bool> {
     // Only the account owner's new, unedited comment is eligible. A later
     // policy change must never send an older draft without confirmation.
     let auto = r.yes("auto_run")
+        && db.features()?.automations
         && author == r.s("owner")
         && row["created_at"] == row["updated_at"]
         && created > r.s("created").get(..19).unwrap_or("");
@@ -199,12 +207,15 @@ fn emit(db: &Store, r: &V, name: &str, key: &str, event: &V) -> Result<()> {
     let key = format!("{}:{key}", r.s("repo_id"));
     db.call(
         "event.emit",
-        &json!({"event":event_name,"key":key,"body":event.to_string(),"_githubBot":r["bot"]}),
+        &json!({"event":event_name,"key":key,"body":event.to_string(),"_eventBot":r["bot"]}),
     )?;
     Ok(())
 }
 
 fn events(db: &Store, r: &V, path: &str, since: &str) -> Result<()> {
+    if !db.features()?.automations {
+        return Ok(());
+    }
     // Request extra endpoints only when the owner has created a matching job.
     let subscriptions = db.rows(
         "SELECT DISTINCT substr(s.at,8) AS event FROM schedules s JOIN chats c ON c.id=s.chat

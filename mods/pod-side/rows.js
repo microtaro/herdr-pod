@@ -12,11 +12,6 @@ export function counts(git, color) {
   return output;
 }
 
-export function rowHeight(options) {
-  const px = Number(options.pod_row_height);
-  return [21, 23, 26, 30].includes(px) ? px : 23;
-}
-
 export function spaceLabel(name) {
   const emoji = name.match(/^(?:\p{Regional_Indicator}{2}|[0-9#*]\uFE0F?\u20E3|\p{Extended_Pictographic}\uFE0F?\p{Emoji_Modifier}?(?:\u200D\p{Extended_Pictographic}\uFE0F?\p{Emoji_Modifier}?)*)/u)?.[0];
   return { emoji, label: emoji ? name.slice(emoji.length).trimStart() : name };

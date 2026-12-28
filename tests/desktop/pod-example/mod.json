@@ -1,0 +1,7 @@
+{
+  "place": "none",
+  "overlay": { "width": 460, "height": 320 },
+  "palette": [
+    { "title": "Pod 連携サンプルの登録・解除", "command": "mod.open", "args": { "name": "pod-example" } }
+  ]
+}

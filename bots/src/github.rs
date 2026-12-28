@@ -26,9 +26,13 @@ pub fn settings(db: &Store, bot: &str) -> Result<V> {
     })
 }
 
+pub(super) fn accounts(db: &Store) -> Result<Vec<V>> {
+    db.rows("SELECT user_id AS userId,login,default_bot AS defaultBotId FROM github_accounts ORDER BY rowid",[])
+}
+
 fn state(db: &Store) -> Result<V> {
     let (gh, user) = api::signed_in();
-    let mut accounts=db.rows("SELECT user_id AS userId,login,default_bot AS defaultBotId FROM github_accounts ORDER BY rowid",[])?;
+    let mut accounts = accounts(db)?;
     let mut routes = db.rows(&format!("{ROUTES} ORDER BY r.id"), [])?;
     let mut installations = vec![];
     for a in &mut accounts {
@@ -135,8 +139,8 @@ fn change(db: &Store, op: &str, p: &V) -> Result<V> {
             db.tx(true, || {
                 ensure!(
                     db.exec(
-                        "DELETE FROM github_routes WHERE id=? AND owner=?",
-                        params![p["route"], owner]
+                        "DELETE FROM github_routes WHERE id=? AND owner=? AND (?3 IS NULL OR bot=?3)",
+                        params![p["route"], owner, p["bot"]]
                     )? == 1,
                     "接続が見つかりません"
                 );
@@ -172,6 +176,12 @@ fn change(db: &Store, op: &str, p: &V) -> Result<V> {
 }
 
 pub fn call(db: &Store, op: &str, p: &V) -> Result<V> {
+    // Account removal by stored id and local history work even when gh is disabled.
+    let local = matches!(op, "inbox" | "dismiss")
+        || (matches!(op, "remove" | "unlink" | "setDefaultBot") && p["userId"].is_string());
+    if !local {
+        ensure!(db.features()?.github, "この実行先の GitHub 連携はオフです");
+    }
     match op {
         "state" => return state(db),
         "users" => {
@@ -186,6 +196,11 @@ pub fn call(db: &Store, op: &str, p: &V) -> Result<V> {
         _ => {}
     }
     let _lock = runtime::lock(db, "github")?;
+    let flags = db.features()?;
+    ensure!(local || flags.github, "この実行先の GitHub 連携はオフです");
+    if matches!(op, "send" | "dispatch" | "reply") {
+        ensure!(flags.bots, "この実行先の Bots はオフです");
+    }
     let out = match op {
         "link" => link(db, p),
         "setDefaultBot" | "unlink" | "remove" => change(db, op, p),
@@ -200,7 +215,10 @@ pub fn call(db: &Store, op: &str, p: &V) -> Result<V> {
 }
 
 pub fn due(db: &Store) -> Result<bool> {
-    db.has("SELECT 1 FROM github_routes WHERE next_check<=?", [now()])
+    let flags = db.features()?;
+    Ok(flags.github
+        && flags.bots
+        && db.has("SELECT 1 FROM github_routes WHERE next_check<=?", [now()])?)
 }
 
 // The periodic desktop tick and the optional hc timer use the same lock and

@@ -29,15 +29,9 @@ function Get-PodLayout([string]$text) {
         }
         $block[0].content.mod = 'pod-side'
     }
-    $options = [IO.File]::ReadAllText("$source\layout-options.json") | ConvertFrom-Json
-    # Also support a bots layout kept from an earlier Pod installation.
-    $buttons = [IO.File]::ReadAllText("$repo\mods\bots\sidebar-options.json") | ConvertFrom-Json
-    foreach ($entry in $buttons.PSObject.Properties) {
-        if (!$tree.options.PSObject.Properties[$entry.Name]) {
-            $options | Add-Member -NotePropertyName $entry.Name -NotePropertyValue $entry.Value
-        }
-    }
+    $options = [IO.File]::ReadAllText("$repo\mods\bots\sidebar-options.json") | ConvertFrom-Json
     foreach ($entry in $tree.options.PSObject.Properties) {
+        if ($entry.Name -in 'pod_row_height','pod_git_colors','pod_show_github','pod_show_automations','pod_show_mods') { continue }
         $options | Add-Member -NotePropertyName $entry.Name -NotePropertyValue $entry.Value
     }
     $tree | Add-Member -NotePropertyName options -NotePropertyValue $options -Force
@@ -60,6 +54,9 @@ try {
         Copy-Item -Destination "$mod\base"
     foreach ($name in 'mod.json','main.js','rows.js','up.svg','down.svg') {
         Copy-Item -LiteralPath "$source\$name" -Destination $mod
+    }
+    foreach ($name in 'preferences.js','display.js') {
+        Copy-Item -LiteralPath "$repo\mods\bots\$name" -Destination $mod
     }
     Copy-Item -LiteralPath "$repo\LICENSE" -Destination $mod
     & $app check $mod | Out-Host

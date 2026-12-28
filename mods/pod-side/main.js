@@ -6,7 +6,8 @@ import { AgentList } from "./base/agents.js";
 import { div, svg } from "gpui-kit";
 import { h_flex, ScrollHandle } from "gpui-base";
 import { checking, layoutOptions, props, run, spaces } from "herdr";
-import { counts, rowHeight, spaceLabel } from "./rows.js";
+import { counts, spaceLabel } from "./rows.js";
+import { appearance } from "./display.js";
 
 function mark(space, emoji, fill, letters) {
   const icon = h_flex().flex_none().items_center().justify_center();
@@ -25,14 +26,16 @@ function counter(t, { direction, count, ink, hint }) {
 
 class PodSpaces extends SpaceList {
   rows(...args) {
-    const options = layoutOptions();
-    this.height = rowHeight(options);
-    this.colors = options.pod_git_colors !== false;
-    this.letters = options.space_marks === "letter";
+    const options = appearance();
+    this.height = options.compact ? options.height : 0;
+    this.colors = options.colors;
+    this.letters = layoutOptions().space_marks === "letter";
     return super.rows(...args);
   }
 
-  row({ w: space, g: git, tree, i }, t, fill, fromIndex, all) {
+  row(data, t, fill, fromIndex, all) {
+    if (!this.height) return super.row(data, t, fill, fromIndex, all);
+    const { w: space, g: git, tree, i } = data;
     const { emoji, label } = spaceLabel(space.name);
     const row = h_flex().id("space-" + space.id).relative().items_center().flex_none()
       .h(tree ? Math.min(this.height, 28) : this.height).px(8).gap(8).rounded(6)
@@ -90,16 +93,19 @@ class PodSpaces extends SpaceList {
 
 class PodAgents extends AgentList {
   rows(...args) {
-    this.height = rowHeight(layoutOptions());
+    const display = appearance();
+    this.height = display.compact ? display.height : 0;
     return super.rows(...args);
   }
 
   row(...args) {
-    return super.row(...args).h(this.height);
+    const r = super.row(...args);
+    return this.height ? r.h(this.height) : r;
   }
 
   subRow(...args) {
-    return super.subRow(...args).h(Math.min(26, this.height));
+    const r = super.subRow(...args);
+    return this.height ? r.h(Math.min(26, this.height)) : r;
   }
 }
 

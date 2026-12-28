@@ -1,4 +1,6 @@
 import { openGitHub } from "./github.js";
+import { openModSettings } from "./bot-settings.js";
+import { appearance } from "./display.js";
 import { roster } from "./fleet.js";
 import { div } from "gpui-kit";
 import { agents, run, spaces, layout, layoutOptions, setShared } from "herdr";
@@ -125,6 +127,7 @@ function column(tree) {
   return tree?.children?.find((c) => c.id === "sidebar")?.children?.find((c) => c.id === "sidebar-lists");
 }
 export function embedded() {
+  if (layoutOptions().pod_show_mods === false) return false;
   const rail = column(layout())?.children?.find((b) => b.id === "bots-list");
   return rail?.content?.mod === "bots" && rail.content.props?.rail;
 }
@@ -141,10 +144,8 @@ export function sidebar(v) {
     i = v.inputs,
     d = v.data;
   beginRows(v);
-  // Only layouts declaring the option opt in. Keep normal tabs and forms unchanged.
-  const options = layoutOptions();
-  const requested = Number(options.pod_row_height);
-  const height = [21, 23, 26, 30].includes(requested) ? requested : 0;
+  const options = appearance();
+  const height = options.compact ? options.height : 0;
   const button = height
     ? (...args) => defaultButton(...args).py(0).px(5).h(height)
     : defaultButton;
@@ -155,10 +156,47 @@ export function sidebar(v) {
     .bg(t.chrome)
     .border_r_1()
     .border_color(t.border);
-  if (v.rail) left.w_full();
+  if (v.rail) left.w_full().flex_1();
   else left.w(v.width < 780 ? v.width : v.width >= 1120 ? 260 : 210);
+  const gh = d.github;
+  const shortcuts = [
+    {
+      id: "github", show: options.github,
+      label: "GitHub" + (d.features?.github === false ? "　オフ" :
+        (gh?.pending ? "　未処理 " + gh.pending : "") + (gh?.errors ? "　接続を確認" : "")),
+      open: (cx) => openGitHub(v, cx),
+    },
+    {
+      id: "auto", show: options.automations,
+      label: "◷   オートメーション" + (d.features?.automations === false ? "　オフ" :
+        d.unseenSuggestions ? "　" + d.unseenSuggestions : ""),
+      open: () => {
+        if (v.rail) return v.openPanel("auto");
+        v.menu = false;
+        v.mode = "auto";
+        v.panel = 1;
+      },
+    },
+  ];
+  function withShortcuts(list) {
+    if (shortcuts.some((s) => s.show)) list.child(line());
+    for (const s of shortcuts) {
+      if (!s.show) continue;
+      list.child(button(s.id, s.label, s.open));
+    }
+    return list;
+  }
+  const headButton = (...args) => button(...args).px(4);
+  const settings = headButton("mods-settings", "Mods 設定", openModSettings);
+  if (!options.bots) {
+    left.child(row().child(settings).child(fill()));
+    if (v.fleet.panels.length > 1)
+      for (const [n, p] of v.fleet.panels.entries())
+        left.child(button("host-only-" + n, p.host.name, (c) => v.fleet.activate(p, c),
+          p === v ? "selected" : "quiet"));
+    return withShortcuts(left.child(fill()));
+  }
   const botPanel = col(height ? 0 : 6).flex_1().min_h(0);
-  if (v.rail) left.flex_1();
   left.child(
     row(3)
       .flex_none()
@@ -173,7 +211,7 @@ export function sidebar(v) {
       ),
   );
   botPanel.child(
-    row(height ? 2 : 6).flex_none()
+    row(2).flex_none().flex_wrap()
       .child(
         (height ? div().font_semibold().text_size(13).child("Bots") : title("Bots"))
           .id("bots-header")
@@ -183,24 +221,26 @@ export function sidebar(v) {
       )
       .when(v.rail, (e) =>
         e.child(
-          button("swap-layout", isFirst ? "↓" : "↑", swapRail).tooltip("Spaces・Agents と上下を入れ替える"),
+          headButton("swap-layout", isFirst ? "↓" : "↑", swapRail).tooltip("Spaces・Agents と上下を入れ替える"),
         ),
       )
       .child(fill())
+      .child(settings)
       .child(
-        button("select-rows", v.multi ? "完了" : "☑", () => {
+        headButton("select-rows", v.multi ? "完了" : "☑", () => {
           v.multi = !v.multi;
           v.selectedRows = [];
         }).tooltip("複数選択"),
       )
       .child(
-        button("sort", v.sort ? "名前順" : "標準順", () => {
+        headButton("sort", v.sort ? "名前順" : "標準順", () => {
           v.sort = !v.sort;
         }),
       )
       .child(
-        button("add-menu", "＋", () => {
+        headButton("add-menu", "＋", () => {
           v.menu = !v.menu;
+          v.health = null;
           v.revealed = null;
           if (v.menu) v.navScroll.scroll_to_item(0);
         }),
@@ -332,42 +372,10 @@ export function sidebar(v) {
       (x.state === "needs_you" || (x.personal && !["done", "canceled"].includes(x.state))) &&
       x.seen < x.updated,
   ).length;
-  const gh = d.github;
-  const shortcuts = [
-    {
-      id: "github", show: options.pod_show_github !== false,
-      label: "GitHub" + (gh?.pending ? "　未処理 " + gh.pending : "") + (gh?.errors ? "　接続を確認" : ""),
-      open: (cx) => openGitHub(v, cx),
-    },
-    {
-      id: "auto", show: options.pod_show_automations !== false,
-      label: "◷   オートメーション" + (d.unseenSuggestions ? "　" + d.unseenSuggestions : ""),
-      open: () => {
-        if (v.rail) return v.openPanel("auto");
-        v.menu = false;
-        v.mode = "auto";
-        v.panel = 1;
-      },
-    },
-  ];
-  const look = () => run("app.settings", { section: "look" });
-  function withShortcuts(list) {
-    if (shortcuts.some((s) => s.show)) list.child(line());
-    for (const s of shortcuts) {
-      if (!s.show) continue;
-      const action = button(s.id, s.label, s.open);
-      if (options.pod_show_automations !== undefined)
-        action.on_mouse_down("right", look).tooltip("右クリックで左欄の表示設定を開く");
-      list.child(action);
-    }
-    return list;
-  }
-  if (v.menu) {
-    for (const s of shortcuts)
-      if (!s.show) nav.child(button(s.id, s.label, s.open));
-    if (options.pod_show_automations !== undefined)
-      nav.child(button("sidebar-settings", "左欄の表示設定", look));
-  }
+  const noBots = !d.bots.some((b) => !b.archived);
+  if (noBots && !v.menu)
+    nav.child(button("first-bot", "＋ 新規ボット", () => (v.rail ? v.openPanel("new") : v.edit(null))));
+  if (d.features?.bots === false) nav.child(small("Bots はオフです。", t.muted));
   if (v.menu && v.cid)
     nav.child(
       button("records", "記憶・連絡・履歴", (cx) => {
@@ -375,7 +383,7 @@ export function sidebar(v) {
         v.openRecords(cx, "memory");
       }),
     );
-  if (v.menu || count || !d.bots.length)
+  if (v.menu || count)
     nav.child(
       button(
         "inbox",
@@ -388,7 +396,7 @@ export function sidebar(v) {
         count ? "raised" : "quiet",
       ),
     );
-  if (v.menu || !d.bots.some((b) => !b.archived)) {
+  if (v.menu) {
     nav
       .child(button("folder-add", "＋ 新規フォルダー", () => editFolder("")))
       .child(button("create", "＋ 新規ボット", () => (v.rail ? v.openPanel("new") : v.edit(null))))
@@ -413,9 +421,20 @@ export function sidebar(v) {
           v.request(cx, "chat.unseen", { chat: v.cid });
         }),
       );
-    nav.child(button("doctor", "実行環境を確認", (cx) => v.diagnose(cx)));
-    if (v.health) {
-      const h = v.health;
+    const check = v.health;
+    const h = check?.info;
+    const label = !check ? "実行環境を確認" : h || check.error ? "確認結果を閉じる" : "確認中…　閉じる";
+    nav.child(button("doctor", label, (cx) => v.diagnose(cx), check ? "selected" : "quiet"));
+    if (check) {
+      botPanel.track_focus(v.healthFocus).on_key_down((event, cx) => {
+        if (event.keystroke !== "escape") return;
+        v.health = null;
+        cx.stop_propagation();
+        cx.notify();
+      });
+      if (check.error) nav.child(small(check.error, t.blocked).truncate().tooltip(check.error));
+    }
+    if (h) {
       nav.child(
         small(
           "hc " + h.version + " · " + (h.same === null ? v.host.name : h.same ? "接続先が一致" : "接続先が違います"),
@@ -429,6 +448,7 @@ export function sidebar(v) {
             .tooltip(path || name),
         );
       nav.child(small(h.root).truncate().tooltip(h.root));
+      nav.child(button("doctor-close", "確認結果を閉じる", () => { v.health = null; }));
     }
     if (d.bots.some((b) => b.archived)) {
       for (const b of d.bots.filter((b) => b.archived))

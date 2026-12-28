@@ -270,10 +270,12 @@ fn profile_layout_and_foreign_keys() -> Result<()> {
     let tree = json!({"options":{"old":{"kind":"switch","default":false}},"children":[{"id":"sidebar","children":[{"id":"sidebar-lists","type":"column","children":[{"id":"spaces"},{"id":"agents"}]}]}]});
     let out = layout::with_bots(tree.clone())?;
     assert_eq!(out["options"]["old"], tree["options"]["old"]);
-    for key in ["pod_show_github", "pod_show_automations"] {
-        assert_eq!(out["options"][key]["kind"], "switch");
-        assert_eq!(out["options"][key]["default"], true);
-    }
+    assert_eq!(out["options"].as_object().unwrap().len(), 2);
+    let switch = &out["options"]["pod_show_mods"];
+    assert_eq!(switch["kind"], "switch");
+    assert_eq!(switch["default"], true);
+    assert_eq!(switch["set"]["off"]["bots-list"]["hidden"], true);
+    assert_eq!(switch["set"]["on"]["bots-list"]["hidden"], false);
     assert_eq!(
         out["children"][0]["children"][0]["children"][1]["children"],
         tree["children"][0]["children"][0]["children"]
@@ -317,6 +319,47 @@ fn explicit_skills_and_unlinking() -> Result<()> {
     db.call("skill.link", &p)?;
     assert!(skill.join("SKILL.md").is_file());
     assert_eq!(db.call("profile", &b)?["skills"], json!([]));
+    Ok(())
+}
+#[test]
+fn disable_and_resume_preserve_jobs_and_per_bot_state() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let j = db.call(
+        "job.add",
+        &json!({"chat":lab.a["chat"],"days":"event","title":"報告","at":"report","prompt":"確認"}),
+    )?;
+    db.call("job.toggle", &j)?;
+    db.call("bot.toggle", &json!({"bot":lab.b["bot"],"field":"paused"}))?;
+    for feature in ["automations", "bots"] {
+        let set = |enabled: bool| {
+            db.call(
+                "mods.setEnabled",
+                &json!({"feature":feature,"enabled":enabled}),
+            )
+        };
+        set(false)?;
+        let second = Store::open(&db.root)?;
+        assert_eq!(second.features()?.json()[feature], false);
+        assert!(second.call("job.run", &j).is_err());
+        assert_eq!(
+            second.call(
+                "event.emit",
+                &json!({"event":"report","body":"test","key":feature})
+            )?["queued"],
+            0
+        );
+        let mut fx = Effects::default();
+        schedule::tick(&second, &mut fx)?;
+        assert!(fx.wake.is_empty());
+        set(true)?;
+        assert!(second.bot(lab.b.s("bot"))?.yes("paused"));
+        assert!(second.has("SELECT 1 FROM schedules WHERE enabled=1", [])?);
+        assert!(!second.has("SELECT 1 FROM executions", [])?);
+    }
+    let mut fx = Effects::default();
+    schedule::change(db, "job.run", &j, &mut fx)?;
+    assert_eq!(fx.wake, vec![lab.a.s("chat")]);
     Ok(())
 }
 #[test]

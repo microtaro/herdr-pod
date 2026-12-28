@@ -1,4 +1,4 @@
-# Herdr Pod 0.1.3
+# Herdr Pod 0.1.4
 
 [English](README.md) ・ **日本語**
 
@@ -28,6 +28,7 @@ Windows版Herdrで Herdr Pod 0.1.0 を撮影しました。会話と仕事は架
 
 | Herdr Pod | 参照した Orca と公開日（日本時間） | 取り込んだところ |
 | --- | --- | --- |
+| [0.1.4](https://github.com/microtaro/herdr-pod/compare/v0.1.3...v0.1.4)　2026-12-28 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324)　2026-12-27 | Orca の[設定の分類](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/navigation/settings-pages.ts)、[アカウントと実行先](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/bots/BotSettingsGroups.tsx)、[ボット別の連携一覧](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/bots/BotConnectorsSection.tsx)、[検索と追加](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/connectors/AddConnectorDialog.tsx)を参考にしました。Pod では [Mods 設定](#mods-設定) で表示と実行を別々に切り替えられます。標準の GitHub に加えて[別の Herdr mod から連携を登録](#ボットごとの連携)できます。 |
 | [0.1.3](https://github.com/microtaro/herdr-pod/compare/v0.1.2...v0.1.3)　2026-12-28 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324)　2026-12-27 | [オートメーションの表示切替](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/appearance/AppearanceSidebarAdvancedSettings.tsx#L84-L98)を反映。GitHub も個別に表示を変更できます。任意の [Bots Compact](#左欄の行間を詰める任意) では、Spaces・Agents・Bots の行の高さをまとめて調整できます。プロジェクト名の隣に Git のコミット数の差を表示します。 |
 | [0.1.2](https://github.com/microtaro/herdr-pod/compare/v0.1.1...v0.1.2)　2026-12-28 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324)　2026-12-27 | 作成・編集時に[ボットの絵を選ぶ](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/avatars/BotPicturePicker.tsx)操作を改善。初回の会話前から[実行先のモデル一覧を取得](https://github.com/stablyai/orca/blob/v1.4.324/src/main/runtime/agent-session/model-catalog/structured-agent-model-catalog-discovery.ts)して選択可能に |
 | [0.1.1](https://github.com/microtaro/herdr-pod/compare/v0.1.0...v0.1.1)　2026-12-28 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324)　2026-12-27 | [GitHub の仕事を新しい会話に渡す](https://github.com/stablyai/orca/blob/v1.4.324/src/shared/bots/bot-task-handoff.ts)、[最後に開いた仕事を復元する](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/items/bot-item-cold-restore.ts)、[日付付きの記憶を編集する前に元の行を照合する](https://github.com/stablyai/orca/blob/v1.4.324/src/main/runtime/rpc/methods/bots/soul-memory/bots-memory.ts#L104-L115) |
@@ -83,13 +84,14 @@ bash scripts/bots-mod.sh --install
 
 どちらも既定の配置先は `%USERPROFILE%\.config\herdr-app\mods\bots` です。既に同名のmodがある場合は上書きせずに止まります。
 
-### 0.1.0〜0.1.2 から更新する場合
+### 0.1.0〜0.1.3 から更新する場合
 
-仕事を終え、タイマーを停止して Herdr と Bots の端末を閉じ、常駐処理の終了を待ちます。[記録の保存先](#記録と権限)と以前の mod をバックアップします。画面の mod と各実行先の Rust 版プログラムを両方更新してください。0.1.3 の保存形式は 0.1.1、0.1.2 と同じ v59 です。0.1.0 から更新する場合は初回起動で v58 から v59 に変わります。
+仕事を終え、タイマーを停止して Herdr と Bots の端末を閉じ、常駐処理の終了を待ちます。[記録の保存先](#記録と権限)と以前の mod をバックアップします。画面の mod と各実行先の Rust 版プログラムを両方更新してください。0.1.4 の保存形式は 0.1.1〜0.1.3 と同じ v59 です。0.1.0 から更新する場合は初回起動で v58 から v59 に変わります。
 
 1. 新しいソースを別のフォルダーに取得し、上記のビルドとチェックまで進めます。
-2. 以前の `mods\bots` フォルダーを `mods` の外へ移します。WSL で実行していた場合は以前のソースも残します。
-3. 新しい版を配置して Herdr を開き、ボットと会話を確認します。以前の版に戻す場合は、Herdr と常駐処理を終了し、以前の mod と更新前の記録を一緒に戻します。
+2. Windows の `%USERPROFILE%\.config\herdr-app` から `mods\bots` と `layouts\bots.json` を退避します。Bots Compact を使っていたら `mods\pod-side` と `layouts\bots-compact.json` も退避します。古いレイアウトを残すと Look に以前の項目が残ります。WSL の以前のソースも残してください。
+3. 新しい版を配置します。追加の実行先がある場合は、退避した `hosts.js` の設定を新しいファイルに反映します。Herdr を開き、ボットと会話を確認します。必要なら [Bots Compact](#左欄の行間を詰める任意) も再度追加します。
+4. 以前の版に戻す場合は、Herdr と常駐処理を終了し、以前の mod、レイアウト、更新前の記録を一緒に戻します。
 
 ## 最初のグループチャット
 
@@ -103,11 +105,20 @@ bash scripts/bots-mod.sh --install
 
 左欄にも表示したい場合はレイアウト `bots` を選びます。通常のSpaces・AgentsとBotsの上下を矢印で入れ替えられます。標準レイアウトから `bots` を作れなかった場合も、タブで使えます。
 
-### 左下のボタンの表示を変える
+## Mods 設定
 
-`bots` と **Bots Compact** では、**Settings → Look** の **Show Automations button** と **Show GitHub button** で、ボタンの表示を個別に変更できます。左下の各ボタンを右クリックしても設定が開きます。隠した機能は **Bots → ＋** から開けます。予定の実行と接続は続きます。設定はレイアウトごとに保存されます。
+左欄の **Mods 設定** を押します。プロジェクトを開く前や左欄を隠した状態でも、**Ctrl+Shift+P → Mods 設定** で同じ画面を開けます。
 
-以前の版で作った `bots` をそのまま使うと表示設定が出ません。以前のレイアウトを残したまま Bots Compact を追加するか、更新前に `layouts\bots.json` を別の場所に退避すると、更新時に新しい `bots` が作られます。
+| ページ | できること |
+|---|---|
+| 表示 | コンパクトモードと行の高さを変更します。Bots Compact では Git の色分けも選べます。 |
+| Bots | ボットの一覧を表示・非表示にします。実行先ごとに新しい依頼を止めたり、ボットを作成・編集したりできます。実行中の仕事は続きます。 |
+| オートメーション | ボタンを表示・非表示にします。予定を管理し、定期実行、イベント実行、GitHub の自動実行・自動返信をまとめて停止できます。 |
+| 連携 | GitHub ボタンの表示、接続の確認、既定の担当を設定します。GitHub 連携をオフにしても登録済みの接続と `gh` のログインは残ります。 |
+
+**表示だけを変える場合**は「サイドバーに表示」を切り替えます。この設定は同じ画面の実行先に共通です。`bots` と **Bots Compact** では Herdr の **Settings → Look → Show Mods** で追加欄全体を隠せます。ボタンを隠しても予定や接続は変わりません。
+
+**実行を止める場合**は、対象の実行先で「有効にする」をオフにします。同じ実行先を使うほかの画面にも反映されます。Bots がオフでも、GitHub が有効なら **連携 → Issue・PR を開く** から一覧を読めます。ボットへの依頼とコメントの自動受信には Bots が必要です。
 
 ## 左欄の行間を詰める（任意）
 
@@ -120,7 +131,7 @@ bash scripts/bots-mod.sh --install
 | Windows PowerShell | `./scripts/pod-side.ps1` |
 | WSL | `powershell.exe -NoProfile -File "$(wslpath -w "$PWD/scripts/pod-side.ps1")"` |
 
-**Settings → Look** の **Sidebar row height** でSpaces・Agents・Botsの行の高さを21・23・26・30pxから選べます。初期値はズーム前の23pxです。GitHubとオートメーションのボタンも同じ高さになります。各欄の広さは境界をドラッグして調整できます。**Color Git counts** で色分けを切り替えられます。元に戻すには `bots` を選びます。
+**Mods 設定 → 表示 → コンパクトモード** で Spaces・Agents・Bots の行の高さを 21、23、26、30 px から選べます。初期値はズーム前の 23 px です。GitHub とオートメーションのボタンも同じ高さになります。各欄の広さは境界をドラッグして調整できます。**Git の差分を色分け** で色を切り替えられます。元のレイアウトに戻すには `bots` を選びます。
 
 Herdr Desktop 0.1.21で検証しました。導入時にそのPCの `sheet-side` を複製して使います。複製にはHerdr本体の更新が自動反映されません。既存の `pod-side` と `bots-compact` は上書きしません。
 
@@ -141,13 +152,23 @@ export const hosts = [
 - Herdr を開き、左欄のボットかグループを選びます。作成時には先に実行先を選びます。切断したホストの名前は前回の一覧から表示します。会話と下書きはホストごとに分かれます。
 - グループの参加者と Worker は同じ実行先に置きます。別のマシンへのファイル転送や、そのホストの端末を直接開く機能には制限があります。
 
+## ボットごとの連携
+
+1. **Mods 設定 → Bots** で実行先を探し、**ボット名 → 連携** を選びます。ボットがなければ **＋ 新規ボット** で作成します。既存のボットはホームチャット右上の **連携** または **設定 → 連携** からも開けます。
+2. **＋ 追加** でサービスを探し、接続先を確認して追加します。標準で選べるのは GitHub です。信頼できる別の Herdr mod からも候補を登録できます。
+3. 接続ごとに **設定** と **外す** を選べます。解除は選んだホストのそのボットだけに適用されます。GitHub を外すと対応する受信一覧が消えます。会話、投稿、アカウントのログイン状態は残ります。左下のボタンを隠しても接続は続きます。
+
+[連携 mod の例](tests/desktop/pod-example/main.js)で外部と通信せずに登録と設定を試せます。通常の導入には含まれません。連携 mod は `herdr-pod.connectors.v1` に表示情報を登録し、自分の画面で接続先を選びます。共有値はほかの mod にも見えるので、認証情報は連携元で管理します。実行先にはボットごとに接続 ID、接続先の識別子と表示名を保存します。連携元が `bots.connectors.emit` でイベントを届けると、たとえば `pod-example.ready` を条件にオートメーションを動かせます。
+
 ## GitHub 連携
 
 ボットを動かすホストで [GitHub CLI](https://cli.github.com/) の `gh auth status --hostname github.com` を確認してください。連携は任意です。Orca Cloud や Orca の GitHub App は使いません。
 
 **Issue や PR をボットに渡す**　左欄の「GitHub」→「仕事」で `owner/repo` または `owner/projects/番号` を入力し、「一覧を取得」から行を選びます。GitHub Projects では閲覧権限（`read:project`）が必要です。Issue や PR の URL を直接貼ることもできます。ボットを選び、必要ならメモを記入して「ボットに送る」を押します。新しい会話の最初の発言は URL とメモだけです。この操作で GitHub に投稿することはありません。
 
-**コメントから依頼する**　「GitHub」→「接続設定」で担当、リポジトリ、呼び名を設定します。接続後の Issue、PR、行単位のレビューコメントを受信します。たとえば行頭に `@herdr-pod mina テストの観点を整理して` と書きます。既定のボットには `@herdr-pod: テストの観点を整理して` と書けます。呼び名は Herdr Pod が読み取る合図です。ほかのアカウントへの通知を伴う場合があります。
+**初回の接続**　担当するボットの **連携 → ＋ 追加 → GitHub** でリポジトリと呼び名を設定します。**Mods 設定 → 連携** では、接続したボットから実行先ごとに既定の担当を選べます。ここでアカウントの「接続を解除」を選ぶと、その実行先のそのアカウントに属する全リポジトリの接続と受信一覧を削除します。ほかの実行先と `gh` のログイン状態は変わりません。
+
+**コメントから依頼する**　接続後の Issue、PR、行単位のレビューコメントを受信します。たとえば行頭に `@herdr-pod mina テストの観点を整理して` と書きます。既定のボットには `@herdr-pod: テストの観点を整理して` と書けます。呼び名は Herdr Pod が読み取る合図です。ほかのアカウントへの通知を伴う場合があります。
 
 - 最初は自分からの依頼だけを受け取ります。依頼者を追加する場合はユーザーを検索し、GitHub の数値 ID を確認して登録します。別人の依頼を自動実行する機能はありません。
 - 初期設定では「受信箱」で内容を確認してからボットに依頼します。回答を編集し、返信先と本文を確認して投稿できます。投稿者は実行先の `gh` のアカウントです。自分からの依頼だけ「自動実行」または「自動実行と自動投稿」を選べます。後者は回答がそのまま外部に出るため、対象のリポジトリと権限を確認してください。

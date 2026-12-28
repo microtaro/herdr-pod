@@ -11,6 +11,9 @@ pub fn route(db: &Store, op: &str, p: &V) -> Option<Result<V>> {
     }
     let mut args = p.clone();
     let action = match op {
+        "bots.connectors.link" => "connector.link",
+        "bots.connectors.remove" => "connector.remove",
+        "bots.connectors.emit" => "connector.emit",
         "automation.create" => "job.add",
         "automation.update" => "job.edit",
         "automation.delete" => "job.remove",

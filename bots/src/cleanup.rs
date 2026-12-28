@@ -113,6 +113,7 @@ pub fn apply(db: &Store, op: &str, p: &V) -> Result<V> {
             let id = bot.s("id");
             db.exec("DELETE FROM revisions WHERE bot=?", [id])?;
             db.exec("DELETE FROM suggestions WHERE bot=?", [id])?;
+            connectors::forget(db, id)?;
             db.exec("DELETE FROM bots WHERE id=?", [id])?;
             if !p.yes("deleteFolder"){preview["retainedFolder"]=bot["home"].clone();}
         }

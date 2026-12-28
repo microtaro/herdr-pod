@@ -4,6 +4,9 @@ use super::*;
 mod exits;
 
 fn active(db: &Store) -> Result<Option<V>> {
+    if !db.features()?.bots {
+        return Ok(None);
+    }
     Ok(db
         .rows("SELECT * FROM scheduled_plans ORDER BY id LIMIT 1", [])?
         .pop())

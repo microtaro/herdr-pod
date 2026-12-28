@@ -2,6 +2,8 @@ import { View } from "gpui-kit";
 import { h_flex, InputState, TextareaState, ScrollHandle } from "gpui-base";
 import {
   appHome,
+  closeOverlay,
+  openOverlay,
   checking,
   hc,
   terminals,
@@ -26,12 +28,22 @@ import { sidebar, embedded } from "./sidebar.js";
 import { inbox, automations, conversation, newChat, lastIndex } from "./conversation.js";
 import { work } from "./work.js";
 import { github, openGitHub, refreshInbox } from "./github.js";
+import { connectors, openConnectors } from "./connectors.js";
+import { modSettings, loadSettings } from "./bot-settings.js";
+import { migrateDisplay } from "./display.js";
 import { records } from "./records.js";
 
 export default class Bots extends View {
   init(_, cx) {
+    migrateDisplay(cx);
     const all = executionHosts();
     const fixed = props()?.host;
+    this.settings = !!props()?.overlay && !props()?.nav && !props()?.tabs;
+    if (this.settings) {
+      this.folded = new Set();
+      this.shortcut = props()?.shortcut;
+      this.section = {github:"github",auto:"automations",new:"bots"}[this.shortcut] || "appearance";
+    }
     this.panels = all.filter((h) => !fixed || h.key === fixed).map((h) => new Panel(this, h));
     const last = localStorage.getItem("activeHost");
     this.active = this.panels.find((p) => p.host.key === last) || this.panels[0];
@@ -65,6 +77,7 @@ export default class Bots extends View {
   }
   render(cx) {
     if (!this.active) return small("このウィンドウのホストは設定から外れました。");
+    if (this.settings) return this.active.mode === "settings" ? modSettings(this) : this.active.render(cx);
     const req = shared("bots.open");
     const dest = req?.host && this.panels.find((p) => p.host.key === req.host);
     if (dest && dest.ready && !dest.offline && !this.active.rail && !this.active.nav &&
@@ -96,6 +109,7 @@ class Panel {
     this.tabs = props()?.tabs;
     this.rail = !!props()?.rail;
     this.editorFocus = cx.focus_handle();
+    this.healthFocus = cx.focus_handle();
     this.width = 1100;
     this.height = 720;
     this.panel = 1;
@@ -169,6 +183,7 @@ class Panel {
       toolName: "接続名",
       toolSource: "コマンドまたは環境変数名",
       toolConfig: "接続の設定（JSON）",
+      connectorSearch: "連携先を検索",
       ghRepo: "owner/repo",
       ghUser: "GitHub のユーザー名",
       ghHandle: "呼び名（例 mina）",
@@ -199,7 +214,7 @@ class Panel {
         ? TextareaState
         : InputState;
       const input = type.new({ placeholder, value: k === "at" ? "09:00" : "" });
-      if (["template", "find", "filter", "model", "chatModel", "workerModel"].includes(k))
+      if (["template", "find", "filter", "model", "chatModel", "workerModel", "connectorSearch"].includes(k))
         input.on("change", (_, c) => c.notify());
       if (k === "message")
         input.on("submit", (event, c) => {
@@ -209,6 +224,13 @@ class Panel {
     }
     if (checking()) {
       this.edit(null);
+      return;
+    }
+    if (this.fleet.settings) {
+      // A settings dialog must never claim a chat or start a second timer.
+      this.mode = "settings";
+      this.connect(cx);
+      this.reload(cx);
       return;
     }
     this.connect(cx);
@@ -223,10 +245,12 @@ class Panel {
     });
   }
   armSchedule(c) {
-    if (this.rail) return;
+    if (this.rail || this.fleet.settings) return;
     const now = Date.now();
     let when = 0;
-    for (const job of this.data.jobs) {
+    const flags = this.data.features;
+    const scheduled = flags?.bots !== false && flags?.automations !== false;
+    for (const job of scheduled ? this.data.jobs : []) {
       if (!job.enabled || job.days === "event") continue;
       const at = job.deadline || job.wake_at;
       if (at > now && at <= now + 60000 && (!when || at < when)) when = at;
@@ -244,9 +268,13 @@ class Panel {
       });
   }
   runScheduled(c) {
+    const flags = this.data.features;
+    if (flags?.bots === false) return;
+    const github = flags?.github !== false && this.data.github?.connected;
+    if (!github && flags?.automations === false) return;
     if (
       !this.rail &&
-      (this.data.github?.connected || this.data.bots.some((b) => b.auto_tidy && !b.paused && !b.archived) ||
+      (github || this.data.bots.some((b) => b.auto_tidy && !b.paused && !b.archived) ||
         this.data.chats.some((c) => c.resume_at) ||
         this.data.jobs.some((j) => j.enabled && j.days !== "event") ||
         this.data.items.some((x) => x.state === "waiting" && !x.checked)) &&
@@ -317,7 +345,7 @@ class Panel {
       if (this.nav || (revision !== null && revision === this.data.revision && !this.offline)) return;
       if (this.error === this.disconnectError) this.error = "";
       if (revision === null) {
-        this.showRecovery(c);
+        if (!this.fleet.settings) this.showRecovery(c);
         if (this.dock) this.watchWorkers(c);
       }
       this.reload(c, revision !== null);
@@ -353,6 +381,7 @@ class Panel {
   }
 
   reload(cx, changed = false) {
+    if (this.fleet.settings) return loadSettings(this, cx);
     // Render the first result during a stream, then fetch the latest revision once.
     // A change of chat, item or page must still bypass the previous request.
     const compact = this.rail || !this.active;
@@ -402,7 +431,7 @@ class Panel {
           c.notify();
           return;
         }
-        if (this.mode === "github" && this.github?.page === "inbox") refreshInbox(this, c);
+        if (data.features?.github !== false && this.mode === "github" && this.github?.page === "inbox") refreshInbox(this, c);
         if (update.changedRooms && !update.messages) {
           // The rail still needs to repaint unread counts for other rooms.
           c.notify();
@@ -628,17 +657,28 @@ class Panel {
       });
   }
   diagnose(cx) {
+    if (this.health) {
+      this.health = null;
+      return;
+    }
+    // Closing the panel detaches the request, even if the host is still responding.
+    const check = {};
+    this.health = check;
+    this.healthFocus.focus();
     cx.spawn(async (c) => {
       try {
         const info = await this.rpc.call("doctor");
+        if (this.health !== check) return;
+        let same = null;
         if (this.host.primary) {
           const result = await hc(["server", "status", "--json"]);
-          this.health = { ...info, same: JSON.parse(result.stdout).pid === info.pid };
-        } else this.health = { ...info, same: null };
+          same = JSON.parse(result.stdout).pid === info.pid;
+        }
+        check.info = { ...info, same };
       } catch (e) {
-        this.error = String(e);
+        check.error = String(e);
       }
-      c.notify();
+      if (this.health === check) c.notify();
     });
   }
 
@@ -727,15 +767,22 @@ class Panel {
   openPanel(mode, id = this.cid, before = 0) {
     const space = spaces().find((s) => s.active);
     if (!space) {
+      if (this.rail && ["github", "auto", "new"].includes(mode)) {
+        openOverlay({ kind:"dialog", mod:"bots", width:760, height:620,
+          props:{host:this.host.key, shortcut:mode} });
+        return;
+      }
       this.error = "先に Herdr のプロジェクトを開いてください。";
       return;
     }
     const target = panes().find((p) => p.mod === "bots" && space.tabs.some((t) => t.id === p.tab));
+    this.health = null;
     this.menu = false;
     if (id) this.cid = id;
     setShared("bots.open", { host: this.host.key, mode, id, before, at: Date.now(), space: space.id, pane: target?.pane });
     if (target) run("tab.select", { id: target.tab });
     else run("tab.new", { name: "Bots", mod: "bots" });
+    if (this.fleet.settings) closeOverlay(String(props().overlay));
   }
   receive(cx) {
     const req =
@@ -758,7 +805,9 @@ class Panel {
         this.reload(c);
       }
     }
-    if (req.mode === "github") {
+    if (req.mode === "connectors") {
+      openConnectors(this, c);
+    } else if (req.mode === "github") {
       openGitHub(this, c);
     } else if (req.mode === "new") {
       this.edit(null);
@@ -776,7 +825,7 @@ class Panel {
     c.notify();
   }
   select(cx, id, item = null) {
-    if (this.rail) return this.openPanel("home", id);
+    if (this.rail || this.fleet.settings) return this.openPanel("home", id);
     this.confirm = null;
     this.book = null;
     this.activityPage = null;
@@ -947,8 +996,12 @@ class Panel {
     });
   }
   dismiss() {
+    if (this.fleet.settings && this.fleet.shortcut) {
+      closeOverlay(String(props().overlay));
+      return;
+    }
     this.setRecipients([]);
-    this.mode = "home";
+    this.mode = this.fleet.settings ? "settings" : "home";
     this.error = "";
     this.panel = 1;
   }
@@ -989,7 +1042,10 @@ class Panel {
       this.error = "接続の保持時間は0～1440分で入力してください。";
       return;
     }
-    const save = (c) => this.request(c, "bot.save", data, (r, a) => this.select(a, p ? this.cid : r.chat));
+    const save = (c) => this.request(c, "bot.save", data, (r, a) => {
+      if (this.fleet.settings) this.dismiss();
+      else this.select(a, p ? this.cid : r.chat);
+    });
     if (data.importFolder && !data.importHash) {
       this.error = "取り込み元を再確認してください";
       return;
@@ -1065,7 +1121,7 @@ class Panel {
       });
     // spawn starts synchronously. Leave the render phase before consuming
     // a request from the rail or notifying the target pane.
-    if (!this.nav && !this.rail && !this.tabs && this.ready && shared("bots.open") && !this.receiving) {
+    if (!this.fleet.settings && !this.nav && !this.rail && !this.tabs && this.ready && shared("bots.open") && !this.receiving) {
       this.receiving = true;
       cx.spawn(async (c) => {
         try {
@@ -1109,7 +1165,7 @@ class Panel {
       );
     if (this.nav) return root.child(menu(this, (op, p) => this.rpc.call(op, p)));
     if (this.tabs) root.child(windowBar(this));
-    if (this.fleet.panels.length > 1 && !this.rail) {
+    if (this.fleet.panels.length > 1 && !this.rail && !this.fleet.settings) {
       const hosts = row(3).px(8).flex_wrap().child(small("実行先"));
       for (const [n, p] of this.fleet.panels.entries()) {
         if (p.offline || !p.ready) hosts.child(small(p.host.name + (p.offline ? " · 切断" : " · 接続中")));
@@ -1155,9 +1211,15 @@ class Panel {
           ),
       );
     }
+    if (this.fleet.settings && this.offline)
+      return root.child(button("settings-back", "Mods 設定に戻る", () => this.dismiss()));
+    if (this.mode === "connectors" && !this.offline) return root.child(connectors(this, this.connectors));
     if (this.mode === "github" && !this.offline) return root.child(github(this));
+    if (this.fleet.settings && this.mode === "auto") return root.child(automations(this));
     if (this.offline && this.fleet.panels.length > 1) return root.child(sidebar(this));
     if (["edit", "new", "templates"].includes(this.mode)) return root.child(editor(this));
+    if (this.data.features?.bots === false && this.mode !== "auto")
+      root.child(small("Bots はオフです。新しい依頼は「Mods 設定」で有効にしてから送信してください。", t.blocked).p(8));
     const narrow = this.width < (integrated ? 610 : 780);
     this.right = narrow ? this.width : this.width >= 1120 ? 340 : 280;
     this.middle = narrow

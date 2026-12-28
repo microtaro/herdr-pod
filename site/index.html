@@ -286,7 +286,7 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
 <div class="sky">
   <section class="hero wrap" aria-labelledby="title">
     <div class="intro">
-      <p class="row kicker">Herdr Desktop mod for Windows · 0.1.3</p>
+      <p class="row kicker">Herdr Desktop mod for Windows · 0.1.4</p>
       <h1 id="title">Your AI team <br><em>in Herdr.</em></h1>
       <p class="desc">Sora designs, Riku builds, and Nagi reviews. They talk to each other in one group chat, and Mina brings their answers together.</p>
       <div class="intro-links">
@@ -341,13 +341,27 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
   </div>
   <article class="release">
     <div class="version">
+      <h3><a href="https://github.com/microtaro/herdr-pod/compare/v0.1.3...v0.1.4">Herdr Pod 0.1.4</a></h3>
+      <time datetime="2026-12-28">December 28, 2026</time>
+    </div>
+    <div class="adopted">
+      <p>Based on <a href="https://github.com/stablyai/orca/releases/tag/v1.4.324">Orca 1.4.324</a> (December 27, 2026)</p>
+      <ul>
+        <li>Following Orca’s <a href="https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/navigation/settings-pages.ts">settings categories</a>, <span lang="ja">Mods 設定</span> groups appearance, Bots, automations and integrations. Show Mods in Herdr’s Look settings controls the entire Pod sidebar section.</li>
+        <li>Hide a button without changing schedules or connections. To pause a feature, switch it off on the chosen host. With Bots off, you can still browse GitHub issues and pull requests.</li>
+        <li>Add or remove <a href="https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/bots/BotConnectorsSection.tsx">connectors for each bot</a>. GitHub is built in. Other Herdr mods can register additional services. <a href="https://github.com/microtaro/herdr-pod/blob/v0.1.4/README.md#mods-settings">How to use Mods settings</a></li>
+      </ul>
+    </div>
+  </article>
+  <article class="release">
+    <div class="version">
       <h3><a href="https://github.com/microtaro/herdr-pod/compare/v0.1.2...v0.1.3">Herdr Pod 0.1.3</a></h3>
       <time datetime="2026-12-28">December 28, 2026</time>
     </div>
     <div class="adopted">
       <p>Based on <a href="https://github.com/stablyai/orca/releases/tag/v1.4.324">Orca 1.4.324</a> (December 27, 2026)</p>
       <ul>
-        <li>Use Settings → Look to <a href="https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/appearance/AppearanceSidebarAdvancedSettings.tsx#L84-L98">show or hide Automations</a>. Herdr Pod adds a separate switch for GitHub. Schedules and connections stay active.</li>
+        <li>Added separate controls to <a href="https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/appearance/AppearanceSidebarAdvancedSettings.tsx#L84-L98">show or hide Automations</a> and GitHub. Version 0.1.4 moved both controls from Look to <span lang="ja">Mods 設定</span>.</li>
         <li>Install the optional <a href="https://github.com/microtaro/herdr-pod#optional-compact-sidebar">Bots Compact layout</a> to set the row height for Spaces, Agents and Bots to 21, 23, 26 or 30 px. You can switch back at any time.</li>
         <li>Next to a project name, a green ↑ counts commits only on your local branch. A red ↓ counts commits only on its upstream.</li>
       </ul>
@@ -400,10 +414,10 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
     <p>Herdr Pod checks GitHub through the signed-in gh CLI about once a minute while the Bots tab is open. It uses @herdr-pod for requests. Orca Cloud account sharing and invitations, instant delivery via the GitHub App, and dedicated Slack, Discord, Linear and Google integrations are unavailable.</p>
     <p>All members of a group and its Workers must run on the same host.</p>
     <details>
-      <summary>How to use 0.1.1 and what we tested</summary>
+      <summary>How to use multiple hosts and GitHub, and what we tested</summary>
       <p>Build the same version of Herdr Pod on each additional host. Add the host and the executable path to <code>hosts.js</code> in the Windows mod folder. We switched between Windows and WSL on one screen. We tested hc reconnection between sessions on one PC. A second physical PC remains untested.</p>
-      <p>Open GitHub in the sidebar. Select a task under <span lang="ja">仕事</span> and click <span lang="ja">ボットに送る</span> to send it to a bot. Use <span lang="ja">接続設定</span> to receive requests in comments. By default you review each request before it runs and each reply before it goes out.</p>
-      <p>We used live GitHub accounts for pull request lists and connection settings. We used simulated responses for Projects, comments, replies and events. We did not post a live comment. <a href="https://github.com/microtaro/herdr-pod/tree/v0.1.1#readme">Setup and testing notes</a></p>
+      <p>Open GitHub in the sidebar. Select a task under <span lang="ja">仕事</span> and click <span lang="ja">ボットに送る</span> to send it to a bot. To receive requests in comments, open <span lang="ja">Mods 設定</span> → Bots, choose a bot and add GitHub under <span lang="ja">連携</span>. By default you review each request before it runs and each reply before it goes out.</p>
+      <p>We used live GitHub accounts for pull request lists and connection settings. We used simulated responses for Projects, comments, replies and events. We did not post a live comment. <a href="https://github.com/microtaro/herdr-pod/blob/v0.1.4/README.md#github">Setup and testing notes</a></p>
     </details>
   </aside>
 </section>

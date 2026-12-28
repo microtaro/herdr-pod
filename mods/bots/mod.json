@@ -1,6 +1,13 @@
 {
   "place": "none",
+  "overlay": { "width": 760, "height": 620 },
   "palette": [
+    {
+      "title": "Mods 設定",
+      "words": "mods pod bots settings connectors github compact ボット 設定 連携 表示 オートメーション",
+      "command": "mod.open",
+      "args": { "name": "bots" }
+    },
     {
       "title": "Bots を開く",
       "words": "bots ボット",

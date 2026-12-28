@@ -1,15 +1,26 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { counts, rowHeight, spaceLabel } from "../../mods/pod-side/rows.js";
+import { counts, spaceLabel } from "../../mods/pod-side/rows.js";
+import { displayValues, heights } from "../../mods/bots/preferences.js";
 
-const options = JSON.parse(readFileSync(new URL("../../mods/pod-side/layout-options.json", import.meta.url)));
+const options = JSON.parse(readFileSync(new URL("../../mods/bots/sidebar-options.json", import.meta.url)));
 
-test("the row height follows Look, including its default", () => {
-  assert.equal(rowHeight({}), Number(options.pod_row_height.default));
-  for (const { value } of options.pod_row_height.choices)
-    assert.equal(rowHeight({ pod_row_height: value }), Number(value));
-  for (const invalid of [null, "dense", "0", "240"]) assert.equal(rowHeight({ pod_row_height: invalid }), 23);
+test("Show Mods only hides the Pod rail and is the only Pod layout option", () => {
+  assert.deepEqual(Object.keys(options), ["pod_show_mods"]);
+  assert.deepEqual(options.pod_show_mods.set.off, {"bots-list":{hidden:true}});
+  assert.deepEqual(options.pod_show_mods.set.on, {"bots-list":{hidden:false}});
+});
+
+test("compact rows and shortcuts migrate without touching the execution switches", () => {
+  const previous = {pod_row_height:"26",pod_show_github:false,pod_git_colors:false};
+  const d = displayValues(null, previous, true);
+  assert.deepEqual(d, {compact:true,height:26,colors:false,bots:true,automations:true,github:false});
+  assert.equal(displayValues(null, {}, false).compact, false);
+  assert.equal(displayValues({github:true}, previous, false).github, true);
+  assert.equal(displayValues({compact:false}, previous, true).compact, false);
+  for (const height of heights) assert.equal(displayValues({height}).height, height);
+  for (const height of [null, "dense", "0", "240"]) assert.equal(displayValues({height}).height, 23);
 });
 
 test("only nonzero upstream differences get arrows, with local first", () => {

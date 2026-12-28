@@ -2,6 +2,9 @@
 use super::*;
 
 cases!(hc:
+    mod_settings,
+    connector_settings,
+    connectors,
     github_handoff,
     github_comments,
     github_auto,
@@ -3445,6 +3448,179 @@ fn delegated_handover(t: &Lab) {
     });
     assert_eq!(flow.count(t, "answer"), 1);
     assert_eq!(flow.count(t, "notice"), 0);
+}
+
+fn mod_settings(t: &Lab) {
+    use github::*;
+    let set = |feature: &str, enabled: bool| {
+        t.call(
+            "mods.setEnabled",
+            json!({"feature":feature,"enabled":enabled}),
+        )
+    };
+    let b = setup(t);
+    link(t, &b, true);
+    t.reject(
+        "mods.setEnabled",
+        json!({"feature":"github","enabled":"false"}),
+    );
+    t.reject(
+        "mods.setEnabled",
+        json!({"feature":"unknown","enabled":true}),
+    );
+    let flags = set("bots", false);
+    assert_eq!(
+        flags["features"],
+        json!({"bots":false,"automations":true,"github":true})
+    );
+    assert_eq!(
+        t.call("snapshot", json!({"rail":true}))["features"],
+        flags["features"]
+    );
+    assert!(t.call("bots.github.tasks", json!({"repo":"one/demo"}))["tasks"].is_array());
+    t.reject(
+        "bots.github.send",
+        json!({"botId":b["bot"],"url":"https://github.com/one/demo/pull/4","request":"stopped"}),
+    );
+    t.reject("bots.github.sync", json!({}));
+    t.reject("chat.send", json!({"chat":b["chat"],"body":"disabled"}));
+    set("bots", true);
+    set("github", false);
+    t.reject("bots.github.state", json!({}));
+    t.reject("bots.github.tasks", json!({"repo":"one/demo"}));
+    t.reject("bots.github.sync", json!({}));
+    assert_eq!(
+        t.call("bots.connectors.inventory", json!({}))["links"][0]["total"],
+        1
+    );
+    set("github", true);
+    set("automations", false);
+    feed(t, "comments", json!([comment(701, 101, false)]));
+    assert_eq!(t.call("bots.github.sync", json!({}))["received"], 1);
+    assert_eq!(inbox(t)[0]["state"], "pending");
+    assert_eq!(
+        t.call("bots.github.state", json!({}))["value"]["routes"][0]["auto_run"],
+        1
+    );
+    assert_eq!(
+        set("automations", true)["features"],
+        json!({"bots":true,"automations":true,"github":true})
+    );
+    assert_eq!(inbox(t)[0]["state"], "pending");
+}
+fn connector_settings(t: &Lab) {
+    let inventory = || t.call("bots.connectors.inventory", json!({}));
+    assert_eq!(
+        inventory(),
+        json!({"bots":[],"accounts":[],"links":[],"schedules":[],"features":{"bots":true,"automations":true,"github":true}})
+    );
+    let a = github::setup(t);
+    let b = t.call("bot.save", json!({"name":"Rio"}));
+    let initial = inventory();
+    assert_eq!(initial["bots"].as_array().unwrap().len(), 2);
+    assert_eq!(initial["accounts"], json!([]));
+    let editor = t.call(
+        "profile",
+        json!({"bot":a["bot"],"toolSummary":true,"editor":true}),
+    );
+    assert!(editor["choices"]["agents"].is_array());
+    assert!(editor["folders"].is_array());
+    assert!(editor.get("tools").is_none());
+    let gh = github::link(t, &a, false);
+    for dest in ["team-one", "team-two"] {
+        t.call("bots.connectors.link", json!({"botId":b["bot"],"mod":"pod-test","externalId":dest,"label":"Private destination"}));
+    }
+    let set = |bot: &V| json!({"userId":"101","botId":bot});
+    t.reject("bots.github.setDefaultBot", set(&b["bot"]));
+    t.call("bots.github.setDefaultBot", set(&a["bot"]));
+    let data = inventory();
+    assert_eq!(
+        data["accounts"],
+        json!([{"login":"alice","userId":"101","defaultBotId":a["bot"]}])
+    );
+    assert_eq!(
+        data["links"],
+        json!([
+            {"mod":"github","userId":"101","botId":a["bot"],"total":1,"errors":0},
+            {"mod":"pod-test","userId":null,"botId":b["bot"],"total":2,"errors":0}
+        ])
+    );
+    for private in [
+        "Private destination",
+        "team-one",
+        "one/demo",
+        "members",
+        "tools",
+    ] {
+        assert!(!data.to_string().contains(private));
+    }
+    t.call("bots.github.setDefaultBot", set(&V::Null));
+    assert!(inventory()["accounts"][0]["defaultBotId"].is_null());
+    t.call(
+        "bots.github.remove",
+        json!({"userId":"101","botId":a["bot"],"route":gh["route"]}),
+    );
+    let detached = inventory();
+    assert_eq!(detached["accounts"][0]["userId"], "101");
+    assert_eq!(detached["links"], json!([data["links"][1]]));
+    t.call("bots.github.unlink", json!({"userId":"101"}));
+    assert_eq!(inventory()["accounts"], json!([]));
+    assert_eq!(inventory()["links"], detached["links"]);
+}
+
+fn connectors(t: &Lab) {
+    let a = github::setup(t);
+    let b = t.call("bot.save", json!({"name":"Rio"}));
+    let list = |bot: &V| t.call("bots.connectors.list", json!({"botId":bot}))["links"].take();
+    assert_eq!(list(&a["bot"]), json!([]));
+    github::link(t, &a, false);
+    let gh = list(&a["bot"])[0].take();
+    assert_eq!(gh["label"], "one/demo");
+    let unlink = |id: &V| json!({"botId":id,"userId":gh["userId"],"route":gh["route"]});
+    t.reject("bots.github.remove", unlink(&b["bot"]));
+    let link = |id: &V| json!({"botId":id,"mod":"pod-test","externalId":"team-1","label":"テスト","token":"not-stored"});
+    for invalid in ["github", "../bad", "bots", "", "pod.test"] {
+        let mut p = link(&a["bot"]);
+        p["mod"] = json!(invalid);
+        t.reject("bots.connectors.link", p);
+    }
+    let first = t.call("bots.connectors.link", link(&a["bot"]))["link"].take();
+    assert_eq!(
+        first,
+        t.call("bots.connectors.link", link(&a["bot"]))["link"]
+    );
+    let second = t.call("bots.connectors.link", link(&b["bot"]))["link"].take();
+    assert_ne!(first["id"], second["id"]);
+    assert_eq!(list(&b["bot"]), json!([second]));
+    assert!(!list(&a["bot"]).to_string().contains("not-stored"));
+    assert_eq!(list(&a["bot"]), json!([gh, first]));
+    for bot in [&a, &b] {
+        let j=t.call("job.add",json!({"chat":bot["chat"],"title":"Alert","at":"pod-test.ready","days":"event","prompt":"Review"}));
+        t.call("job.toggle", j);
+    }
+    let mut event = json!({"botId":a["bot"],"mod":"pod-test","id":first["id"],"event":"ready","key":"k-1","body":"Input"});
+    assert_eq!(t.call("bots.connectors.emit", event.clone())["queued"], 1);
+    assert_eq!(t.call("bots.connectors.emit", event.clone())["queued"], 0);
+    let sent_to_b: i64 = t
+        .db()
+        .query_row(
+            "SELECT count(*) FROM executions e JOIN schedules s ON s.id=e.job WHERE s.chat=?",
+            [text(&b["chat"])],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(sent_to_b, 0);
+    event["botId"] = b["bot"].clone();
+    t.reject("bots.connectors.emit", event.clone());
+    t.reject("bots.connectors.remove", event.clone());
+    event["botId"] = a["bot"].clone();
+    t.call("bots.connectors.remove", event.clone());
+    event["key"] = json!("k-2");
+    t.reject("bots.connectors.emit", event);
+    assert_eq!(list(&a["bot"]), json!([gh]));
+    t.call("bots.github.remove", unlink(&a["bot"]));
+    assert_eq!(list(&a["bot"]), json!([]));
+    assert_eq!(list(&b["bot"]), json!([second]));
 }
 
 fn github_handoff(t: &Lab) {

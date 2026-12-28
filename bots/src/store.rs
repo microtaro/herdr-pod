@@ -192,6 +192,7 @@ impl Store {
         self.one("SELECT * FROM chats WHERE id=?", [k])
     }
     pub fn ready(&self, c: &V) -> Result<()> {
+        ensure!(self.features()?.bots, "この実行先の Bots はオフです");
         let b = self.bot(c.s("bot"))?;
         ensure!(
             !b.yes("paused") && !b.yes("archived") && !c.yes("closed"),
@@ -221,6 +222,14 @@ impl Store {
         Ok(id)
     }
     pub fn add(&self, c: &str, role: &str, body: &str, send: bool, p: &V) -> Result<i64> {
+        if send && matches!(role, "owner" | "setup" | "automation") {
+            let flags = self.features()?;
+            ensure!(flags.bots, "この実行先の Bots はオフです");
+            ensure!(
+                role != "automation" || flags.automations,
+                "オートメーションはオフです"
+            );
+        }
         let root = p["root"].as_i64().or_else(|| p["reply_to"].as_i64());
         let attachments = match &p["attachments"] {
             V::Array(_) => p["attachments"].to_string(),
@@ -287,6 +296,7 @@ impl Store {
         let mut out = json!({"unseenSuggestions":self.one("SELECT count(*) AS n FROM visible_suggestions WHERE seen=0",[])?.n("n"),"revision":revision,"root":self.root,"timer":schedule::state(self)});
         out["workerSettings"] = workers::preferences(self)?;
         out["github"] = github::summary(self)?;
+        out["features"] = self.features()?.json();
         if let Some(req)=self.rows("SELECT value FROM settings WHERE name='ui.open' AND json_extract(value,'$.expires')>?",[now()])?.first(){
             out["open"]=serde_json::from_str(req.s("value"))?;
         }
@@ -461,9 +471,20 @@ impl Store {
             "doctor" => return runtime::doctor(self),
             "recover" => return runtime::recover(self),
             "snapshot" => return self.tx(false, || self.snapshot(p)),
+            "bots.connectors.inventory" => return self.tx(false, || connectors::inventory(self)),
+            "bots.connectors.list" => return self.tx(false, || connectors::list(self, p)),
             "timer.set" => return schedule::set_timer(self, p.yes("enabled")),
             "profile" => {
                 let mut profile = self.profile(self.bot(p.s("bot"))?)?;
+                if p.yes("editor") {
+                    profile["choices"] = queries::agents(self)?;
+                    profile["folders"] = V::Array(
+                        self.rows("SELECT name FROM folders ORDER BY position,rowid", [])?
+                            .into_iter()
+                            .map(|r| r["name"].clone())
+                            .collect(),
+                    );
+                }
                 profile["sharedNames"] = json!(
                     mcp::host(self)?
                         .as_object()
@@ -500,6 +521,11 @@ impl Store {
         if let Some(res) = local::read(self, op, p) {
             return res;
         }
+        // Finish an in-flight sync before acknowledging an execution switch.
+        // Always acquire this lock before the SQLite write transaction.
+        let switch = (op == "mods.setEnabled")
+            .then(|| runtime::lock(self, "github"))
+            .transpose()?;
         let mut fx = Effects::default();
         let before = self.conn.total_changes();
         let mut result = self.tx(true, || {
@@ -514,6 +540,7 @@ impl Store {
             }
             Ok(out)
         })?;
+        drop(switch);
         if self.conn.total_changes() != before {
             let changed_room = match op {
                 "room.post" => p["room"].as_str().map(str::to_owned),
@@ -538,7 +565,8 @@ impl Store {
         } else {
             runtime::flush(self, fx)
         };
-        if matches!(op, "local.run" | "run.resume" | "run.start")
+        if (matches!(op, "local.run" | "run.resume" | "run.start")
+            || (op == "mods.setEnabled" && p["feature"] == "bots" && p.yes("enabled")))
             && let Err(e) = coordinator::ensure_running(self)
         {
             errors.push(e.to_string());
@@ -568,6 +596,7 @@ impl Store {
     }
     fn change(&self, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
         match op {
+            "mods.setEnabled" => return features::set(self, p, fx),
             "memory.edit" | "memory.forget" | "memory.undo" | "tidy.undo" => {
                 return memory::change(self, op, p);
             }
@@ -747,6 +776,9 @@ impl Store {
                 );
             }
             "tick" => schedule::tick(self, fx)?,
+            "connector.link" | "connector.remove" | "connector.emit" => {
+                return connectors::change(self, op, p, fx);
+            }
             "host.tools" => return mcp::host_update(self, p),
             _ if op == "event.emit" || op.starts_with("job.") || op.starts_with("suggestion.") => {
                 return schedule::change(self, op, p, fx);

@@ -15,6 +15,10 @@ function run(v, cx, op, params = {}, done = null) {
       if (r.problems?.length) g.error = r.problems.join(" / ");
       if (op === "sync") g.notice = "新着 " + r.received + " 件　返信 " + r.posted + " 件";
       if (done) done(r, c);
+      if (g.scope) {
+        if (op === "link") v.reload(c);
+        return;
+      }
       if (!["tasks", "users"].includes(op)) {
         if (!["state", "inbox"].includes(op)) v.reload(c);
         if (!["state", "inbox", "dispatch", "reply", "dismiss", "send"].includes(op))
@@ -61,16 +65,41 @@ export function refreshInbox(v, cx) {
   });
 }
 
-export function openGitHub(v, cx, page = "tasks", bot = null) {
+function editRoute(g, i, route) {
+  i.ghRepo.set_value(route?.repo || "");
+  i.ghHandle.set_value(route?.handle || "");
+  i.ghUser.set_value("");
+  g.person = null;
+  g.people = route?.members?.slice() || [];
+  g.level = route?.auto_post ? 2 : route?.auto_run ? 1 : 0;
+  if (route) g.bot = route.bot;
+}
+
+export function openGitHub(v, cx, page = "tasks", bot = null, scope = null) {
   if (v.rail) return v.openPanel("github");
+  if (scope || v.github?.scope) {
+    v.github = {};
+    editRoute(v.github, v.inputs, null);
+  }
   v.mode = "github";
   v.panel = 1;
   v.menu = false;
   const g = (v.github ||= { people: [], level: 0 });
+  g.scope = scope;
   g.bot = bot || g.bot || v.bot?.id;
   g.page = page;
   g.review = null;
-  run(v, cx, "state", {}, (r) => { g.state = r.value; });
+  if (v.data.features?.github === false) return;
+  run(v, cx, "state", {}, (r) => {
+    g.state = r.value;
+    if (scope?.route && v.github === g) {
+      const row = g.state.routes.find((r) => r.bot === bot && r.id === scope.route);
+      if (!row || row.owner !== g.state.current?.userId) {
+        g.error = "この接続を保存した GitHub アカウントを確認してください。";
+        g.state = null;
+      } else editRoute(g, v.inputs, row);
+    }
+  });
 }
 
 function botPicker(v, g) {
@@ -103,7 +132,8 @@ function tasks(v, box, g, i) {
     }));
     box.child(shortcuts);
   }
-  box.child(line()).child(title("新しい会話でボットに依頼")).child(field(i.ghLink))
+  const canAssign = v.data.features?.bots !== false && v.data.bots.some((b) => !b.archived && !b.paused);
+  if (canAssign) box.child(line()).child(title("新しい会話でボットに依頼")).child(field(i.ghLink))
     .child(botPicker(v, g)).child(field(i.ghNote, 3))
     .child(row().flex_wrap().child(small("送るのはリンクとメモだけです。GitHub への投稿はありません。"))
       .child(fill()).child(button("gh-send", "ボットに送る", (c) => {
@@ -117,14 +147,16 @@ function tasks(v, box, g, i) {
           if (r.errors?.length) v.error = r.errors.join(" / ");
         });
       }, "primary")));
+  else box.child(small("ボットなしで一覧を閲覧できます。依頼するには Bots と担当ボットを有効にします。"));
   if (!g.list) return;
   box.child(line()).child(title(g.source));
   if (!g.list.tasks.length) box.child(small("該当する Issue・PR がありません。"));
   for (const [n, t] of g.list.tasks.entries()) {
     box.child(row().child(small((t.pr ? "PR " : "Issue ") + "#" + t.number))
-      .child(clip(t.title).tooltip(t.url)).child(button("gh-task-" + n, "選ぶ", () => {
+      .child(clip(t.title).tooltip(t.url)).when(canAssign, (e) => e.child(button("gh-task-" + n, "選ぶ", () => {
         i.ghLink.set_value(t.url); g.last = null;
-      }, i.ghLink.value() === t.url ? "selected" : "raised")));
+      }, i.ghLink.value() === t.url ? "selected" : "raised"))));
+    if (!canAssign) box.child(small(t.url));
   }
   if (g.list.next) box.child(button("gh-next", "次のページ", (c) => load(c, g.list.next)));
 }
@@ -133,7 +165,8 @@ function connect(v, box, g, i) {
   const s = g.state;
   if (!s) return;
   if (s.current) {
-    box.child(botPicker(v, g)).child(row().child(field(i.ghRepo).flex_1()).child(field(i.ghHandle).flex_1()))
+    box.child(title(v.data.bots.find((b) => b.id === g.bot)?.name || ""))
+      .child(row().child(g.scope?.route ? clip(i.ghRepo.value()) : field(i.ghRepo).flex_1()).child(field(i.ghHandle).flex_1()))
       .child(small("呼びかけの例　@herdr-pod mina レビューしてください"))
       .child(small("依頼できる人は自分と追加した人です。追加した人の依頼は実行前に確認します。"))
       .child(row().child(field(i.ghUser).flex_1()).child(button("gh-lookup", "検索", (c) =>
@@ -154,6 +187,11 @@ function connect(v, box, g, i) {
     box.child(button("gh-save", "接続設定を保存", () => {
       const b = v.data.bots.find((b) => b.id === g.bot);
       if (!b) { g.error = "担当を選んでください。"; return; }
+      if (g.scope && !g.scope.route && s.routes.some((r) => r.bot === b.id &&
+        r.repo.toLowerCase() === i.ghRepo.value().trim().toLowerCase())) {
+        g.error = "この接続は追加済みです。連携の一覧から設定を開いてください。";
+        return;
+      }
       const config = {
         userId: s.current.userId, repo: i.ghRepo.value(), botId: b.id, handle: i.ghHandle.value(),
         members: g.people.slice(), autoRun: g.level > 0, autoPost: g.level === 2,
@@ -163,30 +201,6 @@ function connect(v, box, g, i) {
       g.review = { op: "link", params: config, text: config.repo + "  ·  " + b.name + "  ·  @" + s.current.login +
         "\n呼び名と依頼者の設定を保存します。 " + mode };
     }, "primary"));
-  }
-  for (const a of s.accounts) {
-    box.child(line()).child(row().child(title("@" + a.login)).child(fill())
-      .child(button("gh-unlink-" + a.userId, "接続を解除", () => {
-        g.review = { op: "unlink", params: { userId: a.userId }, text: "@" + a.login +
-          " の接続と受信一覧をこのホストから削除します。会話と GitHub 上の投稿は残ります。" };
-      }, "warn")));
-    for (const r of s.routes.filter((r) => r.owner === a.userId)) {
-      const current = r.bot === a.defaultBotId;
-      box.child(row().flex_wrap().child(clip(r.repo + "  ·  " + r.name + "  ·  " + r.handle))
-        .child(button("gh-default-" + r.id, current ? "既定を解除" : "既定にする", (cx) =>
-          run(v, cx, "setDefaultBot", { userId: a.userId, botId: current ? null : r.bot }), current ? "selected" : "quiet"))
-        .child(button("gh-edit-" + r.id, "編集", () => {
-          i.ghRepo.set_value(r.repo); i.ghHandle.set_value(r.handle); g.bot = r.bot;
-          g.people = r.members.slice(); g.level = r.auto_post ? 2 : r.auto_run ? 1 : 0;
-        }))
-        .child(button("gh-remove-" + r.id, "外す", () => {
-          g.review = { op: "remove", params: { userId: a.userId, route: r.id },
-            text: r.repo + " と " + r.name + " の接続と受信一覧を削除します。会話は残ります。" };
-        })))
-        .child(small((r.auto_post ? "自動投稿" : r.auto_run ? "自動実行" : "確認して実行") +
-          (current ? "　既定の呼びかけ　@herdr-pod: 本文" : "")));
-      if (r.error) box.child(small(r.error, theme().blocked));
-    }
   }
 }
 
@@ -240,9 +254,17 @@ export function github(v) {
   const g = v.github, i = v.inputs;
   const body = col(10).flex_1().p(14);
   const header = row().flex_wrap().child(title("GitHub")).child(small(v.host.name)).child(fill())
-    .child(button("gh-refresh", g.busy ? "取得中…" : "更新", (c) => openGitHub(v, c, g.page)))
-    .child(button("gh-home", "会話に戻る", () => { v.mode = "home"; }));
+    .child(button("gh-refresh", g.busy ? "取得中…" : "更新", (c) => {
+      if (!g.busy) openGitHub(v, c, g.page, g.bot, g.scope);
+    }))
+    .child(button("gh-home", g.scope ? "連携に戻る" : v.fleet.shortcut ? "閉じる" :
+      v.fleet.settings ? "設定に戻る" : "会話に戻る", (c) => {
+      if (g.scope) g.scope.back(c);
+      else v.dismiss();
+    }));
   body.child(header);
+  if (v.data.features?.github === false)
+    return body.child(small("GitHub 連携はオフです。「Mods 設定」の「連携」で有効にできます。"));
   if (g.error) body.child(small(g.error, theme().blocked));
   if (g.notice) body.child(small(g.notice, theme().done));
   if (g.review) {
@@ -252,11 +274,13 @@ export function github(v) {
     })).child(button("gh-confirm-action", a.op === "reply" ? "GitHub に投稿" : "確定する", (c) => {
       if (g.busy) return;
       g.review = null;
-      run(v, c, a.op, a.params);
+      run(v, c, a.op, a.params, (_, cx) => {
+        if (g.scope && v.github === g && v.mode === "github" && a.op === "link") g.scope.back(cx);
+      });
     }, "primary")));
   }
   const tabs = row().flex_wrap();
-  for (const [key, label] of [["tasks","仕事"],["inbox","受信箱"],["connect","接続設定"]])
+  for (const [key, label] of g.scope ? [] : [["tasks","仕事"], ...(v.data.features?.bots === false ? [] : [["inbox","受信箱"]])])
     tabs.child(button("gh-tab-" + key, label, (cx) => {
       g.page = key;
       if (key === "inbox" && !g.busy) run(v, cx, "inbox", { all: g.all, before: g.before });
@@ -266,7 +290,7 @@ export function github(v) {
   body.child(tabs);
   const box = scroll("gh-" + g.page).gap(10);
   if (g.page === "connect") connect(v, box, g, i);
-  else if (g.page === "inbox") inbox(v, box, g, i);
+  else if (g.page === "inbox" && v.data.features?.bots !== false) inbox(v, box, g, i);
   else tasks(v, box, g, i);
   return body.child(box);
 }

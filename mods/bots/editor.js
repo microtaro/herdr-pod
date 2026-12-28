@@ -1,4 +1,4 @@
-import { openGitHub } from "./github.js";
+import { openConnectors } from "./connectors.js";
 import { hostPath, hostName } from "./host.js";
 import { div } from "gpui-kit";
 import { toolSettings } from "./tools.js";
@@ -202,9 +202,13 @@ export function editor(v) {
             v.looks = !v.looks;
           }, "raised").tooltip("絵・背景色・衣装を選択"),
         )
-        .child(col().flex_1().child(field(i.name).border_color(t.surface).text_size(20).font_semibold())),
+        .child(col(4).flex_1()
+          .child(field(i.name).border_color(t.surface).text_size(20).font_semibold())
+          .when(isNew, (e) => e.child(small("作成後はホーム右上の「連携」から設定できます。")))),
     );
-  if (!isNew && v.profile) panel.child(button("github-settings", "GitHub 連携", (c) => openGitHub(v, c, "connect", v.profile.id), "raised"));
+  if (!isNew && v.profile)
+    panel.child(button("connectors", row().flex_1().child(clip("連携")).child(small("接続先の追加・管理  ›")),
+      (c) => openConnectors(v, c, v.profile.id), "raised"));
   if (v.looks) panel.child(looks(v));
   panel.child(field(i.role, 5)).child(
     col(6)
@@ -246,7 +250,7 @@ export function editor(v) {
           ),
       ),
   );
-  // Direct children above the picker: header, name, optional GitHub, role, agent.
+  // Direct children above the picker: header, name, optional connectors, role, agent.
   panel.child(modelPicker(v, "model", v.agent, "", () =>
     v.settingsScroll.scroll_to_item(isNew ? 4 : 5)));
   panel.child(
@@ -554,7 +558,7 @@ export function editor(v) {
     );
   footer.child(button("save", v.busy ? "保存中…" : isNew ? "作成" : "保存", (cx) => v.commit(cx), "primary"));
   const wanted =
-    v.more || v.looks || v.openModels || v.template || v.showAllAgents || v.importing || v.parts ? v.height - 30 : 518;
+    v.more || v.looks || v.openModels || v.template || v.showAllAgents || v.importing || v.parts ? v.height - 30 : 548;
   return shell.child(
     box
       .h(Math.max(220, Math.min(v.height - 30, wanted)))
