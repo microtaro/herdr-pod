@@ -1,4 +1,10 @@
-import { changeControl, changeLaunch, changeSwitch } from "../../mods/bots/setting-changes.js";
+import {
+  changeControl,
+  changeLaunch,
+  changeSwitch,
+  memoryLines,
+  saveFact,
+} from "../../mods/bots/setting-changes.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
@@ -24,6 +30,59 @@ import { draftFor, saveSchedule } from "../../mods/bots/automation-draft.js";
 import { activityIndex, pinState, movePin, sections, renameFolderPin } from "../../mods/bots/pins.js";
 import { notifications, notificationChoices } from "../../mods/bots/notifications.js";
 import { status } from "../../mods/bots/model.js";
+
+test("memory saves a single line without committing another field or dropping later input", () => {
+  assert.equal(memoryLines(""), 0);
+  assert.equal(memoryLines("a\n\nb\n\n"), 3);
+  let typed = "first",
+    body = "",
+    finish;
+  const v = {
+    mode: "edit",
+    editorPage: "memory",
+    profile: { id: "bot", memoryHash: "before" },
+    savedNotes: { memory: "" },
+    inputs: {
+      memory: { value: () => body, set_value: (t) => (body = t) },
+      newFact: { value: () => typed, set_value: (t) => (typed = t) },
+    },
+    request(cx, method, args, done) {
+      assert.equal(method, "note.save");
+      assert.deepEqual(args, {
+        file: "MEMORY.md",
+        bot: "bot",
+        expected: "before",
+        action: "add",
+        text: "first",
+      });
+      finish = done;
+    },
+  };
+  saveFact(v, {}, "add", { text: typed });
+  typed = "second";
+  finish({ body: "- first\n", facts: [{ text: "first" }], hash: "after" });
+  assert.equal(v.profile.memoryHash, "after");
+  assert.equal(v.savedNotes.memory, "- first\n");
+  assert.equal(typed, "second");
+});
+
+test("Fast follows the bot only in home and inherited group chats and clears with model changes", () => {
+  const b = { agent: "codex", model: "one", service_tier: "priority" };
+  const chat = { agent: "codex", model: "one", kind: "chat" };
+  assert.equal(composerState(chat, b).serviceTier, null);
+  assert.equal(composerState({ ...chat, kind: "group", agent_effort: "" }, b).serviceTier, null);
+  assert.equal(composerState({ ...chat, kind: "group" }, b).serviceTier, "priority");
+  assert.equal(composerState({ ...chat, service_tier: "default" }, b).expected.serviceTier, "default");
+  let model = "one";
+  const v = {
+    composerSetup: composerState({ ...chat, kind: "home" }, b),
+    inputs: { composerModel: { value: () => model, set_value: (t) => (model = t) } },
+  };
+  chooseSetup(v, "composerModel", "codex", "one", "low");
+  assert.equal(v.composerSetup.serviceTier, "priority");
+  chooseSetup(v, "composerModel", "codex", "two");
+  assert.equal(v.composerSetup.serviceTier, null);
+});
 
 test("new groups need two seats, edits preserve existing seats and drop a removed default", () => {
   assert.ok(missingGroup("Workshop", 1, false));
@@ -83,6 +142,21 @@ test("model discovery respects explicit unsupported effort and distinguishes a d
   );
 });
 
+test("new bot schedules start a fresh session and never make another turn without the switch", () => {
+  const bot = { id: "a", agent: "codex" };
+  const home = { id: "h", agent: "codex", kind: "home" };
+  const draft = { ...draftFor(null, home, bot), title: "review", prompt: "weekly" };
+  const saved = () => saveSchedule(draft, home, bot).params.bot;
+  assert.deepEqual(saved(), { botId: "a", runsIn: "new", resultsTo: "chat" });
+  draft.react = true;
+  assert.equal(saved().letBotReact, true);
+  draft.results = "none";
+  assert.equal(saved().letBotReact, undefined);
+  draft.destination = "chat";
+  assert.equal(saved().letBotReact, undefined);
+  assert.equal(draftFor(null, { ...home, kind: "chat" }, bot).destination, "chat");
+});
+
 test("automation edits preserve the host launch definition and use the original version", () => {
   const bot = { id: "a", agent: "codex" },
     chat = { id: "c", title: "Test", agent: "codex" };
@@ -124,6 +198,15 @@ test("automation edits preserve the host launch definition and use the original 
   assert.equal(saved.params.expectedVersion, 4);
   assert.equal(saved.params.updates.precheck, null);
   assert.equal(Object.hasOwn(saved.params.updates, "bot"), false);
+  edit.react = true;
+  const changed = saveSchedule(edit, chat, bot).params.updates.bot;
+  assert.deepEqual(changed, { ...create.params.bot, letBotReact: true });
+  assert.equal(edit.definition.bot.letBotReact, undefined);
+  const reopened = draftFor({id: 3, version: 5, title: "test", prompt: "x",
+    definition: JSON.stringify({bot: changed})}, chat, bot);
+  reopened.results = "none";
+  assert.deepEqual(saveSchedule(reopened, chat, bot).params.updates.bot,
+    { ...create.params.bot, resultsTo: "none" });
   d.destination = "project";
   assert.throws(() => saveSchedule(d, chat, bot));
 });

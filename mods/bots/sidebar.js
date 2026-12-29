@@ -1,4 +1,5 @@
 import { openFolder, folderBadge } from "./folders.js";
+import { openLan } from "./lan.js";
 import { remoteFace } from "./remote-members.js";
 import { groupFace } from "./groups.js";
 import { firstBot, openNewMenu } from "./sidebar-menu.js";
@@ -256,9 +257,9 @@ export function sidebar(v, cx) {
     }
     return list;
   }
-  const headButton = (...args) => button(...args).px(v.rail ? 4 : 2);
+  const headButton = (...args) => button(...args).px(v.rail && v.width >= 315 ? 4 : 2);
   const settings = headButton("mods-settings", "Mods 設定", openModSettings);
-  if (!options.bots) {
+  if (!options.bots || (d.features?.bots === false && !d.bots.some((b) => !b.archived))) {
     left.child(row().child(settings).child(fill()));
     if (v.fleet.panels.length > 1)
       for (const [n, p] of v.fleet.panels.entries())
@@ -304,6 +305,13 @@ export function sidebar(v, cx) {
     .child(fill())
     .child(settings);
   if (d.bots.some((b) => !b.archived)) {
+    const needs = (d.approvals?.length || 0) + d.items.filter((x) =>
+      x.state === "needs_you" && !(x.snoozed > Date.now())).length;
+    heading.child(headButton("activity", row(2).child(icon("bell", 13))
+      .when(needs > 0, (r) => r.child(small(String(needs), t.blocked))), (cx) => {
+        if (v.rail) return v.openPanel("activity");
+        v.openRequest(cx, { mode: "activity" });
+      }).tooltip("アクティビティ").accessibility_label("アクティビティ"));
     const folded = d.bots.every((b) => b.archived || v.foldBots[b.id]);
     heading.child(
       headButton("fold-bots", folded ? "↕" : "⇅", () => {
@@ -323,6 +331,10 @@ export function sidebar(v, cx) {
       }).tooltip("新規ボット、グループチャット、フォルダー"),
     );
   botPanel.child(heading);
+  if (v.host.primary && d.lan)
+    botPanel.child(button("lan-mail",row(5).flex_1().child(clip("LAN の依頼"))
+      .child(small(d.lan.unread ? "未読 " + d.lan.unread : "›",d.lan.unread ? t.foreground : t.muted)),
+      ()=>openLan(v)).py(3));
   if (v.findOpen || i.find.value())
     botPanel.child(
       row(3)
@@ -531,7 +543,9 @@ export function sidebar(v, cx) {
     q,
     v.sort,
     activity,
+    d.sidebarLoose,
   );
+  v.rootRows = layoutRows.root;
   if (layoutRows.hasPins)
     nav.child(
       button("toggle-pins", small((pins.folded && !q ? "›  " : "⌄  ") + "ピン留め").font_semibold(), () =>

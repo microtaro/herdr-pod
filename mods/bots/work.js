@@ -5,6 +5,9 @@ import { rightFrame, fileList, chatList } from "./panel-tabs.js";
 import { groupFace, groupMembers } from "./groups.js";
 import { div } from "gpui-kit";
 import { modelPicker } from "./model-picker.js";
+import { itemWalk, workerNote, workerSummary } from "./work-view.js";
+import { statusControl } from "./snooze.js";
+import { commentFiles, openComment, submitComment } from "./item-comment.js";
 
 import {
   dateTime,
@@ -109,27 +112,52 @@ function worktreeFields(v, i, bot, chat, project) {
   return section;
 }
 
-function workers(v, pane) {
+export function workerDock(v, body) {
   const parent = v.chat.parent || v.cid;
   const saved = (v.data.dispatches || []).filter((d) => d.worker && d.parent === parent);
   const updates = v.workerUpdates?.parent === parent ? v.workerUpdates : null;
   // Both the initial snapshot and the subscription include historical entries.
   const all = (updates ? updates.rows(saved) : saved).filter(
-    (d) => d.state !== "stopped" && d.exit_reason !== "operator_close",
+    (d) => !["stopped", "abandoned"].includes(d.state) && d.exit_reason !== "operator_close",
   );
-  if (!all.length) {
-    if (v.data.chats.some((c) => c.parent === parent))
-      pane.child(button("all-workers", "過去の Worker を表示", (cx) => v.openRecords(cx, "workers")));
-    return;
+  const visible = all.filter((d) => !d.acknowledged);
+  if (!visible.length && !v.dock) return;
+  const pending = new Set(updates?.pending);
+  for (const request of v.data.approvals || []) {
+    const dispatch = visible.find((d) => d.worker === request.chat);
+    if (dispatch) pending.add(String(dispatch.id));
   }
-  const count = all.filter((d) => !d.acknowledged).length;
-  pane.child(
-    button("workers", "Worker　" + count + " / " + all.length + (v.dock ? "　▴" : "　▾"), (cx) => {
+  const label = visible.length ? workerSummary(visible, pending) : "過去の Worker";
+  const tray = col(3).px(14).py(3).flex_none();
+  if (v.dock) {
+    const pane = col(6)
+      .id("worker-list-" + parent)
+      .max_h(Math.max(90, Math.floor(v.height * 0.34)))
+      .overflow_y_scrollbar();
+    workerCards(v, pane, all, updates);
+    tray.child(pane);
+  }
+  tray.child(row(0).justify_center().child(
+    button("workers", label + (v.dock ? "　▴" : "　▾"), (cx) => {
       v.dock = !v.dock;
       v.watchWorkers(cx);
-    }),
-  );
-  if (!v.dock) return;
+    }, "raised").rounded(16).py(4),
+  ));
+  body.child(tray);
+}
+
+export function workerRetention(v, body) {
+  const d = v.data.dispatches?.find((entry) => entry.worker === v.cid);
+  if (!d || d.kept || !v.chat.address || v.chat.closed || d.state === "abandoned" ||
+      v.data.workerSettings?.orchestrationWorkerAutoReleaseEnabled === false) return;
+  const schedule = d.release_at ? dateTime(d.release_at) + " に閉じます" : "完了の2分後に閉じます";
+  body.child(row(5).px(10).flex_wrap()
+    .child(badge("ワーカー")).child(small(schedule))
+    .child(button("keep-open", "開いたままにする", (cx) => v.request(cx, "worker.keep",
+      { id: d.id, worker: d.worker, settled: d.settled, keep: true }))));
+}
+
+function workerCards(v, pane, all, updates) {
   pane.child(button("all-workers", "すべての報告を表示", (cx) => v.openRecords(cx, "workers")));
   if (all.some((d) => d.acknowledged))
     pane.child(
@@ -206,7 +234,7 @@ function workers(v, pane) {
               : "解除時刻は未通知",
         ),
       );
-    if (d.summary) {
+    if (workerNote(d.summary)) {
       box.child(div().child(result?.summary || clip(d.summary)));
     }
     if (c.address)
@@ -927,7 +955,8 @@ function list(v, pane) {
       if (group === "stale")
         entry.child(small(Math.floor((now - activityAt(x, now)) / 86400000) + "日間更新なし"));
       if (group === "snoozed") entry.child(small(dateTime(x.snoozed)));
-      pane.child(button("task-" + x.id, entry, (cx) => v.detail(cx, x.id)).tooltip(x.goal || x.title));
+      pane.child(button("task-" + x.id, entry, (cx) =>
+        v.detail(cx, x.id, itemWalk(visibleItems(v), x))).tooltip(x.goal || x.title));
     }
     if (preview.more || preview.fewer)
       pane.child(
@@ -941,7 +970,8 @@ function list(v, pane) {
         ),
       );
   }
-  workers(v, pane);
+  if (v.data.chats.some((c) => c.parent === (v.chat.parent || v.cid)))
+    pane.child(button("all-worker-reports", "Worker の報告", (cx) => v.openRecords(cx, "workers")));
   if (
     v.plans ||
     data.runs.some(
@@ -1032,57 +1062,66 @@ function detail(v, pane, x) {
   const data = v.data,
     i = v.inputs;
   const bot = data.bots.find((b) => b.id === x.bot);
-  const grouped = groupItems(visibleItems(v));
-  const targets = sections.flatMap((key) => grouped[key]);
-  if (!targets.includes(x)) targets.unshift(x);
-  const index = targets.indexOf(x);
-  const navigate = (offset, cx) =>
-    v.detail(cx, targets[(index + targets.length + offset) % targets.length].id);
+  const walk = v.itemWalk?.includes(x.id) ? v.itemWalk : itemWalk(visibleItems(v), x);
+  const ids = new Set(data.items.map((entry) => entry.id));
+  const targets = walk.filter((id) => ids.has(id));
+  const index = targets.indexOf(x.id);
+  const navigate = (offset, cx) => {
+    const next = targets[index + offset];
+    if (next) v.detail(cx, next, targets);
+  };
+  const footer = col(5).flex_none().p(9);
   const qs = data.questions.filter((q) => q.item === x.id);
   const closed = section(x) === "closed";
   const doItem = (cx, action, extra = {}, after) =>
     v.request(cx, "item." + action, { item: x.id, revision: x.revision, ...extra }, after);
+  const change = (cx, state) => {
+    const reason = i.reason.value();
+    if (state === "waiting" && !reason.trim()) {
+      v.picker = "state";
+      i.reason.focus();
+      return;
+    }
+    v.picker = "";
+    if (x.run || (x.personal && !x.bot)) return doItem(cx, "set", { state, reason });
+    v.request(cx, "bots.items.owner.status", {
+      items: [{ item: x.id, revision: x.revision }], botId: x.bot,
+      status: state, ...(state === "waiting" ? { note: reason } : { reason }),
+    }, () => i.reason.set_value(""));
+  };
+  const status = statusControl(v, x, closed, change, snooze);
   pane
     .child(
       row()
         .child(
           button("home", "‹ ホーム", () => {
+            openComment(v, null);
             v.item = null;
             v.rememberItem(null);
           }),
         )
         .child(fill())
-        .child(small(index + 1 + " / " + targets.length))
-        .child(button("prev", "‹", (c) => navigate(-1, c)))
-        .child(button("next", "›", (c) => navigate(1, c))),
     )
     .child(title("#" + x.id + "   " + x.title))
     .child(
       row()
         .flex_wrap()
-        .child(
-          button(
-            "change",
-            names[x.state] + "  ▾",
-            () => {
-              v.picker = v.picker === "state" ? "" : "state";
-            },
-            "raised",
-          ),
-        )
-        .when(!closed, (e) =>
-          e.child(
-            button("snooze", "◷", () => {
-              v.picker = v.picker === "later" ? "" : "later";
-            }),
-          ),
-        )
+        .child(status.trigger)
         .child(
           button("owner", (x.personal ? "自分" : bot.name) + "  ▾", () => {
             v.picker = v.picker === "owner" ? "" : "owner";
           }),
         ),
     );
+  const snoozed = x.snoozed > Date.now();
+  function snooze(cx, until) {
+    v.picker = "";
+    doItem(cx, "snooze", { until });
+  }
+  if (snoozed) pane.child(row(4).flex_wrap()
+    .child(small(dateTime(x.snoozed) + " までスヌーズ中"))
+    .child(button("wake-item", "スヌーズを解除", (cx) => snooze(cx, null))));
+  if (status.panel) pane.child(status.panel);
   if (x.run) {
     const plan = data.runs.find((r) => r.id === x.run);
     const required = data.deps.filter((d) => d.item === x.id).map((d) => "#" + d.requires);
@@ -1146,45 +1185,6 @@ function detail(v, pane, x) {
           ),
         );
   }
-  if (v.picker === "state")
-    for (const state of states)
-      pane.child(
-        button(
-          "status-" + state,
-          names[state],
-          (cx) => {
-            v.picker = "";
-            const reason = i.reason.value();
-            if (x.run || (x.personal && !x.bot)) return doItem(cx, "set", { state, reason });
-            v.request(
-              cx,
-              "bots.items.owner.status",
-              {
-                items: [{ item: x.id, revision: x.revision }],
-                botId: x.bot,
-                status: state,
-                ...(state === "waiting" ? { note: reason } : { reason }),
-              },
-              () => i.reason.set_value(""),
-            );
-          },
-          state === x.state ? "selected" : "quiet",
-        ),
-      );
-  if (v.picker === "state") pane.child(field(i.reason));
-  if (v.picker === "later")
-    for (const [m, name] of [
-      [60, "1時間後"],
-      [1440, "明日"],
-      [10080, "1週間後"],
-      [0, "解除"],
-    ])
-      pane.child(
-        button("later-" + m, name, (cx) => {
-          v.picker = "";
-          doItem(cx, "snooze", { minutes: m });
-        }),
-      );
   if (v.picker === "owner" && !closed && !x.personal)
     pane.child(
       button("assign-me", "自分が引き取る", (cx) =>
@@ -1435,8 +1435,9 @@ function detail(v, pane, x) {
           .child(field(i.worker))
           .child(small("Agent"))
           .child(modelPicker(v, "workerModel"))
-          .child(field(i.spec, 4))
-          .child(
+          .child(field(i.spec, 4)),
+      );
+      footer.child(row().justify_end().child(
             button(
               "worker-go",
               "作業を依頼する",
@@ -1473,6 +1474,7 @@ function detail(v, pane, x) {
   }
   pane.child(line()).child(title("アクティビティ"));
   for (const e of data.events || []) {
+    if (e.kind === "report" && !workerNote(e.body)) continue;
     const who = data.chats.find((c) => c.id === e.actor);
     pane.child(
       col(3)
@@ -1497,35 +1499,32 @@ function detail(v, pane, x) {
           ),
         )
         .when(e !== remoteResult || !["peer.report", "peer.failed"].includes(e.kind), (row) =>
-          row.child(div().child(e.kind === "state" ? names[e.body] : e.body)),
+          row.child(div().child(e.kind === "state" ? names[e.body] :
+            e.kind === "snooze" ? dateTime(Number(e.body)) + " まで" :
+            e.kind === "unsnooze" ? "再表示しました" : e.body)),
         ),
     );
   }
-  if (!closed)
-    pane.child(field(i.note, 2)).child(
-      row()
-        .child(
-          button(
-            "note",
-            "コメント",
-            (cx) => doItem(cx, "comment", { body: i.note.value() }, () => i.note.set_value("")),
-            "raised",
-          ),
-        )
-        .when(!x.personal, (e) =>
-          e.child(
-            button("note-send", "会話にも送る", (cx) =>
-              v.request(
-                cx,
-                "bots.items.owner.comment",
-                { item: x.id, revision: x.revision, text: i.note.value(), plain: true },
-                () => i.note.set_value(""),
-              ),
-            ),
-          ),
-        ),
-    );
-  return pane;
+  if (v.picker !== "worker") {
+    const controls = row(3);
+    if (!closed) {
+      footer.child(field(i.note, 2));
+      commentFiles(v, x, footer, controls);
+      if (!x.personal) controls.child(
+        button("note-send", "会話にも送る", (cx) => submitComment(v, cx, x, true)).px(4)
+          .tooltip("コメントを会話にも送る").accessibility_label("会話にも送る"));
+    }
+    controls.child(fill());
+    if (targets.length > 1)
+      controls.child(small(index + 1 + " / " + targets.length))
+        .child(button("prev", "⌃", (cx) => navigate(-1, cx)).tooltip("前の仕事").opacity(index ? 1 : 0.35))
+        .child(button("next", "⌄", (cx) => navigate(1, cx)).tooltip("次の仕事").opacity(index + 1 < targets.length ? 1 : 0.35));
+    if (!closed)
+      controls.child(button("note", "↑", (cx) => submitComment(v, cx, x), "raised")
+        .tooltip("コメントを追加").accessibility_label("コメントを追加"));
+    footer.child(controls);
+  }
+  return col(0).flex_1().child(pane.min_h(0)).child(line()).child(footer);
 }
 
 export function work(v) {

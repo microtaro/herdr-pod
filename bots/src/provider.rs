@@ -84,7 +84,19 @@ pub fn settings(c: &V, b: &V, msg: &V) -> V {
     } else {
         ""
     };
-    json!({"agent":c["agent"],"bot":c["bot"],"cwd":c["cwd"],"model":c["model"],"effort":c["agent_effort"].as_str().unwrap_or(inherited),
+    let tier =
+        if quiet || c["agent"] != "codex" || !matches!(c.s("kind"), "home" | "chat" | "group") {
+            &V::Null
+        } else if c["kind"] == "home" || (c["kind"] == "group" && c["agent_effort"].is_null()) {
+            if c["agent"] == b["agent"] && c["model"] == b["model"] {
+                &b["service_tier"]
+            } else {
+                &V::Null
+            }
+        } else {
+            &c["service_tier"]
+        };
+    json!({"agent":c["agent"],"bot":c["bot"],"cwd":c["cwd"],"model":c["model"],"serviceTier":tier,"effort":c["agent_effort"].as_str().unwrap_or(inherited),
  "launchArgs": if quiet {"[]"} else { c.s("launch_arguments") },
  "permission":permission,"tools":if permission=="read"{"{}"}else{b.s("tools")},"quiet":quiet})
 }
@@ -651,6 +663,10 @@ impl Live {
                 let mut p = json!({"threadId":sid,"input":parts});
                 if !self.config.s("effort").is_empty() {
                     p["effort"] = self.config["effort"].clone()
+                }
+                if self.config["serviceTier"].is_string() {
+                    // A per-turn selection must not stick to the underlying thread.
+                    p["serviceTierForTurn"] = self.config["serviceTier"].clone();
                 }
                 let result = self.call("turn/start", p, sink)?;
                 turn = result["turn"].field("id", 300)?.to_owned();

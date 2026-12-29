@@ -2,15 +2,36 @@
 //! terminal. A timeout is for launch readiness, never the model's answer.
 use super::*;
 
+const START_TIMEOUT_MS: i64 = 60_000;
+
 fn timeout(p: &V) -> Result<i64> {
     if p["timeoutMs"].is_null() {
-        return Ok(60_000);
+        return Ok(START_TIMEOUT_MS);
     }
     let n = p["timeoutMs"]
         .as_i64()
         .context("起動待ちはミリ秒で指定してください")?;
     ensure!(n <= i32::MAX as i64 - 50_000, "起動待ち時間が長すぎます");
-    Ok(if n > 0 { n } else { 60_000 })
+    Ok(if n > 0 { n } else { START_TIMEOUT_MS })
+}
+
+// A resend keeps the message and dispatch IDs. The startup timeout belongs to
+// one launch attempt, including the time spent waiting for hc to start it.
+pub fn retry_launch(db: &Store, c: &V, m: &V) -> Result<()> {
+    if c["kind"] != "worker" || m["purpose"] != "worker" {
+        return Ok(());
+    }
+    ensure!(
+        c["item"] == m["item"]
+            && db.exec(
+                "UPDATE dispatches SET deadline=?1, ready=NULL
+                 WHERE worker=?2 AND item=?3 AND id=(SELECT max(id) FROM dispatches WHERE worker=?2)
+                   AND NOT EXISTS (SELECT 1 FROM dispatches next WHERE next.retry_of=dispatches.id)",
+                params![now() + START_TIMEOUT_MS, c["id"], m["item"]],
+            )? == 1,
+        "委任先が変わりました。最新の Worker を確認してください"
+    );
+    Ok(())
 }
 pub fn start(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
     timeout(p)?;

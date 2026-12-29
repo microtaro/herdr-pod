@@ -189,6 +189,10 @@ pub(crate) fn receive(db: &Store) -> Result<V> {
         };
         return Ok(json!({"result":result}));
     }
+    ensure!(
+        !method.starts_with("lan."),
+        "LAN の依頼は実行先の本人が操作してください"
+    );
     if method == "machine.watch" {
         let since = frame["params"].s("since");
         let dir = db.root.join("updates");

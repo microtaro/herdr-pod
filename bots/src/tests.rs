@@ -1205,6 +1205,43 @@ fn schedule_editor_keeps_target_and_rearms_on_time_change() -> Result<()> {
 }
 
 #[test]
+fn individual_note_saves_are_immediate_and_reject_stale_tabs() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let b = db.call("bot.save", &json!({"name":"Editor","role":"Keep"}))?;
+    let p = db.call("profile", &b)?;
+    let mut line = json!({"bot":b["bot"],"file":"MEMORY.md","expected":p["memoryHash"],
+        "action":"add","text":"Review only","name":"unrelated","role":"unused"});
+    let added = db.call("note.save", &line)?;
+    assert_eq!(added["facts"][0]["text"], "Review only");
+    assert!(db.call("note.save", &line).is_err());
+    let after = db.call("profile", &b)?;
+    assert_eq!(after["name"], "Editor");
+    assert_eq!(after["role"], p["role"]);
+    assert_eq!(after["memory"], added["body"]);
+    assert_eq!(after["memoryHash"], added["hash"]);
+    assert_eq!(after["revision"], p["revision"]);
+    line["expected"] = added["hash"].clone();
+    line["action"] = json!("edit");
+    line["fact"] = added["facts"][0]["text"].clone();
+    line["line"] = added["facts"][0]["line"].clone();
+    line["text"] = json!("Revised");
+    let edited = db.call("note.save", &line)?;
+    assert_eq!(edited["facts"][0]["text"], "Revised");
+    let log = memorylog::history(db, b.s("bot"))?;
+    let id = log["rows"][0].s("id").parse::<i64>()?;
+    let undo=db.call("note.save",&json!({"bot":b["bot"],"file":"MEMORY.md","action":"undo","id":id,"expected":edited["hash"]}))?;
+    assert_eq!(undo["facts"][0]["text"], "Review only");
+    let mut raw = json!({"bot":b["bot"],"file":"SOUL.md","expected":p["roleHash"],"action":"replace","body":"Changed"});
+    assert_eq!(db.call("note.save", &raw)?["body"], "Changed");
+    assert!(db.call("note.save", &raw).is_err());
+    raw["file"] = json!("../SOUL.md");
+    assert!(db.call("note.save", &raw).is_err());
+    assert_eq!(db.call("profile", &b)?["memory"], undo["body"]);
+    Ok(())
+}
+
+#[test]
 fn settings_drafts_keep_dates_sources_and_templates() -> Result<()> {
     let lab = Lab::new()?;
     let db = &lab.db;
@@ -1253,6 +1290,101 @@ fn compose_expected(db: &Store, id: &str) -> Result<V> {
         json!({"bot":b["id"],"revision":b["revision"],"agent":c["agent"],"model":c["model"],
         "effort":c["agent_effort"],"permission":c["permission_choice"]}),
     )
+}
+
+#[test]
+fn codex_speed_is_opt_in_and_scoped_to_the_selected_model_and_thread() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let home = lab.a.s("chat");
+    let bot = lab.a.s("bot");
+    let read = |id: &str, purpose: &str| -> Result<V> {
+        Ok(provider::settings(&db.chat(id)?, &db.bot(bot)?, &json!({"purpose":purpose}))["serviceTier"].clone())
+    };
+    assert!(read(home, "message")?.is_null());
+    let update = json!({"bot":bot,"revision":db.bot(bot)?["revision"],"updates":{"agent":"codex",
+        "launch":{"model":"astra","options":{"effort":"high","serviceTier":"priority"}}}});
+    db.call("bot.controls", &update)?;
+    assert_eq!(read(home, "message")?, "priority");
+    assert!(read(home, "tidy")?.is_null());
+    let side = db.call(
+        "chat.new",
+        &json!({"bot":bot,"agent":"codex","title":"Side"}),
+    )?;
+    let id = side.s("chat");
+    assert!(read(id, "message")?.is_null());
+    let mut setup = json!({"chat":id,"expected":compose_expected(db,id)?,"agent":"codex","model":"astra","effort":"low","serviceTier":"other"});
+    assert!(db.call("chat.configure", &setup).is_err());
+    setup["serviceTier"] = json!("priority");
+    let mut result = db.call("chat.configure", &setup)?;
+    assert_eq!(read(id, "message")?, "priority");
+    result.as_object_mut().unwrap().remove("chat");
+    setup["expected"] = result;
+    setup["serviceTier"] = json!("default");
+    db.call("chat.configure", &setup)?;
+    assert!(db.call("chat.configure", &setup).is_err());
+    assert_eq!(read(id, "message")?, "default");
+    assert_eq!(read(home, "message")?, "priority");
+    db.call("chat.configure",&json!({"chat":home,"expected":compose_expected(db,home)?,"agent":"codex","model":"other","effort":"low"}))?;
+    assert!(read(home, "message")?.is_null());
+    Ok(())
+}
+
+#[test]
+fn home_picks_are_local_but_bot_launch_edits_reach_existing_chats_and_groups() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let bot = lab.a.s("bot");
+    let home = lab.a.s("chat");
+    let apply = |model: &str, effort: &str| {
+        db.call(
+            "bot.controls",
+            &json!({"bot":bot,"revision":db.bot(bot)?["revision"],
+        "updates":{"agent":"codex","launch":{"model":model,"options":{"effort":effort}}}}),
+        )
+    };
+    apply("first", "high")?;
+    let side = db.call(
+        "chat.new",
+        &json!({"bot":bot,"agent":"codex","title":"sub"}),
+    )?;
+    let different = db.call(
+        "chat.new",
+        &json!({"bot":bot,"agent":"claude","title":"separate","model":"opus"}),
+    )?;
+    let seats = lab.room()?;
+    let seat = seats.iter().find(|s| s["bot"] == bot).unwrap();
+    let pick = |chat: &str, model: &str| {
+        db.call(
+            "chat.configure",
+            &json!({"chat":chat,"expected":compose_expected(db,chat)?,
+        "agent":"codex","model":model,"effort":"low"}),
+        )
+    };
+    pick(side.s("chat"), "second")?;
+    pick(home, "from-composer")?;
+    assert_eq!(db.chat(side.s("chat"))?["model"], "second");
+    let mut member = db.chat(seat.s("id"))?;
+    chats::follow_group_member(db, &mut member, &db.bot(bot)?)?;
+    assert_eq!(member["model"], "first");
+    assert_eq!(member["agent_effort"], "high");
+    apply("from-settings", "medium")?;
+    let mut member = db.chat(seat.s("id"))?;
+    chats::follow_group_member(db, &mut member, &db.bot(bot)?)?;
+    assert_eq!(member["model"], "from-settings");
+    assert_eq!(db.chat(side.s("chat"))?["model"], "from-settings");
+    assert_eq!(db.chat(different.s("chat"))?["model"], "opus");
+    apply("from-settings", "high")?;
+    assert_eq!(db.chat(side.s("chat"))?["agent_effort"], "high");
+    assert!(
+        db.call(
+            "mods.setEnabled",
+            &json!({"feature":"bots","enabled":false,"emptyOnly":true})
+        )
+        .is_err()
+    );
+    assert!(db.features()?.bots);
+    Ok(())
 }
 
 #[test]
@@ -1458,6 +1590,47 @@ fn group_composer_targets_one_member_in_one_room_and_follows_later_bot_changes()
 }
 
 #[test]
+fn folder_between_root_rows_has_a_stable_slot_and_validates_its_target() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    db.call("folder.save", &json!({"name":"Office"}))?;
+    let moved = json!([{"kind":"folder","id":"Office"}]);
+    let to = format!("bot:{}", lab.b.s("bot"));
+    db.call(
+        "sidebar.apply",
+        &json!({"action":"order","entries":moved,"rootBefore":to}),
+    )?;
+    let saved = db.call("snapshot", &json!({}))?["sidebarLoose"].clone();
+    let at = saved
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|k| k == "folder:Office")
+        .unwrap();
+    assert!(at > 0);
+    assert_eq!(saved[at + 1], to);
+    assert!(
+        db.call(
+            "sidebar.apply",
+            &json!({"action":"order","entries":moved,"rootBefore":"bot:missing"})
+        )
+        .is_err()
+    );
+    assert_eq!(db.call("snapshot", &json!({}))?["sidebarLoose"], saved);
+    db.call("folder.save", &json!({"old":"Office","name":"Team"}))?;
+    assert_eq!(sidebar::loose(db)?[at], "folder:Team");
+    let group = lab.room()?;
+    db.call(
+        "sidebar.apply",
+        &json!({"action":"move","entries":[{"kind":"room","id":group[0]["room"]}],"folder":"Team"}),
+    )?;
+    assert_eq!(sidebar::loose(db)?[at], "folder:Team");
+    db.call("folder.save", &json!({"old":"Team","name":""}))?;
+    assert!(sidebar::loose(db)?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn new_folder_moves_whole_group_and_rejects_a_stale_selection_atomically() -> Result<()> {
     let lab = Lab::new()?;
     let db = &lab.db;
@@ -1510,6 +1683,85 @@ fn blank_bot_chat_exposes_only_the_first_description_on_request() -> Result<()> 
     assert_eq!(snapshot(true)?["persona"]["text"], "試験担当。\n読みます。");
     db.add(&chat, "owner", "hello", false, &V::Null)?;
     assert!(snapshot(true)?["persona"].is_null());
+    Ok(())
+}
+
+#[test]
+fn decisions_belong_to_the_visible_post_and_the_original_seat() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let seats = lab.room()?;
+    let first = seats[0].s("id");
+    let second = seats[1].s("id");
+    let post = rooms::change(
+        db,
+        "room.post",
+        &json!({"room":seats[0]["room"],"members":[seats[0]["bot"],seats[1]["bot"]],"body":"確認"}),
+        &mut Effects::default(),
+    )?;
+    let visible = post.n("message");
+    let copy = db
+        .one(
+            "SELECT id FROM messages WHERE role='copy' AND reply_to=?",
+            [visible],
+        )?
+        .n("id");
+    let command = "item/commandExecution/requestApproval\n{\"command\":\"example-secret\"}";
+    let home = lab.a.s("chat");
+    let id = db.add(home, "owner", "別の依頼", false, &V::Null)?;
+    for (key, chat, message) in [
+        ("one", first, visible),
+        ("two", second, copy),
+        ("other", home, id),
+    ] {
+        db.exec(
+            "INSERT INTO approvals(id,chat,message,description,created,session_option) VALUES(?,?,?,?,?,1)",
+            params![key,chat,message,command,now()],
+        )?;
+    }
+    for (approval, chat) in [("one", first), ("other", first)] {
+        assert!(
+            db.call(
+                "approval.answer",
+                &json!({
+                    "id":approval, "chat":chat, "allow":false, "alternative":"誤送信しない"
+                })
+            )
+            .is_err()
+        );
+    }
+    assert_eq!(
+        db.one("SELECT count(*) AS n FROM approvals WHERE state='open'", [])?
+            .n("n"),
+        3
+    );
+    db.call("approval.answer", &json!({"id":"one","allow":false}))?;
+    db.call(
+        "approval.answer",
+        &json!({"id":"two","allow":true,"forSession":true}),
+    )?;
+    db.call("approval.answer", &json!({"id":"other","allow":true}))?;
+    let page = db.call("snapshot", &json!({"chat":first,"roomPage":true}))?;
+    let seen = page["messages"][0]["decisions"]
+        .as_array()
+        .context("decisions")?;
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0]["chat"], first);
+    assert_eq!(seen[0]["state"], "denied");
+    assert_eq!(seen[1]["chat"], second);
+    assert!(seen[1].yes("session") && seen[1].yes("command"));
+    assert!(!page["messages"].to_string().contains("example-secret"));
+    let own = db.call("snapshot", &json!({"chat":home}))?;
+    assert_eq!(own["messages"][0]["decisions"].as_array().unwrap().len(), 1);
+    assert_eq!(own["messages"][0]["decisions"][0]["state"], "allowed");
+    assert_eq!(
+        db.one(
+            "SELECT count(*) AS n FROM messages WHERE body='誤送信しない'",
+            []
+        )?
+        .n("n"),
+        0
+    );
     Ok(())
 }
 

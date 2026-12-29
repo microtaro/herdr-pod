@@ -24,6 +24,7 @@ export function changeControl(v, cx, changes) {
         if (updates.launch) {
           profile.model = updates.launch.model;
           profile.effort = updates.launch.options.effort;
+          profile.service_tier = updates.launch.options.serviceTier || null;
           profile.agent = updates.agent;
         }
         if (updates.permission) profile.permission = updates.permission;
@@ -76,14 +77,18 @@ export function changeLaunch(v, cx) {
   if (v.mode !== "edit" || !p) return;
   const agent = v.agent,
     model = v.inputs.model.value().trim(),
-    effort = v.effort;
-  const apply = (c) => changeControl(v, c, { agent, launch: { model, options: { effort } } });
+    effort = v.effort,
+    serviceTier = v.serviceTier;
+  const options = { effort };
+  if (serviceTier || p.service_tier) options.serviceTier = serviceTier || null;
+  const apply = (c) => changeControl(v, c, { agent, launch: { model, options } });
   if (p.agent === agent) {
     apply(cx);
     return;
   }
   v.agent = p.agent;
   v.effort = p.effort || "";
+  v.serviceTier = p.service_tier || null;
   v.inputs.model.set_value(p.model || "");
   v.openModels = null;
   if (
@@ -102,8 +107,63 @@ export function changeLaunch(v, cx) {
       v.agent = agent;
       v.inputs.model.set_value(model);
       v.effort = effort;
+      v.serviceTier = serviceTier;
       apply(c);
     },
   };
   v.editorFocus.focus();
+}
+
+// A newly typed fact must not disappear if the previous request returns late.
+export function memoryLines(text) {
+  const trimmed = text.trimEnd();
+  return trimmed ? trimmed.split("\n").length : 0;
+}
+
+export function replaceNote(v, key, body, hash, facts) {
+  const p = v.profile;
+  p[key] = body;
+  p[key + "Hash"] = hash;
+  v.inputs[key].set_value(body);
+  v.savedNotes[key] = v.inputs[key].value();
+  if (key === "memory") {
+    v.factBody = v.savedNotes.memory;
+    v.factRows = p.facts = facts;
+    v.factChanges = null;
+    v.selectedChange = null;
+    v.editLine = null;
+  }
+}
+
+export function saveFact(v, cx, action, params, after) {
+  const p = v.profile,
+    input = v.inputs.newFact,
+    typed = input.value();
+  if (v.busy || !p || v.mode !== "edit" || v.editorPage !== "memory") return;
+  if (v.inputs.memory.value() !== v.savedNotes.memory) {
+    v.error = "先に MEMORY.md の編集を保存してください。";
+    cx.notify();
+    return;
+  }
+  v.request(
+    cx,
+    "note.save",
+    {
+      bot: p.id,
+      file: "MEMORY.md",
+      expected: p.memoryHash,
+      action,
+      ...params,
+    },
+    (result, c) => {
+      if (v.profile !== p) return;
+      if (v.inputs.memory.value() !== v.savedNotes.memory) {
+        v.error = "保存しました。編集中の文書を確認してから開き直してください。";
+        return;
+      }
+      replaceNote(v, "memory", result.body, result.hash, result.facts);
+      if (["add", "edit"].includes(action) && typed === input.value()) input.set_value("");
+      after?.(c, result.hash);
+    },
+  );
 }

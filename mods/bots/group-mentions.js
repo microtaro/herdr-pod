@@ -34,6 +34,7 @@ export function groupStart(v, body) {
           () => {
             if (!input.value()) {
               input.set_value(insert);
+              v.saveDraft();
               input.set_selected_range({ start: insert.length, end: insert.length });
             }
             input.focus();
@@ -128,6 +129,7 @@ export function selectMention(v, index = v.mentionIndex || 0, choice = activeMen
   const value = mentionToken(member.name);
   input.set_selected_range({ start: choice.from, end: choice.at });
   input.replace(value);
+  v.saveDraft();
   setShared("bots.recentMentions", recentPick(recent(), mentionKey(member)));
   input.focus();
   v.mentionIndex = 0;

@@ -18,6 +18,7 @@ import { draftFor, frequencies, saveSchedule } from "./automation-draft.js";
 import { agentName, permissionChoices } from "./launch-options.js";
 import { modelPicker } from "./model-picker.js";
 import { hostName } from "./host.js";
+import { toggle } from "./editor-parts.js";
 
 const fields = {
   job: "title",
@@ -50,6 +51,11 @@ function selectTarget(v, chat, job) {
   if (!job && v.automation) {
     const prior = take(v);
     for (const k of ["title", "prompt", "days", "at", "timezone", "grace"]) d[k] = prior[k];
+    if (chat.kind === "home" && prior.destination !== "project") {
+      d.destination = prior.destination;
+      d.results = prior.results;
+      d.react = prior.react;
+    }
   }
   v.automation = d;
   for (const [key, prop] of Object.entries(fields)) v.inputs[key].set_value(d[prop]);
@@ -88,7 +94,7 @@ export function endSchedule(v) {
   v.confirm = {
     message: "オートメーションの変更を破棄しますか？",
     yes: "破棄",
-    cancel: "キャンセル",
+    cancel: "編集を続ける",
     save: close,
   };
 }
@@ -181,45 +187,68 @@ function scheduleFields(v, pane, d, c, b, options) {
   const permissions = permissionChoices(agent).find(
     ([k]) => k === (d.kind === "normal" ? b.permission : "read"),
   );
-  pane.child(small("AGENT"));
-  if (!d.id && !ownChat && !project) pane.child(modelPicker(v, "jobModel"));
-  else if (project && !d.id)
-    pane.child(
-      choice(
-        v,
-        d,
-        "agent",
-        v.agentOptions.filter((a) => a.installed).map((a) => [a.agent, agentName(a.agent)]),
-      ),
-    );
-  else
-    pane.child(
-      row()
-        .h(34)
-        .px(8)
-        .rounded(7)
-        .bg(theme().raised)
-        .child(avatar(b, 21))
-        .child(
-          clip([agentName(agent), d.model || (ownChat ? c.model : b.model)].filter(Boolean).join(" · ")),
+  function agentField() {
+    pane.child(small("AGENT"));
+    if (!d.id && !ownChat && !project)
+      pane.child(modelPicker(v, "jobModel", agent === b.agent && !d.effort ? b.name + " と同じ" : ""));
+    else if (project && !d.id)
+      pane.child(
+        choice(
+          v,
+          d,
+          "agent",
+          v.agentOptions.filter((a) => a.installed).map((a) => [a.agent, agentName(a.agent)]),
         ),
-    );
-  pane.child(
-    row()
-      .child(small("権限"))
-      .child(fill())
-      .child(icon("shield", 13))
-      .child(small(permissions?.[1] || "ボットに従う")),
-  );
-  if (project) {
-    if (!d.id && !d.reuse) pane.child(form("追加の引数", i.jobArgs));
-    else if (d.args) pane.child(small("引数　" + d.args));
+      );
+    else
+      pane.child(
+        row()
+          .h(34)
+          .px(8)
+          .rounded(7)
+          .bg(theme().raised)
+          .child(avatar(b, 21))
+          .child(
+            clip([agentName(agent), d.model || (ownChat ? c.model : b.model)].filter(Boolean).join(" · ")),
+          ),
+      );
+    if (project)
+      pane.child(
+        row()
+          .child(small("権限"))
+          .child(fill())
+          .child(icon("shield", 13))
+          .child(small(permissions?.[1] || "ボットに従う")),
+      );
+    if (project) {
+      if (!d.id && !d.reuse) pane.child(form("追加の引数", i.jobArgs));
+      else if (d.args) pane.child(small("引数　" + d.args));
+    }
+    if (project)
+      pane
+        .child(line())
+        .child(small("ホスト"))
+        .child(small(hostName(v.host)))
+        .child(small("このホストが保存して実行します。"));
   }
-  pane
-    .child(line())
-    .child(small("ホスト"))
-    .child(clip(hostName(v.host)))
-    .child(small("このホストが保存して実行します。"));
+  function timing() {
+    pane
+      .child(line())
+      .child(small(project ? "スケジュール" : "タイミング"))
+      .child(
+        choice(v, d, "days", frequencies, (k) => {
+          if (k !== "event" && d.results === "thread") d.results = "chat";
+          if (!["once", "event", "cron", "rrule"].includes(k) && !/^\d{1,2}:\d{2}$/.test(i.at.value()))
+            i.at.set_value("09:00");
+        }),
+      );
+    const label =
+      { cron: "分 時 日 月 曜日", rrule: "RRULE", once: "実行日時　YYYY-MM-DD HH:MM", event: "イベント名" }[
+        d.days
+      ] || "時刻";
+    pane.child(form(label, i.at));
+  }
+  if (project) agentField();
   pane.child(small("ボットまたはプロジェクト"));
   if (!d.id) {
     pane.child(
@@ -228,10 +257,14 @@ function scheduleFields(v, pane, d, c, b, options) {
         row()
           .flex_1()
           .child(avatar(b, 20))
-          .child(clip(b.name + "  ·  " + c.title))
+          .child(clip(c.kind === "home" ? "ボット · " + b.name : b.name + "  ·  " + c.title))
           .child(small("⌄")),
         () => {
           v.pickJobChat = !v.pickJobChat;
+          if (v.pickJobChat) {
+            i.jobTarget.set_value("");
+            i.jobTarget.focus();
+          }
           v.jobSelect = false;
         },
         "raised",
@@ -239,28 +272,35 @@ function scheduleFields(v, pane, d, c, b, options) {
     );
     if (v.pickJobChat) {
       const list = col(2).id("pick-job-target").max_h(206).overflow_y_scrollbar();
+      const query = i.jobTarget.value().trim().toLowerCase();
+      pane.child(field(i.jobTarget).flex_none());
+      let found = false;
       for (const target of options) {
         const actor = v.data.bots.find((b) => b.id === target.bot);
+        if (query && ![actor.name, target.title, actor.project].some((s) => s?.toLowerCase().includes(query)))
+          continue;
+        found = true;
         list.child(
           button(
             "target-" + target.id,
-            clip(actor.name + "  ·  " + target.title),
+            clip(target.kind === "home" ? "ボット · " + actor.name : actor.name + "  ·  " + target.title),
             () => selectTarget(v, target, null),
             c.id === target.id ? "selected" : "quiet",
           ),
         );
       }
-      pane.child(list);
+      pane.child(found ? list : small("一致するボットやプロジェクトがありません。"));
     }
+    if (!project) timing();
     if (d.kind === "normal")
-      pane.child(
+      pane.child(small("実行場所")).child(
         choice(
           v,
           d,
           "destination",
           [
-            ["chat", "選択したチャット"],
-            ...(c.kind === "home" ? [["new", "新しいチャット"]] : []),
+            ...(c.kind === "home" ? [["new", "毎回新規の会話"]] : []),
+            ["chat", c.kind === "home" ? b.name + " のチャット" : "選択したチャット"],
             ...(b.project && c.kind === "home" ? [["project", "プロジェクト"]] : []),
           ],
           (dest) => {
@@ -298,15 +338,9 @@ function scheduleFields(v, pane, d, c, b, options) {
           ]),
         );
       else pane.child(form("ベースブランチ（任意）", i.jobBranch));
-    } else if (!ownChat)
-      pane.child(small("結果の送信先")).child(
-        choice(v, d, "results", [
-          ["owner", "自分"],
-          ["chat", "チャット"],
-          ["thread", "スレッド"],
-          ["none", "送らない"],
-        ]),
-      );
+    } else if (!ownChat) {
+      agentField();
+    }
   } else {
     pane
       .child(small(b.name + " · " + c.title))
@@ -316,20 +350,31 @@ function scheduleFields(v, pane, d, c, b, options) {
         ),
       );
   }
-  pane
-    .child(line())
-    .child(small("スケジュール"))
-    .child(
-      choice(v, d, "days", frequencies, (k) => {
-        if (!["once", "event", "cron", "rrule"].includes(k) && !/^\d{1,2}:\d{2}$/.test(i.at.value()))
-          i.at.set_value("09:00");
-      }),
-    );
-  const label =
-    { cron: "分 時 日 月 曜日", rrule: "RRULE", once: "実行日時　YYYY-MM-DD HH:MM", event: "イベント名" }[
-      d.days
-    ] || "時刻";
-  pane.child(form(label, i.at));
+  if (project || d.id) timing();
+  if (d.id && !project && !ownChat) agentField();
+  if (!project && !ownChat && (!d.id || d.definition.bot?.runsIn === "new")) {
+    pane
+      .child(small("結果の送信先"))
+      .child(
+        choice(v, d, "results", [
+          ["chat", b.name + " のチャット"],
+          ...(d.days === "event" ? [["thread", "イベントのスレッド"]] : []),
+          ["none", "送らない"],
+        ]),
+      );
+    if (d.results === "chat")
+      pane
+        .child(
+          row()
+            .child(clip(b.name + " に反応させる"))
+            .child(
+              toggle("job-react", d.react, b.name + " に反応させる", () => {
+                d.react = !d.react;
+              }),
+            ),
+        )
+        .child(small("結果を受け取るたびに、このボットが応答を生成します。"));
+  }
   if (d.days !== "event") {
     pane.child(form("タイムゾーン（空欄で実行先に従う）", i.timezone));
     const grace = [

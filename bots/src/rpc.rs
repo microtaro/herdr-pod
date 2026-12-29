@@ -457,6 +457,8 @@ pub fn listen(db: Store) -> Result<()> {
     let port = listener.local_addr()?.port();
     let dir = db.root.join("updates");
     let path = db.root.join(".runtime").join(scope()?);
+    let mut lan = None;
+    lan::refresh(&db, &mut lan);
     let server = Arc::new(Server::new(db)?);
     let mut changes = changes::Watch::new(&dir);
     let mut revision = store::changes::Changes::read(&dir).revision();
@@ -490,6 +492,9 @@ pub fn listen(db: Store) -> Result<()> {
         if value != revision {
             let rooms = state.rooms_after(&revision);
             revision = value;
+            if let Ok(routes) = server.routes.lock() {
+                lan::refresh(&routes, &mut lan);
+            }
             let _ = server.peer_updates.try_send(());
             server.mail_waits.changed();
             server.subscriptions.changed();

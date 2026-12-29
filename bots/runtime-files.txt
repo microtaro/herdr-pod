@@ -37,6 +37,9 @@ bots/src/items/read.rs
 bots/src/jobs.rs
 bots/src/jobs/launch.rs
 bots/src/jobs/receipt.rs
+bots/src/lan.rs
+bots/src/lan/tests.rs
+bots/src/lan/wire.rs
 bots/src/layout.rs
 bots/src/lifecycle.rs
 bots/src/limit.rs
@@ -175,6 +178,7 @@ bots/v58.sql
 bots/v59.sql
 bots/v6.sql
 bots/v60.sql
+bots/v61.sql
 bots/v7.sql
 bots/v8.sql
 bots/v9.sql

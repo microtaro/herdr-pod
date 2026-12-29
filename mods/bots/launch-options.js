@@ -101,14 +101,18 @@ export function chooseSetup(v, key, agent, model, effort) {
   const input = v.inputs[key];
   const changed = previous.agent !== agent;
   const next = model ?? (changed ? "" : input.value().trim());
+  const resetSpeed = changed || next !== input.value().trim();
   const choices = effortLevels(agent, v.modelLists?.get(agent)?.rows || [], next);
   const value = effort ?? (changed || !choices.includes(previous.effort) ? "" : previous.effort);
   if (key === "model") {
+    if (resetSpeed) v.serviceTier = null;
+    v.hostPick = null;
     v.chooseDefault = v.chatDefault = false;
     v.agent = agent;
     v.effort = value;
     if (changed) v.permissionMenu = false;
   } else if (key === "composerModel") {
+    if (resetSpeed) v.composerSetup.serviceTier = null;
     v.composerSetup.agent = agent;
     v.composerSetup.effort = value;
   } else if (key === "jobModel") {
@@ -133,10 +137,12 @@ export function permissionRows(v) {
 
 export function composerState(ch, b) {
   const inherit = ch.agent === b.agent && ch.model === b.model;
+  const follows = ch.kind === "home" || (ch.kind === "group" && ch.agent_effort == null);
   return {
     chat: ch.id,
     agent: ch.agent,
     effort: ch.agent_effort ?? (inherit ? b.effort || "" : ""),
+    serviceTier: follows ? (inherit && b.service_tier) || null : ch.service_tier || null,
     expected: {
       bot: b.id,
       revision: b.revision,
@@ -144,6 +150,7 @@ export function composerState(ch, b) {
       model: ch.model,
       effort: ch.agent_effort ?? null,
       permission: ch.permission_choice ?? null,
+      ...(ch.service_tier && { serviceTier: ch.service_tier }),
     },
   };
 }
@@ -161,7 +168,12 @@ export function saveChoice(v, cx, permission) {
   if (!setup || v.cid !== (setup.origin || setup.chat)) return;
   setup.next = permission
     ? { permission }
-    : { agent: setup.agent, model: v.inputs.composerModel.value().trim(), effort: setup.effort };
+    : {
+        agent: setup.agent,
+        model: v.inputs.composerModel.value().trim(),
+        effort: setup.effort,
+        ...(setup.serviceTier && { serviceTier: setup.serviceTier }),
+      };
   if (setup.saving) return;
   setup.saving = true;
   v.error = "";
@@ -198,7 +210,7 @@ export function saveChoice(v, cx, permission) {
 export function setupParts(v, key) {
   const { agent, effort } = botSetup(v, key);
   const id = v.inputs[key].value().trim();
-  if (key === "model" && v.chatDefault && !id && !effort && v.permission === "standard") {
+  if (key === "model" && v.chatDefault && !id && !effort) {
     const label = "●  チャット既定";
     return { agent: "", name: label, level: "", label };
   }

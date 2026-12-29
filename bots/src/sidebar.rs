@@ -1,6 +1,81 @@
 //! Sidebar commands are applied as one transaction across bots and rooms.
 use super::*;
 
+// Top-level rows can be interleaved. Older clients still use the separate
+// position columns for their folder and conversation lists.
+pub fn loose(db: &Store) -> Result<Vec<String>> {
+    let stored = db.rows("SELECT value FROM settings WHERE name='sidebar.loose'", [])?;
+    Ok(match stored.first() {
+        Some(row) => serde_json::from_str(row.s("value"))?,
+        None => vec![],
+    })
+}
+
+fn save_loose(db: &Store, order: &[String]) -> Result<()> {
+    let start = order
+        .iter()
+        .take_while(|k| k.starts_with("folder:"))
+        .count();
+    let keys = &order[start..];
+    if !keys.iter().any(|k| k.starts_with("folder:")) {
+        db.exec("DELETE FROM settings WHERE name='sidebar.loose'", [])?;
+    } else {
+        db.exec(
+            "INSERT OR REPLACE INTO settings(name,value) VALUES('sidebar.loose',?)",
+            [serde_json::to_string(keys)?],
+        )?;
+    }
+    Ok(())
+}
+
+fn order_root(db: &Store, p: &V, entries: &[V], folders: bool) -> Result<()> {
+    let saved = loose(db)?;
+    if saved.is_empty() && p["rootBefore"].is_null() {
+        return Ok(());
+    }
+    let mut keys = db.rows(
+        "SELECT 'folder:'||name AS key FROM folders ORDER BY position,rowid",
+        [],
+    )?;
+    keys.extend(db.rows(
+        "SELECT 'bot:'||id AS key,position,created FROM bots WHERE archived=0 AND folder=''
+         UNION ALL SELECT 'room:'||id AS key,position,created FROM rooms
+         WHERE archived=0 AND folder='' AND main IS NULL ORDER BY position,created,key",
+        [],
+    )?);
+    let moving = entries
+        .iter()
+        .map(|e| format!("{}:{}", e.s("kind"), e.s("id")))
+        .collect::<Vec<_>>();
+    let known = saved
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (k, i + 1))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut order = keys
+        .iter()
+        .map(|x| x.s("key").to_owned())
+        .filter(|k| !moving.contains(k))
+        .collect::<Vec<_>>();
+    order.sort_by_key(|k| known.get(k).copied().unwrap_or(0));
+    if folders || p.s("folder").is_empty() {
+        let at = match p["rootBefore"].as_str() {
+            Some("") => order.len(),
+            Some(to) => order
+                .iter()
+                .position(|k| k == to)
+                .context("移動先が変わりました")?,
+            None if !p.s("before").is_empty() => order
+                .iter()
+                .position(|k| k.split_once(':').is_some_and(|(_, id)| id == p.s("before")))
+                .unwrap_or(order.len()),
+            None => order.len(),
+        };
+        order.splice(at..at, moving);
+    }
+    save_loose(db, &order)
+}
+
 pub fn folder(db: &Store, p: &V) -> Result<V> {
     let name = p.s("name").trim();
     let old = p.s("old");
@@ -8,6 +83,15 @@ pub fn folder(db: &Store, p: &V) -> Result<V> {
     if !old.is_empty() {
         orig = db.one("SELECT * FROM folders WHERE name=?", [old])?;
         if old != name {
+            let mut layout = loose(db)?;
+            if let Some(i) = layout.iter().position(|k| *k == format!("folder:{old}")) {
+                if name.is_empty() {
+                    layout.remove(i);
+                } else {
+                    layout[i] = format!("folder:{name}");
+                }
+                save_loose(db, &layout)?;
+            }
             db.exec(
                 "UPDATE bots SET folder=?,revision=revision+1 WHERE folder=?",
                 params![name, old],
@@ -174,6 +258,7 @@ pub fn apply(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
             selected.iter().all(|x| (x["kind"] == "folder") == folders),
             "移動する対象を確認してください"
         );
+        order_root(db, p, selected, folders)?;
         order.retain(|r| !seen.contains(&(r.s("kind"), r.s("id"))));
         let at = if before.is_empty() {
             order.len()

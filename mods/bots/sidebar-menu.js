@@ -3,35 +3,43 @@ import { closeOverlay, openOverlay, props, setShared, shared } from "herdr";
 import { nonce } from "./model.js";
 import { row, col, button, line, small, clip, avatar, theme } from "./ui.js";
 
-import { setAppearance } from "./display.js";
+function skipIntro(v, cx) {
+  // The empty-card action belongs to this host. The appearance switch is
+  // for every host and must remain independent of the runtime's enable flag.
+  if (v.offline || v.busy || !v.ready) return;
+  v.request(cx, "mods.setEnabled", { feature: "bots", enabled: false, emptyOnly: true }, (result) => {
+    v.data.features = result.features;
+  });
+}
 
 export function firstBot(v, cx, create) {
-  const hide = () => setAppearance("bots", false);
   const t = theme();
   const width = v.rail || v.narrow ? v.width : v.width >= 1120 ? 260 : 210;
   if (v.ready && !v.offline && !v.botsFolded && v.skipIntro === undefined) {
-    const seen = "bots.teammateSeen";
-    v.skipIntro = localStorage.getItem(seen) === "yes";
+    const seen = v.key("teammateSeen");
+    v.skipIntro = localStorage.getItem(seen) === "yes" && sessionStorage.getItem(seen) !== "yes";
     if (!v.skipIntro)
       cx.spawn(async (c) => {
         await c.sleep(0);
+        sessionStorage.setItem(seen, "yes");
         localStorage.setItem(seen, "yes");
       });
   }
+  if (v.skipIntro || !v.ready || v.offline) return col(0).h(0);
   const intro = col(5)
     .flex_none()
     .id("bot-introduction")
     .on_mouse_down("right", (_, c) => {
       c.stop_propagation();
+      v.addToken = nonce();
       openOverlay({
         kind: "popup",
         mod: "bots",
         width: 155,
         height: 45,
-        props: { host: v.host.key, binding: v.host, nav: { add: "hide" } },
+        props: { host: v.host.key, binding: v.host, nav: { add: v.addToken, hide: true } },
       });
     });
-  if (v.skipIntro || !v.ready) return intro.child(button("first-bot", "＋ 新規ボット", create));
   const head = row(0).child(clip("あなたの AI チームメイト").font_semibold().text_size(13));
   if (width >= 248) {
     for (const [face, color] of [
@@ -43,22 +51,21 @@ export function firstBot(v, cx, create) {
   }
   const actions = row(3)
     .flex_wrap()
+    .child(button("first-bot", "新規ボット", create, "primary").justify_center().py(4).px(8))
     .child(
-      button("first-bot", "＋ 新規ボット", create, "primary").flex_1().min_w(93).justify_center().py(4).px(4),
-    )
-    .child(
-      button("skip-intro", "スキップ", hide)
+      button("skip-intro", "スキップ", (c) => skipIntro(v, c))
         .text_size(12)
         .px(4)
         .py(4)
-        .tooltip("Bots 欄を隠す　Mods 設定から再表示できます"),
+        .tooltip("この実行先の Bots をオフにする。Mods 設定の Bots で再開できます。"),
     );
   return intro
     .rounded(10)
     .p(9)
     .bg(t.raised)
     .child(head)
-    .when(width >= 192, (el) => el.child(small("タスクの割り当てや作業のスケジュール設定ができます。")))
+    .when(width >= 192 && (!v.rail || v.height >= 400 || v.fleet.panels.length <= 1),
+      (el) => el.child(small("タスクの割り当てや作業のスケジュール設定ができます。")))
     .child(actions);
 }
 
@@ -87,10 +94,10 @@ export function openNewMenu(v) {
 
 export function newMenu(v) {
   const menu = col(1).p(6).size_full();
-  if (v.nav.add === "hide")
+  if (v.nav.hide)
     return menu.child(
       button("hide-empty", "非表示", () => {
-        setAppearance("bots", false);
+        setShared(v.key("newMenu"), { token: v.nav.add, key: "hide" });
         closeOverlay(String(props().overlay));
       }),
     );
@@ -123,7 +130,8 @@ export function receiveNew(v, cx) {
     await c.sleep(0);
     if (!v.active || v.offline || shared(v.key("newMenu"))?.token !== msg.token) return;
     setShared(v.key("newMenu"), null);
-    if (msg.key === "folder") openFolder(v, "new");
+    if (msg.key === "hide") skipIntro(v, c);
+    else if (msg.key === "folder") openFolder(v, "new");
     else if (v.rail) v.openPanel(msg.key);
     else if (msg.key === "room") v.beginGroup();
     else v.createFrom(msg.key);

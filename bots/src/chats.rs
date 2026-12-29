@@ -26,8 +26,11 @@ pub fn configure(db: &Store, p: &V) -> Result<V> {
         );
     }
     let b = db.bot(c.s("bot"))?;
-    let current = json!({"bot":b["id"], "revision":b["revision"],"agent":c["agent"],
+    let mut current = json!({"bot":b["id"], "revision":b["revision"],"agent":c["agent"],
         "model":c["model"],"effort":c["agent_effort"],"permission":c["permission_choice"]});
+    if !c["service_tier"].is_null() {
+        current["serviceTier"] = c["service_tier"].clone();
+    }
     ensure!(
         p["expected"] == current,
         "会話か設定が更新されました。選び直してください"
@@ -92,12 +95,32 @@ pub fn configure(db: &Store, p: &V) -> Result<V> {
             "この Agent では承認を求める設定を引き継げません"
         );
         let home = c["kind"] == "home";
+        let previous = if home { &b } else { &c };
+        let changed = previous.s("agent") != agent || previous.s("model") != model;
+        let tier = p.get("serviceTier").cloned().unwrap_or_else(|| {
+            if changed {
+                V::Null
+            } else {
+                previous["service_tier"].clone()
+            }
+        });
+        let key = if home {
+            format!("bot.speed/{}", b.s("id"))
+        } else {
+            format!("chat.speed/{id}")
+        };
+        set_tier(db, &key, agent, model, &tier)?;
         if home {
-            if b.s("agent") != agent || b.s("model") != model || b.s("effort") != effort {
+            if b.s("agent") != agent {
                 reset_group_choices(db, b.s("id"))?;
+            } else if changed || b.s("effort") != effort || b["service_tier"] != tier {
+                keep_existing_picks(db, &b)?;
             }
             let mut pref: V = serde_json::from_str(b.s("preferences"))?;
             pref["launch"] = json!({"model":model,"options":{"effort":effort}});
+            if !tier.is_null() {
+                pref["launch"]["options"]["serviceTier"] = tier;
+            }
             db.exec(
                 "UPDATE bots SET agent=?, model=?, effort=?, preferences=?, revision=revision+1 WHERE id=?",
                 params![agent, model, effort, pref, b["id"]],
@@ -110,15 +133,112 @@ pub fn configure(db: &Store, p: &V) -> Result<V> {
     }
     let next = db.chat(id)?;
     let bot = db.bot(c.s("bot"))?;
-    Ok(
-        json!({"chat":id,"bot":bot["id"],"revision":bot["revision"],"agent":next["agent"],
-        "model":next["model"],"effort":next["agent_effort"],"permission":next["permission_choice"]}),
-    )
+    let mut reply = json!({"chat":id,"bot":bot["id"],"revision":bot["revision"],"agent":next["agent"],
+        "model":next["model"],"effort":next["agent_effort"],"permission":next["permission_choice"]});
+    if !next["service_tier"].is_null() {
+        reply["serviceTier"] = next["service_tier"].clone();
+    }
+    Ok(reply)
+}
+
+pub fn set_tier(db: &Store, key: &str, agent: &str, model: &str, tier: &V) -> Result<()> {
+    if tier.is_null() {
+        db.exec("DELETE FROM settings WHERE name=?", [key])?;
+    } else {
+        ensure!(
+            agent == "codex"
+                && !model.is_empty()
+                && matches!(tier.as_str(), Some("priority" | "fast" | "default")),
+            "Codex の速度設定を確認してください"
+        );
+        db.exec(
+            "INSERT OR REPLACE INTO settings(name,value) VALUES(?,?)",
+            params![key, tier],
+        )?;
+    }
+    Ok(())
+}
+
+// A home composer pick seeds future conversations. Materialize the previous
+// inherited settings before changing the seed. A profile edit is different.
+fn keep_existing_picks(db: &Store, b: &V) -> Result<()> {
+    if let Some(tier) = b["service_tier"].as_str() {
+        db.exec("INSERT OR REPLACE INTO settings(name,value)
+            SELECT 'chat.speed/'||id,? FROM chats WHERE bot=? AND kind='group' AND agent_effort IS NULL",
+            params![tier,b["id"]])?;
+    }
+    db.exec("UPDATE chats SET agent=?1,model=?2,agent_effort=?3
+        WHERE bot=?4 AND agent_effort IS NULL AND (kind='group' OR (kind='chat' AND agent=?1 AND model=?2))",
+        params![b["agent"],b["model"],b.s("effort"),b["id"]])?;
+    Ok(())
+}
+
+// Only the owner's explicit bot settings page fans out launch changes.
+// Skip dispatched work, automation sessions, and chats on other agents.
+pub fn sync_launch(
+    db: &Store,
+    old: &V,
+    agent: &str,
+    model: &str,
+    effort: &str,
+    tier: Option<&V>,
+) -> Result<()> {
+    let id = old.s("id");
+    let model_changed = old.s("agent") != agent || old.s("model") != model;
+    let next_tier = tier.unwrap_or(if model_changed {
+        &V::Null
+    } else {
+        &old["service_tier"]
+    });
+    if !model_changed && old.s("effort") == effort && next_tier == &old["service_tier"] {
+        return Ok(());
+    }
+    // Side chats on the same provider receive the saved launch, including a
+    // model selected after the chat opened. Other providers keep their picks.
+    db.exec(
+        "UPDATE chats SET model=?1,agent_effort=?2,retry_at=NULL,retry_message=NULL
+        WHERE bot=?3 AND kind='chat' AND agent=?4 AND closed=0 AND parent IS NULL
+        AND id NOT IN (SELECT worker FROM dispatches WHERE worker IS NOT NULL)",
+        params![model, effort, id, agent],
+    )?;
+    db.exec(
+        "DELETE FROM settings WHERE name IN (SELECT 'chat.speed/'||id FROM chats
+        WHERE bot=? AND kind='chat' AND agent=? AND closed=0 AND parent IS NULL
+        AND id NOT IN (SELECT worker FROM dispatches WHERE worker IS NOT NULL))",
+        params![id, agent],
+    )?;
+    if let Some(speed) = next_tier.as_str() {
+        db.exec(
+            "INSERT INTO settings(name,value) SELECT 'chat.speed/'||id,? FROM chats
+            WHERE bot=? AND kind='chat' AND agent=? AND closed=0 AND parent IS NULL
+            AND id NOT IN (SELECT worker FROM dispatches WHERE worker IS NOT NULL)",
+            params![speed, id, agent],
+        )?;
+    }
+    if model_changed {
+        reset_group_choices(db, id)?;
+    } else {
+        // A single option change must not discard an unrelated room model.
+        if old.s("effort") != effort {
+            db.exec("UPDATE chats SET agent_effort=? WHERE bot=? AND kind='group' AND agent=? AND agent_effort IS NOT NULL",
+                params![effort,id,agent])?;
+        }
+        if next_tier != &old["service_tier"] {
+            db.exec("DELETE FROM settings WHERE name IN (SELECT 'chat.speed/'||id FROM chats WHERE bot=? AND kind='group' AND agent=? AND model=?)",
+                params![id,agent,model])?;
+            if let Some(speed) = next_tier.as_str() {
+                db.exec("INSERT INTO settings(name,value) SELECT 'chat.speed/'||id,? FROM chats WHERE bot=? AND kind='group' AND agent=? AND model=? AND agent_effort IS NOT NULL",
+                    params![speed,id,agent,model])?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A bot launch change takes effect when a seat starts its next turn.
 /// NULL follows the bot, an empty string explicitly picks the CLI default.
 pub fn reset_group_choices(db: &Store, bot: &str) -> Result<()> {
+    db.exec("DELETE FROM settings WHERE name IN (SELECT 'chat.speed/'||id FROM chats WHERE bot=? AND kind='group')",[bot])?;
     db.exec("UPDATE chats SET agent_effort=NULL WHERE bot=? AND kind='group' AND agent_effort IS NOT NULL",[bot])?;
     Ok(())
 }

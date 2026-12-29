@@ -1,3 +1,5 @@
+import { retryDelay } from "./rpc.js";
+
 // The executable binding is part of a host key. A reused display name must
 // not reuse the previous host's selection, cached list or popup actions.
 export function catalog(primary, others) {
@@ -104,13 +106,14 @@ export class MachineRuntime {
         this.offline = true;
         since = undefined;
         failed(cx, error);
-        await cx.sleep(delay);
+        await retryDelay(this, cx, delay);
         delay = Math.min(15000, delay * 2);
       }
     }
   }
   close() {
     this.stopped = true;
+    this.retry?.();
     this.watches.clear();
     if (this.ownsLocal) this.local.close();
   }

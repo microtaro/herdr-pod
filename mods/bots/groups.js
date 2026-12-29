@@ -419,8 +419,9 @@ export function groupDialog(v) {
 }
 
 export function replyLabel(v, bots, audience) {
+  if (v.drafts.stale(v.room, bots)) return "宛先を再確認";
   if (audience.invalid) return "メンションを修正";
-  if (v.members.length) return "今回のみ　" + v.members.length + " 件";
+  if (v.drafts.state.members.length) return "今回のみ　" + v.drafts.state.members.length + " 件";
   if (audience.explicit)
     return (
       "返信: " +
@@ -443,19 +444,21 @@ export function replyPicker(v) {
   const room = v.room,
     bots = groupMembers(v);
   const multi = v.replyPopup === "custom";
+  const members = v.drafts.stale(room, bots) ? [] : v.drafts.state.members;
   const menu = col(2)
     .p(6)
     .rounded(10)
     .bg(theme().surface)
     .border_1()
     .border_color(theme().border)
-    .w(Math.min(274, Math.max(210, v.middle - 54)))
+    .w_full()
     .h(Math.min((multi ? 80 : 150) + bots.length * 37, Math.max(126, v.height - 110)))
     .id("reply-choices")
+    .on_mouse_down("left", (_, cx) => cx.stop_propagation())
+    .on_click((_, cx) => cx.stop_propagation())
     .overflow_y_scrollbar();
   const choose = (cx, key) => {
-    v.members = [];
-    v.targetRevision = null;
+    v.drafts.target([]);
     v.replyPopup = "";
     if (key === room.mode) return;
     v.request(cx, "bots.groups.update", {
@@ -470,16 +473,14 @@ export function replyPicker(v) {
     });
   };
   const option = (key, name, bot) => {
-    const on = multi ? v.members.includes(key) : room.mode === key;
+    const on = multi ? members.includes(key) : room.mode === key;
     const r = row()
       .flex_1()
       .child(small(on ? "✓" : "　", theme().foreground));
     if (bot) r.child(avatar(bot, 20));
     return button("audience-" + key, r.child(clip(name)), (cx) => {
       if (!multi) return choose(cx, key);
-      if (!v.members.length) v.targetRevision = room.revision;
-      v.members = on ? v.members.filter((id) => id !== key) : [...v.members, key];
-      if (!v.members.length) v.targetRevision = null;
+      v.drafts.target(on ? members.filter((id) => id !== key) : [...members, key], room.revision);
     });
   };
   menu.child(

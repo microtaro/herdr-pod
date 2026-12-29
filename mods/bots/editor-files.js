@@ -1,5 +1,6 @@
 import { div } from "gpui-kit";
-import { appHome, pickFiles } from "herdr";
+import { appHome, pickFiles, pickFolder } from "herdr";
+import { openLan } from "./lan.js";
 import { hostName, hostPath } from "./host.js";
 import { colors } from "./model.js";
 import { page, projectButton } from "./editor-parts.js";
@@ -30,12 +31,51 @@ export function importFields(v, panel) {
         ),
       );
     }
-    panel.child(small("別のアプリのホームを指定します。元のファイルは変更しません。")).child(
-      button("from-export", "書き出したファイルから…", () => {
-        i.source.set_value("");
-        page(v, "package");
-      }),
+    const message =
+      "移行用の新しいフォルダーに、役割を SOUL.md、引き継ぐ記憶を MEMORY.md として UTF-8 で保存し、場所を教えてください。秘密情報、認証情報、個人情報を除き、元のファイルは変更せず、外部送信もしないでください。";
+    panel.child(small("① 移行元のボットにこのメッセージを渡してください。")).child(
+      row(6)
+        .flex_none()
+        .child(
+          button(
+            "transfer-copy",
+            v.transferCopied ? "コピー済み" : "メッセージをコピー",
+            (cx) => {
+              cx.write_to_clipboard(message);
+              v.transferCopied = true;
+            },
+            "raised",
+          ),
+        )
+        .child(
+          button("transfer-preview", (v.transferPreview ? "⌄" : "›") + " プレビュー", () => {
+            v.transferPreview = !v.transferPreview;
+          }),
+        ),
     );
+    if (v.transferPreview) panel.child(small(message));
+    panel.child(small("② 作成されたフォルダーを指定してください。"));
+    if (!v.host.machine)
+      panel.child(
+        button(
+          "choose-profile",
+          "フォルダーを選択…",
+          (cx) => {
+            const input = i.source;
+            cx.spawn(async (c) => {
+              try {
+                const path = await pickFolder({ prompt: "取り込み元のフォルダーを選択" });
+                if (path && v.mode === "new" && v.editorPage === "import" && v.inputs.source === input)
+                  input.set_value(hostPath(path, v.host));
+              } catch (e) {
+                v.error = String(e);
+              }
+              c.notify();
+            });
+          },
+          "raised",
+        ),
+      );
   } else {
     panel
       .child(title("共有ファイルを確認"))
@@ -111,6 +151,7 @@ export function importFields(v, panel) {
           if (r.role !== undefined) i.role.set_value(r.role);
           if (r.memory !== undefined) i.memory.set_value(r.memory);
           v.importing = false;
+          v.creationEntry = "";
           page(v);
           v.sources = null;
         });
@@ -156,6 +197,13 @@ export function importPreview(v, panel) {
 
 export function shareFields(v, panel) {
   const profile = v.profile;
+  if (v.host.primary)
+    panel.child(
+      card()
+        .child(title("LAN の依頼"))
+        .child(small("登録した相手と文章を交換します。依頼は自分で確認し、返信を選んで送れます。"))
+        .child(button("shared-lan", "依頼を開く…", () => openLan(v, profile.id), "raised")),
+    );
   sharing(v, panel, profile);
   if (v.savedFolder)
     panel

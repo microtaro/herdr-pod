@@ -42,6 +42,7 @@ mod group;
 mod homes;
 mod items;
 mod jobs;
+mod lan;
 mod layout;
 mod lifecycle;
 mod limit;

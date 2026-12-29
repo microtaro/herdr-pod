@@ -47,6 +47,12 @@ pub fn set(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
         .as_bool()
         .context("オン・オフを指定してください")?;
     let key = format!("mods/off/{name}");
+    if p.yes("emptyOnly") {
+        ensure!(
+            name == "bots" && !enabled && !db.has("SELECT 1 FROM bots WHERE archived=0", [])?,
+            "ボットが追加されました。状態を確認してください"
+        );
+    }
     let resumed = if enabled {
         db.exec("DELETE FROM settings WHERE name=?", [&key])? > 0
     } else {

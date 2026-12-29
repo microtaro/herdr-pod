@@ -1,7 +1,7 @@
 import { Popup } from "gpui-base";
 import { changeControl } from "./setting-changes.js";
 import { div } from "gpui-kit";
-import { spaces, appHome, pickFiles, pickFolder } from "herdr";
+import { spaces, appHome, pickFiles, pickFolder, openOverlay } from "herdr";
 import { hostPath, hostName } from "./host.js";
 import { outfits } from "./outfits.js";
 import { templates } from "./catalog.js";
@@ -122,6 +122,7 @@ export function templateList(v) {
   const selected = matches.find((x) => x.id === v.browsing) || matches[0];
   const use = (x, cx) => {
     if (v.busy) return;
+    v.creationEntry = "";
     v.templateParts = null;
     v.keptSkills = null;
     v.partKind = "";
@@ -240,6 +241,7 @@ export function templateList(v) {
         .child(button("blank", "＋ 空のボット", () => v.edit(null)))
         .child(
           button("back", "×", () => {
+            if (v.creationEntry === "templates") return v.dismiss();
             v.mode = "new";
             page(v);
           }),
@@ -485,7 +487,7 @@ function projectPicker(v) {
       c.stop_propagation();
       c.notify();
     });
-  if (v.mode === "new" || choices.length > 6) box.child(field(i.projectSearch));
+  if (v.mode === "new" || v.editorPage === "skills" || choices.length > 6) box.child(field(i.projectSearch));
   box.child(list).child(line());
   if (!v.host.machine)
     box.child(
@@ -552,7 +554,9 @@ export function projectButton(v) {
     "link-project",
     folder
       ? "▤  " + label + "  ⌄"
-      : v.mode === "new"
+      : v.editorPage === "skills"
+        ? "＋ プロジェクトをリンク"
+        : v.mode === "new"
         ? "＋ プロジェクトにリンク"
         : "なし（スタンドアロン）  ⌄",
     () => {
@@ -575,6 +579,13 @@ export function projectButton(v) {
 }
 
 function hostPicker(v) {
+  const servers = (addServer) => {
+    popup(v, "");
+    openOverlay({
+      kind: "dialog", mod: "bots", width: 760, height: 620,
+      props: { section: "servers", addServer },
+    });
+  };
   const list = scroll("host-list").gap(2);
   for (const p of v.fleet.panels) {
     const why = p.offline
@@ -608,8 +619,8 @@ function hostPicker(v) {
     .child(title("ホスト"))
     .child(list)
     .child(line())
-    .child(small("Herdr Pod に登録されている実行先です。"))
-    .child(button("close-host", "閉じる", () => popup(v, "")));
+    .child(button("host-add", "＋ ホストを追加", () => servers(true)))
+    .child(button("host-manage", "ホストを管理", () => servers(false)));
 }
 
 export function runsOn(v) {

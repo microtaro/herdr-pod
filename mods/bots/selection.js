@@ -2,7 +2,7 @@ import { openFolder } from "./folders.js";
 // Row actions also work in the embedded rail, where there is no chat pane.
 import { openOverlay, closeOverlay, props, shared, setShared } from "herdr";
 import { icon, row, col, button, small, fill, clip, scroll, theme, line } from "./ui.js";
-import { pinKey, pinState, movePin } from "./pins.js";
+import { pinKey, pinState, movePin, shiftFolder, selectedRows } from "./pins.js";
 import { setSort } from "./sidebar-options.js";
 import { dateTime } from "./model.js";
 
@@ -14,7 +14,8 @@ export function openFolderMenu(v, name) {
     height: 280,
     props: {
       host: v.host.key,
-      nav: { items: [{ id: name, kind: "folder", name }], folders: v.data.folders || [] },
+      nav: { items: [{ id: name, kind: "folder", name }], folders: v.data.folders || [],
+        root: v.sort === "manual" ? v.rootRows : null },
     },
   });
 }
@@ -134,9 +135,9 @@ export function menu(v, call) {
       .child(pick("profile", "アイコンを変更", open("icon")))
       .child(pick("rename", "フォルダー名を変更", open("rename")))
       .child(line());
-    const at = folders.indexOf(name);
+    const order = v.nav.root || folders.map((f) => "folder:" + f);
     for (const dir of [-1, 1]) {
-      const available = at >= 0 && at + dir >= 0 && at + dir < folders.length;
+      const available = shiftFolder(order, name, dir);
       box.child(
         button("folder-shift" + dir, dir < 0 ? "↑　上へ移動" : "↓　下へ移動", (cx) => {
           if (!available || v.busy) return;
@@ -146,7 +147,8 @@ export function menu(v, call) {
               await call("sidebar.apply", {
                 action: "order",
                 entries: [one],
-                before: folders[dir < 0 ? at - 1 : at + 2] || "",
+                before: available.before,
+                rootBefore: v.nav.root ? available.rootBefore : undefined,
               });
               exit();
             } catch (e) {
@@ -282,6 +284,8 @@ export function beginRows(v) {
   const reset = shared(v.key("selectionReset"));
   if (reset !== v.lastReset) {
     v.selectedRows = [];
+    v.selectionAnchor = null;
+    v.plainRow = false;
     v.lastReset = reset;
     v.multi = false;
   }
@@ -304,22 +308,11 @@ export function selectionBar(v, actionButton = button) {
     .child(
       actionButton("clear", "×", () => {
         v.selectedRows = [];
+        v.selectionAnchor = null;
+        v.plainRow = false;
         v.multi = false;
       }),
     );
-}
-function toggle(v, e, shift) {
-  const sel = v.selectedRows;
-  if (shift && sel.length) {
-    const first = v.orderedRows.findIndex((r) => r.id === sel[sel.length - 1].id);
-    const last = v.orderedRows.findIndex((r) => r.id === e.id);
-    if (first >= 0 && last >= 0) {
-      for (const r of v.orderedRows.slice(Math.min(first, last), Math.max(first, last) + 1))
-        if (!sel.some((x) => x.id === r.id)) sel.push(r);
-      return;
-    }
-  }
-  v.selectedRows = sel.some((x) => x.id === e.id) ? sel.filter((x) => x.id !== e.id) : [...sel, e];
 }
 export function target(v, el, folder, before = "", isFolder = false) {
   return el
@@ -328,8 +321,11 @@ export function target(v, el, folder, before = "", isFolder = false) {
       if (!drag || e.pressed_button !== "left") return;
       if (Math.abs(e.position.y - drag.y) + Math.abs(e.position.x - drag.x) < 5) return;
       const key = folder + "\n" + before;
-      const next =
-        drag.isFolder && !isFolder ? null : { folder, before: drag.isFolder ? folder : before, key };
+      const rootBefore = drag.isFolder && !isFolder && !folder && before
+        ? v.rootRows?.find((k) => k === "room:" + before || k === "bot:" + before) : null;
+      const next = drag.isFolder && !isFolder && !rootBefore ? null : {
+        folder, before: drag.isFolder ? folder : before, key, rootBefore,
+      };
       if (drag.dest?.key !== next?.key) {
         drag.dest = next;
         c.notify();
@@ -374,13 +370,18 @@ export function finishDrop(v, c) {
   v.request(
     c,
     "sidebar.apply",
-    { action: drag.isFolder ? "order" : "move", entries: moved, folder, before },
+    { action: drag.isFolder ? "order" : "move", entries: moved, folder,
+      before: drag.dest.rootBefore ? shiftTargetFolder(v.rootRows, drag.dest.rootBefore, moved[0].id) : before,
+      rootBefore: drag.dest.rootBefore || undefined },
     () => {
       v.selectedRows = [];
       v.multi = false;
       v.fold[folder] = false;
     },
   );
+}
+function shiftTargetFolder(rows, target, self) {
+  return rows.slice(rows.indexOf(target)).find((k) => k.startsWith("folder:") && k !== "folder:" + self)?.slice(7) || "";
 }
 export function entry(v, b, home, kind, body, active, state, actionButton = button) {
   const item = {
@@ -420,11 +421,18 @@ export function entry(v, b, home, kind, body, active, state, actionButton = butt
     header,
     (c) => {
       if (Date.now() < (v.noClick || 0)) return;
-      if (v.addingRow || v.multi || v.selectedRows.length) {
-        toggle(v, item, v.selectRange);
+      if (v.addingRow || v.multi) {
+        const next = selectedRows(v.orderedRows, v.selectedRows,
+          v.selectionAnchor, item, v.selectRange, !v.multi && v.plainRow);
+        v.selectedRows = next.rows;
+        v.selectionAnchor = next.anchor;
+        v.plainRow = false;
         v.addingRow = false;
         return;
       }
+      v.selectedRows = [];
+      v.selectionAnchor = item.id;
+      v.plainRow = true;
       v.select(c, home.id);
     },
     checked ? "selected" : active ? "raised" : "quiet",

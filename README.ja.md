@@ -1,6 +1,8 @@
-# Herdr Pod 0.1.6
+# Herdr Pod 0.1.7
 
 [English](README.md) ・ **日本語**
+
+**0.1.7 の新機能**　[LAN の依頼](#lan-の依頼)は、双方ともボットが0件のまま使えます。更新前に[データをバックアップ](#017-への更新)してください。
 
 **Windows版 [Herdr Desktop](https://github.com/herdrdev/herdr-app) で、役割の違うAIボットを同じ会話に招き、仕事を分担できる非公式modです。**
 
@@ -28,6 +30,7 @@ Windows版Herdrで Herdr Pod 0.1.0 を撮影しました。会話と仕事は架
 
 | Herdr Pod | 参照した Orca と公開日（日本時間） | 取り込んだところ |
 | --- | --- | --- |
+| [0.1.7](https://github.com/microtaro/herdr-pod/compare/v0.1.6...v0.1.7)　2026-12-29 | [1.4.326](https://github.com/stablyai/orca/releases/tag/v1.4.326)　2026-12-29 | [Agent 設定](https://github.com/stablyai/orca/blob/v1.4.326/src/renderer/src/components/bots/settings-view/use-bot-agent-setup.ts)、[チャットの文字と幅](https://github.com/stablyai/orca/blob/v1.4.326/src/shared/native-chat/settings/native-chat-appearance-settings.ts)、[スヌーズ](https://github.com/stablyai/orca/blob/v1.4.326/src/shared/bots/items/bot-item-snooze.ts)、Worker の質問と承認待ちの表示を調整。下書きでは添付と今回だけの宛先を復元。Pod 独自の機能として、本人が送信内容を確認する LAN の依頼を追加しました。 |
 | [0.1.6](https://github.com/microtaro/herdr-pod/compare/v0.1.5...v0.1.6)　2026-12-29 | [1.4.326](https://github.com/stablyai/orca/releases/tag/v1.4.326)　2026-12-29 | [サーバーの追加](https://github.com/stablyai/orca/blob/v1.4.326/src/renderer/src/components/settings/runtime-environments/runtime-add-server-menu.tsx)、[別ホストのメンバー](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/groups/bot-group-remote.ts)、[Worker の状態](https://github.com/stablyai/orca/blob/v1.4.326/src/main/runtime/orchestration/federation/remote-owned/remote-owned-reads.ts)。[1.4.324 以降](https://github.com/stablyai/orca/compare/v1.4.324...v1.4.326)の質問とコード作業の既定、未回答の質問、履歴の送信範囲、連携先の有効化、オートメーション再実行の重複防止にも追従。日本語の直後に空白なしで指名できます。仕事への回答に元の質問が付き、同じホストの親から Worker へ最初の回答を残して訂正を送れます。接続には hc を使います。 |
 | [0.1.5](https://github.com/microtaro/herdr-pod/compare/v0.1.4...v0.1.5)　2026-12-29 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324)　2026-12-27 | [新規ボット](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/create/NewBotDialog.tsx)で Agent、モデル、[推論レベル](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/agent/AgentLaunchEffortColumn.tsx)、[権限](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/agent/AgentLaunchSetupFooter.tsx)をまとめて選べます。グループでは[宛先がない投稿](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/groups/BotGroupUnaskedLine.tsx)に案内を表示し、1体を指名するとそのメンバーの設定を変更できます。ボットや[フォルダー](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/folders/BotFolderIconPopover.tsx)の画像を選んでも入力中の名前が残ります。別ホストで依頼を拒否された場合は、その理由を表示します。 |
 | [0.1.4](https://github.com/microtaro/herdr-pod/compare/v0.1.3...v0.1.4)　2026-12-28 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324)　2026-12-27 | Orca の[設定の分類](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/navigation/settings-pages.ts)、[アカウントと実行先](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/bots/BotSettingsGroups.tsx)、[ボット別の連携一覧](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/bots/BotConnectorsSection.tsx)、[検索と追加](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/connectors/AddConnectorDialog.tsx)を参考にしました。Pod では [Mods 設定](#mods-設定) で表示と実行を別々に切り替えられます。標準の GitHub に加えて[別の Herdr mod から連携を登録](#ボットごとの連携)できます。 |
@@ -48,7 +51,7 @@ WindowsにHerdr Desktopを用意し、**Settings → Machines → This computer*
 | This computer | Windows | UbuntuなどのWSL環境 |
 | ビルド | Windows版RustとCargo、Visual StudioのC++ビルドツール | WSL側のRustとCargo、Cコンパイラー |
 | コマンド | Windows版の `hc` とGit | WSL側の `hc` とGit |
-| AI | Windows側でCLIにログイン | WSL側でCLIにログイン |
+| AI（ボットを使う場合のみ） | Windows側でCLIにログイン | WSL側でCLIにログイン |
 
 RustはEdition 2024対応の安定版を使ってください。AIはCodex、Claude Code、Antigravity CLI（`agy`）などから使いたいものを選べます。AIの利用条件や料金は各サービスの契約に従います。
 
@@ -86,9 +89,9 @@ bash scripts/bots-mod.sh --install
 
 どちらも既定の配置先は `%USERPROFILE%\.config\herdr-app\mods\bots` です。既に同名のmodがある場合は上書きせずに止まります。
 
-### 0.1.0〜0.1.5 から更新する場合
+### 0.1.7 への更新
 
-仕事を終え、タイマーを停止して Herdr と Bots の端末を閉じ、常駐処理の終了を待ちます。[記録の保存先](#記録と権限)と以前の mod をバックアップします。画面の mod と各実行先の Rust 版プログラムを両方更新してください。初回起動時に v58 または v59 から v60 に更新します。旧版に戻す可能性がある場合は、更新前のバックアップを保管してください。
+仕事を終え、タイマーを停止して Herdr と Bots の端末を閉じ、常駐処理の終了を待ちます。[記録の保存先](#記録と権限)と以前の mod をバックアップします。画面の mod と各実行先の Rust 版プログラムを両方更新してください。0.1.7 は初回起動時に v58〜v60 のデータベースを v61 に更新します。0.1.6 は v61 を開けないので、以前の版に戻すときは更新前のバックアップが必要です。
 
 1. 新しいソースを別のフォルダーに取得し、上記のビルドとチェックまで進めます。
 2. Windows の `%USERPROFILE%\.config\herdr-app` から `mods\bots` と `layouts\bots.json` を退避します。Bots Compact を使っていたら `mods\pod-side` と `layouts\bots-compact.json` も退避します。古いレイアウトを残すと Look に以前の項目が残ります。WSL の以前のソースも残してください。
@@ -110,6 +113,7 @@ bash scripts/bots-mod.sh --install
 
 - ボットの右上の歯車から **Agent とモデル** を開き、モデルと下段のスライダーで推論量を選びます。**権限** は設定一覧の次の行です。モデル、権限、プロジェクト、スイッチの変更はその場で保存します。名前や役割などの文章は **保存** で確定します。
 - ホームの入力欄でモデルを変更すると、ボットの既定にも反映されます。サイドチャットでの指定はその会話に、グループではそのスレッドの選択中の1体に適用されます。会話ごとの権限はボットに許可した範囲で変更できます。
+- 歯車から起動設定を変更すると、同じ Agent で開いている通常の会話にも反映されます。ホームの入力欄から同じ Agent のモデルを変えたときは、既存の別の会話やグループの選択を維持します。
 - 候補は実行ホストの CLI とアカウントによって異なります。**↻** で再取得するか、モデル ID を直接入力します。新しい会話と Worker でもモデルを選べます。
 
 左欄にも表示したい場合はレイアウト `bots` を選びます。通常のSpaces・AgentsとBotsの上下を矢印で入れ替えられます。標準レイアウトから `bots` を作れなかった場合も、タブで使えます。
@@ -122,6 +126,7 @@ bash scripts/bots-mod.sh --install
 |---|---|
 | 表示 | コンパクトモードと行の高さを変更します。Bots Compact では Git の色分けも選べます。 |
 | [サーバー](#サーバーを追加する) | 登録済みの hc を選ぶか、新しい接続を追加します。接続先への Pod の導入、接続の無効化、登録の解除もできます。 |
+| [LAN の依頼](#lan-の依頼) | 相手との接続を設定し、受信した文章を確認して返信します。初期状態はオフです。 |
 | Bots | ボットの一覧を表示・非表示にします。実行先ごとに新しい依頼を止めたり、ボットを作成・編集したりできます。実行中の仕事は続きます。 |
 | オートメーション | ボタンを表示・非表示にします。予定を管理し、定期実行、イベント実行、GitHub の自動実行・自動返信をまとめて停止できます。 |
 | 連携 | GitHub ボタンの表示、接続の確認、既定の担当を設定します。GitHub 連携をオフにしても登録済みの接続と `gh` のログインは残ります。 |
@@ -129,6 +134,22 @@ bash scripts/bots-mod.sh --install
 **表示だけを変える場合**は「サイドバーに表示」を切り替えます。この設定は同じ画面の実行先に共通です。`bots` と **Bots Compact** では Herdr の **Settings → Look → Show Mods** で追加欄全体を隠せます。ボタンを隠しても予定や接続は変わりません。
 
 **実行を止める場合**は、対象の実行先で「有効にする」をオフにします。同じ実行先を使うほかの画面にも反映されます。Bots がオフでも、GitHub が有効なら **連携 → Issue・PR を開く** から一覧を読めます。ボットへの依頼とコメントの自動受信には Bots が必要です。
+
+## LAN の依頼
+
+双方が自分の主な実行先で Pod 0.1.7 以降を開きます。**手入力での依頼・受信・返信は、どちらにもボットや AI へのログインが不要です。** 相手を hc に登録する必要もありません。この機能で相手がこちらの PC を操作したり、こちらのボットを直接起動したりすることはできません。初期状態はオフです。
+
+1. **Mods 設定 → LAN の依頼 → 接続を設定** を開きます。片方が **LAN で待受** を選び、実行先のプライベート IPv4 とポートを入力します。例は `192.168.1.10:45971` です。IPv4 を入力して **空きポートを選ぶ** こともできます。同じ PC の試験は **この PC 内で待受** を使います。
+2. もう片方は **相手に接続** を選びます。双方が **保存して有効化** を押します。待受側で「待受中」を確認し、**自分のコードをコピー** で取得した公開コードを交換します。**＋ 相手を追加 → 接続先を確認** で名前、公開鍵、接続先を相手と照合してから双方で登録します。本人と確認できる連絡手段を使ってください。
+3. 左欄の **LAN の依頼 → 相手の名前 → ＋ 新しい依頼** で送信文を用意します。相手と本文を確認して **この内容で送信** を押します。本文は UTF-8 で 8192 バイトまでです。
+4. **返信を書く** で手入力できます。有効なボットがいる場合は **ボットに相談** も選べます。自分のボットを選び、自分の指示を書きます。ボットは読み取り専用の新しい会話で実行し、回答は依頼の下に表示されます。相手の原文は自動で指示に入りません。ボットの設定にある **共有 → 依頼を開く** からも入れます。
+5. ボットに相談したときは **回答を下書きに使う** で返信を編集し、送信前に確認します。回答や会話の履歴が自動で相手に届くことはありません。共有してよい情報だけを送ってください。
+
+実行先同士で指定の TCP ポートに到達できる必要があります。Pod は [Noise](https://noiseprotocol.org/noise.html) の KK 方式で登録した鍵を使って通信します。相手の登録と送受信の記録は各実行先に残ります。データフォルダーの秘密鍵 `.lan-key` は共有しないでください。ネットワークを変更したら、相手側の **編集** で新しい公開コードを登録します。
+
+接続できない間の本文は送信待ちになり、接続が戻ると再送します。**この相手との接続を解除** または **LAN をオフにする** で未送信分を取り消せます。届いた本文は回収できません。自分の複数ホストを含むグループは **サーバー** から設定します。
+
+同じ PC 上で Windows の試験環境を2つに分け、両方のボット数が0件の状態で依頼・受信・返信を確認しました。Windows と WSL の間では、Claude と Codex への個別の相談を含めて双方向で試しました。社内 LAN 上の別々の PC での通信は未確認です。
 
 ## 左欄の行間を詰める（任意）
 
@@ -216,7 +237,7 @@ export const hosts = [
 
 ## 記録と権限
 
-会話、記憶、添付、仕事の記録は実行先に平文で保存します。既定の保存先はWindowsでは `%USERPROFILE%\.herdr-bots`、WSLでは `~/.herdr-bots` です。`HERDR_BOTS_HOME` で変更できます。プロフィール画像はWindowsのmodフォルダーにも保存されます。複数ホストでは切断時の表示用にボットとグループの名前を画面側に保存します。GitHub の接続設定、依頼者、受信した依頼、返信の記録は実行先のDBに残ります。認証は gh に任せます。
+会話、記憶、添付、仕事、LAN の連絡先と送受信の記録は実行先に平文で保存します。既定の保存先はWindowsでは `%USERPROFILE%\.herdr-bots`、WSLでは `~/.herdr-bots` です。`HERDR_BOTS_HOME` で変更できます。プロフィール画像はWindowsのmodフォルダーにも保存されます。チャットと仕事のコメントの下書きは画面側に保存します。添付はパスだけを記録するため、送信まで元のファイルを移動しないでください。複数ホストでは切断時の表示用にボットとグループの名前を画面側に保存します。GitHub の接続設定、依頼者、受信した依頼、返信の記録は実行先のDBに残ります。認証は gh に任せます。
 
 ボット同士の個別の進捗報告（`status`）は、送り手の未完了の仕事に記録されます。複数の仕事があれば番号を指定してください。相手に対応を求めるときは質問か引き継ぎを使います。グループのメッセージや Worker への指示は相手に届きます。
 

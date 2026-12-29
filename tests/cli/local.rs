@@ -37,6 +37,7 @@ cases!(local:
     orca_arguments,
     owner_batch_versions,
     item_edits_and_questions,
+    item_attachment_and_explicit_delivery,
     item_answer_subset,
     item_snooze_and_reassign,
     item_filters_and_cursors,
@@ -1813,6 +1814,54 @@ fn item_answer_subset(t: &Lab) {
     assert_eq!(last["skipped"], json!(["備考"]));
     assert_eq!(last["answeredText"], "**金額**\n宛先\n備考");
     t.check_db();
+}
+
+fn item_attachment_and_explicit_delivery(t: &Lab) {
+    let a = t.create_bot(json!({"takingOver":true,"name":"確認役"}));
+    let item = t.call(
+        "item.add",
+        json!({"chat":a["chat"],"title":"添付の確認","state":"planned"}),
+    )["item"]
+        .take();
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("mods/bots/faces/A1.webp");
+    let op = "bots.items.owner.comment";
+    let db = t.db();
+    let count = |sql: &str| {
+        db.query_row(sql, [num(&item)], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    let comments = "SELECT count(*) FROM events WHERE item=? AND kind='comment'";
+    let messages = "SELECT count(*) FROM messages WHERE item=? AND role='owner'";
+    t.reject(
+        op,
+        json!({"item":item,"body":"","files":[t.home.join("missing.png")],"plain":true}),
+    );
+    assert_eq!(count(comments), 0);
+    t.call(
+        op,
+        json!({"item":item,"body":"","files":[file],"plain":true}),
+    );
+    assert_eq!(count(comments), 1);
+    assert_eq!(count(messages), 0);
+    let saved: String = db
+        .query_row(
+            "SELECT json_extract(detail,'$.images[0]') FROM events WHERE item=? AND kind='comment'",
+            [num(&item)],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(fs::read(saved).unwrap(), fs::read(&file).unwrap());
+    let send = json!({"item":item,"text":"会話にも送る","files":[file],"plain":true,"requestId":"comment-1"});
+    let receipt = t.call(op, send.clone());
+    assert_eq!(t.call(op, send)["eventId"], receipt["eventId"]);
+    assert_eq!(count(comments), 2);
+    assert_eq!(count(messages), 1);
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM messages WHERE item=? AND body LIKE '%会話にも送る' AND json_array_length(attachments)=1"
+        ),
+        1
+    );
 }
 
 fn item_edits_and_questions(t: &Lab) {

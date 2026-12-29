@@ -9,6 +9,21 @@ export function pinState(value) {
 export function pinKey(item) {
   return item.kind + ":" + item.id;
 }
+// A plain click navigates. Its row is the first selection if Ctrl-click follows.
+// A range starts at the last plain or Ctrl click, even when Shift reverses direction.
+export function selectedRows(visible, chosen, anchor, target, shift, plain) {
+  const start = visible.findIndex((x) => x.id === anchor);
+  const end = visible.findIndex((x) => x.id === target.id);
+  if (shift) {
+    if (start < 0 || end < 0) return { rows: [target], anchor: target.id };
+    return { rows: visible.slice(Math.min(start, end), Math.max(start, end) + 1), anchor };
+  }
+  const keys = new Set(chosen.map((r) => r.id));
+  if (plain && !keys.size && start >= 0) keys.add(anchor);
+  if (keys.has(target.id)) keys.delete(target.id);
+  else keys.add(target.id);
+  return { rows: visible.filter((x) => keys.has(x.id)), anchor: target.id };
+}
 export function renameFolderPin(pins, before, after) {
   const old = "folder:" + before;
   return { ...pins, keys: pins.keys.flatMap((k) => (k !== old ? [k] : after ? ["folder:" + after] : [])) };
@@ -49,7 +64,7 @@ export function activityIndex(data) {
   return entries;
 }
 
-export function sections(pins, bots, rooms, folders, query, sort, activity = new Map()) {
+export function sections(pins, bots, rooms, folders, query, sort, activity = new Map(), loose = []) {
   const pinned = new Set(pins.keys),
     lookup = new Map();
   const groups = new Map([...folders, ""].map((folder) => [folder, { folder, ordered: [] }]));
@@ -79,5 +94,25 @@ export function sections(pins, bots, rooms, folders, query, sort, activity = new
     else rest.push(group);
   }
   const top = pins.keys.map((k) => lookup.get(k)).filter(Boolean);
-  return { hasPins: top.length > 0, rows: pins.folded && !query ? rest : [...top, ...rest] };
+  const root = rest.flatMap((group) => group.folder
+    ? [{ key: "folder:" + group.folder, group }]
+    : group.ordered.map((entry) => ({
+        key: (entry.bot ? "bot:" : "room:") + entry.x.id,
+        group: { folder: "", ordered: [entry] },
+      })));
+  if (sort === "manual" && loose?.length) {
+    const rank = new Map(loose.map((k, index) => [k, index + 1]));
+    root.sort((a, b) => (rank.get(a.key) || 0) - (rank.get(b.key) || 0));
+  }
+  const rows = root.map((r) => r.group);
+  return { hasPins: top.length > 0, root: root.map((r) => r.key), rows: pins.folded && !query ? rows : [...top, ...rows] };
+}
+
+// Include the next folder for hosts that only understand per-kind positions.
+export function shiftFolder(order, name, direction) {
+  const index = order.indexOf("folder:" + name);
+  if (index < 0 || !order[index + direction]) return null;
+  const rest = order.slice(direction < 0 ? index - 1 : index + 2);
+  const folder = rest.find((key) => key !== "folder:" + name && key.startsWith("folder:"));
+  return { rootBefore: rest[0] || "", before: folder?.slice(7) || "" };
 }

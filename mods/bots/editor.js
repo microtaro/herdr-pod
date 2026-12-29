@@ -1,4 +1,5 @@
 import { memoryEditor } from "./editor-memory.js";
+import { noteButton } from "./note-tab.js";
 import { changeControl, changeLaunch, changeSwitch } from "./setting-changes.js";
 import { div, Background, PathBuilder } from "gpui-kit";
 import { window as appWindow } from "herdr";
@@ -109,6 +110,7 @@ function signature(v) {
   // The name, role and memory can contain other unsaved changes.
   const value = (key, raw) => {
     if (!v.profile) return raw;
+    if (key === "memory" || key === "role") return raw === v.savedNotes[key] ? null : raw;
     if (key === "delegate") return raw === !!v.profile.delegate ? null : raw;
     return ["agent", "model", "effort", "permission", "project"].includes(key) &&
       raw === (v.profile[key] || "")
@@ -146,6 +148,9 @@ export function startEditor(v, p) {
   v.inputs.newFact.set_value("");
   v.factRows = p?.facts || [];
   v.factBody = v.inputs.memory.value();
+  v.savedNotes = { memory: v.factBody, role: v.inputs.role.value() };
+  v.noteVersions = {};
+  v.selectedChange = null;
   v.topic = null;
   v.editLine = v.factChanges = null;
   v.factLimit = 20;
@@ -174,6 +179,8 @@ export function editorGuard(v, cx, next) {
 export function closeEditor(v) {
   if (v.busy || v.controlQueue?.saving) return;
   if (v.popup) return popup(v, "");
+  if (v.mode === "templates" && v.creationEntry === "templates") return v.dismiss();
+  if (v.mode === "new" && v.editorPage && v.editorPage === v.creationEntry) return v.dismiss();
   if (v.mode === "templates") {
     v.mode = "new";
     page(v);
@@ -310,7 +317,8 @@ function createForm(v, box) {
   );
   box.child(div().h(5).flex_none());
   const head = row().px(17).pt(11).flex_none();
-  if (v.editorPage) head.child(button("creation-back", "‹", () => page(v)).tooltip("戻る"));
+  if (v.editorPage && v.editorPage !== v.creationEntry)
+    head.child(button("creation-back", "‹", () => page(v)).tooltip("戻る"));
   head
     .child(title(pages[v.editorPage] || "新規ボット"))
     .child(fill())
@@ -364,7 +372,7 @@ function createForm(v, box) {
   if (extended || importing)
     foot
       .child(fill())
-      .child(button("creation-return", importing ? "キャンセル" : "完了", () => page(v), "raised"));
+      .child(button("creation-return", importing ? "キャンセル" : "完了", () => closeEditor(v), "raised"));
   else {
     foot.child(fill());
     if (v.template || (!v.importFolder && !i.name.value() && !i.role.value())) {
@@ -419,7 +427,9 @@ function notificationSettings(v, s) {
   return box;
 }
 
-function rootSettings(v, body) {
+function rootSettings(v, panel) {
+  const rows = [];
+  const body = { child(el) { rows.push(el); return this; } };
   const p = v.profile,
     s = v.schedule,
     i = v.inputs;
@@ -580,6 +590,8 @@ function rootSettings(v, body) {
     .child(notificationSettings(v, s))
     .child(settingBox().child(nav("more", i.folder.value())))
     .child(button("delete-options", "ボットを削除…", () => page(v, "remove"), "warn"));
+  v.lastSetting = rows.length - 1;
+  panel.children(rows);
 }
 
 function soulPage(v, panel) {
@@ -590,6 +602,7 @@ function soulPage(v, panel) {
     .child(
       row(2)
         .child(clip("SOUL.md"))
+        .child(small(state.value() === v.savedNotes.role ? "✓ 保存済み" : "未保存"))
         .children(
           ["閲覧", "編集"].map((x, n) =>
             button(
@@ -601,7 +614,8 @@ function soulPage(v, panel) {
               v.soulEdit === !!n ? "selected" : "quiet",
             ),
           ),
-        ),
+        )
+        .child(noteButton(v, "role")),
     )
     .child(line());
   if (v.soulEdit) box.child(field(state, 10));
@@ -687,6 +701,14 @@ function schedulePage(v, panel, look) {
         .child(form("確認する内容", v.inputs.lookFocus));
     else panel.child(form("実行先の時刻", v.inputs.tidyAt));
   }
+  if (!look) {
+    const report = v.profile.maintenance?.tidyUp;
+    const at = report?.last?.at;
+    panel.child(line()).child(group("前回の整理"));
+    panel.child(small(report?.running ? "整理中…" : report?.error ? "整理できませんでした。" + report.error :
+      at ? dateTime(at) + (report.last.undone ? "（元に戻しました）" : "") :
+        "まだ実行されていません。新しいチャットがあるときに実行されます。"));
+  }
   panel.child(line()).child(
     button(
       "run-now",
@@ -727,11 +749,12 @@ function settingsContent(v, body) {
               button("reset-launch", "チャットのデフォルトを使用", (cx) => {
                 v.inputs.model.set_value("");
                 v.effort = "";
+                v.serviceTier = null;
                 changeLaunch(v, cx);
               }).py(1),
             ),
           )
-          .child(small("個別の会話や Worker に指定したモデルは維持されます。")),
+          .child(small("同じ Agent の別チャットにも反映します。Worker の設定は維持されます。")),
       );
       break;
     case "permission":

@@ -1,4 +1,5 @@
 import { Popup } from "gpui-base";
+import { composerLayout } from "./chat-appearance.js";
 import { openModels, modelPopup, closeModels } from "./model-picker.js";
 import {
   composerPermission,
@@ -41,7 +42,8 @@ export function composerOptions(v, foot, member = null) {
   const label = options.find(([key]) => key === mode)?.[1] || "ボットの設定";
   const glyph = mode === "ask" ? "ask" : mode === "read" ? "look" : "shield";
   const rights = icon(glyph, 15);
-  const summary = agentName(ch.agent) + " · " + model;
+  const summary =
+    agentName(ch.agent) + " · " + model + (["priority", "fast"].includes(state.serviceTier) ? " · Fast" : "");
   if (!canEdit) {
     foot
       .child(rights.tooltip("権限　" + label))
@@ -61,14 +63,22 @@ export function composerOptions(v, foot, member = null) {
     v.composerSetup = state;
     return true;
   };
+  const { compact, more } = composerLayout(v.chatWidth, !!member, false);
   const perm = button("composer-access", rights, () => {
+    v.composerMore = false;
     if (!allowed()) return;
     v.composerPermissions = !v.composerPermissions;
     v.editorFocus.focus();
   })
     .tooltip("この会話の権限　" + label)
     .accessibility_label("権限 " + label);
-  const picker = Popup.new("permission-choice", perm).anchor("bottom_left");
+  const triggerAccess = more
+    ? button("composer-more", "···", () => {
+        v.composerMore = !v.composerMore;
+        v.editorFocus.focus();
+      }).px(6).tooltip("その他の操作").accessibility_label("その他の操作")
+    : perm;
+  const picker = Popup.new("permission-choice", triggerAccess).anchor("bottom_left");
   if (v.composerPermissions) {
     const menu = col(1)
       .id("access-options")
@@ -107,15 +117,28 @@ export function composerOptions(v, foot, member = null) {
       );
     }
     picker.content(menu);
+  } else if (more && v.composerMore) {
+    picker.content(
+      col(0).id("composer-more-options").p(3).bg(t.surface).rounded(9).shadow_lg()
+        .border_1().border_color(t.border).child(perm)
+        .on_mouse_down_out((e, c) => {
+          if (e.button === "left") {
+            v.composerMore = false;
+            c.notify();
+          }
+        }),
+    );
   }
   const trigger = button(
     "composer-model",
-    row(5)
-      .min_w(0)
-      .child(agentIcon(ch.agent, 14))
-      .child(clip(name))
-      .when(!!state.effort, (el) => el.child(small(effortName(state.effort), t.foreground).flex_none()))
-      .child(small("⌄")),
+    compact
+      ? agentIcon(ch.agent, 15)
+      : row(5)
+          .min_w(0)
+          .child(agentIcon(ch.agent, 14))
+          .child(clip(name))
+          .when(!!state.effort, (el) => el.child(small(effortName(state.effort), t.foreground).flex_none()))
+          .child(small("⌄")),
     (c) => {
       if (!allowed()) return;
       v.inputs.composerModel.set_value(ch.model || "");
@@ -124,10 +147,11 @@ export function composerOptions(v, foot, member = null) {
   )
     .py(4)
     .min_w(0)
+    .accessibility_label(summary)
     .tooltip(summary + "　" + (ch.kind === "home" ? "ボットの既定にも反映" : "この会話のみ"));
   const modelMenu = Popup.new("composer-choice", trigger)
     .anchor("bottom_right")
-    .max_w(Math.max(68, Math.min(315, v.middle - (member && v.middle >= 455 ? 304 : 172))))
+    .max_w(compact ? 35 : Math.max(68, Math.min(315, v.chatWidth - (member ? 304 : 172))))
     .min_w(0);
   if (v.openModels === "composerModel")
     modelMenu.content(

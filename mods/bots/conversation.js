@@ -1,10 +1,13 @@
 import { askLabel, remoteFace, pendingPeer } from "./remote-members.js";
 import { firstMessage } from "./first-message.js";
 import { roomTimeline } from "./room-timeline.js";
+import { workerDock, workerRetention } from "./work.js";
 import { groupAudience } from "./mentions.js";
 import { groupStart, mentionMenu } from "./group-mentions.js";
 import { threadTabs, tabChoices } from "./thread-tabs.js";
 import { composerOptions } from "./composer-options.js";
+import { appearance, appearanceMenu } from "./appearance-menu.js";
+import { chatLimit, composerLayout } from "./chat-appearance.js";
 import { groupFace, groupMembers, replyLabel, replyPicker } from "./groups.js";
 import { agentName } from "./launch-options.js";
 import { hostPath, hostName } from "./host.js";
@@ -12,7 +15,7 @@ import { modelPicker } from "./model-picker.js";
 import { openConnectors } from "./connectors.js";
 import { div } from "gpui-kit";
 import { Popup, TextView } from "gpui-base";
-import { run, pickFiles, spaces } from "herdr";
+import { run, pickFiles, spaces, openOverlay } from "herdr";
 import { termFor, dateTime, stamp, eventNames, names, groupPeerLine, unaskedGroupPost } from "./model.js";
 import {
   agentIcon,
@@ -131,7 +134,7 @@ export function lastIndex(v) {
   return messages.length + Number(!!setup) + d.streams.filter(here).length;
 }
 // ACP may repeat the command in title, args and rawInput. Keep the full request accessible.
-function approvalText(v, a) {
+function approvalText(v, a, command) {
   const panel = col(5);
   let short = "";
   try {
@@ -150,6 +153,17 @@ function approvalText(v, a) {
       }
     }
   } catch {}
+  if (command) {
+    const lines = command.split(/\r?\n/).slice(0, 3).join("\n");
+    const preview = Array.from(lines).slice(0, 180).join("");
+    short = preview + (preview === command ? "" : "…");
+    const expanded = v.showApproval === a.id;
+    const code = div().px(8).py(6).rounded(6).bg(theme().raised)
+      .child(expanded ? command : short).tooltip(a.description);
+    if (expanded)
+      panel.id("approval-details-" + a.id).max_h(Math.max(66, Math.floor(v.height * 0.42) - 132)).overflow_y_scroll();
+    return panel.child(code.flex_none());
+  }
   const full = v.showApproval === a.id || !short;
   const text = full ? a.description : short;
   const fence = "~".repeat(Math.max(4, ...(text.match(/~+/g) || []).map((x) => x.length + 1)));
@@ -158,7 +172,7 @@ function approvalText(v, a) {
       .raw_html(false)
       .selectable(true),
   );
-  if (short)
+  if (short && !command)
     panel.child(
       button("approval-more-" + a.id, full ? "重複した情報をたたむ" : "要求の全文を表示", () => {
         v.showApproval = full ? null : a.id;
@@ -226,7 +240,7 @@ function setupStatus(v, setup) {
   return row().justify_center().py(15).child(panel);
 }
 
-function entries(v) {
+function entries(v, size) {
   const d = v.data,
     t = theme();
   const body = scroll("conversation-" + v.cid)
@@ -264,12 +278,30 @@ function entries(v) {
           ? { name: actor.former_name, face: "A1", color: "#c5cfda" }
           : d.bots.find((bot) => bot.id === actor?.bot) || v.bot;
     const group = col(5).flex_none().min_w(0);
+    const question = m.role === "peer" && m.purpose === "question" && actor?.kind === "worker";
     if (m.quote) group.child(quoteButton(v, m));
     if (m.peerAnswer) {
       body.child(group.child(peerResponse(v,m.peerAnswer)));
       continue;
     }
-    if (m.roomLine) {
+    if (question) {
+      const expanded = v.workerQuestion === m.id;
+      const subject = m.mail_subject || "質問";
+      group.child(button("worker-question-" + m.id,
+        row(5).flex_1().child(avatar(b, 16)).child(small(b.name))
+          .child(clip(subject)).child(small(expanded ? "⌃" : "⌄")),
+        () => {
+          v.workerQuestion = expanded ? null : m.id;
+          if (!expanded) revealPost(v, m.id);
+        },
+      ).tooltip(actor.title));
+      if (expanded) {
+        group.child(card().gap(5).ml(20)
+          .child(small(stamp(m.created) + "　" + actor.title))
+          .child(div().text_size(size).child(m.body))
+          .child(button("worker-source-" + m.id, "さらに表示", (cx) => v.select(cx, actor.id))));
+      }
+    } else if (m.roomLine) {
       group.child(
         row()
           .justify_center()
@@ -367,7 +399,9 @@ function entries(v) {
       group
         .child(
           div()
-            .max_w(Math.max(170, v.middle * 0.85))
+            .max_w(Math.max(170, v.chatWidth * 0.85))
+            .text_size(size)
+
             .px(13)
             .py(9)
             .rounded(13)
@@ -400,9 +434,11 @@ function entries(v) {
             .pl(1)
             .child(
               TextView.markdown(
-                "message-" + m.id + (expanded ? "-full" : ""),
+                "message-" + m.id + "-" + size + (expanded ? "-full" : ""),
                 expanded ? v.fullTurn.body : m.body,
               )
+                .text_size(size)
+
                 .raw_html(false)
                 .selectable(true),
             ),
@@ -435,7 +471,7 @@ function entries(v) {
           }),
         );
     }
-    if (!m.roomLine && (m.role === "peer" || ["answer", "failure", "notice", "report"].includes(m.role))) {
+    if (!m.roomLine && !question && (m.role === "peer" || ["answer", "failure", "notice", "report"].includes(m.role))) {
       const dest = d.chats.find((c) => c.id === m.chat);
       const to = dest?.kind === "worker" ? dest.title : d.bots.find((b) => b.id === dest?.bot)?.name;
       const state =
@@ -445,6 +481,18 @@ function entries(v) {
             (m.role === "peer" ? "依頼中" : "");
       group.child(
         small("→ " + to + "　元の依頼 #" + m.root + "　" + state, m.role === "failure" ? t.blocked : t.muted),
+      );
+    }
+    for (const event of m.decisions || []) {
+      const who = event.actor === "coordinator" ? "親のボット" : "あなた";
+      const what = event.command ? "コマンドの実行" : "操作";
+      const decision = event.state === "denied" ? "拒否" : event.session ? "このセッションで許可" : "許可";
+      group.child(
+        row(5)
+          .w_full()
+          .child(icon("shield", 13))
+          .child(small((v.room && event.name ? event.name + "　" : "") + who + "が" + what + "を" + decision + "しました").flex_1())
+          .when(!!event.at, (el) => el.child(small(stamp(event.at)))),
       );
     }
     for (const a of m.remoteAsks || []) {
@@ -527,7 +575,7 @@ function entries(v) {
               .child(avatar(b, 22))
               .child(small(b.name + "　·　応答中", t.accent)),
           )
-          .child(div().child(stream.body)),
+          .child(div().text_size(size).child(stream.body)),
       );
     }
   }
@@ -615,39 +663,62 @@ function approvalDock(v, container) {
         );
         continue;
       }
-      body.child(
-        card()
-          .child(title(owner + "　操作の許可"))
-          .child(approvalText(v, a))
-          .child(
-            row()
-              .child(
-                button("deny-" + a.id, "拒否", (cx) =>
-                  v.request(cx, "approval.answer", { id: a.id, allow: false }),
-                ),
-              )
-              .when(!!a.session_option, (el) =>
-                el.child(
-                  button("permit-session-" + a.id, "このセッション中許可", (cx) =>
-                    v.confirmAction(
-                      cx,
-                      "approval.answer",
-                      { id: a.id, allow: true, forSession: true },
-                      "提示された許可をこのセッション中に限り適用しますか？",
-                    ),
-                  ),
-                ),
-              )
-              .child(
-                button(
-                  "allow-" + a.id,
-                  "今回だけ許可",
-                  (cx) => v.request(cx, "approval.answer", { id: a.id, allow: true }),
-                  "primary",
-                ),
-              ),
-          ),
-      );
+      let command = "", permissionDetail = "";
+      const prefix = "item/commandExecution/requestApproval\n";
+      if (a.description.startsWith(prefix)) {
+        try {
+          const data = JSON.parse(a.description.slice(prefix.length));
+          if (typeof data.command === "string" && data.command.trim()) command = data.command;
+          if (data.additionalPermissions || data.networkApprovalContext) {
+            permissionDetail = JSON.stringify({
+              additionalPermissions: data.additionalPermissions,
+              networkApprovalContext: data.networkApprovalContext,
+            }, null, 2);
+          }
+        } catch {}
+      }
+      if (!v.room && v.foldedRequest === a.id) {
+        body.child(button("expand-request-" + a.id, "操作の許可　" + owner + "　▴", () => {
+          v.foldedRequest = null;
+        }, "raised"));
+        continue;
+      }
+      const heading = row(4).child(icon("shield", 14))
+        .child(clip(owner + (command ? "　コマンドを実行しますか？" : "　操作の許可")).font_semibold());
+      if (!v.room)
+        heading.child(button("fold-request-" + a.id, "⌄", () => {
+          v.foldedRequest = a.id;
+        }).py(1).tooltip("承認を保留して入力欄に戻る"));
+      const request = card().child(heading);
+      if (permissionDetail) request.child(small("追加権限の要求", theme().blocked)).child(div().child(permissionDetail));
+      request.child(approvalText(v, a, command));
+      const long = command && (command.split(/\r?\n/).length > 3 || Array.from(command).length > 180);
+      const answer = (cx, params) => v.request(cx, "approval.answer", { id: a.id, ...params });
+      const alternative = !v.room && v.alternatives?.get(a.id);
+      const actions = row(4).flex_wrap();
+      if (alternative) request.child(field(alternative));
+      if (!v.room) actions.child(fill());
+      if (alternative && alternative.value().trim()) {
+        actions.child(button("cancel-answer-" + a.id, "キャンセル", () => alternative.set_value("")));
+        actions.child(button("deny-send-" + a.id, "拒否して送信", (cx) =>
+          answer(cx, { chat: a.chat, allow: false, alternative: alternative.value() }), "primary"));
+      } else {
+        const allow = button("allow-" + a.id, "許可する", (cx) => answer(cx, { allow: true }), "primary");
+        const deny = button("deny-" + a.id, "拒否", (cx) => answer(cx, { allow: false }));
+        const more = () => button("approval-more-" + a.id, v.showApproval === a.id ? "詳細 ▴" : "詳細 ▾", () => {
+          v.showApproval = v.showApproval === a.id ? null : a.id;
+        });
+        if (long && !v.room) actions.child(more());
+        actions.child(v.room ? allow : deny);
+        if (a.session_option) {
+          actions.child(button("permit-session-" + a.id, "このセッションで許可", (cx) =>
+            answer(cx, { allow: true, forSession: true }), "raised")
+            .tooltip("このセッション中に限り、提示された操作を許可します"));
+        }
+        actions.child(v.room ? deny : allow);
+        if (long && v.room) actions.child(more());
+      }
+      body.child(request.child(actions));
     }
     container.child(body);
   }
@@ -934,9 +1005,24 @@ export function conversation(v) {
       .items_center()
       .justify_center()
       .child(title("Bots"))
-      .child(button("start-first", "＋ 新規ボット", () => v.edit(null), "primary"));
+      .child(
+        v.data?.features?.bots === false
+          ? button("open-bots-settings", "Bots 設定を開く", () => {
+              openOverlay({ kind: "dialog", mod: "bots", width: 760, height: 620,
+                props: { initialHost: v.host.key, section: "bots" } });
+            }, "raised")
+          : button("start-first", "＋ 新規ボット", () => v.edit(null), "primary"),
+      );
   const term = termFor(ch, v.terms);
-  const body = col(0).flex_1().bg(t.surface);
+  const current = appearance();
+  const limit = chatLimit(current);
+  v.chatWidth = Math.min(v.middle, v.conversationWidth || v.middle, limit || Infinity);
+  const shell = col(0).id("conversation").flex_1().min_w(0).bg(t.surface).on_size_change(({ width }, c) => {
+    if (width > 0 && v.conversationWidth !== width) {
+      v.conversationWidth = width;
+      c.notify();
+    }
+  });
   const head = bar();
   if (!v.room && ["home", "chat"].includes(ch.kind)) chatTabs(v, head);
   else if (v.room) threadTabs(v, head);
@@ -950,7 +1036,7 @@ export function conversation(v) {
       ),
     );
   if (v.room && v.narrow)
-    head.child(button("room-edit", icon("gear"), () => v.beginGroup("room.update")).tooltip("グループ設定…"));
+    head.child(button("room-edit", icon("edit"), () => v.beginGroup("room.update")).tooltip("グループ設定…"));
   if (!v.room && ch.kind !== "home")
     head.child(
       button("rename", "名前", () => {
@@ -965,7 +1051,11 @@ export function conversation(v) {
   if (v.narrow && !v.room && ch.kind === "home")
     head.child(button("connectors", "連携", (cx) => openConnectors(v, cx, b.id)));
   if (v.narrow && !v.room) head.child(button("settings", "設定", (cx) => v.loadEditor(cx)));
-  body.child(head);
+  head.child(appearanceMenu(v, current));
+  const body = col(0).w_full().flex_1().min_h(0);
+  if (limit) body.max_w(limit);
+  const finish = () => shell.child(head).child(col(0).flex_1().items_center().child(body));
+  if (ch.kind === "worker" && !v.offline) workerRetention(v, body);
   if (ch.kind === "chat" && ch.cwd !== b.home)
     body.child(
       row()
@@ -1113,42 +1203,62 @@ export function conversation(v) {
         .px(14)
         .truncate(),
     );
-  body.child(entries(v));
-  if (v.data.approvals?.length) approvalDock(v, body);
-  if (!v.room && (ch.queued || (ch.running && !term && !v.data.separateCore)))
+  body.child(entries(v, current.size));
+  if (!v.offline && !v.data.approvals?.some((a) => a.chat === ch.id))
+    workerDock(v, body);
+  if (v.offline) {
+    body.child(
+      row(6)
+        .px(14)
+        .py(4)
+        .child(small(hostName(v.host) + " はオフラインです", t.blocked).flex_1().tooltip(v.error || ""))
+        .child(button("reconnect", "再接続", (cx) => {
+          if (v.rpc.retry) v.rpc.retry();
+          else if (v.rpc.session) v.reload(cx);
+        }, "raised")),
+    );
+  } else if (v.data.approvals?.length) {
+    approvalDock(v, body);
+    if (!v.room && v.data.approvals.some((a) => a.chat === v.cid && !a.questions && a.id !== v.foldedRequest))
+      return finish();
+  }
+  if (!v.offline && !v.room && (ch.queued || (ch.running && !term && !v.data.separateCore)))
     body.child(button("wake", "保留中の依頼を確認・再開", (cx) => v.request(cx, "wake", { chat: v.cid })));
-  if (ch.closed || (b.paused && !v.room))
-    return body.child(small(ch.closed ? "閉じた会話です。" : "受付を一時停止しています。").p(15));
+  if (ch.closed || (b.paused && !v.room)) {
+    body.child(small(ch.closed ? "閉じた会話です。" : "受付を一時停止しています。").p(15));
+    return finish();
+  }
+  const draft = v.drafts.key;
+  const { files, members } = v.drafts.state;
   const box = card()
     .id("composer")
     .gap(4)
     .on_drop((e, cx) => {
       try {
         if (v.host.machine) throw Error("このマシンのファイルを別ホストには添付できません。");
-        for (const path of e.paths) {
-          const file = hostPath(path, v.host);
-          if (!v.files.includes(file)) v.files.push(file);
-        }
+        v.drafts.addFiles(draft, e.paths.map((path) => hostPath(path, v.host)));
       } catch (e) {
         v.error = String(e);
       }
       cx.notify();
     })
-    .child(field(i.message, 2).border_0().bg(t.surface));
-  for (const [ix, file] of v.files.entries())
-    box.child(button("file-" + ix, clip("×   " + file), () => v.files.splice(ix, 1)));
+    .child(field(i.message, 2).border_0().bg(t.surface).text_size(current.size)
+      .h(16 + Math.ceil(current.size * 1.5) * 2));
+  for (const [ix, file] of files.entries())
+    box.child(
+      button("file-" + ix, clip("×   " + file.split(/[\\/]/).pop()), () =>
+        v.drafts.removeFile(draft, file),
+      ).tooltip(file),
+    );
   const foot = row()
     .child(
       button("attach", "＋", (cx) =>
         cx.spawn(async (c) => {
           try {
             if (v.host.machine) throw Error("このマシンのファイルを別ホストには添付できません。");
-            const files = await pickFiles({ multiple: true, prompt: "資料を選択" });
-            for (const f of files || []) {
-              const file = hostPath(f, v.host);
-              if (v.files.includes(file)) continue;
-              v.files.push(file);
-            }
+            const chosen = await pickFiles({ multiple: true, prompt: "資料を選択" });
+            if (draft !== v.drafts.key || v.host.machine) return;
+            v.drafts.addFiles(draft, (chosen || []).map((path) => hostPath(path, v.host)));
           } catch (e) {
             v.error = String(e);
           }
@@ -1159,9 +1269,12 @@ export function conversation(v) {
     .gap(3);
   if (v.room) {
     const bots = groupMembers(v);
-    const audience = groupAudience(i.message.value(), v.room.mode, bots, v.members, v.files.length > 0);
+    const audience = v.drafts.stale(v.room, bots)
+      ? { invalid: true, ids: [] }
+      : groupAudience(i.message.value(), v.room.mode, bots, members, files.length > 0);
     const target = replyLabel(v, bots, audience);
-    const moveTarget = audience.bot && v.middle < 455;
+    const width = v.chatWidth;
+    const { moveTarget, reserve } = composerLayout(width, !!audience.bot, ch.running || v.busy);
     const targetRow = moveTarget ? row(0) : foot;
     targetRow.child(
       button("reply-to", clip(target + (v.replyPopup ? "  ﹀" : "  ▾")), () => {
@@ -1169,7 +1282,8 @@ export function conversation(v) {
         if (v.replyPopup) v.editorFocus.focus();
       })
         .tooltip(target)
-        .max_w(Math.min(240, Math.max(75, v.middle - (moveTarget ? 60 : audience.bot ? 284 : 145)))),
+        .px(width < 455 ? 4 : 8)
+        .max_w(Math.min(240, Math.max(75, width - reserve))),
     );
     if (moveTarget) box.child(targetRow);
     if (audience.bot) composerOptions(v, foot, audience.bot);
@@ -1190,7 +1304,7 @@ export function conversation(v) {
       (cx) => v.send(cx),
       "primary",
     )
-      .tooltip("送信")
+      .tooltip(v.offline ? "再接続後に送信できます" : "送信")
       .accessibility_label("送信")
       .when(!ch.running && !v.busy, (el) =>
         el
@@ -1199,7 +1313,7 @@ export function conversation(v) {
           .p(0)
           .justify_center()
           .text_size(17)
-          .opacity(i.message.value().trim() || v.files.length ? 1 : 0.44),
+          .opacity(!v.offline && (i.message.value().trim() || files.length) ? 1 : 0.44),
       ),
   );
   const composer = col(3).px(14).pb(12).child(box.child(foot));
@@ -1239,12 +1353,14 @@ export function conversation(v) {
     body.relative().child(
       col(0)
         .absolute()
-        .left(50)
-        .bottom(v.middle < 455 ? 119 : 80)
+        .left(14)
+        .right(14)
+        .max_w(274)
+        .bottom(v.chatWidth < 282 ? 119 : 80)
         .shadow_lg()
         .child(replyPicker(v)),
     );
-  return body;
+  return finish();
 }
 
 function openActivity(v, cx, before = null) {
@@ -1257,11 +1373,30 @@ function openActivity(v, cx, before = null) {
 function activity(v) {
   const result = v.data.activity;
   const pane = scroll("activity").p(16).gap(9);
-  const rows = result?.events || [];
+  const term = v.inputs.activitySearch.value().trim().toLowerCase();
+  const matches = (...parts) => !term || parts.join(" ").toLowerCase().includes(term);
+  const all = result?.events || [];
+  const rows = all.filter((e) =>
+    (!v.activityUnread || e.seen < e.updated || e.state === "needs_you") &&
+    (!v.activityNeeds || e.state === "needs_you") &&
+    matches(e.title, e.body, v.data.bots.find((b) => b.id === e.bot)?.name));
+  const pending = [];
+  if (!v.activityPage)
+    for (const a of v.data.approvals || []) {
+      const chat = v.data.chats.find((c) => c.id === a.chat);
+      const bot = v.data.bots.find((b) => b.id === chat?.bot);
+      if (!bot || !chat || !matches(bot.name, chat.title)) continue;
+      pending.push(button("pending-" + a.id,
+        row(6).flex_1().child(avatar(bot, 22))
+          .child(col(3).flex_1().child(clip(bot.name).font_semibold())
+            .child(small((a.questions ? "質問に回答" : "操作の許可") + " · " + chat.title, theme().blocked)))
+          .child(small("要対応")), (cx) => v.select(cx, a.chat), "raised"));
+    }
   const unread = rows.filter((x) => x.seen < x.updated);
   const bar = row()
     .flex_wrap()
     .child(title("アクティビティ"))
+    .child(small(String(pending.length + rows.length)))
     .child(fill())
     .child(
       button("activity-back", "要対応・自分の仕事", () => {
@@ -1275,9 +1410,21 @@ function activity(v) {
         v.request(cx, "bots.items.owner.mark", { items: unread.map((x) => ({ item: x.item, event: x.id })) }),
       ),
     );
-  pane.child(bar);
-  if (!rows.length)
-    pane.child(small(result ? "すべて確認済みです。表示する履歴はありません。" : "読み込み中…"));
+  pane.child(bar).child(row()
+    .child(button("activity-unread", "未読", () => { v.activityUnread = !v.activityUnread; },
+      v.activityUnread ? "selected" : "quiet"))
+    .child(button("activity-needs", "要対応", () => { v.activityNeeds = !v.activityNeeds; },
+      v.activityNeeds ? "selected" : "quiet"))
+    .child(fill()).child(button("activity-search", icon("search", 13), () => {
+      v.searchActivity = !v.searchActivity;
+      if (v.searchActivity) v.inputs.activitySearch.focus();
+      else v.inputs.activitySearch.set_value("");
+    }).tooltip("アクティビティを検索")));
+  if (v.searchActivity) pane.child(field(v.inputs.activitySearch));
+  for (const entry of pending) pane.child(entry);
+  if (!rows.length && !pending.length)
+    pane.child(small(!result ? "読み込み中…" : term || v.activityUnread || v.activityNeeds
+      ? "該当するアクティビティはありません。" : "すべて確認済みです。表示する履歴はありません。"));
   if (v.activityPage) pane.child(button("latest", "最新の履歴", (cx) => openActivity(v, cx)));
   for (const e of rows) {
     const who = e.personal ? "自分" : v.data.bots.find((b) => b.id === e.bot)?.name;
@@ -1314,7 +1461,8 @@ function activity(v) {
               names[e.state],
           ),
         )
-        .child(div().child((e.kind === "state" ? names[e.body] || e.body : e.body).slice(0, 250)))
+        .child(div().child((e.kind === "state" ? names[e.body] || e.body :
+          e.kind === "snooze" ? dateTime(Number(e.body)) + " まで" : e.kind === "unsnooze" ? "再表示しました" : e.body || "").slice(0, 250)))
         .child(controls),
     );
   }

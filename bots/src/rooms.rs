@@ -640,6 +640,7 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
                     [m.n("id")],
                 )?;
             }
+            workers::retry_launch(db, &c, &m)?;
             db.exec("DELETE FROM continuations WHERE chat=?", [id])?;
             ensure!(db.exec("UPDATE messages SET delivery='queued',manual_stop=0,error='',finished=NULL,outcome='' WHERE id=? AND chat=? AND delivery='failed'", params![p["id"], id])? == 1, "再送できません");
             fx.wake.push(id.into());

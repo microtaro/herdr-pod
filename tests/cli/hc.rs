@@ -18,6 +18,7 @@ cases!(hc:
     distinct_recent_item_actions,
     conversation,
     worker_retention_result_and_release,
+    resend_expired_worker_launch,
     placed_worker_retry_and_dock,
     worker_delivery_modes,
     dispatch_question_links,
@@ -2259,6 +2260,33 @@ fn disconnected_cli(t: &Lab) {
             1
         );
     }
+}
+
+fn resend_expired_worker_launch(t: &Lab) {
+    let parent = t.parent("起動確認");
+    let first = t.call(
+        "orchestration.workerStart",
+        json!({"from":parent,"spec":"同じ宛先に再送","worktree":"current","timeoutMs":1}),
+    );
+    let worker = &first["chat"];
+    let dispatch = &first["localDispatchId"];
+    let original = t.wait_for(worker, "messages", |m| m["delivery"] == "failed");
+    assert!(
+        text(&original["error"]).contains("起動待ち時間"),
+        "{original}"
+    );
+    let request = json!({"chat":worker,"id":original["id"]});
+    t.call("message.retry", request.clone());
+    let (result, _) = t.reply(worker, "同じ宛先に再送");
+    assert_eq!(
+        find(&result["messages"], "id", &original["id"])["delivery"],
+        "sent"
+    );
+    let rows = rows(&result["dispatches"]);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], *dispatch);
+    assert_eq!(rows[0]["state"], "reported");
+    t.reject("message.retry", request);
 }
 
 fn placed_worker_retry_and_dock(t: &Lab) {

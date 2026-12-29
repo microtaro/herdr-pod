@@ -2,6 +2,15 @@
 // UTF-8 character; decode only once the entire line has arrived.
 const limit = 8 * 1024 * 1024;
 
+// Wake the existing reconnect loop. Never launch a second transport or replay pending calls.
+export async function retryDelay(runtime, cx, delay) {
+  try {
+    await Promise.race([cx.sleep(delay), new Promise((wake) => (runtime.retry = wake))]);
+  } finally {
+    runtime.retry = null;
+  }
+}
+
 export class Lines {
   constructor(socket) {
     this.socket = socket;
@@ -107,6 +116,7 @@ export class Runtime {
   }
   close() {
     this.stopped = true;
+    this.retry?.();
     this.session?.close();
     for (const p of this.waiting.splice(0)) p.reject(Error("Bots を終了しました。"));
   }
@@ -158,7 +168,7 @@ export class Runtime {
         else socket?.close();
         this.session = null;
       }
-      if (!this.stopped) await cx.sleep(delay);
+      if (!this.stopped) await retryDelay(this, cx, delay);
       delay = Math.min(delay * 2, 15000);
     }
   }

@@ -1,3 +1,7 @@
+import { ChatDrafts, draftKey } from "./chat-draft.js";
+import { openComment, submitComment } from "./item-comment.js";
+import { appearanceStep, chatActions, chatShortcuts } from "./chat-appearance.js";
+import { resizeChat } from "./appearance-menu.js";
 import { folderDialog, submitFolder, initFolderStyle, stylePicker } from "./folders.js";
 import {
   activeMention,
@@ -14,7 +18,7 @@ import { rightFrame } from "./panel-tabs.js";
 import { configuredHosts } from "./fleet.js";
 import { refreshMachines } from "./servers.js";
 import { remoteKey } from "./remote-members.js";
-import { groupDialog, groupKey } from "./groups.js";
+import { groupDialog, groupKey, groupMembers } from "./groups.js";
 import { View } from "gpui-kit";
 import { h_flex, InputState, TextareaState, ScrollHandle } from "gpui-base";
 import {
@@ -47,7 +51,7 @@ import { permissionRows } from "./launch-options.js";
 import { menu, windowBar } from "./selection.js";
 import { sidebar, embedded } from "./sidebar.js";
 import { receiveNew, newMenu } from "./sidebar-menu.js";
-import { initOptions, windowChats } from "./sidebar-options.js";
+import { hiddenHosts, initOptions, windowChats } from "./sidebar-options.js";
 import { inbox, conversation, newChat, lastIndex, revealPost } from "./conversation.js";
 import { answerRevision } from "./room-timeline.js";
 import { work } from "./work.js";
@@ -56,6 +60,8 @@ import { connectors, openConnectors } from "./connectors.js";
 import { modSettings, loadSettings } from "./bot-settings.js";
 import { migrateDisplay } from "./display.js";
 import { records } from "./records.js";
+import { loadDocument, renderDocument, watchNotes } from "./note-tab.js";
+import { submitFact } from "./editor-memory.js";
 
 export default class Bots extends View {
   init(_, cx) {
@@ -71,8 +77,12 @@ export default class Bots extends View {
     // inside a group name with a visible suggestion, in either kind of view.
     if (!checking() && !props()?.rail && !props()?.nav && (!this.settings || props()?.shortcut === "room"))
       cx.bind_keys([{ keystroke: "tab", action: "pod_accept_group_name", context: "PodGroupName" }]);
+    if (!props()?.rail && !props()?.nav && !this.settings && !props()?.document) {
+      cx.bind_keys(chatShortcuts.map(([keystroke, action]) => ({ keystroke, action, context: "PodChat" })));
+    }
     if (this.settings) {
       this.folded = new Set();
+      this.serverMenu = !!props()?.addServer;
       this.shortcut = props()?.shortcut;
       this.shortcutId = props()?.botId;
       this.section =
@@ -124,6 +134,9 @@ export default class Bots extends View {
   activate(panel, cx, id = null) {
     if (!panel || panel.offline || !panel.ready) return;
     this.switchHost(panel, cx);
+    if (!this.fixed && !this.settings && !panel.rail && !panel.tabs && embedded()) {
+      setShared("bots.railHost", { key: panel.host.key, change: nonce() });
+    }
     if (id) panel.select(cx, id);
     else {
       panel.restoreItem();
@@ -131,8 +144,10 @@ export default class Bots extends View {
     }
     cx.notify();
   }
-  close() {
+  async close() {
+    const draft = this.panels.some((p) => p.drafts?.key || p.comments?.key);
     for (const p of this.panels) p.close();
+    if (draft) await localStorage.flush();
   }
   render(cx) {
     if (!checking() && !this.fixed && this.panels[0]?.ready) {
@@ -143,6 +158,20 @@ export default class Bots extends View {
       }
     }
     if (!this.active) return small("このウィンドウのホストは設定から外れました。");
+    // The sidebar has its own view. Follow an explicit choice once, without
+    // opening a tab or replacing a deliberately hidden host on the next repaint.
+    if (this.active.rail && !this.fixed) {
+      const request = shared("bots.railHost");
+      if (request?.change && request.change !== this.railChange) {
+        const panel = this.panels.find((p) => p.host.key === request.key);
+        if (panel?.ready || !panel || panel.offline) {
+          this.railChange = request.change;
+          if (panel?.ready && panel !== this.active && !panel.offline && !hiddenHosts(this.active).has(request.key)) {
+            this.active = panel;
+          }
+        }
+      }
+    }
     if (this.settings) return this.active.mode === "settings" ? modSettings(this) : this.active.render(cx);
     return this.active.render(cx);
   }
@@ -177,6 +206,7 @@ class Panel {
     }
     this.rail = !!props()?.rail;
     this.editorFocus = cx.focus_handle();
+    this.snoozeFocus = cx.focus_handle();
     this.healthFocus = cx.focus_handle();
     this.width = 1100;
     this.height = 720;
@@ -193,11 +223,13 @@ class Panel {
     initOptions(this);
     this.foldItems = Object.create(null);
     this.openedItemGroups = new Set();
-    this.files = [];
     this.members = [];
     this.answers = {};
     this.prompts = {};
-    this.drafts = {};
+    this.alternatives = new Map();
+    const warnDraft = (message) => { this.error = message; };
+    this.drafts = new ChatDrafts(localStorage, warnDraft);
+    this.comments = new ChatDrafts(localStorage, warnDraft);
     this.transcripts = new GroupTranscripts();
     /** @type {Record<string, import("gpui-base").InputState | import("gpui-base").TextareaState>} */
     this.inputs = {};
@@ -221,6 +253,7 @@ class Panel {
       roomModelSearch: "モデルを検索…",
       customId: "モデル ID を入力",
       projectSearch: "プロジェクトを検索…",
+      activitySearch: "このページのアクティビティを検索…",
       customPath: "絶対パス",
       hex: "#b3dbf4",
       newFact: "＋ 新しく覚えておくこと…",
@@ -259,6 +292,7 @@ class Panel {
       worker: "Worker の名前",
       spec: "作業内容",
       jobSearch: "オートメーションを検索",
+      jobTarget: "ボットとプロジェクトを検索…",
       jobModel: "モデル ID",
       jobCheck: "コマンド",
       jobTimeout: "60",
@@ -301,12 +335,21 @@ class Panel {
       linkName: "資料名",
       linkPath: "HTTPS または絶対パス",
     };
+    if (this.fleet.settings && this.host.primary) Object.assign(labels,{
+      lanAddress:"192.168.1.10:45971",
+      lanAlias:"相手の名前",
+      lanCode:"相手から受け取った公開コード",
+      lanBody:"送信する本文",
+      lanPrompt:"自分のボットへの指示。受信文は自動で渡されません",
+    });
     for (const [k, placeholder] of Object.entries(labels)) {
       const type = [
         "role",
         "memory",
         "message",
         "groupMessage",
+        "lanBody",
+        "lanPrompt",
         "goal",
         "note",
         "spec",
@@ -333,6 +376,7 @@ class Panel {
           "find",
           "filter",
           "jobSearch",
+          "jobTarget",
           "jobModel",
           "model",
           "chatModel",
@@ -343,12 +387,14 @@ class Panel {
           "chatSearch",
           "fileSearch",
           "projectSearch",
+          "activitySearch",
           "groupSearch",
           "groupName",
           "title",
           "name",
           "role",
           "memory",
+          "newFact",
           "idle",
           "lookFocus",
           "tidyAt",
@@ -358,6 +404,10 @@ class Panel {
       )
         input.on("change", (_, c) => c.notify());
       if (k === "groupSearch") input.on("focus", () => { this.groupFilterUsed = true; });
+      if (k === "newFact")
+        input.on("submit", (event, c) => {
+          if (!event.shift && !this.confirm && !this.popup) submitFact(this, c);
+        });
       if (k === "modelSearch" || k === "roomModelSearch") {
         input.on("change", (_, c) => {
           this.modelCursor = null;
@@ -371,15 +421,31 @@ class Panel {
           this.tabSearchScroll.scroll_to_item(0);
           c.notify();
         });
+      if (k === "note") {
+        input.on("change", (_, cx) => {
+          try {
+            this.comments.edit(input.value());
+          } catch {
+            this.error = "この端末にコメントの下書きを保存できません。";
+          }
+          cx.notify();
+        });
+        input.on("submit", (e, c) => {
+          if (!e.shift && this.mode === "home")
+            submitComment(this, c, this.data.items.find((x) => x.id === this.item));
+        });
+      }
       if (k === "message" || k === "groupMessage") {
         input.on("change", (_, c) => {
+          if (input === this.inputs.message) this.saveDraft();
           if (k === "groupMessage" && input === this.inputs.message) mentionChanged(this, input);
           this.ignoreMention = null;
           this.mentionIndex = 0;
           c.notify();
         });
         input.on("submit", (event, c) => {
-          if (input !== this.inputs.message || this.threadMenu || this.replyPopup || this.composerPermissions)
+          if (input !== this.inputs.message || this.threadMenu || this.replyPopup ||
+            this.composerPermissions || this.composerMore || this.showAppearance)
             return;
           if (k === "groupMessage" && this.pendingMention?.key === "enter") return;
           if (!event.shift && k === "groupMessage" && activeMention(this)) {
@@ -403,6 +469,12 @@ class Panel {
     }
     if (checking()) {
       this.edit(null);
+      return;
+    }
+    this.document = props()?.document;
+    if (this.document) {
+      this.connect(cx);
+      loadDocument(this, cx);
       return;
     }
     if (this.fleet.settings) {
@@ -541,7 +613,7 @@ class Panel {
     this.rpc = openRuntime(
       cx,
       (c, revision) => {
-        if (this.nav || (revision !== null && revision === this.data.revision && !this.offline)) return;
+        if (this.nav || this.document || (revision !== null && revision === this.data.revision && !this.offline)) return;
         if (this.error === this.disconnectError) this.error = "";
         if (revision === null) {
           if (!this.fleet.settings) this.showRecovery(c);
@@ -584,6 +656,9 @@ class Panel {
   }
 
   close() {
+    if (this.drafts?.key) this.saveDraft();
+    if (this.comments?.key) openComment(this, null);
+    this.snoozeCalendar?.release();
     this.closed = true;
     this.seq++;
     this.scheduleTask?.cancel();
@@ -643,13 +718,8 @@ class Panel {
         this.data = data;
         if (this.host.primary) this.fleet.syncServers(update.servers, c);
         // Restored tabs can receive their first group snapshot without select().
-        if (!this.rail && this.chat) {
-          const target = this.chat.room ? this.inputs.groupMessage : this.singleMessage;
-          if (this.inputs.message !== target) {
-            target.set_value(this.inputs.message.value());
-            this.inputs.message = target;
-          }
-        }
+        if (!this.rail && !this.fleet.settings && this.chat) this.restoreDraft();
+        if (this.item) openComment(this, this.item);
         data.separateCore = !this.host.primary && !this.host.machine;
         this.offline = false;
         if (this.fleet.panels.length > 1) {
@@ -688,6 +758,28 @@ class Panel {
           if (!data.approvals.some((a) => a.id === id)) {
             for (const input of this.prompts[id]) input.release();
             delete this.prompts[id];
+          }
+        for (const [id, input] of this.alternatives) {
+          if (data.approvals.some((a) => a.id === id)) continue;
+          input.release();
+          this.alternatives.delete(id);
+        }
+        if (!this.rail && !this.fleet.settings)
+          for (const a of data.approvals) {
+            if (a.questions || a.chat !== this.cid || this.room || this.alternatives.has(a.id)) continue;
+            const input = InputState.new({ placeholder: "または別の指示を入力…" });
+            input.on("focus", () => { this.activeAlternative = a.id; });
+            input.on("blur", () => {
+              if (this.activeAlternative === a.id) this.activeAlternative = null;
+            });
+            input.on("change", (_, cx) => cx.notify());
+            input.on("submit", (_, cx) => {
+              if (input.value().trim() && this.cid === a.chat && this.alternatives.get(a.id) === input)
+                this.request(cx, "approval.answer", {
+                  id: a.id, chat: a.chat, allow: false, alternative: input.value(),
+                });
+            });
+            this.alternatives.set(a.id, input);
           }
         if (!this.rail)
           for (const a of data.approvals)
@@ -736,6 +828,7 @@ class Panel {
             return;
           }
           this.cid = null;
+          if (!this.rail && !this.fleet.settings) this.restoreDraft();
         }
         if (!this.ready && this.restoreItem()) {
           this.reload(c);
@@ -816,6 +909,10 @@ class Panel {
   }
 
   request(cx, op, params, after) {
+    if (this.offline) {
+      this.error = "オフラインです。接続が戻ってから操作してください。";
+      return;
+    }
     if (this.busy) return;
     this.busy = true;
     this.error = "";
@@ -1079,7 +1176,11 @@ class Panel {
     else if (req.mode === "records" && req.id) this.openRecords(c, "memory");
     else if (req.mode !== "home") {
       this.mode = req.mode;
-      if (["auto", "inbox"].includes(this.mode)) this.editorFocus.focus();
+      if (["auto", "inbox", "activity"].includes(this.mode)) this.editorFocus.focus();
+      if (this.mode === "activity") {
+        this.activityPage = null;
+        this.reload(c);
+      }
       this.panel = 1;
       this.roomAction = "";
       this.replyMode = "";
@@ -1089,10 +1190,33 @@ class Panel {
     }
     c.notify();
   }
+  saveDraft() {
+    try {
+      this.drafts.edit(this.inputs.message.value());
+    } catch {
+      this.error = "下書きをこの端末に保存できません。";
+    }
+  }
+  restoreDraft() {
+    const key = draftKey(this.host, this.data, this.chat);
+    const input = this.chat?.room ? this.inputs.groupMessage : this.singleMessage;
+    if (this.drafts.key === key && input === this.inputs.message) return;
+    this.inputs.message = input;
+    try {
+      input.set_value(this.drafts.open(key));
+    } catch {
+      input.set_value("");
+      this.error = "下書きを復元できません。";
+    }
+  }
   select(cx, id, item = null) {
     if (this.rail || this.fleet.settings) return this.openPanel("home", id);
+    this.composerMore = this.showAppearance = false;
     this.composerPermissions = false;
-    if (id !== this.cid) this.composerSetup = null;
+    if (id !== this.cid) {
+      this.composerSetup = null;
+      this.foldedRequest = this.showApproval = this.workerQuestion = null;
+    }
     this.confirm = null;
     this.book = null;
     this.activityPage = null;
@@ -1101,8 +1225,9 @@ class Panel {
     if (shared(this.key("unread")) === id) setShared(this.key("unread"), null);
     if (!this.tabs && shared(this.key("selected")) !== id) setShared(this.key("selected"), id);
     const i = this.inputs;
-    if (this.cid) this.drafts[this.cid] = { body: i.message.value(), files: this.files };
+    this.saveDraft();
     this.cid = id;
+    this.itemWalk = null;
     this.threadMenu = "";
     if (this.room?.main) this.showThread(this.room.id);
     this.roomAction = "";
@@ -1155,14 +1280,12 @@ class Panel {
     this.panel = 1;
     this.page = 0;
     this.members = [];
-    this.targetRevision = null;
-    this.files = this.drafts[id]?.files || [];
     this.shownMention = this.pendingMention = null;
     this.ignoreMention = null;
     this.mentionIndex = 0;
-    i.message = this.room ? i.groupMessage : this.singleMessage;
-    i.message.set_value(this.drafts[id]?.body || "");
-    for (const key of ["filter", "note", "task", "goal", "spec", "worker", "reason"]) i[key].set_value("");
+    this.restoreDraft();
+    openComment(this, this.item);
+    for (const key of ["filter", "task", "goal", "spec", "worker", "reason"]) i[key].set_value("");
     this.data.messages = this.chat?.closed ? [] : this.transcripts.read(this.data, this.room);
     this.data.events = [];
     this.data.links = [];
@@ -1201,10 +1324,12 @@ class Panel {
       return false;
     }
     this.item = id;
+    openComment(this, id);
     return true;
   }
 
-  detail(cx, id) {
+  detail(cx, id, walk = null) {
+    this.itemWalk = walk;
     this.rememberItem(id);
     this.item = id;
     this.workerAgent = "";
@@ -1220,7 +1345,8 @@ class Panel {
     this.panel = 2;
     this.data.events = [];
     this.data.links = [];
-    for (const key of ["note", "spec", "worker", "reason"]) this.inputs[key].set_value("");
+    openComment(this, id);
+    for (const key of ["spec", "worker", "reason"]) this.inputs[key].set_value("");
     this.reload(cx);
   }
 
@@ -1266,7 +1392,6 @@ class Panel {
     this.inputs.groupSearch.set_value("");
     this.groupFilterUsed = false;
     this.editingRemoval = this.removingGroup = this.roomExtras = this.menu = false;
-    this.targetRevision = null;
     this.replyPopup = "";
     this.mode = "room";
     this.panel = 1;
@@ -1274,6 +1399,8 @@ class Panel {
     name.set_selected_range({ start: 0, end: name.value().length });
   }
   edit(profile) {
+    this.creationEntry = "";
+    this.transferPreview = this.transferCopied = false;
     this.settingsScroll.scroll_to_item(0);
     this.template = null;
     this.keptSkills = this.templateParts = null;
@@ -1308,11 +1435,13 @@ class Panel {
     this.color = profile?.color || colors[0];
     this.agent = profile?.agent || this.data?.choices?.defaultAgent || "codex";
     this.chooseDefault = !profile;
+    this.hostPick = null;
     this.showAllAgents = false;
     this.delegate = !!profile?.delegate;
     this.codeWork = profile?.codeWork || null;
     this.questions = profile?.questions || null;
     this.effort = profile?.effort || "";
+    this.serviceTier = profile?.service_tier || null;
     this.permission = profile?.permission || "standard";
     this.follow = profile?.follow || "queue";
     this.inputs.idle.set_value(String(profile?.idle ?? 30));
@@ -1327,6 +1456,7 @@ class Panel {
   }
   createFrom(mode) {
     this.edit(null);
+    this.creationEntry = mode;
     if (mode !== "new") this.editorFocus.focus();
     if (mode === "templates") this.mode = mode;
     if (mode === "import" || mode === "package") page(this, mode);
@@ -1362,13 +1492,25 @@ class Panel {
         "follow",
       ])
         target[k] = source[k];
-      if (!source.chatDefault && target.agentOptions.some((a) => a.agent === source.agent && a.installed)) {
-        target.agent = source.agent;
-        target.inputs.model.set_value(source.inputs.model.value());
-        target.effort = source.effort;
+      // The launch pick belongs to the computer where it was made. A round
+      // trip can restore it until the owner makes another explicit choice.
+      const picked = source.chatDefault ? source.hostPick : {
+        key: source.host.key, agent: source.agent, model: source.inputs.model.value(),
+        effort: source.effort, tier: source.serviceTier, permission: source.permission,
+      };
+      target.hostPick = picked;
+      if (picked?.key === target.host.key &&
+          target.agentOptions.some((a) => a.agent === picked.agent && a.installed)) {
+        target.agent = picked.agent;
+        target.inputs.model.set_value(picked.model);
+        target.effort = picked.effort;
+        target.serviceTier = picked.tier;
+        target.permission = picked.permission;
         target.chatDefault = target.chooseDefault = false;
+      } else if (source.permission === "ask" || source.permission === "read") {
+        // A change of host must never silently lift an explicit restriction.
+        target.permission = source.permission;
       }
-      target.permission = source.permission;
       source.popup = "";
       source.mode = source.fleet.settings ? "settings" : "home";
       source.fleet.switchHost(target, c);
@@ -1393,10 +1535,10 @@ class Panel {
   }
   dismiss() {
     this.threadMenu = "";
+    this.composerMore = this.showAppearance = false;
     this.composerPermissions = false;
     if (this.mode === "room") {
       this.members = [];
-      this.targetRevision = null;
       this.roomAction = "";
     }
     this.popup = "";
@@ -1425,6 +1567,13 @@ class Panel {
   commit(cx) {
     if (this.busy || this.controlQueue?.saving) return;
     const p = this.profile;
+    if (p && this.inputs.newFact.value().trim()) {
+      if (this.editorPage !== "memory") page(this, "memory");
+      this.memoryHistory = false;
+      this.topic = null;
+      submitFact(this, cx);
+      return;
+    }
     this.submitted = true;
     if (!this.inputs.name.value().trim()) {
       page(this);
@@ -1467,6 +1616,7 @@ class Panel {
       codeWork: this.codeWork,
       questions: this.questions,
       effort: ["codex", "claude"].includes(this.agent) ? this.effort : "",
+      serviceTier: this.agent === "codex" ? this.serviceTier : null,
       permission: this.permission,
       editorUpdates: Object.keys(updates).length ? updates : undefined,
       follow: this.follow,
@@ -1515,35 +1665,53 @@ class Panel {
   }
 
   send(cx) {
-    if (this.composerPermissions || this.composerSetup?.saving) return;
+    if (this.offline || this.composerPermissions || this.composerMore || this.composerSetup?.saving) return;
+    this.saveDraft();
+    const draft = this.drafts.key;
     const room = this.room,
       id = this.cid,
       raw = this.inputs.message.value();
-    const body = [raw, ...this.files.map((f) => "添付ファイル  " + f)].filter(Boolean).join("\n");
+    if (!draft || draft !== draftKey(this.host, this.data, this.chat) || (this.chat?.room && !room)) return;
+    const state = this.drafts.state;
+    if (this.drafts.stale(room, room ? groupMembers(this) : [])) {
+      this.error = "グループが変更されました。返信先から宛先を選び直してください。";
+      cx.notify();
+      return;
+    }
+    if (state.files.length && this.host.machine) {
+      this.error = "このマシンのファイルを別ホストには添付できません。";
+      cx.notify();
+      return;
+    }
+    const body = [raw, ...state.files.map((f) => "添付ファイル  " + f)].filter(Boolean).join("\n");
     if (!body.trim()) return;
     const p = {
       body,
       nonce: room ? groupMessageId() : nonce(),
       chat: id,
       room: room?.id,
-      revision: room ? (this.targetRevision ?? room.revision) : undefined,
-      members: this.members,
-      attachments: this.files,
+      revision: room?.revision,
+      members: state.members,
+      attachments: state.files,
       steer: this.bot?.follow === "steer",
     };
     this.request(cx, room ? "room.post" : "chat.send", p, () => {
-      if (this.cid === id) {
-        if (this.inputs.message.value() === raw) this.inputs.message.set_value("");
+      try {
+        if (this.drafts.sent(draft, state) && this.inputs.message.value() === raw)
+          this.inputs.message.set_value("");
+      } catch {
+        this.error = "送信しましたが、この端末の下書きを削除できませんでした。";
+      }
+      if (this.cid === id && this.drafts.key === draft) {
         this.page = 0;
         this.toEnd = true;
-        this.files = [];
-        this.members = [];
-        this.targetRevision = null;
-      } else if (this.drafts[id]?.body === raw) delete this.drafts[id];
+      }
     });
   }
 
   render(cx) {
+    if (this.document) return renderDocument(this);
+    watchNotes(this, cx);
     const root = this.content(cx);
     if (this.fleet.settings && this.fleet.shortcut && this.mode !== "folder")
       root.on_mouse_down("left", (_, c) => c.stop_propagation());
@@ -1570,7 +1738,7 @@ class Panel {
       });
     if (
       (editing ||
-        groupInput ||
+        this.mode === "home" ||
         this.threadMenu ||
         this.openModels ||
         this.composerPermissions ||
@@ -1579,13 +1747,39 @@ class Panel {
         this.replyPopup) &&
       this.mode !== "connectors"
     ) {
+      // A raw key-down is too late if Herdr already handled the window zoom.
+      if (this.mode === "home" && this.chat && !this.confirm) {
+        root.key_context("PodChat");
+        for (const [action, step] of chatActions) {
+          root.on_action(action, (_, c) => {
+            resizeChat(this, step);
+            c.stop_propagation();
+            c.notify();
+          });
+        }
+      }
       root.track_focus(this.editorFocus).on_key_down((event, c) => {
+        const step = appearanceStep(event.keystroke);
+        if (this.mode === "home" && this.chat && !this.confirm && typeof step === "number") {
+          resizeChat(this, step);
+          c.stop_propagation();
+          c.notify();
+          return;
+        }
         if (mentions && ["tab", "up", "down", "escape", "enter"].includes(event.keystroke)) {
           c.stop_propagation();
           return;
         }
         if (event.keystroke === "escape") {
           if (this.confirm) this.confirm = null;
+          else if (this.showAppearance) this.showAppearance = false;
+          else if (this.alternatives.get(this.activeAlternative)?.value())
+            this.alternatives.get(this.activeAlternative).set_value("");
+          else if (this.composerMore) this.composerMore = false;
+          else if (this.mode === "home" && this.item && ["calendar", "customTime", "later", "state"].includes(this.picker)) {
+            if (this.picker === "calendar" && this.snoozeSlots) this.snoozeSlots = false;
+            else this.picker = { calendar: "customTime", customTime: "later", later: "state", state: "" }[this.picker];
+          }
           else if (this.threadMenu) this.threadMenu = "";
           else if (this.composerPermissions) this.composerPermissions = false;
           else if (this.openModels) closeModels(this);
@@ -1621,6 +1815,11 @@ class Panel {
           ["ctrl-enter", "cmd-enter"].includes(event.keystroke)
         ) {
           commitSchedule(this, c);
+        } else if (
+          this.mode === "edit" && !this.editorPage && !this.popup && !this.confirm && !this.openModels &&
+          ["home", "end"].includes(event.keystroke) && this.editorFocus.is_focused()
+        ) {
+          this.settingsScroll.scroll_to_item(event.keystroke === "home" ? 0 : this.lastSetting);
         } else if (this.mode === "folder" && !this.confirm && event.keystroke === "enter") {
           submitFolder(this, c);
           c.stop_propagation();
@@ -1649,6 +1848,8 @@ class Panel {
       this.popup === "project" ||
       (this.openModels === "model" && ["new", "edit"].includes(this.mode)) ||
       this.openModels === "composerModel" ||
+      this.showAppearance ||
+      this.composerMore ||
       this.composerPermissions ||
       (this.mode === "chat" && !this.chatExtra && ["home", "chat"].includes(this.chat?.kind))
     ) {
@@ -1714,14 +1915,15 @@ class Panel {
       this.sidebarReset = shared(this.key("selectionReset"));
       if (this.sidebarReset) cx.spawn(async (c) => this.reload(c));
     }
-    if (this.error && this.rail)
+    const disconnectedChat = this.offline && this.mode === "home" && !!this.chat;
+    if (this.error && this.rail && !disconnectedChat)
       root.child(
         button("reload-error", small(this.error, t.blocked).truncate().tooltip(this.error), (c) => {
           this.error = "";
           this.reload(c);
         }),
       );
-    else if (this.error)
+    else if (this.error && !disconnectedChat)
       root.child(
         row()
           .p(8)
@@ -1828,7 +2030,8 @@ class Panel {
       return root.child(connectors(this, this.connectors));
     if (this.mode === "github" && !this.offline) return root.child(github(this));
     if (this.mode === "auto") return root.child(automations(this));
-    if (this.offline && this.fleet.panels.length > 1) return root.child(sidebar(this, cx));
+    if (this.offline && !this.chat && this.fleet.panels.length > 1 && !integrated)
+      return root.child(sidebar(this, cx));
     if (
       ["new", "templates"].includes(this.mode) ||
       (this.mode === "edit" && (this.fleet.settings || !this.chat || this.width < 708))

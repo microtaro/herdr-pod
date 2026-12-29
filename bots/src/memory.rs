@@ -241,6 +241,55 @@ pub fn draft(db: &Store, p: &V) -> Result<V> {
     Ok(json!({"body":next,"facts":facts(&next)}))
 }
 
+// Editor operations never submit the rest of the profile. Validate the same
+// version for explicit whole-file saves and for individual fact changes.
+pub fn save_note(db: &Store, p: &V) -> Result<V> {
+    let b = db.bot(p.field("bot", 128)?)?;
+    let (key, name) = match p.s("file") {
+        "SOUL.md" => ("role", "SOUL.md"),
+        "MEMORY.md" => ("memory", "MEMORY.md"),
+        _ => bail!("ボットの文書を選択してください"),
+    };
+    let version = format!("{key}Hash");
+    let path = Path::new(b.s("home"));
+    let prev = notes(path, false)?;
+    ensure!(
+        p["expected"].is_string() && p["expected"] == prev[&version],
+        "{name} が更新されました。開き直してください"
+    );
+    if p.s("action") == "replace" {
+        let text = p["body"].as_str().context("文書を確認してください")?;
+        db.update_note(&b, name, text)?;
+    } else {
+        ensure!(key == "memory", "対象は MEMORY.md のみです");
+        let op = match p.s("action") {
+            "add" => "memory.edit",
+            "edit" => {
+                p.field("fact", 6000)?;
+                "memory.edit"
+            }
+            "forget" => "memory.forget",
+            "undo" => "memory.undo",
+            _ => bail!("記憶の操作を確認してください"),
+        };
+        let mut args =
+            json!({"bot":b["id"],"memoryHash":p["expected"],"text":p["text"],"id":p["id"]});
+        if matches!(p.s("action"), "edit" | "forget") {
+            args["fact"] = p["fact"].clone();
+            args["line"] = p["line"].clone();
+        }
+        let r = change(db, op, &args)?;
+        ensure!(!r.yes("alreadyInMemory"), "すでに記憶されています");
+    }
+    let current = notes(path, false)?;
+    let rows = if key == "memory" {
+        facts(current.s(key))
+    } else {
+        vec![]
+    };
+    Ok(json!({"body":current[key],"hash":current[&version],"facts":rows}))
+}
+
 pub fn change(db: &Store, op: &str, p: &V) -> Result<V> {
     let b = db.profile(db.bot(p.s("bot"))?)?;
     let prev = b.s("memory");

@@ -1,6 +1,8 @@
-# Herdr Pod 0.1.6
+# Herdr Pod 0.1.7
 
 **English** · [日本語](README.ja.md)
+
+**New in 0.1.7** · [Exchange requests over the LAN](#lan-requests) even if neither person has created a bot. [Back up your data before upgrading](#upgrade-to-017).
 
 **Give each AI bot a role, bring the team into a group chat and share work in [Herdr Desktop](https://github.com/herdrdev/herdr-app) for Windows.**
 
@@ -29,6 +31,7 @@ The interface runs in Herdr on Windows. Rust and [herdr-core (hc)](https://githu
 
 | Herdr Pod | Orca reference and release date (JST) | What we adopted |
 | --- | --- | --- |
+| [0.1.7](https://github.com/microtaro/herdr-pod/compare/v0.1.6...v0.1.7) · Dec 29, 2026 | [1.4.326](https://github.com/stablyai/orca/releases/tag/v1.4.326) · Dec 29, 2026 | Refined [agent setup](https://github.com/stablyai/orca/blob/v1.4.326/src/renderer/src/components/bots/settings-view/use-bot-agent-setup.ts), [chat font and width](https://github.com/stablyai/orca/blob/v1.4.326/src/shared/native-chat/settings/native-chat-appearance-settings.ts), [snoozing](https://github.com/stablyai/orca/blob/v1.4.326/src/shared/bots/items/bot-item-snooze.ts), Worker questions and approval counts. Drafts remember attachments and one-time recipients. Pod adds optional person-to-person LAN requests with manual review. |
 | [0.1.6](https://github.com/microtaro/herdr-pod/compare/v0.1.5...v0.1.6) · Dec 29, 2026 | [1.4.326](https://github.com/stablyai/orca/releases/tag/v1.4.326) · Dec 29, 2026 | [Server setup](https://github.com/stablyai/orca/blob/v1.4.326/src/renderer/src/components/settings/runtime-environments/runtime-add-server-menu.tsx), [remote group members](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/groups/bot-group-remote.ts) and [remote Worker records](https://github.com/stablyai/orca/blob/v1.4.326/src/main/runtime/orchestration/federation/remote-owned/remote-owned-reads.ts) over hc. [Changes since 1.4.324](https://github.com/stablyai/orca/compare/v1.4.324...v1.4.326) include defaults for coding and questions, unanswered questions, the scope of shared group history, connector switches and duplicate protection for automation reruns. Mentions can follow Japanese text without a space. Item answers carry their questions, and a local coordinator can send a correction to a Worker without replacing its first answer. |
 | [0.1.5](https://github.com/microtaro/herdr-pod/compare/v0.1.4...v0.1.5) · Dec 29, 2026 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324) · Dec 27, 2026 | Choose the agent, model, [reasoning effort](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/agent/AgentLaunchEffortColumn.tsx) and [permissions](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/agent/AgentLaunchSetupFooter.tsx) in the [new bot dialog](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/create/NewBotDialog.tsx). Group chats flag [messages with no recipient](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/groups/BotGroupUnaskedLine.tsx) and show settings for a single recipient. Picking a bot or [folder](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/folders/BotFolderIconPopover.tsx) image preserves the name you typed. If a remote host rejects a request, Pod shows its reason. |
 | [0.1.4](https://github.com/microtaro/herdr-pod/compare/v0.1.3...v0.1.4) · Dec 28, 2026 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324) · Dec 27, 2026 | We followed Orca’s [settings categories](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/navigation/settings-pages.ts), [accounts and computers](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/bots/BotSettingsGroups.tsx), [connectors for each bot](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/bots/BotConnectorsSection.tsx) and [service picker](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/connectors/AddConnectorDialog.tsx). In Pod, [Mods settings](#mods-settings) lets you control visibility and execution separately. GitHub is built in. Other Herdr mods can [register connectors](#bot-connectors). |
@@ -49,7 +52,7 @@ In Herdr Desktop for Windows, go to **Settings → Machines → This computer**,
 | This computer | Windows | A WSL distribution such as Ubuntu |
 | Build tools | Rust with Cargo and the Visual Studio C++ Build Tools | Rust with Cargo and a C compiler in WSL |
 | Commands | Windows versions of `hc` and Git | WSL versions of `hc` and Git |
-| AI tools | Sign in on Windows | Sign in inside WSL |
+| AI tools (only for bots) | Sign in on Windows | Sign in inside WSL |
 
 Use stable Rust with support for Edition 2024. You can use tools such as Codex, Claude Code and Antigravity CLI (`agy`). The terms and pricing of each service apply.
 
@@ -87,9 +90,9 @@ bash scripts/bots-mod.sh --install
 
 Both installers default to `%USERPROFILE%\.config\herdr-app\mods\bots`. They stop if that folder already exists.
 
-### Upgrade from 0.1.0 through 0.1.5
+### Upgrade to 0.1.7
 
-Finish any work, stop the timer, close Herdr and the Bots terminals, and wait for the background processes to exit. Back up the [data directory](#data-and-permissions) and the old mod. Update both the mod and the Rust executable on each host. On first launch, Pod upgrades v58 or v59 databases to v60. Keep your backup if you might return to a previous release.
+Finish any work, stop the timer, close Herdr and the Bots terminals, and wait for the background processes to exit. Back up the [data directory](#data-and-permissions) and the old mod. Update both the mod and the Rust executable on each host. On first launch, 0.1.7 upgrades v58–v60 databases to v61. Release 0.1.6 cannot open v61. Keep the backup for rollback.
 
 1. Get the new source in a separate folder. Run the build and checks above.
 2. Move `mods\bots` and `layouts\bots.json` out of `%USERPROFILE%\.config\herdr-app` on Windows. If you use Bots Compact, move `mods\pod-side` and `layouts\bots-compact.json` as well. Keeping an old layout leaves the old controls in Look. Keep the old WSL checkout if you used one.
@@ -111,6 +114,7 @@ Start a separate thread with **＋** above the group chat. Click the group name 
 
 - Click the gear on a bot’s home panel. Open **Agent とモデル** (Agent and model) to choose the model and adjust the effort slider. **権限** (Permissions) is the next row in settings. Changes to the model, permissions, project and switches save immediately. Use **保存** (Save) for text such as the name and role.
 - Choosing a model in Home also changes the bot’s default. A side chat keeps its own model. In a group, the choice applies to one member in that conversation. Chat permissions stay within the bot’s allowed access.
+- Launch settings saved through the gear also apply to open regular conversations on the same agent. Changing the model on the same agent from the Home composer preserves the choices in other existing chats and groups.
 - Choices depend on the CLI and account on the execution host. Click **↻** to refresh the list or enter a model ID manually. You can also pick a model for a new chat or Worker.
 
 To see Bots in the sidebar, switch to the `bots` layout. Use the arrows to swap Bots and the usual Spaces and Agents sections. If the installer could not derive that layout from your default, you can still use the Bots tab.
@@ -123,6 +127,7 @@ Click **Mods 設定** in the sidebar. **Ctrl+Shift+P → Mods 設定** opens the
 |---|---|
 | 表示 (Appearance) | Set compact mode and row height. Bots Compact also offers Git colors. |
 | [サーバー (Servers)](#register-a-server) | Choose a host already registered in hc or add a new one. Install Pod on the host, disable the connection or remove it from Pod. |
+| [LAN の依頼 (LAN requests)](#lan-requests) | Connect to a contact, read incoming text and review a reply. Off by default. |
 | Bots | Show or hide the list, create and edit bots, or stop new requests on a host. Work already underway continues. |
 | オートメーション (Automations) | Show or hide the button, manage schedules, or pause scheduled and event runs, automatic GitHub requests and automatic replies. |
 | 連携 (Integrations) | Show or hide GitHub, check sign-in and set the default bot. Disabling GitHub keeps saved connections and the host’s `gh` sign-in. |
@@ -130,6 +135,22 @@ Click **Mods 設定** in the sidebar. **Ctrl+Shift+P → Mods 設定** opens the
 **To change visibility**, use **サイドバーに表示**. The choice applies across hosts on this desktop. In the `bots` and **Bots Compact** layouts, Herdr’s **Settings → Look → Show Mods** hides the whole Pod section. Hiding controls leaves schedules and connections active.
 
 **To stop a feature**, turn off **有効にする** on the chosen host. This affects all clients of that host. With Bots off and GitHub on, you can still browse issues and pull requests under **連携 → Issue・PR を開く**. Assigning work and automatically checking for requests in comments require Bots.
+
+## LAN requests
+
+Both people need Pod 0.1.7 or later. Open Pod on your own primary execution host. You can send a request, read it and reply by hand with **zero bots and no AI sign-in** on either side. You do not need to register the other computer in hc. A contact cannot operate your PC or start your bots. LAN requests are off by default.
+
+1. Open **Mods 設定 → LAN の依頼 → 接続を設定**. One person selects **LAN で待受** (listen on LAN) and enters the host's private IPv4 address and port, e.g. `192.168.1.10:45971`. You can enter the IP and click **空きポートを選ぶ** to pick an available port. For two environments on one PC, use **この PC 内で待受**.
+2. The other person selects **相手に接続** (connect). Both click **保存して有効化**. Check that the listener shows **待受中**. Exchange public codes using **自分のコードをコピー**. Each person chooses **＋ 相手を追加 → 接続先を確認** and verifies the name, public key and endpoint with the other person over a trusted channel before confirming.
+3. In the sidebar open **LAN の依頼**, choose a contact, then **＋ 新しい依頼**. Review the recipient and text before clicking **この内容で送信**. Each message can contain up to 8192 UTF-8 bytes.
+4. Click **返信を書く** to reply by hand. If you have an active bot, you can also click **ボットに相談**, choose your bot and type a separate instruction. Pod starts a fresh, read-only chat. The incoming text stays out of the prompt unless you include it. You can also open requests from the bot's **共有 → 依頼を開く**.
+5. If you consulted a bot, click **回答を下書きに使う** to edit the answer as a draft. Review it before sending. Pod never forwards your transcript or answer automatically. Only send information you can share.
+
+The execution hosts need a route to the chosen TCP port. Pod uses the [Noise](https://noiseprotocol.org/noise.html) KK pattern with pinned public keys. Each host keeps its own contacts and history. Keep the private `.lan-key` file in your data directory to yourself. If the listener changes networks, the contact can update its code using **編集**.
+
+Queued messages are retried on reconnect. Use **この相手との接続を解除** to revoke one contact or **LAN をオフにする** to disable the feature. These actions cancel pending messages. Already delivered text cannot be recalled. Use **サーバー** for groups spanning your own hosts.
+
+We verified manual delivery and replies with no bots on either side in two isolated Windows environments on one PC. We also tested requests in both directions between Windows and WSL, including private consultations with Claude and Codex. We have not tested two separate PCs on a corporate LAN.
 
 ## Optional compact sidebar
 
@@ -217,7 +238,7 @@ This integration is optional. On the execution host, check your [GitHub CLI](htt
 
 ## Data and permissions
 
-Herdr Pod stores conversations, memories, attachments and tasks as plaintext on the execution host. The default is `%USERPROFILE%\.herdr-bots` on Windows or `~/.herdr-bots` in WSL. Set `HERDR_BOTS_HOME` to change it. The Windows mod folder also stores profile images. In multi-host mode the desktop caches the names of bots and groups for offline display. Each host’s database holds GitHub connections, requesters, received requests and replies. The gh CLI handles authentication.
+Herdr Pod stores conversations, memories, attachments, tasks, LAN contacts and messages as plaintext on the execution host. The default is `%USERPROFILE%\.herdr-bots` on Windows or `~/.herdr-bots` in WSL. Set `HERDR_BOTS_HOME` to change it. The Windows mod folder also stores profile images. The desktop saves chat and task comment drafts locally. Drafts store attachment paths, so keep the original files in place until you send them. In multi-host mode the desktop caches the names of bots and groups for offline display. Each host’s database holds GitHub connections, requesters, received requests and replies. The gh CLI handles authentication.
 
 A bot’s direct `status` report is recorded on its open task. If several tasks are open, specify the task. Use a question or handoff when another bot needs to act. Group messages and Worker instructions keep their delivery routes.
 

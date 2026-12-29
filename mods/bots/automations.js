@@ -167,6 +167,7 @@ function suggestions(v, pane) {
                       v.select(c, home.id);
                       const prev = i.message.value();
                       i.message.set_value(prev ? prev + "\n" + r.ask : r.ask);
+                      v.saveDraft();
                     },
                   );
                 },

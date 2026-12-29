@@ -22,6 +22,26 @@ impl Models {
         let Some(model) = self.0.get_mut(start) else {
             return;
         };
+        if agent == "codex" {
+            let tiers = row.get("serviceTiers").or_else(|| row.get("service_tiers"));
+            let advertised = tiers.and_then(V::as_array).and_then(|rows| {
+                rows.iter()
+                    .map(|r| r.s("id"))
+                    .find(|id| matches!(*id, "priority" | "fast"))
+            });
+            let legacy = row
+                .get("additionalSpeedTiers")
+                .or_else(|| row.get("additional_speed_tiers"));
+            if let Some(tier) = advertised {
+                model["fastTier"] = json!(tier);
+            } else if tiers.is_none()
+                && legacy
+                    .and_then(V::as_array)
+                    .is_some_and(|r| r.iter().any(|v| v == "fast"))
+            {
+                model["fastTier"] = json!("fast");
+            }
+        }
         let levels = if agent == "codex" {
             row.get("supportedReasoningEfforts")
                 .or_else(|| row.get("supported_reasoning_levels"))
@@ -318,6 +338,23 @@ mod tests {
         assert_eq!(m.0[3]["efforts"], json!(["medium", "high", "max"]));
         assert_eq!(m.0[4]["efforts"], json!([]));
         assert!(!valid_effort("claude", "persistent"));
+    }
+
+    #[test]
+    fn speed_comes_from_the_selected_cli_model() {
+        let mut models = Models::default();
+        models.codex(&json!([
+            {"model":"one","serviceTiers":[{"id":"priority"}]},
+            {"slug":"two","service_tiers":[{"id":"priority"}]},
+            {"slug":"three","additional_speed_tiers":["fast"]},
+            {"model":"four","serviceTiers":[],"additionalSpeedTiers":["fast"]},
+            {"model":"five","serviceTiers":[{"id":"unknown"}]}
+        ]));
+        assert_eq!(models.0[0]["fastTier"], "priority");
+        assert_eq!(models.0[1]["fastTier"], "priority");
+        assert_eq!(models.0[2]["fastTier"], "fast");
+        assert!(models.0[3]["fastTier"].is_null());
+        assert!(models.0[4]["fastTier"].is_null());
     }
 
     #[test]

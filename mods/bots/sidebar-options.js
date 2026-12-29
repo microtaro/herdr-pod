@@ -97,6 +97,8 @@ function tools(v, finished) {
   add("select-rows", v.multi ? "選択を終了" : "複数選択", () => {
     v.multi = !v.multi;
     v.selectedRows = [];
+    v.selectionAnchor = null;
+    v.plainRow = false;
   });
   if (v.cid)
     add("records", "記憶・連絡・履歴", (c) => (v.rail ? v.openPanel("records") : v.openRecords(c, "memory")));

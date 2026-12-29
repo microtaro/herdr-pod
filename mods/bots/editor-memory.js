@@ -3,55 +3,105 @@ import { icon, row, col, clip, small, button, fill, field, line, theme } from ".
 import { settingBox } from "./editor-parts.js";
 import { dateTime } from "./model.js";
 
-// Line editing changes only the editor buffer. The existing profile save
-// checks the original file hash together with all other settings.
-function draft(v, cx, action, params = {}) {
-  const profile = v.profile,
-    input = v.inputs.memory,
-    body = input.value(),
-    typed = v.inputs.newFact.value();
-  v.request(
-    cx,
-    "memory.draft",
-    { bot: profile.id, body, memoryHash: profile.memoryHash, action, ...params },
-    (r) => {
-      if (profile !== v.profile || input.value() !== body) return;
-      input.set_value(r.body);
-      v.factRows = r.facts;
-      v.factBody = r.body;
-      v.memoryEdit = v.memoryHistory = false;
-      v.editLine = null;
-      if (typed === v.inputs.newFact.value()) v.inputs.newFact.set_value("");
-    },
-  );
+import { memoryLines, saveFact } from "./setting-changes.js";
+import { noteButton, noteChanged } from "./note-tab.js";
+
+function loadChanges(v, cx) {
+  const profile = v.profile;
+  const pending = (v.loadingChanges = {});
+  cx.spawn(async (c) => {
+    try {
+      const r = await v.rpc.call("bots.memory.history", { bot: profile.id });
+      if (v.profile === profile && pending === v.loadingChanges) v.factChanges = r.rows;
+    } catch (e) {
+      if (v.profile === profile && pending === v.loadingChanges) v.error = String(e);
+    } finally {
+      if (v.loadingChanges === pending) v.loadingChanges = null;
+      c.notify();
+    }
+  });
+}
+
+function change(v, cx, action, params) {
+  saveFact(v, cx, action, params, (c, hash) => {
+    noteChanged(v, v.profile.id, "memory", hash);
+    if (v.memoryHistory) loadChanges(v, c);
+  });
+}
+
+export function submitFact(v, cx) {
+  const text = v.inputs.newFact.value();
+  if (!text.trim()) return;
+  const edit = v.editLine;
+  change(v, cx, edit ? "edit" : "add", { line: edit?.line, fact: edit?.text, text });
 }
 
 function changes(v, panel) {
   const rows = v.factChanges;
-  panel.child(small("直近 90 日間の変更"));
-  if (!rows?.length) return panel.child(small(v.busy ? "読み込み中…" : "変更はまだありません。"));
+  if (!rows?.length) return panel.child(small(v.loadingChanges ? "読み込み中…" : "変更はまだありません。"));
+  let day = "";
   for (const r of rows.slice(0, v.factLimit)) {
-    const card = settingBox().p(9).gap(5);
-    const top = row().child(clip(dateTime(r.at)).font_semibold());
-    if (r.undoable)
-      top.child(
-        button("undo-" + r.id, "取り消す", () => {
-          v.confirm = {
-            message: "この変更を取り消した内容を下書きに反映しますか？",
-            yes: "取り消す",
-            save: (cx) => draft(v, cx, "undo", { id: Number(r.id) }),
-          };
-          v.editorFocus.focus();
-        }),
-      );
-    card.child(top);
-    if (r.chat) card.child(small(r.chat));
-    for (const [kind, label, color] of [
-      ["added", "追加", theme().done],
-      ["removed", "削除", theme().blocked],
-    ])
-      for (const x of r.change[kind])
-        card.child(row(4).items_start().child(small(label, color)).child(div().flex_1().child(x.line)));
+    const when = dateTime(r.at),
+      group = when.split(" ")[0];
+    if (day !== group) {
+      panel.child(small(group));
+      day = group;
+    }
+    const card = settingBox().gap(3);
+    const added = r.change.added,
+      removed = r.change.removed;
+    const label = added.length ? (removed.length ? "編集" : "追加") : "削除";
+    const expanded = v.selectedChange === r.id;
+    const author = { owner: "あなた", bot: "ボット", chat: "会話", undo: "元に戻す", tidy: "整理" }[
+      r.by?.kind
+    ];
+    card.child(
+      button(
+        "change-" + r.id,
+        row(6)
+          .flex_1()
+          .child(small(added.length ? "+" : "−"))
+          .child(
+            col(3)
+              .flex_1()
+              .min_w(0)
+              .child(
+                div()
+                  .truncate()
+                  .child(label + "　" + (added[0] || removed[0]).line),
+              )
+              .child(
+                row()
+                  .child(
+                    small(r.chat || author || "変更")
+                      .flex_1()
+                      .truncate(),
+                  )
+                  .child(small(when)),
+              ),
+          )
+          .child(small(expanded ? "⌄" : "›")),
+        () => {
+          v.selectedChange = expanded ? null : r.id;
+        },
+      ),
+    );
+    if (expanded) {
+      for (const [list, sign, color] of [
+        [removed, "−", theme().blocked],
+        [added, "＋", theme().done],
+      ])
+        for (const x of list)
+          card.child(
+            row().px(10).items_start().child(small(sign, color)).child(div().flex_1().child(x.line)),
+          );
+      if (r.undoable)
+        card.child(
+          row()
+            .child(fill())
+            .child(button("undo-" + r.id, "元に戻す", (c) => change(v, c, "undo", { id: Number(r.id) }))),
+        );
+    }
     panel.child(card);
   }
   if (rows.length > v.factLimit)
@@ -84,7 +134,6 @@ export function memoryEditor(v, panel) {
   }
   const edit = v.editLine;
   const part = v.memoryHistory;
-  const raw = !part && (v.memoryEdit || state.value() !== v.factBody);
   panel.child(
     row(2)
       .flex_none()
@@ -109,10 +158,7 @@ export function memoryEditor(v, panel) {
           "履歴",
           (cx) => {
             v.memoryHistory = true;
-            if (!v.factChanges)
-              v.request(cx, "bots.memory.history", { bot: p.id }, (r) => {
-                if (v.profile === p) v.factChanges = r.rows;
-              });
+            if (!v.factChanges) loadChanges(v, cx);
           },
           part ? "selected" : "quiet",
         )
@@ -121,16 +167,20 @@ export function memoryEditor(v, panel) {
       ),
   );
   if (part) return changes(v, panel);
-  if (raw) {
-    panel
-      .child(
-        row()
-          .child(clip("MEMORY.md"))
-          .child(button("list-facts", "一覧に戻る", (cx) => draft(v, cx, "parse"))),
-      )
-      .child(field(state, 13));
-    return;
-  }
+  const lines = memoryLines(state.value());
+  const gauge = div()
+    .w(40)
+    .h(4)
+    .bg(theme().raised)
+    .rounded(2)
+    .child(
+      div()
+        .w(Math.min(40, Math.ceil(lines / 5)))
+        .h(4)
+        .rounded(2)
+        .bg(lines > 200 ? theme().blocked : theme().accent),
+    );
+  const text = input.value().trim();
   panel.child(
     row(4)
       .flex_none()
@@ -143,27 +193,17 @@ export function memoryEditor(v, panel) {
           }),
         ),
       )
-      .child(
-        button(
-          "add-fact",
-          edit ? "変更" : "追加",
-          (cx) =>
-            draft(v, cx, edit ? "edit" : "add", { line: edit?.line, fact: edit?.text, text: input.value() }),
-          "raised",
-        ),
-      ),
+      .when(!!text, (el) => el.child(button("add-fact", "保存", (c) => submitFact(v, c), "primary"))),
   );
-  const lines = state.value().split(/\r?\n/).length;
   panel.child(
-    row()
+    row(4)
       .px(5)
-      .child(
-        button("open-memory", row(5).child(small("MEMORY.md")).child(icon("open", 13)), () => {
-          v.memoryEdit = true;
-        }).tooltip("ファイルとして編集"),
-      )
+      .child(small("MEMORY.md"))
+      .child(noteButton(v, "memory"))
       .child(fill())
-      .child(small(lines + " 行")),
+      .child(small(lines + " / 200 行", lines > 200 ? theme().blocked : theme().muted))
+      .child(gauge)
+      .tooltip("会話に読み込むのは先頭の200行です。残りはファイルに残ります。"),
   );
   if (!rows.length) panel.child(settingBox().p(9).child(small("覚えていることはまだありません。")));
   const box = settingBox();
@@ -177,6 +217,7 @@ export function memoryEditor(v, panel) {
           button("edit-line-" + i, "編集", () => {
             v.editLine = f;
             input.set_value(f.text);
+            input.focus();
             v.pageScroll.scroll_to_item(0);
           }).py(2),
         )
@@ -188,7 +229,7 @@ export function memoryEditor(v, panel) {
               v.confirm = {
                 message: "この内容を記憶から外しますか？",
                 yes: "忘れる",
-                save: (cx) => draft(v, cx, "forget", { line: f.line, fact: f.text }),
+                save: (cx) => change(v, cx, "forget", { line: f.line, fact: f.text }),
               };
               v.editorFocus.focus();
             },

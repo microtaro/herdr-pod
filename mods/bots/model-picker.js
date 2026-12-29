@@ -232,6 +232,10 @@ export function modelPopup(v) {
   const used = v.agentOptions?.find((a) => a.agent === agent)?.models;
   const rows = modelRows(entry, used, id);
   const levels = effortLevels(agent, rows, id);
+  const target = composer ? v.composerSetup : v;
+  const speed = agent === "codex" && id && (composer || key === "model");
+  const tier = speed && rows.find((r) => r.id === id)?.fastTier;
+  const fast = speed && ["priority", "fast"].includes(target.serviceTier);
   const search = fixed ? i.roomModelSearch : i.modelSearch;
   const query = search.value().trim();
   const selected = (on) => (on ? "selected" : "quiet");
@@ -240,7 +244,7 @@ export function modelPopup(v) {
     v.permissionMenu = false;
     v.editorFocus.focus();
   };
-  const height = Math.min(v.height - 42, launch ? 404 : composer ? 344 : 386);
+  const height = Math.min(v.height - 42, launch ? (wide ? 440 : 404) : composer ? 344 : 386);
   const dialog = col(6)
     .relative()
     .p(9)
@@ -444,7 +448,44 @@ export function modelPopup(v) {
     }
     syncSlider(v);
   };
-  if (levels.length && wide && !query) {
+  const toggle =
+    (!query || !launch) &&
+    (tier || fast) &&
+    button(
+      "model-fast",
+      wide
+        ? row(4)
+            .flex_1()
+            .child(clip("Fast"))
+            .child(
+              row(0)
+                .w(26)
+                .h(14)
+                .p(2)
+                .rounded(8)
+                .bg(fast ? t.solid : t.muted)
+                .when(fast, (el) => el.justify_end())
+                .child(
+                  div()
+                    .size(10)
+                    .rounded(6)
+                    .bg(fast ? t.solid_foreground : t.surface),
+                ),
+            )
+        : (fast ? "✓ " : "") + "Fast",
+      (cx) => {
+        target.serviceTier = fast ? "default" : tier;
+        if (composer) saveChoice(v, cx);
+        else {
+          v.chatDefault = false;
+          if (editing) changeLaunch(v, cx);
+        }
+      },
+      selected(fast),
+    )
+      .accessibility_label(fast ? "Fast をオフ" : "Fast をオン")
+      .tooltip("Codex の高速モード。オンにすると利用枠の消費が増えます。");
+  if ((levels.length || toggle) && wide && !query) {
     const side = scroll("effort-column-" + agent)
       .gap(0)
       .flex_none()
@@ -452,7 +493,7 @@ export function modelPopup(v) {
       .bg(t.background)
       .rounded(8)
       .p(4);
-    side.child(small("推論レベル").px(5).py(3).flex_none());
+    if (levels.length) side.child(small("推論レベル").px(5).py(3).flex_none());
     for (const e of levels)
       side.child(
         button(
@@ -468,11 +509,15 @@ export function modelPopup(v) {
           .px(5)
           .tooltip(effortName(e) + (e ? " · " + e : "")),
       );
+    if (toggle) side.child(line()).child(toggle.h(27).px(5));
     group.child(side);
   }
   dialog.child(group);
-  if (levels.length && !wide && (!launch || !query) && v.effortBar)
-    dialog.child(line()).child(effortSlider(v.effortBar, levels));
+  if (!wide && (!launch || !query) && ((levels.length && v.effortBar) || toggle)) {
+    const bar = levels.length && v.effortBar ? effortSlider(v.effortBar, levels) : row().child(fill());
+    if (toggle) bar.child(toggle);
+    dialog.child(line()).child(bar);
+  }
   if (v.manualModel)
     dialog.child(
       row()

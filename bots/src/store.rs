@@ -2,6 +2,7 @@ use super::*;
 pub(super) mod changes;
 const CHAT_ROWS:&str="SELECT c.*, (SELECT due FROM continuations WHERE chat=c.id) AS resume_at, (SELECT MAX(id) FROM messages WHERE chat=c.id) AS latest,
  (SELECT value FROM settings WHERE name='chat.permission/'||c.id) AS permission_choice,
+ (SELECT value FROM settings WHERE name='chat.speed/'||c.id) AS service_tier,
  (SELECT created FROM messages WHERE chat=c.id ORDER BY id DESC LIMIT 1) AS latest_at,
  (SELECT CASE WHEN manual_stop=1 AND delivery='failed' THEN 'stopped' ELSE delivery END FROM messages WHERE chat=c.id AND delivery!='saved' ORDER BY id DESC LIMIT 1) AS last_delivery,
  (SELECT CASE WHEN m.delivery IN ('sent','failed') AND m.manual_stop=0 AND m.purpose NOT IN ('look','tidy','checkback','remote','question')
@@ -96,6 +97,7 @@ impl Store {
             include_str!("../v58.sql"),
             include_str!("../v59.sql"),
             include_str!("../v60.sql"),
+            include_str!("../v61.sql"),
         ];
         let version = || {
             conn.query_row("PRAGMA user_version", [], |r| {
@@ -194,12 +196,12 @@ impl Store {
         self.conn.last_insert_rowid()
     }
     pub fn bot(&self, k: &str) -> Result<V> {
-        let b = self.one("SELECT * FROM bots WHERE id=?", [k])?;
+        let b = self.one("SELECT *, (SELECT value FROM settings WHERE name='bot.speed/'||bots.id) AS service_tier FROM bots WHERE id=?", [k])?;
         homes::check(&b)?;
         Ok(b)
     }
     pub fn chat(&self, k: &str) -> Result<V> {
-        self.one("SELECT c.*, (SELECT value FROM settings WHERE name='chat.permission/'||c.id) AS permission_choice FROM chats c WHERE c.id=?", [k])
+        self.one("SELECT c.*, (SELECT value FROM settings WHERE name='chat.permission/'||c.id) AS permission_choice, (SELECT value FROM settings WHERE name='chat.speed/'||c.id) AS service_tier FROM chats c WHERE c.id=?", [k])
     }
     pub fn ready(&self, c: &V) -> Result<()> {
         ensure!(self.features()?.bots, "この実行先の Bots はオフです");
@@ -306,6 +308,36 @@ impl Store {
                 m["copies"] = V::Array(self.rows("SELECT m.id,m.chat,m.reply_to,m.delivery,m.manual_stop,m.error,coalesce(json_extract(m.at_turn,'$.name'),b.name,c.former_name) AS name FROM messages m JOIN chats c ON c.id=m.chat LEFT JOIN bots b ON b.id=c.bot WHERE m.role='copy' AND m.reply_to=?", [m.n("id")])?);
             }
         }
+        // Attach decisions to the visible request, including hidden per-seat copies.
+        // Never put tool arguments or a synthetic approval message into model context.
+        let mut positions = std::collections::HashMap::new();
+        for (index, m) in ms.iter().enumerate() {
+            positions.insert(m.n("id"), index);
+            for copy in m["copies"].as_array().into_iter().flatten() {
+                positions.insert(copy.n("id"), index);
+            }
+        }
+        if !positions.is_empty() {
+            let page = json!(positions.keys().collect::<Vec<_>>());
+            for event in self.rows(
+                "SELECT a.message,a.chat,a.answered_at AS at,a.answered_by AS actor,a.state,
+                     a.for_session AS session,
+                     a.description LIKE 'item/commandExecution/requestApproval'||char(10)||'%' AS command,
+                     coalesce(json_extract(m.at_turn,'$.name'),b.name,c.former_name) AS name
+                 FROM approvals a JOIN messages m ON m.id=a.message AND a.chat=m.chat
+                 JOIN chats c ON c.id=m.chat LEFT JOIN bots b ON b.id=c.bot
+                 WHERE a.message IN (SELECT value FROM json_each(?))
+                   AND a.state IN ('allowed','denied') AND a.questions IS NULL
+                 ORDER BY a.answered_at,a.rowid",
+                params![page],
+            )? {
+                let m = &mut ms[positions[&event.n("message")]];
+                if m["decisions"].is_null() {
+                    m["decisions"] = json!([]);
+                }
+                m["decisions"].as_array_mut().unwrap().push(event);
+            }
+        }
         Ok(V::Array(ms))
     }
     fn snapshot(&self, p: &V) -> Result<V> {
@@ -318,13 +350,14 @@ impl Store {
         out["workerSettings"] = workers::preferences(self)?;
         out["github"] = github::summary(self)?;
         out["features"] = self.features()?.json();
+        out["lan"] = lan::summary(self)?;
         if let Some(req)=self.rows("SELECT value FROM settings WHERE name='ui.open' AND json_extract(value,'$.expires')>?",[now()])?.first(){
             out["open"]=serde_json::from_str(req.s("value"))?;
         }
         for (k, sql) in [
             (
                 "bots",
-                "SELECT id,name,home,face,outfit,color,folder,project,agent,model,paused,muted,archived,created,revision,delegate,effort,permission,idle,follow,position,portrait,emoji,avatar_revision,auto_tidy,stale_days,CASE WHEN json_valid(preferences) THEN json_extract(preferences,'$.notifications') END AS notification_prefs FROM bots ORDER BY position,created,rowid",
+                "SELECT id,name,home,face,outfit,color,folder,project,agent,model,paused,muted,archived,created,revision,delegate,effort,permission,idle,follow,position,portrait,emoji,avatar_revision,auto_tidy,stale_days,(SELECT value FROM settings WHERE name='bot.speed/'||bots.id) AS service_tier,CASE WHEN json_valid(preferences) THEN json_extract(preferences,'$.notifications') END AS notification_prefs FROM bots ORDER BY position,created,rowid",
             ),
             (
                 "chats",
@@ -418,6 +451,7 @@ impl Store {
             "SELECT name,icon,color FROM folders ORDER BY position,rowid",
             []
         )?);
+        out["sidebarLoose"] = json!(sidebar::loose(self)?);
         out["folders"] = V::Array(
             out["folderStyles"]
                 .as_array()
@@ -472,6 +506,13 @@ impl Store {
         Ok(out)
     }
     pub fn call(&self, op: &str, p: &V) -> Result<V> {
+        match op {
+            "lan.status" => return self.tx(false, || lan::status(self)),
+            "lan.available" => return lan::available(p),
+            "lan.history" => return self.tx(false, || lan::history(self, p)),
+            "lan.sync" => return lan::sync(self, p),
+            _ => {}
+        }
         if op.starts_with("servers.") || matches!(op, "peer.identity" | "peer.roster") {
             return servers::call(self, op, p);
         }
@@ -680,10 +721,12 @@ impl Store {
     }
     fn change(&self, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
         match op {
+            _ if op.starts_with("lan.") => return lan::change(self, op, p, fx),
             _ if op.starts_with("peer.") => return peer::change(self, op, p, fx),
             "mods.workDefaults" => return catalog::set_defaults(self, p),
             "connection.set" => return github::connection(self, p),
             "mods.setEnabled" => return features::set(self, p, fx),
+            "note.save" => return memory::save_note(self, p),
             "memory.edit" | "memory.forget" | "memory.undo" | "tidy.undo" => {
                 return memory::change(self, op, p);
             }
@@ -744,6 +787,9 @@ impl Store {
                 );
                 if let Some(level) = permission {
                     edit["permission"] = level;
+                }
+                if let Some(tier) = p["updates"]["launch"]["options"].get("serviceTier") {
+                    edit["serviceTier"] = tier.clone();
                 }
                 let info = self.save_bot(&edit)?;
                 catalog::apply(self, &edit, &info, fx)?;
@@ -930,6 +976,23 @@ impl Store {
                 );
                 let dispatch=self.rows("SELECT id,parent,worker FROM dispatches WHERE worker=?1 AND (?2 IS NULL OR id=?2) ORDER BY id DESC LIMIT 1",params![row["chat"],p["dispatch"]])?.pop().unwrap_or_default();
                 let mut reason_id = None;
+                if !p["alternative"].is_null() {
+                    ensure!(
+                        !p.yes("allow")
+                            && row["questions"].is_null()
+                            && p["dispatch"].is_null()
+                            && p["chat"] == row["chat"]
+                            && self.chat(row.s("chat"))?["room"].is_null(),
+                        "個別の会話で拒否するときだけ、別の指示を送れます"
+                    );
+                    // Queue it in this transaction. A stale decision cannot send a second turn.
+                    rooms::change(
+                        self,
+                        "chat.send",
+                        &json!({"chat":row["chat"],"body":p.field("alternative",32000)?}),
+                        fx,
+                    )?;
+                }
                 if p["chat"].is_string()
                     && p["chat"] == dispatch["parent"]
                     && p["reason"].is_string()
@@ -1181,8 +1244,9 @@ impl Store {
                     params![a, model, id],
                 )?;
             }
-            if old.s("agent") != a || old.s("model") != model || old.s("effort") != e {
-                chats::reset_group_choices(self, id)?;
+            chats::sync_launch(self, &old, a, model, e, p.get("serviceTier"))?;
+            if (old.s("agent") != a || old.s("model") != model) && p.get("serviceTier").is_none() {
+                chats::set_tier(self, &format!("bot.speed/{id}"), a, model, &V::Null)?;
             }
             // A change on the bot page replaces the Home and group choices.
             // An unrelated profile edit must leave that choice intact.
@@ -1241,6 +1305,9 @@ impl Store {
                 "UPDATE bots SET host_mcp=? WHERE id=?",
                 params![p["host_mcp"], bid],
             )?;
+        }
+        if let Some(tier) = p.get("serviceTier") {
+            chats::set_tier(self, &format!("bot.speed/{bid}"), a, model, tier)?;
         }
         let bot = self.bot(&bid)?;
         manifest(&bot)?;

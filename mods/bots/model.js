@@ -23,7 +23,8 @@ export const eventNames = {
   link: "関連資料",
   worker: "Worker",
   report: "作業報告",
-  snooze: "スヌーズ（分）",
+  snooze: "スヌーズ",
+  unsnooze: "スヌーズを解除",
   assign: "担当変更",
   send: "依頼",
 };

@@ -1,7 +1,8 @@
 import { serversPage, refreshMachines } from "./servers.js";
+import { lanPage, loadLan } from "./lan.js";
 import { beginFolder } from "./folders.js";
 import { div } from "gpui-kit";
-import { run, shared, openOverlay, closeOverlay, layouts } from "herdr";
+import { run, shared, openOverlay, closeOverlay, layouts, props } from "herdr";
 import { row, col, card, fill, button, small, clip, title, scroll, avatar, line, theme } from "./ui.js";
 import { registry, providers, accountGroups, connectorSummary } from "./connector-catalog.js";
 import { heights } from "./preferences.js";
@@ -51,6 +52,7 @@ export function loadSettings(panel, cx) {
       if (panel.host.primary) {
         fleet.syncServers(inventory.servers, c);
         if (fleet.section === "servers" && !fleet.machines) refreshMachines(fleet, c);
+        if (fleet.section === "lan") loadLan(panel, c);
       }
       if (!panel.closed && !fleet.waitingHost && fleet.shortcut && !fleet.started && fleet.active === panel) {
         fleet.started = true;
@@ -256,6 +258,7 @@ function confirmUnlink(fleet, root, list, t) {
 const pages = [
   ["appearance", "表示"],
   ["servers", "サーバー"],
+  ["lan", "LAN の依頼"],
   ["bots", "Bots"],
   ["automations", "オートメーション"],
   ["github", "連携"],
@@ -574,6 +577,7 @@ export function modSettings(fleet) {
         (cx) => {
           fleet.section = id;
           if (id === "servers") refreshMachines(fleet, cx);
+          if (id === "lan") loadLan(fleet.panels[0],cx);
         },
         key === id ? "selected" : "quiet",
       ),
@@ -581,6 +585,7 @@ export function modSettings(fleet) {
   const display = appearance();
   if (key === "appearance") appearancePage(list, display, fleet);
   else if (key === "servers") serversPage(fleet, list);
+  else if (key === "lan") lanPage(fleet.panels[0], list);
   else {
     list.child(title(names[key])).child(card().child(showControl(key, display)));
     for (const [i, p] of fleet.panels.entries()) list.child(hostPage(fleet, p, i, key));
