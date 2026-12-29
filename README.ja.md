@@ -1,8 +1,8 @@
-# Herdr Pod 0.1.7
+# Herdr Pod 0.1.8
 
 [English](README.md) ・ **日本語**
 
-**0.1.7 の新機能**　[LAN の依頼](#lan-の依頼)は、双方ともボットが0件のまま使えます。更新前に[データをバックアップ](#017-への更新)してください。
+**0.1.8 の変更**　Windows 単独版で、Pod の初期化時に同梱の実行ファイルの場所を取得するようにしました。[更新手順](#018-への更新) ・ [LAN の依頼](#lan-の依頼)
 
 **Windows版 [Herdr Desktop](https://github.com/herdrdev/herdr-app) で、役割の違うAIボットを同じ会話に招き、仕事を分担できる非公式modです。**
 
@@ -30,6 +30,7 @@ Windows版Herdrで Herdr Pod 0.1.0 を撮影しました。会話と仕事は架
 
 | Herdr Pod | 参照した Orca と公開日（日本時間） | 取り込んだところ |
 | --- | --- | --- |
+| [0.1.8](https://github.com/microtaro/herdr-pod/compare/v0.1.7...v0.1.8)　2026-12-30 | Pod 独自の修正（Orca 1.4.326 を継続参照） | Windows 単独版で、Pod の初期化時に同梱の実行ファイルの場所を取得するようにしました。0.1.7 のショートカットとデータ形式は変わりません。 |
 | [0.1.7](https://github.com/microtaro/herdr-pod/compare/v0.1.6...v0.1.7)　2026-12-29 | [1.4.326](https://github.com/stablyai/orca/releases/tag/v1.4.326)　2026-12-29 | [Agent 設定](https://github.com/stablyai/orca/blob/v1.4.326/src/renderer/src/components/bots/settings-view/use-bot-agent-setup.ts)、[チャットの文字と幅](https://github.com/stablyai/orca/blob/v1.4.326/src/shared/native-chat/settings/native-chat-appearance-settings.ts)、[スヌーズ](https://github.com/stablyai/orca/blob/v1.4.326/src/shared/bots/items/bot-item-snooze.ts)、Worker の質問と承認待ちの表示を調整。下書きでは添付と今回だけの宛先を復元。Pod 独自の機能として、本人が送信内容を確認する LAN の依頼を追加しました。 |
 | [0.1.6](https://github.com/microtaro/herdr-pod/compare/v0.1.5...v0.1.6)　2026-12-29 | [1.4.326](https://github.com/stablyai/orca/releases/tag/v1.4.326)　2026-12-29 | [サーバーの追加](https://github.com/stablyai/orca/blob/v1.4.326/src/renderer/src/components/settings/runtime-environments/runtime-add-server-menu.tsx)、[別ホストのメンバー](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/groups/bot-group-remote.ts)、[Worker の状態](https://github.com/stablyai/orca/blob/v1.4.326/src/main/runtime/orchestration/federation/remote-owned/remote-owned-reads.ts)。[1.4.324 以降](https://github.com/stablyai/orca/compare/v1.4.324...v1.4.326)の質問とコード作業の既定、未回答の質問、履歴の送信範囲、連携先の有効化、オートメーション再実行の重複防止にも追従。日本語の直後に空白なしで指名できます。仕事への回答に元の質問が付き、同じホストの親から Worker へ最初の回答を残して訂正を送れます。接続には hc を使います。 |
 | [0.1.5](https://github.com/microtaro/herdr-pod/compare/v0.1.4...v0.1.5)　2026-12-29 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324)　2026-12-27 | [新規ボット](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/create/NewBotDialog.tsx)で Agent、モデル、[推論レベル](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/agent/AgentLaunchEffortColumn.tsx)、[権限](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/agent/AgentLaunchSetupFooter.tsx)をまとめて選べます。グループでは[宛先がない投稿](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/groups/BotGroupUnaskedLine.tsx)に案内を表示し、1体を指名するとそのメンバーの設定を変更できます。ボットや[フォルダー](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/folders/BotFolderIconPopover.tsx)の画像を選んでも入力中の名前が残ります。別ホストで依頼を拒否された場合は、その理由を表示します。 |
@@ -89,13 +90,13 @@ bash scripts/bots-mod.sh --install
 
 どちらも既定の配置先は `%USERPROFILE%\.config\herdr-app\mods\bots` です。既に同名のmodがある場合は上書きせずに止まります。
 
-### 0.1.7 への更新
+### 0.1.8 への更新
 
-仕事を終え、タイマーを停止して Herdr と Bots の端末を閉じ、常駐処理の終了を待ちます。[記録の保存先](#記録と権限)と以前の mod をバックアップします。画面の mod と各実行先の Rust 版プログラムを両方更新してください。0.1.7 は初回起動時に v58〜v60 のデータベースを v61 に更新します。0.1.6 は v61 を開けないので、以前の版に戻すときは更新前のバックアップが必要です。
+仕事を終え、タイマーを停止して Herdr と Bots の端末を閉じ、常駐処理の終了を待ちます。[記録の保存先](#記録と権限)と以前の mod をバックアップします。画面の mod と各実行先の Rust 版プログラムを両方更新してください。0.1.8 は 0.1.7 と同じ v61 を使います。初回起動時に v58〜v60 のデータベースを v61 に更新します。0.1.6 は v61 を開けないので、以前の版に戻すときは更新前のバックアップが必要です。
 
 1. 新しいソースを別のフォルダーに取得し、上記のビルドとチェックまで進めます。
 2. Windows の `%USERPROFILE%\.config\herdr-app` から `mods\bots` と `layouts\bots.json` を退避します。Bots Compact を使っていたら `mods\pod-side` と `layouts\bots-compact.json` も退避します。古いレイアウトを残すと Look に以前の項目が残ります。WSL の以前のソースも残してください。
-3. 新しい版を配置します。追加の実行先がある場合は、退避した `hosts.js` の設定を新しいファイルに反映します。Herdr を開き、ボットと会話を確認します。必要なら [Bots Compact](#左欄の行間を詰める任意) も再度追加します。
+3. 新しい版を配置します。追加の実行先がある場合は、退避した `hosts.js` の設定を新しいファイルに反映します。Windows 単独版では新しい `config.js` をそのまま使ってください。Herdr を開き、ボットと会話を確認します。必要なら [Bots Compact](#左欄の行間を詰める任意) も再度追加します。
 4. 以前の版に戻す場合は、Herdr と常駐処理を終了し、以前の mod、レイアウト、更新前の記録を一緒に戻します。
 
 ## 最初のグループチャット

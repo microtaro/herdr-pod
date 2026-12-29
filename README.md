@@ -1,8 +1,8 @@
-# Herdr Pod 0.1.7
+# Herdr Pod 0.1.8
 
 **English** · [日本語](README.ja.md)
 
-**New in 0.1.7** · [Exchange requests over the LAN](#lan-requests) even if neither person has created a bot. [Back up your data before upgrading](#upgrade-to-017).
+**New in 0.1.8** · When running on Windows, Pod now locates its bundled executable as the mod initializes. [Upgrade instructions](#upgrade-to-018) · [LAN requests](#lan-requests)
 
 **Give each AI bot a role, bring the team into a group chat and share work in [Herdr Desktop](https://github.com/herdrdev/herdr-app) for Windows.**
 
@@ -31,6 +31,7 @@ The interface runs in Herdr on Windows. Rust and [herdr-core (hc)](https://githu
 
 | Herdr Pod | Orca reference and release date (JST) | What we adopted |
 | --- | --- | --- |
+| [0.1.8](https://github.com/microtaro/herdr-pod/compare/v0.1.7...v0.1.8) · Dec 30, 2026 | Pod-specific fix · Orca 1.4.326 remains the reference | When running on Windows, Pod now locates its bundled executable as the mod initializes. Keyboard shortcuts and the database format are unchanged from 0.1.7. |
 | [0.1.7](https://github.com/microtaro/herdr-pod/compare/v0.1.6...v0.1.7) · Dec 29, 2026 | [1.4.326](https://github.com/stablyai/orca/releases/tag/v1.4.326) · Dec 29, 2026 | Refined [agent setup](https://github.com/stablyai/orca/blob/v1.4.326/src/renderer/src/components/bots/settings-view/use-bot-agent-setup.ts), [chat font and width](https://github.com/stablyai/orca/blob/v1.4.326/src/shared/native-chat/settings/native-chat-appearance-settings.ts), [snoozing](https://github.com/stablyai/orca/blob/v1.4.326/src/shared/bots/items/bot-item-snooze.ts), Worker questions and approval counts. Drafts remember attachments and one-time recipients. Pod adds optional person-to-person LAN requests with manual review. |
 | [0.1.6](https://github.com/microtaro/herdr-pod/compare/v0.1.5...v0.1.6) · Dec 29, 2026 | [1.4.326](https://github.com/stablyai/orca/releases/tag/v1.4.326) · Dec 29, 2026 | [Server setup](https://github.com/stablyai/orca/blob/v1.4.326/src/renderer/src/components/settings/runtime-environments/runtime-add-server-menu.tsx), [remote group members](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/groups/bot-group-remote.ts) and [remote Worker records](https://github.com/stablyai/orca/blob/v1.4.326/src/main/runtime/orchestration/federation/remote-owned/remote-owned-reads.ts) over hc. [Changes since 1.4.324](https://github.com/stablyai/orca/compare/v1.4.324...v1.4.326) include defaults for coding and questions, unanswered questions, the scope of shared group history, connector switches and duplicate protection for automation reruns. Mentions can follow Japanese text without a space. Item answers carry their questions, and a local coordinator can send a correction to a Worker without replacing its first answer. |
 | [0.1.5](https://github.com/microtaro/herdr-pod/compare/v0.1.4...v0.1.5) · Dec 29, 2026 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324) · Dec 27, 2026 | Choose the agent, model, [reasoning effort](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/agent/AgentLaunchEffortColumn.tsx) and [permissions](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/agent/AgentLaunchSetupFooter.tsx) in the [new bot dialog](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/create/NewBotDialog.tsx). Group chats flag [messages with no recipient](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/groups/BotGroupUnaskedLine.tsx) and show settings for a single recipient. Picking a bot or [folder](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/folders/BotFolderIconPopover.tsx) image preserves the name you typed. If a remote host rejects a request, Pod shows its reason. |
@@ -90,13 +91,13 @@ bash scripts/bots-mod.sh --install
 
 Both installers default to `%USERPROFILE%\.config\herdr-app\mods\bots`. They stop if that folder already exists.
 
-### Upgrade to 0.1.7
+### Upgrade to 0.1.8
 
-Finish any work, stop the timer, close Herdr and the Bots terminals, and wait for the background processes to exit. Back up the [data directory](#data-and-permissions) and the old mod. Update both the mod and the Rust executable on each host. On first launch, 0.1.7 upgrades v58–v60 databases to v61. Release 0.1.6 cannot open v61. Keep the backup for rollback.
+Finish any work, stop the timer, close Herdr and the Bots terminals, and wait for the background processes to exit. Back up the [data directory](#data-and-permissions) and the old mod. Update both the mod and the Rust executable on each host. Like 0.1.7, this release uses v61 and upgrades v58–v60 databases on first launch. Release 0.1.6 cannot open v61. Keep the backup for rollback.
 
 1. Get the new source in a separate folder. Run the build and checks above.
 2. Move `mods\bots` and `layouts\bots.json` out of `%USERPROFILE%\.config\herdr-app` on Windows. If you use Bots Compact, move `mods\pod-side` and `layouts\bots-compact.json` as well. Keeping an old layout leaves the old controls in Look. Keep the old WSL checkout if you used one.
-3. Install the new version. Transfer any additional host entries from your old `hosts.js` to the new file. Open Herdr, check your bots and conversations and reinstall [Bots Compact](#optional-compact-sidebar) if needed.
+3. Install the new version. Transfer any additional host entries from your old `hosts.js` to the new file. For Windows execution, keep the new `config.js`. Open Herdr, check your bots and conversations and reinstall [Bots Compact](#optional-compact-sidebar) if needed.
 4. To roll back, close Herdr, stop background processes and restore the old mods, layouts and pre-upgrade data together.
 
 ## Start a group chat

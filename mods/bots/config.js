@@ -1,3 +1,3 @@
-// Deployment replaces this with the absolute path for the selected host.
+// Windows bundles this executable in the mod. WSL installs an absolute path here.
 export const cli = "herdr-bots.exe";
 export const prefix = [];

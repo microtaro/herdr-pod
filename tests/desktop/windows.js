@@ -1,7 +1,7 @@
 // Exercise the same call and path conversion as the installed mod.
 import { View, div } from "gpui-kit";
 import { appHome, checking, writeTextFile } from "herdr";
-import { openRuntime, hostName, hostPath } from "./host.js";
+import { executionHosts, openRuntime, hostName, hostPath } from "./host.js";
 
 export default class WindowsVerification extends View {
   init(_, cx) {
@@ -13,6 +13,10 @@ export default class WindowsVerification extends View {
       try {
         const home = appHome();
         if (hostName() !== "Windows" || hostPath(home) !== home) throw Error("Windows path mismatch");
+        const [host] = executionHosts();
+        const file = home + "\\mods\\bots\\herdr-bots.exe";
+        if (host.cli !== file || host.key !== JSON.stringify([null, null, file, []]))
+          throw Error("Windows executable or saved host key changed");
         const role = "日本語 " + 'a"b\\'.repeat(5750);
         const created = await runtime.call("bot.save", { name: "長い入力", role });
         const profile = await runtime.call("profile", { bot: created.bot });

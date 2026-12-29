@@ -1,4 +1,4 @@
-import { exec, settings } from "herdr";
+import { appHome, exec, settings } from "herdr";
 import { connect } from "net";
 import { Runtime } from "./rpc.js";
 import { cli, prefix } from "./config.js";
@@ -12,8 +12,13 @@ export function hostName(target = null) {
   const distro = settings().wsl;
   return distro ? distro + " · WSL" : "Linux";
 }
+function primaryHost() {
+  // Resolve the bundled executable during view initialization, before catalog builds the host key.
+  const file = cli === "herdr-bots.exe" ? appHome() + "\\mods\\bots\\" + cli : cli;
+  return { primary: true, cli: file, prefix, name: hostName(), wsl: nativeWindows ? null : settings().wsl };
+}
 export function executionHosts() {
-  return catalog({ cli, prefix, name: hostName(), wsl: nativeWindows ? null : settings().wsl }, hosts);
+  return catalog(primaryHost(), hosts);
 }
 export function hostPath(file, target = null) {
   const drive = file.match(/^([a-z]):[\\/]/i);
@@ -31,11 +36,11 @@ export function hostPath(file, target = null) {
 }
 
 async function launch(target) {
-  const primary = !target || target.primary;
+  const primary = target.primary;
   if (primary && nativeWindows && settings().wsl)
     throw Error("Windows 版の Bots です。Machines の This computer を Windows に切り替えて再起動してください。");
-  const file = primary ? cli : target.cli;
-  const args = [...(primary ? prefix : target.prefix || []), "runtime"];
+  const file = target.cli;
+  const args = [...(target.prefix || []), "runtime"];
   const distro = !primary && target.wsl;
   const r = distro
     ? await exec(settings().wsl ? "/mnt/c/Windows/System32/wsl.exe" : "wsl.exe",
@@ -51,8 +56,13 @@ async function launch(target) {
   return value;
 }
 
+function localRuntime(target) {
+  const host = target && !target.machine ? target : primaryHost();
+  return new Runtime(() => launch(host), connect);
+}
+
 export function openRuntime(cx, changed, failed, target = null, shared = null) {
-  const local = shared || new Runtime(() => launch(target?.machine ? null : target), connect);
+  const local = shared || localRuntime(target);
   if (target?.machine) {
     const remote = new MachineRuntime(local, target, !shared);
     if (!shared) cx.spawn((c) => local.run(c, () => {}, () => {}));

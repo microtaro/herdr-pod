@@ -50,12 +50,6 @@ try {
         Copy-Item -LiteralPath (Join-Path $repo $file) -Destination $path
     }
     Copy-Item -LiteralPath $Binary -Destination "$mod\herdr-bots.exe"
-    $config = @'
-import { appHome } from "herdr";
-export const cli = appHome() + "\\mods\\bots\\herdr-bots.exe";
-export const prefix = [];
-'@
-    [IO.File]::WriteAllText("$mod\config.js", $config, $utf8)
     & $app check $mod | Out-Host
     if ($LASTEXITCODE) { throw 'herdr-app check failed' }
     Write-Output "Windows Bots destination: $dest"

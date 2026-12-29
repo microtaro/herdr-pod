@@ -286,7 +286,7 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
 <div class="sky">
   <section class="hero wrap" aria-labelledby="title">
     <div class="intro">
-      <p class="row kicker">Windows 版 Herdr Desktop 用 mod · 0.1.7</p>
+      <p class="row kicker">Windows 版 Herdr Desktop 用 mod · 0.1.8</p>
       <h1 id="title">Herdr に、<br><em>AI のチームを。</em></h1>
       <p class="desc">設計をソラに、実装をリクに、レビューをナギに。ひとつのグループでボット同士が相談し、進行役のミナがみんなの答えをまとめます。</p>
       <div class="intro-links">
@@ -339,6 +339,19 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
     <h2 id="changes-title">更新履歴と Orca Bots との違い</h2>
     <p>今後も Orca Bots の更新を定期的に確認し、Herdr Pod に取り込んだ機能と違いを記録していきます。日付は日本時間です。</p>
   </div>
+  <article class="release">
+    <div class="version">
+      <h3><a href="https://github.com/microtaro/herdr-pod/compare/v0.1.7...v0.1.8">Herdr Pod 0.1.8</a></h3>
+      <time datetime="2026-12-30">2026年12月30日</time>
+    </div>
+    <div class="adopted">
+      <p>Pod 独自の修正（Orca 1.4.326 を継続参照）</p>
+      <ul>
+        <li>Windows 単独版で、Pod の初期化時に同梱の実行ファイルの場所を取得するようにしました。</li>
+        <li>0.1.7 のショートカットとデータ形式は変わりません。<a href="https://github.com/microtaro/herdr-pod/blob/v0.1.8/README.ja.md#018-への更新">更新手順</a></li>
+      </ul>
+    </div>
+  </article>
   <article class="release">
     <div class="version">
       <h3><a href="https://github.com/microtaro/herdr-pod/compare/v0.1.6...v0.1.7">Herdr Pod 0.1.7</a></h3>
@@ -462,13 +475,13 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
       <summary>同僚と LAN で依頼や返信をやりとりするには</summary>
       <p>双方で「Mods 設定 → LAN の依頼 → 接続を設定」を開きます。片方が「LAN で待受」、もう片方が「相手に接続」を選び、互いの公開コードを確認して登録します。相手の PC を hc に追加する必要はありません。</p>
       <p>手入力には AI のログインも不要です。手元のボットに相談する場合は、自分で指示を入力します。ボットの回答は本人だけに表示され、相手には送信前に確認した本文だけが届きます。</p>
-      <p>同じ PC 上でボット0件の両者による送受信と、Windows と WSL の間での双方向の依頼を確認しました。社内 LAN 上の別々の PC では未確認です。<a href="https://github.com/microtaro/herdr-pod/blob/v0.1.7/README.ja.md#lan-の依頼">接続の手順と制限</a></p>
+      <p>同じ PC 上でボット0件の両者による送受信と、Windows と WSL の間での双方向の依頼を確認しました。社内 LAN 上の別々の PC では未確認です。<a href="https://github.com/microtaro/herdr-pod/blob/v0.1.8/README.ja.md#lan-の依頼">接続の手順と制限</a></p>
     </details>
     <details>
       <summary>複数ホストと GitHub の使い方・確認範囲</summary>
       <p>「Mods 設定 → サーバー → ＋ サーバーを追加」から、登録済みの hc、SSH、同じ PC の WSL または Windows を選びます。相手を確認して「導入して接続」を押します。導入済みなら実行ファイルのパスを指定して「接続」を押します。異なる OS や CPU で相手用の実行ファイルが手元にない場合は、相手側の Rust ビルド環境を使います。同じ PC の Windows と WSL で両方向の接続を確認しました。別の PC との接続は未確認です。</p>
       <p>左欄の「GitHub」から「仕事」を開き、Issue や PR を選んで「ボットに送る」を押します。コメントの受信は「Mods 設定 → Bots → ボット名 → コネクター（連携）」から GitHub を追加します。初期設定では実行前と返信前に内容を確認します。</p>
-      <p>実際の GitHub で PR 一覧の取得と接続設定を確認しました。0.1.5 では非公開 Issue への承認付き返信1件を GitHub で確認しました。0.1.6 では実際の Codex が模擬メンションに答え、手元の試験用プログラムが自動返信を受け取りました。Projects とイベントにも試験データを使いました。 <a href="https://github.com/microtaro/herdr-pod/blob/v0.1.7/README.ja.md#github-連携">設定方法と確認範囲</a></p>
+      <p>実際の GitHub で PR 一覧の取得と接続設定を確認しました。0.1.5 では非公開 Issue への承認付き返信1件を GitHub で確認しました。0.1.6 では実際の Codex が模擬メンションに答え、手元の試験用プログラムが自動返信を受け取りました。Projects とイベントにも試験データを使いました。 <a href="https://github.com/microtaro/herdr-pod/blob/v0.1.8/README.ja.md#github-連携">設定方法と確認範囲</a></p>
     </details>
   </aside>
 </section>
@@ -564,7 +577,7 @@ cd herdr-pod
   <div class="below">
     <h3>最初の会話を始める</h3>
     <p>「＋ 新規ボット」で役割の違う二人を作り、「＋ グループチャット」で選びます。宛先を「全員」にしたら、タイマーの最初の画面について二人に聞いてみましょう。</p>
-    <a href="https://github.com/microtaro/herdr-pod/blob/v0.1.7/README.ja.md#記録と権限">保存先や権限について README で確認する ↗</a>
+    <a href="https://github.com/microtaro/herdr-pod/blob/v0.1.8/README.ja.md#記録と権限">保存先や権限について README で確認する ↗</a>
   </div>
 </section>
 <div class="sky">
