@@ -12,17 +12,25 @@ const ROUTES: &str = "SELECT r.*, a.login, a.default_bot, b.name, b.paused, b.ar
 pub fn summary(db: &Store) -> Result<V> {
     db.one("SELECT count(*) AS connected,
         count(*) FILTER (WHERE error!='') AS errors,
-        (SELECT count(*) FROM github_inbox i WHERE state IN ('pending','posting')
-         OR (state='running' AND EXISTS (SELECT 1 FROM messages WHERE reply_to=i.message AND role='agent'))) AS pending
-        FROM github_routes",[])
+        (SELECT count(*) FROM github_inbox i JOIN github_routes g ON i.route=g.id WHERE g.enabled=1 AND (state IN ('pending','posting')
+         OR (state='running' AND EXISTS (SELECT 1 FROM messages WHERE reply_to=i.message AND role='agent')))) AS pending
+        FROM github_routes WHERE enabled=1",[])
 }
 
 pub fn settings(db: &Store, bot: &str) -> Result<V> {
-    let repos=db.rows("SELECT repo_id AS repositoryId, repo AS fullName,handle FROM github_routes WHERE bot=? ORDER BY id",[bot])?;
+    let repos=db.rows("SELECT repo_id AS repositoryId, repo AS fullName,handle FROM github_routes WHERE bot=? AND enabled=1 ORDER BY id",[bot])?;
+    let removed = db
+        .rows(
+            "SELECT repo_id FROM github_routes WHERE bot=? AND enabled=0 ORDER BY id",
+            [bot],
+        )?
+        .into_iter()
+        .map(|r| r["repo_id"].clone())
+        .collect::<Vec<_>>();
     Ok(if repos.is_empty() {
         V::Null
     } else {
-        json!({"repositories":repos,"removedInstallationIds":[]})
+        json!({"repositories":repos,"removedInstallationIds":removed})
     })
 }
 
@@ -30,8 +38,18 @@ pub(super) fn accounts(db: &Store) -> Result<Vec<V>> {
     db.rows("SELECT user_id AS userId,login,default_bot AS defaultBotId FROM github_accounts ORDER BY rowid",[])
 }
 
-fn state(db: &Store) -> Result<V> {
-    let (gh, user) = api::signed_in();
+fn signed_out() -> V {
+    json!({"ok":false,"error":"signed_out"})
+}
+
+fn state(db: &Store, include_local: bool) -> Result<V> {
+    // The desktop can manage saved routes even while gh is unavailable.
+    let (gh, user) = match api::signed_in() {
+        Ok((_, V::Null)) if !include_local => return Ok(signed_out()),
+        Ok((gh, user)) => (Some(gh), user),
+        Err(_) if include_local => (None, V::Null),
+        Err(e) => return Err(e),
+    };
     let mut accounts = accounts(db)?;
     let mut routes = db.rows(&format!("{ROUTES} ORDER BY r.id"), [])?;
     let mut installations = vec![];
@@ -50,11 +68,13 @@ fn state(db: &Store) -> Result<V> {
         r["members"] = serde_json::from_str(r.s("members"))?;
     }
     let account = accounts.iter().find(|a| a["userId"] == user["userId"]);
-    Ok(
-        json!({"ok":true,"value":{"gh":gh,"current":user,"account":account,"accounts":accounts,
+    let mut state = json!({"ok":true,"value":{"installUrl":"https://cli.github.com/","current":user,"account":account,"accounts":accounts,
         "installations":installations,"defaultBotId":account.map(|a|&a["defaultBotId"]),
-        "routes":routes,"transport":"gh","mention":"@herdr-pod"}}),
-    )
+        "routes":routes,"transport":"gh","mention":"@herdr-pod"}});
+    if let Some(gh) = gh {
+        state["value"]["gh"] = json!(gh);
+    }
+    Ok(state)
 }
 
 fn link(db: &Store, p: &V) -> Result<V> {
@@ -110,7 +130,7 @@ fn link(db: &Store, p: &V) -> Result<V> {
             "このリポジトリでは別のボットがこの呼び名を使っています");
         db.exec("INSERT INTO github_routes(owner,repo_id,repo,bot,handle,members,auto_run,auto_post,created,since)
               VALUES(?,?,?,?,?,?,?,?,?,?)
-              ON CONFLICT(owner,repo_id,bot) DO UPDATE SET repo=excluded.repo,handle=excluded.handle,
+              ON CONFLICT(owner,repo_id,bot) DO UPDATE SET enabled=1,repo=excluded.repo,handle=excluded.handle,
               members=excluded.members,auto_run=excluded.auto_run,auto_post=excluded.auto_post,
               since=excluded.since,created=excluded.created,next_check=0,error=''",
               params![owner,id,full,b["id"],handle,members,p.yes("autoRun"),p.yes("autoPost"),since,since])?;
@@ -120,8 +140,24 @@ fn link(db: &Store, p: &V) -> Result<V> {
 }
 
 fn change(db: &Store, op: &str, p: &V) -> Result<V> {
+    if op == "setDefaultBot" {
+        let bot = p
+            .get("botId")
+            .or_else(|| p.get("bot"))
+            .context("ボットか解除を指定してください")?;
+        ensure!(
+            bot.is_null() || bot.as_str().is_some_and(|id| !id.is_empty()),
+            "ボットを確認してください"
+        );
+    }
     let owner = if p["userId"].is_string() {
         p["userId"].clone()
+    } else if matches!(op, "unlink" | "setDefaultBot") {
+        let (_, user) = api::signed_in()?;
+        if user.is_null() {
+            return Ok(signed_out());
+        }
+        user["userId"].clone()
     } else {
         api::user(None)?["userId"].clone()
     };
@@ -172,7 +208,12 @@ fn change(db: &Store, op: &str, p: &V) -> Result<V> {
         }
         _ => bail!("操作が不正です"),
     }
-    Ok(json!({"ok":true,"value":{}}))
+    // JSON omits the undefined result of unlink and setDefaultBot.
+    Ok(if op == "remove" {
+        json!({"ok":true,"value":{}})
+    } else {
+        json!({"ok":true})
+    })
 }
 
 pub fn call(db: &Store, op: &str, p: &V) -> Result<V> {
@@ -183,9 +224,13 @@ pub fn call(db: &Store, op: &str, p: &V) -> Result<V> {
         ensure!(db.features()?.github, "この実行先の GitHub 連携はオフです");
     }
     match op {
-        "state" => return state(db),
+        "state" => return state(db, p.yes("includeLocal")),
         "users" => {
-            let user = api::user(Some(p.s("query").trim().trim_start_matches('@')))?;
+            let user = match api::user(Some(p.s("query").trim().trim_start_matches('@'))) {
+                Ok(u) => u,
+                Err(e) if e.is::<api::SignedOut>() => return Ok(signed_out()),
+                Err(e) => return Err(e),
+            };
             return Ok(
                 json!({"ok":true,"value":{"members":[{"id":user["userId"],"name":user["login"]}],"complete":true}}),
             );
@@ -218,7 +263,10 @@ pub fn due(db: &Store) -> Result<bool> {
     let flags = db.features()?;
     Ok(flags.github
         && flags.bots
-        && db.has("SELECT 1 FROM github_routes WHERE next_check<=?", [now()])?)
+        && db.has(
+            "SELECT 1 FROM github_routes WHERE enabled=1 AND next_check<=?",
+            [now()],
+        )?)
 }
 
 // The periodic desktop tick and the optional hc timer use the same lock and
@@ -238,4 +286,35 @@ pub fn background(db: &Store) {
         }
         CHECKING.store(false, std::sync::atomic::Ordering::Release);
     });
+}
+
+// gh routes expose a repository's numeric id as the installation id.
+// A per-bot switch preserves the account, other repositories and the inbox.
+pub fn connection(db: &Store, p: &V) -> Result<V> {
+    ensure!(
+        p["source"] == "github" && p["on"].is_boolean(),
+        "GitHub の登録先を選んでください"
+    );
+    let bot = p.field("bot", 128)?;
+    let id = p.field("id", 128)?;
+    ensure!(
+        db.has(
+            "SELECT 1 FROM github_routes WHERE bot=? AND repo_id=?",
+            params![bot, id]
+        )?,
+        "接続先がありません"
+    );
+    let enabled = p.yes("on");
+    if enabled {
+        ensure!(db.features()?.github, "GitHub 連携はオフです");
+    }
+    if db.exec("UPDATE github_routes SET enabled=?,members='[]',next_check=0 WHERE bot=? AND repo_id=? AND enabled<>?1",params![enabled,bot,id])?>0{
+        let last=!db.has("SELECT 1 FROM github_routes WHERE bot=? AND enabled=1",[bot])?;
+        let mut prefs:V=serde_json::from_str(db.bot(bot)?.s("preferences"))?;
+        if let Some(rows)=prefs["members"].as_array_mut(){
+            rows.retain(|m|m["source"]!="github" || (!last&&m["workspaceId"]!=id));
+        }
+        db.exec("UPDATE bots SET preferences=?,revision=revision+1 WHERE id=?",params![prefs,bot])?;
+    }
+    Ok(json!({"bot":catalog::record(db,&p["bot"])?}))
 }

@@ -5,7 +5,7 @@ use super::*;
 const PAGE_LIMIT: usize = 1024 * 1024;
 const REPLY_LIMIT: usize = 512 * 1024 - r#","replies":[]"#.len();
 
-fn head(text: &str, budget: usize) -> &str {
+pub(crate) fn head(text: &str, budget: usize) -> &str {
     let mut len = 0;
     for (i, c) in text.char_indices() {
         len += c.len_utf16();
@@ -26,6 +26,17 @@ fn answer(turn: &mut V, budget: &mut usize) {
 
 fn present(post: &mut V, budget: &mut usize) {
     post.as_object_mut().unwrap().remove("mailFollowUp");
+    if let Some(asks) = post.get_mut("remoteAsks").and_then(V::as_array_mut) {
+        for ask in asks {
+            if let Some(text) = ask["reply"]["text"].as_str() {
+                let saved = head(text, 16_000.min(*budget));
+                *budget -= saved.encode_utf16().count();
+                if saved.len() < text.len() {
+                    ask["reply"] = json!({"kind":"answer","text":saved,"truncated":true});
+                }
+            }
+        }
+    }
     for turn in post["turns"].as_array_mut().unwrap() {
         answer(turn, budget);
         if let Some(reply) = turn["reply"].as_str() {
@@ -209,6 +220,9 @@ pub(crate) fn desktop(db: &Store, seat: &V, p: &V) -> Result<Vec<V>> {
     for mut m in rows {
         if let Some(post) = entries.get(&m.n("id")) {
             m["body"] = post["text"].clone();
+            if let Some(asks) = post.get("remoteAsks") {
+                m["remoteAsks"] = asks.clone();
+            }
             if post["author"]["kind"] == "bot" {
                 if post.yes("fromItems") {
                     m["role"] = json!("notice");
@@ -232,6 +246,32 @@ pub(crate) fn desktop(db: &Store, seat: &V, p: &V) -> Result<Vec<V>> {
             continue;
         }
         out.push(m);
+    }
+    // A cross-host answer may arrive after its question left this page.
+    // Read the public room line only, never the peer's prompt or envelope.
+    let mut budget = REPLY_LIMIT;
+    for prior in db.rows(
+        "SELECT DISTINCT q.post,substr(l.text,1,240) AS question
+         FROM peer_questions q JOIN room_lines l ON l.id=q.post
+         JOIN chats c ON c.id=l.chat WHERE q.answer_after IN (SELECT value FROM json_each(?1))
+           AND c.room=?2 AND l.sequence<?3 ORDER BY q.post DESC LIMIT 40",
+        params![ids, rid, start],
+    )? {
+        for a in peer::asks(db, prior.n("post"))? {
+            let Some(anchor) = out.iter_mut().find(|m| m["id"] == a["answerAfter"]) else {
+                continue;
+            };
+            let linked = json!({"id":prior["post"],"text":prior["question"],"ask":a});
+            let len = serde_json::to_vec(&linked)?.len() + 1;
+            if len > budget {
+                continue;
+            }
+            budget -= len;
+            if !anchor["priorAnswers"].is_array() {
+                anchor["priorAnswers"] = json!([]);
+            }
+            anchor["priorAnswers"].as_array_mut().unwrap().push(linked);
+        }
     }
     if let Some(row) = out.first_mut() {
         row["roomPage"] = json!(true);

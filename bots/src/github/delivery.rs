@@ -3,7 +3,7 @@ use super::*;
 const ENTRY:&str="SELECT i.*, r.repo,r.repo_id,r.bot,r.owner,r.handle,r.members,r.auto_post,r.auto_run,
  r.created AS connected,b.name, m.delivery, m.error AS deliveryError,
  (SELECT body FROM messages WHERE reply_to=i.message AND role='agent' AND chat=i.chat ORDER BY id DESC LIMIT 1) AS answer
- FROM github_inbox i JOIN github_routes r ON r.id=i.route JOIN bots b ON b.id=r.bot
+ FROM github_inbox i JOIN github_routes r ON r.id=i.route AND r.enabled=1 JOIN bots b ON b.id=r.bot
  LEFT JOIN messages m ON m.id=i.message";
 
 pub(super) fn list(db: &Store, p: &V) -> Result<V> {

@@ -286,7 +286,7 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
 <div class="sky">
   <section class="hero wrap" aria-labelledby="title">
     <div class="intro">
-      <p class="row kicker">Herdr Desktop mod for Windows · 0.1.5</p>
+      <p class="row kicker">Herdr Desktop mod for Windows · 0.1.6</p>
       <h1 id="title">Your AI team <br><em>in Herdr.</em></h1>
       <p class="desc">Sora designs, Riku builds, and Nagi reviews. They talk to each other in one group chat, and Mina brings their answers together.</p>
       <div class="intro-links">
@@ -339,6 +339,21 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
     <h2 id="changes-title">Release history and differences from Orca Bots</h2>
     <p>We plan to check new Orca Bots releases regularly and record what we bring to Herdr Pod. Dates use Japan Standard Time.</p>
   </div>
+  <article class="release">
+    <div class="version">
+      <h3><a href="https://github.com/microtaro/herdr-pod/compare/v0.1.5...v0.1.6">Herdr Pod 0.1.6</a></h3>
+      <time datetime="2026-12-29">December 29, 2026</time>
+    </div>
+    <div class="adopted">
+      <p>Based on <a href="https://github.com/stablyai/orca/releases/tag/v1.4.326">Orca 1.4.326</a> (December 29, 2026) </p>
+      <ul>
+        <li>Choose an hc machine in <a href="https://github.com/stablyai/orca/blob/v1.4.326/src/renderer/src/components/settings/runtime-environments/runtime-add-server-menu.tsx">server setup</a> and install Pod on the other host. Renaming a machine in hc keeps the group and draft.</li>
+        <li>Invite <a href="https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/groups/bot-group-remote.ts">bots from other hosts</a>. Assign work to a remote Worker, answer questions and read reports in the same window.</li>
+        <li>Following <a href="https://github.com/stablyai/orca/compare/v1.4.324...v1.4.326">Orca’s changes</a>, Pod shows pending questions, limits shared chat history, supports connector switches and prevents duplicate automation reruns.</li>
+        <li>Type <code>担当は@Mina</code> without a space to call Mina. Replies on a work item include the original questions. You can also send a correction to a local Worker and keep the first answer.</li>
+      </ul>
+    </div>
+  </article>
   <article class="release">
     <div class="version">
       <h3><a href="https://github.com/microtaro/herdr-pod/compare/v0.1.4...v0.1.5">Herdr Pod 0.1.5</a></h3>
@@ -426,12 +441,12 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
   <aside class="limits" aria-labelledby="limits-title">
     <h3 id="limits-title">External integrations are partial</h3>
     <p>Herdr Pod checks GitHub through the signed-in gh CLI about once a minute while the Bots tab is open. It uses @herdr-pod for requests. Orca Cloud account sharing and invitations, instant delivery via the GitHub App, and dedicated Slack, Discord, Linear and Google integrations are unavailable.</p>
-    <p>All members of a group and its Workers must run on the same host.</p>
+    <p>Orca groups use paired runtimes. Pod uses a direct hc connection over SSH or <code>--via</code>. Images stay on the sending host. The group stop button cannot cancel an AI turn already running on a different host.</p>
     <details>
       <summary>How to use multiple hosts and GitHub, and what we tested</summary>
-      <p>Build the same version of Herdr Pod on each additional host. Add the host and the executable path to <code>hosts.js</code> in the Windows mod folder. We switched between Windows and WSL on one screen. We tested hc reconnection between sessions on one PC. A second physical PC remains untested.</p>
+      <p>Go to <span lang="ja">Mods 設定 → サーバー → ＋ サーバーを追加</span>. Select an hc machine, SSH, Windows or WSL. Check the target and choose <span lang="ja">導入して接続</span> to install and connect. If Pod is already installed, enter its path and connect. For another OS or CPU, Pod needs a matching binary or a Rust build environment on that host. We tested both directions between Windows and WSL on one PC. A separate PC remains untested.</p>
       <p>Open GitHub in the sidebar. Select a task under <span lang="ja">仕事</span> and click <span lang="ja">ボットに送る</span> to send it to a bot. To receive requests in comments, open <span lang="ja">Mods 設定</span> → Bots, choose a bot and add GitHub under <span lang="ja">コネクター（連携）</span>. By default you review each request before it runs and each reply before it goes out.</p>
-      <p>We used live GitHub accounts for pull request lists and connection settings. Pod posted one reply to a private issue, which we verified on GitHub. We used test data for incoming mentions, Projects, events and automatic posting. <a href="https://github.com/microtaro/herdr-pod/blob/v0.1.5/README.md#github">Setup and testing notes</a></p>
+      <p>We used live GitHub accounts for pull request lists and connection settings. We verified an approved reply to a private issue during 0.1.5 testing. In 0.1.6, a real Codex session answered a simulated mention. We checked automatic posting with an offline GitHub test. Projects and events used test data. <a href="https://github.com/microtaro/herdr-pod/blob/v0.1.6/README.md#github">Setup and testing notes</a></p>
     </details>
   </aside>
 </section>
@@ -527,7 +542,7 @@ cd herdr-pod
   <div class="below">
     <h3>Start a conversation</h3>
     <p>Use <span lang="ja">「＋ 新規ボット」</span> (New bot) to create two bots with different roles. Select both under <span lang="ja">「＋ グループチャット」</span> (Group chat). Choose <span lang="ja">「全員」</span> (Everyone) and ask what the first screen of a focus timer should look like.</p>
-    <a href="https://github.com/microtaro/herdr-pod/blob/v0.1.5/README.md#data-and-permissions">Storage and permissions in the README ↗</a>
+    <a href="https://github.com/microtaro/herdr-pod/blob/v0.1.6/README.md#data-and-permissions">Storage and permissions in the README ↗</a>
   </div>
 </section>
 <div class="sky">

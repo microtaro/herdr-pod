@@ -1,3 +1,4 @@
+import { otherBots, askLabel } from "./remote-members.js";
 import { threadSwitch } from "./thread-tabs.js";
 import { openSchedule } from "./automation-editor.js";
 import { rightFrame, fileList, chatList } from "./panel-tabs.js";
@@ -12,6 +13,7 @@ import {
   section,
   defaultFolded,
   groupItems,
+  itemPreview,
   activityAt,
   states,
   eventNames,
@@ -878,6 +880,7 @@ function list(v, pane) {
         ).font_semibold(),
         () => {
           v.foldItems[key] = !folded;
+          if (!folded) v.openedItemGroups.delete(key);
         },
       ),
     );
@@ -897,7 +900,8 @@ function list(v, pane) {
           "raised",
         ).tooltip(a.description || detail),
       );
-    for (const x of matches) {
+    const preview = itemPreview(matches.length, v.openedItemGroups.has(key), search);
+    for (const x of matches.slice(0, preview.shown)) {
       const question = data.questions.find((q) => q.item === x.id);
       const proposal = data.requests?.find((r) => r.item === x.id);
       if (proposal)
@@ -925,6 +929,17 @@ function list(v, pane) {
       if (group === "snoozed") entry.child(small(dateTime(x.snoozed)));
       pane.child(button("task-" + x.id, entry, (cx) => v.detail(cx, x.id)).tooltip(x.goal || x.title));
     }
+    if (preview.more || preview.fewer)
+      pane.child(
+        button(
+          "item-preview-" + group,
+          preview.more ? "さらに " + preview.more + " 件を表示" : "表示を減らす",
+          () => {
+            if (preview.more) v.openedItemGroups.add(key);
+            else v.openedItemGroups.delete(key);
+          },
+        ),
+      );
   }
   workers(v, pane);
   if (
@@ -1192,6 +1207,18 @@ function detail(v, pane, x) {
       );
   pane.child(small("完了の条件")).child(div().child(x.goal || "未設定"));
   if (x.reason) pane.child(small(x.reason));
+  const remoteResult =
+    x.state === "needs_you" &&
+    [...(data.events || [])].reverse().find((e) => e.item === x.id && e.kind.startsWith("peer."));
+  if (remoteResult && ["peer.report", "peer.failed"].includes(remoteResult.kind)) {
+    const failed = remoteResult.kind === "peer.failed";
+    pane.child(
+      card()
+        .child(title(failed ? "Worker の停止理由" : "Worker の報告"))
+        .child(small(remoteResult.actor + "  ·  " + dateTime(remoteResult.created)))
+        .child(div().child(remoteResult.body)),
+    );
+  }
   if (qs.length) pane.child(ask(v, x, qs));
   for (const req of data.requests?.filter((r) => r.item === x.id) || []) {
     const by = data.chats.find((c) => c.id === req.chat);
@@ -1263,13 +1290,116 @@ function detail(v, pane, x) {
   if (!x.personal && x.state === "planned")
     pane.child(button("send-task", "この仕事を依頼する", (cx) => doItem(cx, "send"), "primary"));
   const project = v.data.workspaces?.find((w) => w.chat === x.chat)?.folder || bot.project;
-  if (!x.personal && !closed) {
+  const remoteWork = data.peerWorkers?.find((q) => q.item === x.id && !q.finished);
+  if (remoteWork) {
+    const q = remoteWork,
+      status = q.observation,
+      box = card()
+        .child(
+          title(
+            q.member.name === q.member.computer
+              ? "Worker · " + q.member.name
+              : q.member.name + " · " + q.member.computer,
+          ),
+        )
+        .child(
+          small(
+            q.stopped
+              ? "停止を確認中"
+              : q.reachable === 0
+                ? "切断中"
+                : status?.question
+                  ? "回答待ち"
+                  : status?.approval
+                    ? "操作の許可待ち"
+                    : status
+                      ? "実行中"
+                      : askLabel(q),
+          ),
+        );
+    if (q.observed) box.child(small("最終確認  " + dateTime(q.observed)));
+    if (status?.progress) box.child(small(status.progress));
+    const target = v.fleet.panels.find((p) => p.host.environmentId === q.member.environmentId);
+    if (status?.question && !q.stopped) {
+      const { message, body } = status.question;
+      const key = q.requestId + "/" + message;
+      if (v.peerQuestion !== key) {
+        v.peerQuestion = key;
+        i.peerAnswer.set_value("");
+      }
+      box.child(small(body));
+      if (q.responseError) box.child(small(q.responseError, theme().blocked));
+      if (q.responding) box.child(small("回答を送信中…"));
+      else
+        box.child(field(i.peerAnswer)).child(
+          button(
+            "peer-answer",
+            "回答を送信",
+            (cx) => {
+              const text = i.peerAnswer.value().trim();
+              if (text) v.request(cx, "peer.respond", { requestId: q.requestId, message, body: text });
+            },
+            "primary",
+          ),
+        );
+    }
+    if (
+      status?.worker &&
+      target?.ready &&
+      !target.offline &&
+      target.data.chats?.some((c) => c.id === status.worker)
+    )
+      box.child(
+        button("peer-open", "実行先で Worker を開く", (c) => v.fleet.activate(target, c, status.worker)),
+      );
+    if (!q.stopped)
+      box.child(
+        button("peer-stop", "Worker を停止", (cx) =>
+          v.confirmAction(
+            cx,
+            "peer.stopWorker",
+            { requestId: q.requestId },
+            "相手の Worker を停止しますか？",
+          ),
+        ),
+      );
+    pane.child(box);
+  }
+  if (!x.personal && !closed && !remoteWork) {
     pane.child(
       button("worker", "＋ Worker を起動", () => {
         v.picker = v.picker === "worker" ? "" : "worker";
       }),
     );
     if (v.picker === "worker") {
+      const remote = otherBots(v);
+      if (remote.length) {
+        const box = card().child(small("別のサーバーで実行"));
+        for (const b of remote)
+          box.child(
+            button("delegate-" + b.id, b.name + " · " + b.computer, (cx) => {
+              v.picker = "";
+              v.confirmAction(
+                cx,
+                "peer.delegate",
+                {
+                  item: x.id,
+                  revision: x.revision,
+                  name: b.name,
+                  botId: b.botId,
+                  environmentId: b.environmentId,
+                  chatSessionId: b.chatSessionId,
+                  body: i.spec.value().trim() || x.goal || x.description || x.title,
+                },
+                b.computer +
+                  " の " +
+                  b.name +
+                  " に仕事名と依頼文を送り、相手の作業場所で Worker を起動しますか？",
+              );
+            }),
+          );
+        pane.child(box);
+      }
       v.workerPlacement ||= "current";
       pane.child(
         card()
@@ -1351,12 +1481,24 @@ function detail(v, pane, x) {
           small(
             dateTime(e.created) +
               "  " +
-              (who?.title || "あなた") +
+              (who?.title || (e.kind.startsWith("peer.") && e.actor !== "owner" ? e.actor : "あなた")) +
               "  ·  " +
-              (eventNames[e.kind] || { edit: "編集", failure: "失敗", decline: "見送り" }[e.kind] || e.kind),
+              (eventNames[e.kind] ||
+                {
+                  edit: "編集",
+                  failure: "失敗",
+                  decline: "見送り",
+                  "peer.delegated": "別のサーバーへ依頼",
+                  "peer.failed": "作業停止",
+                  "peer.report": "Worker の報告",
+                  "peer.reply": "Worker への回答",
+                }[e.kind] ||
+                e.kind),
           ),
         )
-        .child(div().child(e.kind === "state" ? names[e.body] : e.body)),
+        .when(e !== remoteResult || !["peer.report", "peer.failed"].includes(e.kind), (row) =>
+          row.child(div().child(e.kind === "state" ? names[e.body] : e.body)),
+        ),
     );
   }
   if (!closed)

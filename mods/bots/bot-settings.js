@@ -1,6 +1,7 @@
+import { serversPage, refreshMachines } from "./servers.js";
 import { beginFolder } from "./folders.js";
 import { div } from "gpui-kit";
-import { run, shared, openOverlay, closeOverlay, props, layouts } from "herdr";
+import { run, shared, openOverlay, closeOverlay, layouts } from "herdr";
 import { row, col, card, fill, button, small, clip, title, scroll, avatar, line, theme } from "./ui.js";
 import { registry, providers, accountGroups, connectorSummary } from "./connector-catalog.js";
 import { heights } from "./preferences.js";
@@ -18,7 +19,7 @@ export function openModSettings() {
 // temporary window and reopen the originating settings section on return.
 function settingsEditor(fleet, p, shortcut, botId) {
   if (fleet.openingProfile || p.busy || p.offline) return;
-  const id = String(props().overlay);
+  const id = String(fleet.overlayId);
   openOverlay({
     kind: "window",
     mod: "bots",
@@ -47,7 +48,11 @@ export function loadSettings(panel, cx) {
       panel.offline = false;
       panel.inventoryError = "";
       const fleet = panel.fleet;
-      if (fleet.shortcut && !fleet.started && fleet.active === panel) {
+      if (panel.host.primary) {
+        fleet.syncServers(inventory.servers, c);
+        if (fleet.section === "servers" && !fleet.machines) refreshMachines(fleet, c);
+      }
+      if (!panel.closed && !fleet.waitingHost && fleet.shortcut && !fleet.started && fleet.active === panel) {
         fleet.started = true;
         if (fleet.shortcut === "github") openGitHub(panel, c);
         else if (fleet.shortcut === "profile") {
@@ -250,6 +255,7 @@ function confirmUnlink(fleet, root, list, t) {
 
 const pages = [
   ["appearance", "表示"],
+  ["servers", "サーバー"],
   ["bots", "Bots"],
   ["automations", "オートメーション"],
   ["github", "連携"],
@@ -293,7 +299,7 @@ function showControl(key, display) {
   );
 }
 
-function appearancePage(list, display) {
+function appearancePage(list, display, fleet) {
   const hasCompact = shared("layout") === "bots-compact";
   const box = card()
     .gap(11)
@@ -347,7 +353,7 @@ function appearancePage(list, display) {
           "use-compact",
           "Bots Compact に切り替える",
           () => {
-            closeOverlay(String(props().overlay));
+            closeOverlay(String(fleet.overlayId));
             run("layout.switch", { name: "bots-compact" });
           },
           "raised",
@@ -358,6 +364,22 @@ function appearancePage(list, display) {
 }
 
 function botsPage(fleet, p, index, box) {
+  if (p.data.workDefaults) {
+    for (const [key, label, yes, no] of [
+      ["codeWork", "コード作業に Worker を使う", "workers", "self"],
+      ["questions", "仕事と質問をタスクに記録する", "needs-you", "chat"],
+    ]) {
+      const checked = p.data.workDefaults[key] === yes;
+      box.child(
+        toggle("defaults-" + index + "-" + key, label, checked, (cx) =>
+          p.request(cx, "mods.workDefaults", { [key]: checked ? no : yes }, (d) => {
+            p.data.workDefaults = d;
+          }),
+        ),
+      );
+    }
+    box.child(small("このサーバーの既定です。個別の設定が優先されます。"));
+  }
   if (p.data.bots.length) {
     box.child(line()).child(small("ボット名を選ぶと、個別設定と連携を変更できます。"));
     for (const b of p.data.bots) {
@@ -413,8 +435,8 @@ function githubPage(fleet, p, index, box) {
             "接続を確認",
             (c) => {
               p.verified = null;
-              p.request(c, "bots.github.state", {}, (r) => {
-                p.verified = r.value.current || {};
+              p.request(c, "bots.github.state", { includeLocal: true }, (r) => {
+                p.verified = r.value.current || { gh: r.value.gh };
               });
             },
             "raised",
@@ -429,7 +451,11 @@ function githubPage(fleet, p, index, box) {
         small(
           p.verified.login
             ? "gh で @" + p.verified.login + " としてログイン中"
-            : "この実行先の gh でサインインを確認してください。",
+            : p.verified.gh === "missing"
+              ? "実行先に gh がありません。"
+              : p.verified.gh === "signed-out"
+                ? "この実行先の gh でサインインを確認してください。"
+                : "GitHub への接続を確認できませんでした。",
           p.verified.login ? theme().done : theme().blocked,
         ),
       );
@@ -518,6 +544,7 @@ export function modSettings(fleet) {
     const label = "最新の状態を再取得";
     head.child(
       button("settings-refresh", "↻", (c) => {
+        if (key === "servers") refreshMachines(fleet, c);
         for (const p of fleet.panels) {
           p.verified = null;
           loadSettings(p, c);
@@ -532,7 +559,7 @@ export function modSettings(fleet) {
     );
   }
   root
-    .child(head.child(button("settings-close", "閉じる", () => closeOverlay(String(props().overlay)))))
+    .child(head.child(button("settings-close", "閉じる", () => closeOverlay(String(fleet.overlayId)))))
     .child(line());
   const list = scroll("mods-settings-" + key)
     .gap(12)
@@ -544,14 +571,16 @@ export function modSettings(fleet) {
       button(
         "page-" + id,
         label,
-        () => {
+        (cx) => {
           fleet.section = id;
+          if (id === "servers") refreshMachines(fleet, cx);
         },
         key === id ? "selected" : "quiet",
       ),
     );
   const display = appearance();
-  if (key === "appearance") appearancePage(list, display);
+  if (key === "appearance") appearancePage(list, display, fleet);
+  else if (key === "servers") serversPage(fleet, list);
   else {
     list.child(title(names[key])).child(card().child(showControl(key, display)));
     for (const [i, p] of fleet.panels.entries()) list.child(hostPage(fleet, p, i, key));

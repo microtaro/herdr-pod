@@ -50,6 +50,11 @@ fn decode(input: &V) -> Result<V> {
                     && v["offset"]
                         .as_i64()
                         .is_some_and(|i| (0..=9_007_199_254_740_991).contains(&i)),
+            4 =>
+                snapshot["local"].as_u64().is_some()
+                    && safe(&snapshot["remote"])
+                    && anchor["stamp"].as_i64().is_some()
+                    && anchor["key"].as_i64().is_some(),
             _ => false,
         },
         INVALID
@@ -89,7 +94,7 @@ fn result(mut rows: Vec<V>, inventory: V, limit: i64, mut cursor: V) -> Result<V
     let next = if more {
         if cursor["version"] == 3 {
             cursor["offset"] = json!(cursor.n("offset") + limit);
-        } else {
+        } else if cursor["version"] != 4 {
             let anchor = rows.last().context(INVALID)?;
             cursor["after"] = json!({"createdAt":response::iso(anchor.n("dispatched"))?,"dispatchId":anchor.n("dispatchId").to_string(),"databaseId":anchor["dispatchId"]});
             cursor["inventory"] = inventory.clone();
@@ -130,6 +135,13 @@ pub(super) fn list(db: &Store, p: &V) -> Result<V> {
     };
     if cursor["version"] == 3 {
         return filtered(db, p, &cursor, limit);
+    }
+    if cursor["version"] == 4 {
+        ensure!(
+            cursor["scope"] == scope(p) && p["terminalState"].is_null(),
+            INVALID
+        );
+        return mixed(db, p, limit, cursor);
     }
     let bound = match cursor.n("version") {
         1 => cursor["snapshot"]
@@ -187,6 +199,23 @@ pub(super) fn list(db: &Store, p: &V) -> Result<V> {
         !(filtered || !paged) || inventory.n("total") <= MAX,
         TOO_LARGE
     );
+    if cursor.is_null() && !filtered {
+        let remote = db.one("SELECT count(*) AS total, max(q.rowid) AS bound FROM peer_questions q
+            JOIN items i ON i.id=q.item WHERE q.item IS NOT NULL AND (?1 IS NULL OR i.chat=?1) AND (?2 IS NULL OR i.run=?2)",
+            params![p["chat"],p["run"]])?;
+        if remote.n("total") > 0 {
+            let mut inventory = inventory;
+            inventory["total"] = json!(inventory.n("total") + remote.n("total"));
+            ensure!(paged || inventory.n("total") <= MAX, TOO_LARGE);
+            return mixed(
+                db,
+                p,
+                limit,
+                json!({"version":4,"snapshot":{"local":bound,"remote":remote["bound"]},
+                "scope":scope(p),"inventory":inventory}),
+            );
+        }
+    }
     let mut next = json!({"version":2,"snapshot":{"databaseId":bound}});
     if filtered && inventory.n("total") > limit {
         let ids = db
@@ -212,4 +241,50 @@ pub(super) fn list(db: &Store, p: &V) -> Result<V> {
     )?;
     ensure!(paged || rows.len() <= MAX as usize, TOO_LARGE);
     result(rows, inventory, limit, next)
+}
+
+// One chronological page across the two local tables. Use the sender's clock
+// and independent high-water marks, so a late reply never moves a row.
+fn mixed(db: &Store, p: &V, limit: i64, mut cursor: V) -> Result<V> {
+    let keys=db.rows("SELECT stamp,key,request FROM (
+        SELECT coalesce(d.created,0) AS stamp,d.id AS key,NULL AS request FROM dispatches d JOIN items i ON i.id=d.item
+        WHERE d.id<=?3 AND (?1 IS NULL OR d.parent=?1) AND (?2 IS NULL OR i.run=?2)
+        UNION ALL
+        SELECT q.requested,-q.rowid,q.request FROM peer_questions q JOIN items i ON i.id=q.item
+        WHERE q.item IS NOT NULL AND q.rowid<=?4 AND (?1 IS NULL OR i.chat=?1) AND (?2 IS NULL OR i.run=?2)
+    ) WHERE ?5 IS NULL OR (stamp,key)<(?5,?6)
+    ORDER BY stamp DESC,key DESC LIMIT ?7",params![p["chat"],p["run"],cursor["snapshot"]["local"],cursor["snapshot"]["remote"],cursor["after"]["stamp"],cursor["after"]["key"],limit+1])?;
+    if keys.len() > limit as usize {
+        let tail = &keys[limit as usize - 1];
+        cursor["after"] = json!({"stamp":tail["stamp"],"key":tail["key"]});
+    }
+    let remote = keys
+        .iter()
+        .filter(|r| r["request"].is_string())
+        .map(|r| r["request"].clone())
+        .collect::<Vec<_>>();
+    let local = keys
+        .iter()
+        .filter_map(|r| (r.n("key") > 0).then_some(r.n("key")))
+        .collect::<Vec<_>>();
+    let mut cards = std::collections::HashMap::new();
+    for row in db.rows(
+        &format!("{FLEET} WHERE d.id IN (SELECT value FROM json_each(?))"),
+        params![local],
+    )? {
+        cards.insert(row.n("dispatchId").to_string(), row);
+    }
+    for row in peer::worker_cards(db, &remote)? {
+        cards.insert(row.s("dispatchId").to_owned(), row);
+    }
+    let mut rows = Vec::with_capacity(keys.len());
+    for r in keys {
+        let key = if r["request"].is_string() {
+            format!("peer:{}", r.s("request"))
+        } else {
+            r.n("key").to_string()
+        };
+        rows.push(cards.remove(&key).context(EXPIRED)?);
+    }
+    result(rows, cursor["inventory"].clone(), limit, cursor)
 }

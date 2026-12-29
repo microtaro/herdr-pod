@@ -20,7 +20,7 @@ fn abandon(db: &Store, d: &V, c: &V, fx: &mut Effects) -> Result<()> {
             && matches!(d.s("state"), "running" | "waiting" | "quota"),
         "この委任は終了しています"
     );
-    mail::delivery::hand_back(db, id, fx)?;
+    mail::delivery::hand_back(db, id, false, fx)?;
     let pending = db.rows(
         "SELECT * FROM messages WHERE chat=? AND delivery IN ('running','queued','held')",
         [id],
@@ -212,10 +212,11 @@ fn abandon_context(db: &Store, p: &V) -> Result<V> {
 }
 
 pub fn auto_close(db: &Store, p: &V) -> Result<V> {
-    if !workers::auto_release(db)? {
-        return Ok(json!({"autoClose":null}));
+    let mut row=db.rows("SELECT d.kept AS keepOpen,d.release_at AS autoCloseAt,d.ended AS endedAt,c.address FROM dispatches d JOIN chats c ON c.id=d.worker WHERE d.id=? AND c.id=? AND c.closed=0 AND c.address IS NOT NULL",params![p["id"],p["worker"]])?.pop();
+    let worker = row.is_some();
+    if worker && !workers::auto_release(db)? {
+        row = None;
     }
-    let mut row=db.rows("SELECT d.kept AS keepOpen,d.release_at AS autoCloseAt,d.ended AS endedAt,c.address FROM dispatches d JOIN chats c ON c.id=d.worker WHERE d.id=? AND c.id=? AND c.closed=0",params![p["id"],p["worker"]])?.pop();
     if let Some(view) = row.as_mut() {
         view["kept"] = json!(view.yes("keepOpen"));
         if !view.yes("kept") {
@@ -227,7 +228,7 @@ pub fn auto_close(db: &Store, p: &V) -> Result<V> {
             );
         }
     }
-    Ok(json!({"autoClose":row}))
+    Ok(json!({"autoClose":row,"worker":worker}))
 }
 pub fn snapshot(db: &Store, p: &V) -> Result<V> {
     let source = p.field("chat", 128)?;
@@ -288,6 +289,7 @@ pub fn snapshot(db: &Store, p: &V) -> Result<V> {
     if p.yes("currentOnly") {
         snapshot["elsewhere"]=json!(db.rows("SELECT d.parent AS sessionId,d.parent AS source,count(*) AS running,count(*) AS count FROM dispatches d JOIN chats c ON c.id=d.parent WHERE c.bot=(SELECT bot FROM chats WHERE id=?1) AND d.parent!=?1 AND d.worker IS NOT NULL AND d.acknowledged=0 AND d.state<>'stopped' AND d.exit_reason IS NOT 'operator_close' GROUP BY d.parent",[source])?);
     }
+    snapshot["hostNow"] = json!(now());
     Ok(snapshot)
 }
 const FLEET:&str="SELECT coalesce(c.id,d.recipient) AS id,c.bot,c.title,c.item,c.agent,c.model,c.agent_effort AS effort,d.parent,c.cwd,c.address,c.closed,c.created,d.created AS dispatched,i.run,d.id AS dispatchId,d.item AS taskId,d.state,d.settled,d.kept,d.release_at AS autoReleaseAt,d.progress_note AS progressNote,

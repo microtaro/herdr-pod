@@ -29,11 +29,16 @@ function load(v, cx, s, op, params) {
     try {
       if (op) {
         const result = await v.rpc.call(op, params);
-        s.notice = result.existing
-          ? "この接続は追加済みです。"
-          : result.link
-            ? "連携を追加しました。"
-            : "このボットから連携を外しました。";
+        s.notice =
+          op === "bots.connection.set"
+            ? params.on
+              ? "連携を有効にしました。"
+              : "連携を無効にしました。"
+            : result.existing
+              ? "この接続は追加済みです。"
+              : result.link
+                ? "連携を追加しました。"
+                : "このボットから連携を外しました。";
         s.remove = null;
         s.add = false;
         cancelSetup(s);
@@ -352,6 +357,17 @@ export function connectors(v, s, inline = false) {
       .child(small(text, theme().foreground).font_semibold().truncate().tooltip(text))
       .child(small(detail).truncate().tooltip(detail));
     const top = row().flex_none().p(4).child(info);
+    if (link.mod === "github" && link.installationId)
+      top.child(
+        button("enable-" + k, link.enabled ? "無効にする" : "有効にする", (c) =>
+          load(v, c, s, "bots.connection.set", {
+            botId: bot.id,
+            source: "github",
+            id: link.installationId,
+            on: !link.enabled,
+          }),
+        ),
+      );
     if (p) top.child(button("open-" + k, "設定", (c) => openProvider(v, c, s, bot, p, link), "raised"));
     top.child(
       button("remove-" + k, "外す", () => {

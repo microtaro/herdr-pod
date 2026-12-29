@@ -195,6 +195,9 @@ fn identity(
         "仕事 #{task}　委任 {dispatch}　階層 {depth}\n依頼元 orca_session_id:{parent}\n担当 orca_session_id:{worker}\n今回の依頼に限り、ターンの act コマンドで brief は指示の再確認、check は受信、progress は進捗、peer は連絡に使えます。{scope}\n"
     )
 }
+pub const REPORT_PATH: &str =
+    "利用者のために作成したファイルがあれば、報告に絶対パスを記載してください。";
+
 pub fn worker_brief(d: &V, text: &str, limit: i64) -> String {
     identity(
         d.n("item"),
@@ -203,7 +206,9 @@ pub fn worker_brief(d: &V, text: &str, limit: i64) -> String {
         d.s("worker"),
         d.n("depth"),
         limit,
-    ) + "作業の結果は最後の応答で親に返してください。\n\n"
+    ) + "作業の結果は最後の応答で親に返してください。"
+        + REPORT_PATH
+        + "\n\n"
         + text
 }
 fn preamble(row: &V, dispatch: &str, parent: &str, worker: &str, depth: i64, limit: i64) -> String {
@@ -623,7 +628,7 @@ fn move_run(db: &Store, run: i64, old: &str, next: &str, fx: &mut Effects) -> Re
         "DELETE FROM settings WHERE name='run/'||? AND CAST(value AS INTEGER)=?",
         params![old, run],
     )?;
-    mail::delivery::transfer(db, run, old, next, fx)?;
+    mail::delivery::transfer(db, run, old, next, false, fx)?;
     db.exec("UPDATE chats SET parent=? WHERE parent=? AND id IN (SELECT d.worker FROM dispatches d JOIN items i ON d.item=i.id WHERE i.run=? AND d.state IN ('running','waiting'))",params![next,old,run])?;
     db.exec("UPDATE dispatches SET parent=? WHERE parent=? AND item IN (SELECT id FROM items WHERE run=?) AND state IN ('running','waiting')",params![next,old,run])?;
     Ok(())

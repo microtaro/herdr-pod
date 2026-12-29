@@ -54,6 +54,7 @@ mod memorylog;
 mod mentions;
 mod models;
 mod package;
+mod peer;
 mod platform;
 mod provider;
 mod queries;
@@ -63,6 +64,7 @@ mod rpc;
 mod runs;
 mod runtime;
 mod schedule;
+mod servers;
 mod setup;
 mod sharing;
 mod sidebar;
@@ -83,9 +85,8 @@ use store::*;
 
 const BASE: &str = env!("CARGO_MANIFEST_DIR");
 fn assets(templates: bool) -> PathBuf {
-    // A Windows install keeps the CLI, images and templates together.
+    // A staged runtime keeps its images and templates next to the executable.
     // Cargo builds use the checkout, including the offline test suite.
-    #[cfg(windows)]
     if let Ok(exe) = env::current_exe()
         && let Some(dir) = exe.parent()
         && dir.join("mod.json").is_file()
@@ -179,6 +180,10 @@ fn run() -> Result<V> {
     if matches!(op, "--version" | "-V") {
         println!("Herdr Pod {}", env!("CARGO_PKG_VERSION"));
         return Ok(V::Null);
+    }
+    #[cfg(target_os = "linux")]
+    if op == "windows-connect" {
+        return servers::connect_windows(&args);
     }
     if op == "config" {
         layout::config()?;
@@ -278,6 +283,9 @@ fn owner_params(db: &Store, op: &str, p: V) -> Result<V> {
 }
 
 fn call_owner(db: &Store, op: &str, p: V) -> Result<V> {
+    if let Some(result) = peer::remote_operation(db, op, &p) {
+        return result;
+    }
     let p = owner_params(db, op, p)?;
     let result = db.call(op, &p)?;
     response::present(db, op, &p, result)

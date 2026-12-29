@@ -13,7 +13,7 @@ pub(super) fn poll(db: &Store, id: i64, background: bool) -> Result<V> {
         "GitHub 連携または Bots がオフです"
     );
     let rows = db.rows(
-        &format!("{ROUTES} WHERE (?1=0 OR r.id=?1) AND (?2=0 OR r.next_check<=?2) ORDER BY r.id"),
+        &format!("{ROUTES} WHERE r.enabled=1 AND (?1=0 OR r.id=?1) AND (?2=0 OR r.next_check<=?2) ORDER BY r.id"),
         params![id, if background { now() } else { 0 }],
     )?;
     ensure!(id == 0 || !rows.is_empty(), "接続が見つかりません");

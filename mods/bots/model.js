@@ -57,6 +57,14 @@ export function section(item, now = Date.now()) {
     return "stale";
   return item.state;
 }
+// A host snapshot already holds the list. Opening the group reveals its
+// remaining rows. Keep this in the panel so opening one item doesn't reset it.
+export function itemPreview(count, opened, search) {
+  const expanded = opened && !search;
+  const shown = search || expanded || count < 7 ? count : 5;
+  return { shown, more: count - shown, fewer: expanded && count >= 7 };
+}
+
 export function groupItems(tasks, now = Date.now()) {
   const groups = Object.create(null);
   for (const id of sections) groups[id] = [];

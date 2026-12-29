@@ -42,6 +42,13 @@ try {
     }
     Copy-Item -LiteralPath "$repo\LICENSE" -Destination $mod
     Copy-Item -LiteralPath "$repo\bots\templates" -Destination $mod -Recurse
+    # Source fallback for a different target CPU or OS. Exclude local configuration.
+    foreach ($file in (Get-Content -LiteralPath "$repo\bots\runtime-files.txt")) {
+        if ($file -notmatch '^(Cargo\.(toml|lock)|bots/(src/[a-zA-Z0-9_./-]+|v[0-9]+\.sql|schema\.sql|cleanup\.sql|folder-map\.csv|runtime-files\.txt)|mods/bots/(catalog\.js|sidebar-options\.json))$' -or $file.Contains('..')) { continue }
+        $path = Join-Path "$mod\source" $file
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+        Copy-Item -LiteralPath (Join-Path $repo $file) -Destination $path
+    }
     Copy-Item -LiteralPath $Binary -Destination "$mod\herdr-bots.exe"
     $config = @'
 import { appHome } from "herdr";

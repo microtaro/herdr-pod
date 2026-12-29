@@ -80,6 +80,8 @@ const flags = [
   "follow",
   "hostMcp",
   "delegate",
+  "codeWork",
+  "questions",
   "greet",
   "template",
   "importFolder",
@@ -459,6 +461,18 @@ function rootSettings(v, body) {
         .child(line())
         .child(switchRow("active", "アクティブ", "paused", true)),
     );
+  for (const [key, name, options] of [
+    ["codeWork","コード作業",[["workers","Worker に依頼"],["self","自分で作業"]]],
+    ["questions","仕事と質問",[["needs-you","タスクに記録"],["chat","チャットで確認"]]],
+  ]) {
+    const choices = row(4).flex_wrap();
+    for (const [id,label] of [[null,"既定"],...options]) {
+      choices.child(button("choice-" + key + "-" + id, label, () => {v[key]=id;}, v[key] === id ? "selected" : "quiet"));
+    }
+    const def = (v.profile?.workDefaults || v.data.workDefaults)?.[key] || options[0][0];
+    const blurb = options.find(([id])=>id===def)?.[1];
+    body.child(group(name + "　既定は「" + blurb + "」")).child(settingBox().child(choices));
+  }
   const project = settingBox()
     .p(10)
     .gap(6)

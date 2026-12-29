@@ -408,7 +408,11 @@ export function folderDialog(v) {
         mod: "bots",
         width: 358,
         height: 268,
-        props: { host: v.host.key, nav: { folderStyle: { token, color, icon, tab, marker } } },
+        props: {
+          host: v.host.key,
+          binding: v.host,
+          nav: { folderStyle: { token, color, icon, tab, marker } },
+        },
       });
     })
       .p(0)

@@ -12,6 +12,24 @@ pub struct Reach {
     pub compact: Option<String>,
 }
 
+// Orca's locale-independent search keys also normalize typographic quotes.
+pub fn fold(s: &str) -> String {
+    let mut out = String::new();
+    let mut i = false;
+    for c in s.chars() {
+        match c {
+            '\u{307}' if i => continue,
+            'İ' | 'ı' => out.push('i'),
+            'ς' => out.push('σ'),
+            '‘' | '’' | '‚' | '‛' | '′' | '‵' | '‹' | '›' | '＇' => out.push('\''),
+            '“' | '”' | '„' | '‟' | '″' | '‶' | '«' | '»' | '＂' => out.push('"'),
+            _ => out.extend(c.to_lowercase()),
+        }
+        i = matches!(c, 'i' | 'I' | 'ı' | 'İ');
+    }
+    out
+}
+
 fn separator(c: char) -> bool {
     c.is_whitespace() || ",:!?，、：！？".contains(c)
 }
@@ -94,17 +112,18 @@ pub fn reach(body: &str, seats: &[V], reply: bool, images: bool, default: bool) 
     let mut leading = Some(0usize);
     let mut previous = None;
 
+    static CJK: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}ー]$").unwrap());
+    static WEB: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)https?://[^\s\x{3000}-\x{303f}\x{ff00}-\x{ff0f}\x{ff1a}-\x{ff20}]*")
+            .unwrap()
+    });
+    let mut addresses = WEB.find_iter(&plain).peekable();
     let mut link = false;
     let mut scan_from = 0;
     let roster = seats
         .iter()
-        .map(|s| {
-            (
-                s.s("id"),
-                s.s("name").to_lowercase(),
-                s.s("name").chars().count(),
-            )
-        })
+        .map(|s| (s.s("id"), fold(s.s("name"))))
         .collect::<Vec<_>>();
     // The instruction to /compact can itself contain @names. Only names before
     // the command determine its recipients. An image always keeps this a post.
@@ -140,11 +159,18 @@ pub fn reach(body: &str, seats: &[V], reply: bool, images: bool, default: bool) 
         }
         scan_from = index;
         let before = plain[..index].chars().next_back();
+        let boundary = index - before.map_or(0, char::len_utf8);
+        while addresses.peek().is_some_and(|url| url.end() <= boundary) {
+            addresses.next();
+        }
+        let cjk = CJK.is_match(&plain[boundary..index]);
+        let in_url = cjk && addresses.peek().is_some_and(|url| url.start() <= boundary);
         if previous.is_some_and(|end| index < end)
             || before.is_some_and(|c| {
-                c.is_alphanumeric()
+                c.is_alphanumeric() && !cjk
                     || "_.@".contains(c)
-                    || (link && "/=#".contains(c) && previous.is_none_or(|end| index - 1 > end))
+                    || (in_url || link && "/=#".contains(c))
+                        && previous.is_none_or(|end| boundary > end)
             })
         {
             continue;
@@ -154,15 +180,28 @@ pub fn reach(body: &str, seats: &[V], reply: bool, images: bool, default: bool) 
         let mut strong: Vec<(usize, &str)> = vec![];
         let mut attached: Vec<(usize, &str)> = vec![];
         let mut longest = 0;
-        for (id, name, chars) in &roster {
+        for (id, name) in &roster {
             if name.is_empty() {
                 continue;
             }
-            let len = rest
-                .char_indices()
-                .nth(*chars)
-                .map_or(rest.len(), |(n, _)| n);
-            if rest[..len].to_lowercase() != *name {
+            let mut len = 0;
+            let mut n = 0;
+            let mut after_i = false;
+            for c in rest.chars() {
+                if !(after_i && c == '\u{307}') {
+                    if n == name.len() {
+                        break;
+                    }
+                    after_i = matches!(c, 'i' | 'I' | 'ı' | 'İ');
+                    n += if c.is_ascii() {
+                        1
+                    } else {
+                        fold(&c.to_string()).len()
+                    };
+                }
+                len += c.len_utf8();
+            }
+            if fold(&rest[..len]) != *name {
                 continue;
             }
             longest = longest.max(len);

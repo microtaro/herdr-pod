@@ -11,6 +11,9 @@ import { renameFolderPin, pinState } from "./pins.js";
 import { automations } from "./automations.js";
 import { endSchedule, commitSchedule } from "./automation-editor.js";
 import { rightFrame } from "./panel-tabs.js";
+import { configuredHosts } from "./fleet.js";
+import { refreshMachines } from "./servers.js";
+import { remoteKey } from "./remote-members.js";
 import { groupDialog, groupKey } from "./groups.js";
 import { View } from "gpui-kit";
 import { h_flex, InputState, TextareaState, ScrollHandle } from "gpui-base";
@@ -21,6 +24,7 @@ import {
   checking,
   hc,
   terminals,
+  machines,
   notify,
   window,
   focused,
@@ -44,7 +48,8 @@ import { menu, windowBar } from "./selection.js";
 import { sidebar, embedded } from "./sidebar.js";
 import { receiveNew, newMenu } from "./sidebar-menu.js";
 import { initOptions, windowChats } from "./sidebar-options.js";
-import { inbox, conversation, newChat, lastIndex } from "./conversation.js";
+import { inbox, conversation, newChat, lastIndex, revealPost } from "./conversation.js";
+import { answerRevision } from "./room-timeline.js";
 import { work } from "./work.js";
 import { github, openGitHub, refreshInbox } from "./github.js";
 import { connectors, openConnectors } from "./connectors.js";
@@ -57,7 +62,11 @@ export default class Bots extends View {
     migrateDisplay(cx);
     const all = executionHosts();
     const fixed = props()?.host;
-    this.settings = !!props()?.overlay && !props()?.nav && !props()?.tabs;
+    this.fixed = fixed;
+    this.defaults = all.slice();
+    if (fixed && props()?.binding?.key === fixed && !all.some(h => h.key === fixed)) all.push(props().binding);
+    this.overlayId = props()?.overlay;
+    this.settings = !!this.overlayId && !props()?.nav && !props()?.tabs;
     // The platform normally uses Tab to leave an input. Override it only
     // inside a group name with a visible suggestion, in either kind of view.
     if (!checking() && !props()?.rail && !props()?.nav && (!this.settings || props()?.shortcut === "room"))
@@ -74,9 +83,32 @@ export default class Bots extends View {
     this.panels = all.filter((h) => !fixed || h.key === fixed).map((h) => new Panel(this, h));
     const last = props()?.initialHost || localStorage.getItem("activeHost");
     this.active = this.panels.find((p) => p.host.key === last) || this.panels[0];
+    this.waitingHost = last && this.active?.host.key !== last ? last : null;
     for (const p of this.panels) p.init(cx);
   }
+  syncServers(rows, cx) {
+    if (this.fixed || !Array.isArray(rows)) return;
+    const previous = this.panels;
+    const added = [];
+    this.panels = configuredHosts(this.defaults, rows).map((host) => {
+      const found = previous.find((p) => p.host.key === host.key);
+      if (found) {
+        // A renamed hc machine keeps its transport, conversation, and draft.
+        Object.assign(found.host, host);
+        return found;
+      }
+      const panel = new Panel(this, host);
+      added.push(panel);
+      return panel;
+    });
+    for (const old of previous) if (!this.panels.includes(old)) old.close();
+    const requested = this.panels.find((p) => p.host.key === this.waitingHost);
+    this.waitingHost = null;
+    if (requested || !this.panels.includes(this.active)) this.active = requested || this.panels[0];
+    for (const p of added) p.init(cx);
+  }
   switchHost(panel, cx) {
+    this.waitingHost = null;
     const prev = this.active;
     if (prev !== panel) {
       prev.workerUpdates?.close();
@@ -103,6 +135,13 @@ export default class Bots extends View {
     for (const p of this.panels) p.close();
   }
   render(cx) {
+    if (!checking() && !this.fixed && this.panels[0]?.ready) {
+      const key = JSON.stringify(machines().map((m) => m.name).filter(Boolean).sort());
+      if (this.machineNames !== key && !this.refreshing && !this.savingServer) {
+        this.machineNames = key;
+        if (this.machines || this.panels[0].data.servers?.length) refreshMachines(this, cx);
+      }
+    }
     if (!this.active) return small("このウィンドウのホストは設定から外れました。");
     if (this.settings) return this.active.mode === "settings" ? modSettings(this) : this.active.render(cx);
     return this.active.render(cx);
@@ -153,6 +192,7 @@ class Panel {
     this.foldBots = Object.create(null);
     initOptions(this);
     this.foldItems = Object.create(null);
+    this.openedItemGroups = new Set();
     this.files = [];
     this.members = [];
     this.answers = {};
@@ -195,8 +235,15 @@ class Panel {
       template: "テンプレートを検索",
       message: "何でも聞いてください",
       groupMessage: "グループに送信、@ でメンション",
+      peerAnswer: "Worker への回答",
       title: "名前",
       groupName: "グループに名前を付ける",
+      serverName: "表示名（任意）",
+      machineAlias: "hc の登録名",
+      serverTarget: "user@host または SSH の別名",
+      serverDistro: "Ubuntu",
+      serverSession: "既定のセッション",
+      serverCli: "接続先での herdr-bots のパス",
       task: "仕事の名前",
       goal: "完了の条件",
       filter: "仕事を検索",
@@ -310,6 +357,7 @@ class Panel {
         ].includes(k)
       )
         input.on("change", (_, c) => c.notify());
+      if (k === "groupSearch") input.on("focus", () => { this.groupFilterUsed = true; });
       if (k === "modelSearch" || k === "roomModelSearch") {
         input.on("change", (_, c) => {
           this.modelCursor = null;
@@ -373,7 +421,7 @@ class Panel {
       localStorage.getItem(this.key("selected")) ||
       (this.host.primary ? localStorage.getItem("selected") : null);
     this.reload(cx);
-    cx.timer.every(20000, (c) => {
+    this.periodic = cx.timer.every(20000, (c) => {
       this.armSchedule(c);
       this.runScheduled(c);
       if (this.data.items.some((x) => x.snoozed)) c.notify();
@@ -510,6 +558,7 @@ class Panel {
         c.notify();
       },
       this.host,
+      this.host.machine && this.fleet.panels[0]?.host.primary ? this.fleet.panels[0].rpc : null,
     );
   }
 
@@ -535,13 +584,17 @@ class Panel {
   }
 
   close() {
+    this.closed = true;
+    this.seq++;
+    this.scheduleTask?.cancel();
+    this.periodic?.cancel();
     this.workerUpdates?.close();
     this.rpc?.close();
     windowChats(this, false);
   }
 
   reload(cx, changed = false) {
-    if (this.nav) return;
+    if (this.nav || this.closed) return;
     if (this.fleet.settings) return loadSettings(this, cx);
     // Render the first result during a stream, then fetch the latest revision once.
     // A change of chat, item or page must still bypass the previous request.
@@ -588,6 +641,7 @@ class Panel {
         this.loadedKey = key;
         const data = this.transcripts.merge(old, update);
         this.data = data;
+        if (this.host.primary) this.fleet.syncServers(update.servers, c);
         // Restored tabs can receive their first group snapshot without select().
         if (!this.rail && this.chat) {
           const target = this.chat.room ? this.inputs.groupMessage : this.singleMessage;
@@ -708,7 +762,7 @@ class Panel {
             (ch) =>
               (ch.id === this.cid || (this.room && ch.room === this.room.id)) &&
               ch.unread &&
-              ch.seen < last.id,
+              (ch.seen < last.id || this.room),
           )
         ) {
           try {
@@ -726,9 +780,15 @@ class Panel {
             this.answers[key].release();
             delete this.answers[key];
           }
+        if (this.revealQuestion) {
+          const q = this.revealQuestion;
+          this.revealQuestion = null;
+          if (this.cid === q.chat && this.page === q.page) revealPost(this, q.id);
+        }
         if (
           data.messages?.length &&
           (!was ||
+            (this.room && answerRevision(old.messages) !== answerRevision(data.messages)) ||
             this.toEnd ||
             old.messages?.at(-1)?.id !== last?.id ||
             old.approvals?.length !== data.approvals.length ||
@@ -976,7 +1036,7 @@ class Panel {
     });
     if (target) run("tab.select", { id: target.tab });
     else run("tab.new", { name: "Bots", mod: "bots" });
-    if (this.fleet.settings) closeOverlay(String(props().overlay));
+    if (this.fleet.settings) closeOverlay(String(this.fleet.overlayId));
   }
   receive(cx) {
     const req =
@@ -1198,11 +1258,13 @@ class Panel {
           .sort((a, b) => a.seat - b.seat)
           .map((c) => c.bot)
       : [];
+    for (const member of room?.remoteMembers || []) this.members.push(remoteKey(member));
     this.savedMembers = this.members.slice();
     const name = this.inputs.groupName;
     name.set_value(action === "room.update" ? room.name : "");
     this.inputs.folder.set_value(room?.folder || "");
     this.inputs.groupSearch.set_value("");
+    this.groupFilterUsed = false;
     this.editingRemoval = this.removingGroup = this.roomExtras = this.menu = false;
     this.targetRevision = null;
     this.replyPopup = "";
@@ -1248,6 +1310,8 @@ class Panel {
     this.chooseDefault = !profile;
     this.showAllAgents = false;
     this.delegate = !!profile?.delegate;
+    this.codeWork = profile?.codeWork || null;
+    this.questions = profile?.questions || null;
     this.effort = profile?.effort || "";
     this.permission = profile?.permission || "standard";
     this.follow = profile?.follow || "queue";
@@ -1400,6 +1464,8 @@ class Panel {
       color: this.color,
       agent: this.agent,
       delegate: this.delegate,
+      codeWork: this.codeWork,
+      questions: this.questions,
       effort: ["codex", "claude"].includes(this.agent) ? this.effort : "",
       permission: this.permission,
       editorUpdates: Object.keys(updates).length ? updates : undefined,

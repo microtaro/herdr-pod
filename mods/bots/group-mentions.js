@@ -1,6 +1,13 @@
 import { shared, setShared } from "herdr";
 import { groupMembers } from "./groups.js";
-import { mentionChoices, groupAudience, completionEdit, recentPick, mentionKey } from "./mentions.js";
+import {
+  mentionChoices,
+  mentionToken,
+  groupAudience,
+  completionEdit,
+  recentPick,
+  mentionKey,
+} from "./mentions.js";
 import { row, col, button, small, clip, title, theme, avatar, icon } from "./ui.js";
 
 export function groupStart(v, body) {
@@ -16,7 +23,7 @@ export function groupStart(v, body) {
   if (!input.value() && v.height >= 396) {
     const candidates = row(8).justify_center().flex_wrap();
     for (const b of bots.slice(0, 4)) {
-      const insert = "@" + b.name + " ";
+      const insert = mentionToken(b.name);
       if (groupAudience(insert, v.room.mode, bots).bot?.id !== b.id) continue;
       candidates.child(
         button(
@@ -118,7 +125,7 @@ export function selectMention(v, index = v.mentionIndex || 0, choice = activeMen
     return;
   const input = v.inputs.message;
   v.shownMention = v.pendingMention = null;
-  const value = "@" + member.name + " ";
+  const value = mentionToken(member.name);
   input.set_selected_range({ start: choice.from, end: choice.at });
   input.replace(value);
   setShared("bots.recentMentions", recentPick(recent(), mentionKey(member)));

@@ -266,6 +266,8 @@ struct Server {
     jobs: SyncSender<Job>,
     subscriptions: subscriptions::Hub,
     mail_waits: mail_waits::Waits,
+    peer_updates: SyncSender<()>,
+    routes: Arc<Mutex<Store>>,
     active: Arc<AtomicUsize>,
     identity: String,
     token: String,
@@ -285,7 +287,9 @@ impl Server {
         let startup = Arc::new(std::sync::OnceLock::new());
         // Tool checks, cancellations and normal reads can progress independently.
         // SQLite transactions and per-chat locks also cover other hc processes.
+        let peer_updates = peer::start(&db.root, active.clone())?;
         let delivery = GroupDelivery::new(&db.root, active.clone())?;
+        let routes = Arc::new(Mutex::new(Store::open(&db.root)?));
         let mut stores = vec![];
         for _ in 0..3 {
             stores.push(Store::open(&db.root)?);
@@ -350,6 +354,8 @@ impl Server {
             jobs,
             subscriptions,
             mail_waits,
+            peer_updates,
+            routes,
             active,
             identity: uid(),
             token: uid(),
@@ -426,7 +432,7 @@ impl Server {
                 out: tx.clone(),
             };
             if job.method == "machine.call" {
-                machines::dispatch(job, self.active.clone())?;
+                machines::dispatch(job, self.active.clone(), self.routes.clone())?;
                 continue;
             }
             if mail_waits::Waits::handles(&job.method, &job.params) {
@@ -484,6 +490,7 @@ pub fn listen(db: Store) -> Result<()> {
         if value != revision {
             let rooms = state.rooms_after(&revision);
             revision = value;
+            let _ = server.peer_updates.try_send(());
             server.mail_waits.changed();
             server.subscriptions.changed();
             server.broadcast(json!({"event":"bots.changed","revision":revision,"rooms":rooms}));

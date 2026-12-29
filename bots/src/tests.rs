@@ -182,16 +182,25 @@ fn ownership_is_enforced() -> Result<()> {
     lab.work("item.assign", json!({"item":id,"bot":null}), &mut fx)?;
     assert!(work::change(db, "item.set", &done, Some(&a), &mut fx).is_err());
     let msg = lab.post(&a, "資料")?;
-    let p = rooms::handoff(
-        db,
-        &a,
-        &msg,
-        &json!({"target":"東","body":"進捗","purpose":"status"}),
-        &mut fx,
-    )?;
+    let status = json!({"target":"東","body":"進捗","purpose":"status"});
+    assert!(rooms::handoff(db, &a, &msg, &status, &mut fx).is_err());
+    let job = lab
+        .work(
+            "item.add",
+            json!({"chat":a["id"],"title":"次の作業"}),
+            &mut fx,
+        )?
+        .n("item");
+    let receipt = rooms::handoff(db, &a, &msg, &status, &mut fx)?;
+    assert_eq!(receipt["recorded"]["item"], job);
+    assert_eq!(receipt["recipients"], 0);
+    assert!(!db.has(
+        "SELECT 1 FROM messages WHERE chat=? AND body='進捗'",
+        params![b["id"]]
+    )?);
     assert!(db.has(
-        "SELECT 1 FROM messages WHERE id=? AND chat=? AND delivery='saved'",
-        params![p["message"], b["id"]]
+        "SELECT 1 FROM events WHERE item=? AND kind='comment' AND body LIKE '%進捗'",
+        [job]
     )?);
     Ok(())
 }
@@ -1087,6 +1096,8 @@ fn edit_profile_preserves_hash_checks_and_per_chat_effort() -> Result<()> {
       "agent":"codex","model":"demo","effort":"ultra","permission":"read","revision":old["revision"],
       "roleHash":old["roleHash"],"memoryHash":old["memoryHash"],
       "editorUpdates":{"muted":true,"notifications":{"needsPermission":true,"taskComplete":false,"couldNotFinish":true},"itemsStale":7,"tidyUp":{"on":false,"every":"night","at":"03:00"}}});
+    save["codeWork"] = json!("self");
+    save["questions"] = json!("chat");
     let mut rejected = save.clone();
     rejected["editorUpdates"]["permission"] = json!("bypass");
     assert!(db.call("bot.save", &rejected).is_err());
@@ -1100,6 +1111,8 @@ fn edit_profile_preserves_hash_checks_and_per_chat_effort() -> Result<()> {
     db.call("bot.save", &save)?;
     let b = db.call("profile", &json!({"bot":id,"toolSummary":true}))?;
     assert!(b.yes("muted"));
+    assert_eq!(b["codeWork"], "self");
+    assert_eq!(b["questions"], "chat");
     assert_eq!(b.n("stale_days"), 7);
     assert_eq!(b["maintenance"]["tidyUp"]["setting"]["on"], false);
     let snapshot = db.call("snapshot", &json!({"rail":true}))?;
@@ -1533,3 +1546,5 @@ fn project_selection_is_an_independent_update_and_clears_prior_grants() -> Resul
     assert_eq!(detached["project"], "");
     Ok(())
 }
+
+mod peer_hosts;

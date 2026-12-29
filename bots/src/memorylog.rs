@@ -227,8 +227,10 @@ pub fn undo(db: &Store, b: &V, id: i64) -> Result<String> {
     let present = keys(&file);
     let change = &row["change"];
     let live = rows(change, "added")
-        .map(entry_key)
-        .filter(|k| present.contains(k.as_str()) && !later.contains(k))
+        .filter(|r| {
+            let key = entry_key(r);
+            present.contains(key.as_str()) && !later.contains(&key)
+        })
         .collect::<Vec<_>>();
     let restore = if live.len() == rows(change, "added").count() {
         rows(change, "removed")
@@ -237,7 +239,13 @@ pub fn undo(db: &Store, b: &V, id: i64) -> Result<String> {
     } else {
         vec![]
     };
-    Ok(apply(b.s("memory"), &live.into_iter().collect(), &restore))
+    // A tidy undo can restore the record of a fact that was already in the file.
+    let remove = live
+        .into_iter()
+        .filter(|r| !r.yes("alreadyInFile"))
+        .map(entry_key)
+        .collect();
+    Ok(apply(b.s("memory"), &remove, &restore))
 }
 
 // An agent may edit its MEMORY.md directly. Compare its output with the

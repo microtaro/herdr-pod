@@ -11,6 +11,10 @@ function run(v, cx, op, params = {}, done = null) {
   cx.spawn(async (c) => {
     try {
       const r = await v.rpc.call("bots.github." + op, params);
+      if (r.ok === false && r.error === "signed_out") {
+        g.error = "実行先で gh auth login を確認してください。";
+        return;
+      }
       if (r.errors?.length) g.error = r.errors.join(" / ");
       if (r.problems?.length) g.error = r.problems.join(" / ");
       if (op === "sync") g.notice = "新着 " + r.received + " 件　返信 " + r.posted + " 件";
@@ -22,7 +26,7 @@ function run(v, cx, op, params = {}, done = null) {
       if (!["tasks", "users"].includes(op)) {
         if (!["state", "inbox"].includes(op)) v.reload(c);
         if (!["state", "inbox", "dispatch", "reply", "dismiss", "send"].includes(op))
-          g.state = (await v.rpc.call("bots.github.state")).value;
+          g.state = (await v.rpc.call("bots.github.state", { includeLocal: true })).value;
         if (op === "inbox") g.mail = r;
         else if (op !== "send")
           g.mail = await v.rpc.call("bots.github.inbox", { all: g.all, before: g.before });
@@ -92,7 +96,7 @@ export function openGitHub(v, cx, page = "tasks", bot = null, scope = null) {
   g.page = page;
   g.review = null;
   if (v.data.features?.github === false) return;
-  run(v, cx, "state", {}, (r) => {
+  run(v, cx, "state", { includeLocal: true }, (r) => {
     g.state = r.value;
     if (scope?.route && v.github === g) {
       const row = g.state.routes.find((r) => r.bot === bot && r.id === scope.route);
@@ -717,7 +721,9 @@ function githubPage(v) {
           ? "@" + g.state.current.login
           : g.state.gh === "missing"
             ? "実行先に gh がありません"
-            : "実行先で gh auth login を確認してください",
+            : g.state.gh === "signed-out"
+              ? "実行先で gh auth login を確認してください"
+              : "GitHub に接続できません。保存済みの設定を表示しています。",
       ),
     );
   if (!g.scope) body.child(tabs);

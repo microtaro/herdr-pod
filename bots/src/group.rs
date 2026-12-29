@@ -40,6 +40,10 @@ pub fn profile(db: &Store, id: &str) -> Result<V> {
         r["id"].clone()
     };
     r["sidebarOrder"] = r["position"].clone();
+    let remote = peer::roster::members(db, id)?;
+    if !remote.is_empty() {
+        r["remoteMembers"] = json!(remote);
+    }
     r["members"]=json!(db.rows("SELECT coalesce(c.bot,c.former_bot) AS botId,c.id AS sessionId,coalesce(b.name,c.former_name) AS botName,coalesce(c.stopped_through,0) AS stoppedThroughSequence,c.seen FROM chats c LEFT JOIN bots b ON b.id=c.bot WHERE c.room=? AND c.closed=0 ORDER BY c.seat,c.rowid",[id])?);
     r["threads"]=json!(db.rows("SELECT id,created AS createdAt,CASE WHEN untitled=0 THEN name END AS title FROM rooms WHERE main=? AND archived=0 ORDER BY created,rowid",[id])?);
     for entry in r["threads"].as_array_mut().unwrap() {
@@ -244,6 +248,10 @@ pub fn posted(db: &Store, mid: i64) -> Result<V> {
         if ids != json!([]) {
             turn["workerDispatchIds"] = ids;
         }
+    }
+    let asks = peer::asks(db, mid)?;
+    if !asks.is_empty() || db.has("SELECT 1 FROM peer_posts WHERE post=?", [mid])? {
+        row["remoteAsks"] = json!(asks);
     }
     row["turns"] = json!(turns);
     Ok(row)

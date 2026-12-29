@@ -26,7 +26,7 @@ export function openRowMenu(v, items) {
     mod: "bots",
     width: 248,
     height: 365,
-    props: { host: v.host.key, nav: { items, folders: v.data.folders || [] } },
+    props: { host: v.host.key, binding: v.host, nav: { items, folders: v.data.folders || [] } },
   });
 }
 export function pinsFor(v) {
@@ -195,7 +195,7 @@ export function menu(v, call) {
         width: 0.71,
         height: 0.78,
         key: "bots-" + v.host.key + tabs.map((t) => t.chat).join("-"),
-        props: { host: v.host.key, tabs },
+        props: { host: v.host.key, binding: v.host, tabs },
         keep: true,
       });
     }),

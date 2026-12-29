@@ -11,6 +11,7 @@ pub fn route(db: &Store, op: &str, p: &V) -> Option<Result<V>> {
     }
     let mut args = p.clone();
     let action = match op {
+        "bots.connection.set" => "connection.set",
         "bots.connectors.link" => "connector.link",
         "bots.connectors.remove" => "connector.remove",
         "bots.connectors.emit" => "connector.emit",
@@ -143,6 +144,14 @@ pub fn route(db: &Store, op: &str, p: &V) -> Option<Result<V>> {
         | "orchestration.workerApprovalsUnsubscribe" => return Some(queries::subscribe(db, op, p)),
         _ => return None,
     };
+    if op == "automation.rerun" && !args["clientWriteId"].is_null() {
+        let key = match args.field("clientWriteId", 200) {
+            Ok(k) => k,
+            Err(e) => return Some(Err(e)),
+        };
+        args["requestId"] = json!(format!("automation.rerun/{key}"));
+        return Some(mail::execute(db, op, action, &mut args));
+    }
     if op.starts_with("orchestration.") {
         return Some(mail::execute(db, op, action, &mut args));
     }
@@ -248,8 +257,10 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
             );
             let data = STANDARD.decode(p.field("png", 2796204)?)?;
             ensure!(
-                package::avatar(&data) && data.ends_with(b"IEND\xaeB\x60\x82"),
-                "正方形の PNG を指定してください"
+                package::avatar(&data)
+                    && u32::from_be_bytes(data[16..20].try_into()?) >= 512
+                    && data.ends_with(b"IEND\xaeB\x60\x82"),
+                "512〜2000ピクセルの正方形の PNG を指定してください"
             );
             let name = files::store_portrait(p, &data)?;
             db.exec(

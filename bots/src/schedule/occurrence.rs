@@ -171,6 +171,18 @@ pub(crate) fn arm(db: &Store, id: i64) -> Result<()> {
 }
 pub(crate) fn shown(job: &V, ms: i64) -> Result<i64> {
     if !job.yes("enabled") {
+        // The public automation record keeps its nominal occurrence when
+        // disabled. Never arm the scheduler or change its wake time here.
+        if job["kind"] == "normal" && !matches!(job.s("days"), "once" | "event") {
+            if let Some(at) = job["next_run"].as_i64() {
+                return Ok(at);
+            }
+            let saved = job["updated_at"]
+                .as_i64()
+                .or(job["created_at"].as_i64())
+                .unwrap_or(ms);
+            return Ok(occurrence(job, saved, true)?.unwrap_or(0));
+        }
         return Ok(0);
     }
     if let Some(at) = job["next_run"].as_i64() {

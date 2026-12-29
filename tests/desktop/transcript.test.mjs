@@ -86,3 +86,55 @@ test("room updates preserve other histories and streams across merged changes", 
   assert.deepEqual(cache.read(last, group), []);
   assert.deepEqual(last.streams, [{chat:"b"}]);
 });
+
+import { roomTimeline, answerRevision } from "../../mods/bots/room-timeline.js";
+
+test("late replies land once beside the post seen at receipt, with a link to the question", () => {
+  const a = { requestId: "r", answerAfter: 3, answeredAt: 50, reply: { text: "42" } };
+  const first = { id: 1, role: "owner", body: "元の質問", remoteAsks: [a], copies: [{ id: 2 }] };
+  const later = { id: 3, role: "owner", body: "次の質問" };
+  const local = { id: 4, role: "agent", reply_to: 2, created: 60 };
+  const messages = [first, later, local];
+  const rows = roomTimeline(messages);
+  assert.deepEqual(
+    rows.map((m) => m.id),
+    [1, 3, "reply-r", 4],
+  );
+  assert.deepEqual(rows[2].quote, { id: 1, text: first.body });
+  assert.equal(rows[3].quote, null);
+  assert.equal(rows[3].answers, 1);
+  assert.equal(roomTimeline([first]).length, 1);
+  const next = roomTimeline([{ ...later, priorAnswers: [{ id: first.id, text: first.body, ask: a }] }]);
+  assert.deepEqual(next[1].quote, rows[2].quote);
+  assert.equal(next[1].peerAnswer.reply.text, "42");
+  assert.equal(answerRevision(messages), answerRevision(next));
+  assert.notEqual(answerRevision(messages), answerRevision([later]));
+  assert.deepEqual(
+    messages.map((m) => m.id),
+    [1, 3, 4],
+  );
+});
+test("only the first delayed answer in a run quotes the question, and adjacent answers do not", () => {
+  const msg = {
+    id: 7,
+    role: "owner",
+    body: "質問",
+    remoteAsks: [4, 2].map((n) => ({
+      requestId: String(n),
+      answeredAt: n,
+      answerAfter: 7,
+      reply: { text: String(n) },
+    })),
+  };
+  const rows = roomTimeline([msg]);
+  assert.deepEqual(
+    rows.map((r) => r.id),
+    [7, "reply-2", "reply-4"],
+  );
+  assert.equal(
+    rows.some((r) => r.quote),
+    false,
+  );
+  const m = roomTimeline([msg, { id: 9, role: "owner" }, { id: 10, role: "agent", reply_to: 7 }]);
+  assert.equal(m.at(-1).quote.id, 7);
+});

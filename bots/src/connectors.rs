@@ -30,7 +30,7 @@ pub fn list(db: &Store, p: &V) -> Result<V> {
     // GitHub routes remain the single source of truth for the built-in connector.
     let mut rows = db.rows(
         "SELECT 'github' AS mod, r.id AS route, r.owner AS userId, a.login,
-                r.repo AS label, r.handle, r.error, r.bot AS botId
+                r.repo AS label, r.handle, r.error, r.bot AS botId,r.repo_id AS installationId,r.enabled
          FROM github_routes r JOIN github_accounts a ON a.user_id=r.owner
          WHERE r.bot=? ORDER BY r.id",
         [bot],
@@ -44,14 +44,15 @@ pub fn list(db: &Store, p: &V) -> Result<V> {
 pub fn inventory(db: &Store) -> Result<V> {
     let accounts = github::accounts(db)?;
     let bots = db.rows(
-        "SELECT id,name,agent,paused,face,outfit,color,portrait,emoji
+        "SELECT id,name,agent,paused,face,outfit,color,portrait,emoji,
+          (SELECT c.id FROM chats c WHERE c.bot=bots.id AND c.kind='home' AND c.closed=0) AS homeSession
          FROM bots WHERE archived=0 ORDER BY position,created,rowid",
         [],
     )?;
     let links = db.rows(
         "SELECT 'github' AS mod, r.owner AS userId, r.bot AS botId, count(*) AS total,
                 sum(r.error!='') AS errors
-           FROM github_routes r JOIN bots b ON b.id=r.bot AND b.archived=0
+           FROM github_routes r JOIN bots b ON b.id=r.bot AND b.archived=0 AND r.enabled=1
           GROUP BY r.owner,r.bot
          UNION ALL
          SELECT json_extract(s.value,'$.mod'), NULL, b.id, count(*), 0
@@ -60,8 +61,8 @@ pub fn inventory(db: &Store) -> Result<V> {
           GROUP BY b.id,json_extract(s.value,'$.mod')",
         [],
     )?;
-    let mut info =
-        json!({"accounts":accounts,"bots":bots,"links":links,"features":db.features()?.json()});
+    let mut info = json!({"accounts":accounts,"bots":bots,"links":links,"features":db.features()?.json(),"servers":servers::listed(db)?,"environmentId":servers::identity(db)?});
+    info["workDefaults"] = catalog::defaults(db)?;
     info["schedules"] = V::Array(db.rows(
         "SELECT s.id,s.title,s.at,s.enabled,s.days,b.name AS botName FROM schedules s
         JOIN chats c ON c.id=s.chat JOIN bots b ON b.id=c.bot ORDER BY s.id",

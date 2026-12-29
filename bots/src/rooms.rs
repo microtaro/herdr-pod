@@ -30,7 +30,12 @@ fn post(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
         p["revision"].is_null() || room["revision"] == p["revision"],
         "参加者が変わりました。グループを開き直してください"
     );
-    let seats = members(db, rid)?;
+    let mut seats = members(db, rid)?;
+    let remote = peer::roster::members(db, rid)?;
+    for member in &remote {
+        let key = peer::roster::address(member);
+        seats.push(json!({"id":key,"bot":key,"name":member["name"]}));
+    }
     let body = p.s("body");
     ensure!(
         body.encode_utf16().count() <= 100000
@@ -72,6 +77,22 @@ fn post(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
             }
         }
     }
+    let selected: Vec<V> = remote
+        .into_iter()
+        .filter(|m| dest.contains(&peer::roster::address(m)))
+        .collect();
+    dest.retain(|id| !id.starts_with("remote:"));
+    let reserve = |id| {
+        peer::reserve(
+            db,
+            &room,
+            id,
+            &selected,
+            body,
+            p["attachments"].as_array().map_or(0, Vec::len),
+            compact.is_some(),
+        )
+    };
     let sequence=db.one("SELECT coalesce(max(sequence),0)+1 AS n FROM messages WHERE chat IN (SELECT id FROM chats WHERE room=?)",[rid])?.n("n");
     if room.yes("untitled") && compact.is_none() {
         let title = cut(
@@ -89,8 +110,9 @@ fn post(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
     }
     if dest.is_empty() {
         let c = seats.first().context("メンバーがいません")?;
-        let id=db.add(c.s("id"),"owner",body,false,&json!({"nonce":p["nonce"],"attachments":p["attachments"],"group":true,"purpose":"note"}))?;
+        let id=db.add(c.s("id"),"owner",body,false,&json!({"nonce":p["nonce"],"attachments":p["attachments"],"group":true,"purpose":if selected.is_empty(){"note"}else{"remote"}}))?;
         db.exec("UPDATE messages SET sequence=? WHERE id=?", [sequence, id])?;
+        reserve(id)?;
         return group::posted(db, id);
     }
     let mut id = 0;
@@ -124,6 +146,7 @@ fn post(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
         fx.wake.push(cid);
     }
     db.exec("UPDATE messages SET sequence=? WHERE id=?", [sequence, id])?;
+    reserve(id)?;
     group::posted(db, id)
 }
 fn stop_receipt(db: &Store, c: &V, fx: &mut Effects) -> Result<V> {
@@ -166,7 +189,7 @@ fn stop_with_reason(db: &Store, c: &V, fx: &mut Effects, closing: bool) -> Resul
     )?;
     db.exec("DELETE FROM streams WHERE chat=?", [id])?;
     if c["kind"] == "worker" {
-        mail::delivery::hand_back(db, id, fx)?;
+        mail::delivery::hand_back(db, id, false, fx)?;
     }
     let pending = db.rows(
         "SELECT * FROM messages WHERE chat=? AND (delivery IN ('queued','running','held') OR
@@ -252,6 +275,7 @@ fn edit_room(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
     if let Some(parent) = &main {
         db.exec("UPDATE rooms SET revision=(SELECT revision FROM rooms WHERE id=?),untitled=? WHERE id=?",params![parent,p.yes("autoTitle"),id])?;
     }
+    peer::roster::edit(db, &id, &ids, p, main.as_deref())?;
     for c in members(db, &id)? {
         if !ids.iter().any(|b| *b == c["bot"]) {
             ensure!(
@@ -303,7 +327,7 @@ fn edit_room(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
             edit_room(
                 db,
                 "room.update",
-                &json!({"room":child["id"],"name":child["name"],"members":p["members"],"mode":mode,"folder":folder,"child":true}),
+                &json!({"room":child["id"],"name":child["name"],"members":p["members"],"remoteBots":p["remoteBots"],"mode":mode,"folder":folder,"child":true}),
                 fx,
             )?;
         }
@@ -345,7 +369,11 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
                 db.exec("UPDATE rooms SET revision=revision+1 WHERE coalesce(main,id)=(SELECT coalesce(main,id) FROM rooms WHERE id=?)",[room])?;
                 db.exec("UPDATE chats SET stopped_through=(SELECT coalesce(max(m.sequence),0) FROM messages m JOIN chats c ON c.id=m.chat WHERE c.room=?1) WHERE room=?1 AND closed=0 AND (?2 IS NULL OR bot=?2)",params![room,p["bot"]])?;
             }
+            peer::stop(db, room, if op == "room.stop" { p.s("bot") } else { "" })?;
             if op == "room.stop" && p["bot"].is_string() {
+                if p.s("bot").starts_with("remote:") {
+                    return Ok(json!({"results":[],"stopped":true}));
+                }
                 let seat = db.one(
                     "SELECT * FROM chats WHERE room=? AND bot=? AND closed=0",
                     params![room, p["bot"]],
@@ -514,6 +542,7 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
                     "別の担当の会話です"
                 );
                 if seen {
+                    db.exec("UPDATE peer_questions SET unread=0 WHERE unread=1 AND post IN (SELECT m.id FROM messages m JOIN chats c ON c.id=m.chat WHERE c.room=?)",params![c["room"]])?;
                     db.exec("UPDATE chats SET seen=max(seen,coalesce((SELECT max(id) FROM messages WHERE chat=chats.id),0)) WHERE id=? OR room=?",params![c["id"],c["room"]])?;
                 } else if !c.yes("closed") {
                     change(db, "chat.close", &json!({"chat":c["id"]}), fx)?;
@@ -525,6 +554,7 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
         }
         "chat.seen" => {
             let c = db.chat(id)?;
+            db.exec("UPDATE peer_questions SET unread=0 WHERE unread=1 AND post IN (SELECT m.id FROM messages m JOIN chats c ON c.id=m.chat WHERE c.room=? AND m.id<=?)",params![c["room"],p["seen"]])?;
             db.exec(
                 "UPDATE chats SET seen=max(?,seen) WHERE id=? OR room=?",
                 params![p["seen"], id, c["room"]],
@@ -651,7 +681,25 @@ pub fn handoff(db: &Store, c: &V, m: &V, op: &V, fx: &mut Effects) -> Result<V> 
         );
         d
     };
-    deliver(db, c, m, op, &db.chat(dest.s("id"))?, fx)
+    let target = db.chat(dest.s("id"))?;
+    if m["role"] != "outgoing"
+        && op["purpose"] == "status"
+        && c["room"].is_null()
+        && target["room"].is_null()
+        && matches!(c.s("kind"), "home" | "chat")
+        && matches!(target.s("kind"), "home" | "chat")
+    {
+        db.ready(&target)?;
+        ensure!(active(db, c, m.n("root"))?, "停止済みの依頼です");
+        ensure!(
+            ["files", "images", "attachments"]
+                .iter()
+                .all(|k| op[*k].is_null() || op[*k] == json!([])),
+            "進捗にファイルは添付できません。仕事にコメントを追加してください"
+        );
+        return items::status_note(db, c, &target, &m["item"], op.field("body", 32000)?);
+    }
+    deliver(db, c, m, op, &target, fx)
 }
 pub fn deliver(db: &Store, c: &V, m: &V, op: &V, dest: &V, fx: &mut Effects) -> Result<V> {
     db.ready(dest)?;
@@ -733,9 +781,31 @@ pub fn answer(db: &Store, c: &V, m: &V, body: &str, failed: bool, fx: &mut Effec
     if m["purpose"] == "mention" && !failed {
         return Ok(());
     }
+    deliver_answer(db, c, &dest, m, body, failed, fx)
+}
+// A new answer from the coordinator is follow-up mail. Keep the original
+// outcome, including the ID returned by a waiting ask.
+pub(super) fn follow_up(db: &Store, c: &V, m: &V, body: &str, fx: &mut Effects) -> Result<()> {
+    let dest = db.chat(m.s("source"))?;
+    ensure!(
+        active(db, &dest, m.n("root"))? && active(db, c, m.n("root"))?,
+        "この会話は終了しています"
+    );
+    deliver_answer(db, c, &dest, m, body, false, fx)
+}
+fn deliver_answer(
+    db: &Store,
+    c: &V,
+    dest: &V,
+    m: &V,
+    body: &str,
+    failed: bool,
+    fx: &mut Effects,
+) -> Result<()> {
+    let root = m.n("root");
     let role = if failed { "failure" } else { "answer" };
     let id = db.add(dest.s("id"), role, &cut(body, 10000), true, &json!({"root":root,"reply_to":m["id"],"source":c["id"],"item":m["item"],"depth":m.n("depth"),"purpose":"reply"}))?;
-    group::inbox::peer(db, c, &dest, id, &V::Null)?;
+    group::inbox::peer(db, c, dest, id, &V::Null)?;
     db.exec("UPDATE messages SET mail_run=?,mail_thread=?,mail_dispatch=?,mail_subject=?,mail_type='status' WHERE id=?",params![m["mail_run"],m["mail_thread"],m["mail_dispatch"],if m["mail_subject"]=="Question"{Some("Re: Question")}else{None},id])?;
     // A sleeping leader can take siblings' replies together. Unrelated requests remain independent.
     if db.has("SELECT 1 FROM messages WHERE role='peer' AND source=? AND reply_to=? AND outcome='' AND purpose<>'mention' AND delivery IN ('running','queued','saved')", params![dest["id"], m["reply_to"]])? {

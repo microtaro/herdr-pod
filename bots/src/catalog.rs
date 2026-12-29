@@ -213,8 +213,13 @@ pub fn listing(db: &Store, p: &V, bot: &V) -> Result<V> {
         }
     }
     let folders=db.rows("SELECT name AS id,name,color,icon,position AS sidebarOrder FROM folders ORDER BY position,rowid",[])?;
+    let view = json!({
+        "sortBy":"manual","hidePausedBots":false,"hideSleepingBots":false,
+        "hideSharedBots":false,"hidePoppedOutBots":false,"hideSleepingWorkers":false,
+        "workerDisplay":{"projectBadge":false,"projectName":false,"agentIcon":true,"timestamp":true,"status":true}
+    });
     Ok(
-        json!({"bots":rows,"botsEnabled":true,"botSidebarFolders":{"folders":folders},"botSidebarView":{"sortBy":"manual","hidePausedBots":false,"hideSleepingBots":false,"hideSleepingWorkers":false},"hideBotCreatedWorkspaces":true,"needsYou":needs,"needsYouAt":now(),"needsYouOthersLast":{},"waits":waits,"pairedServerAskBotIds":[],"threadReplies":false,"githubEvents2":false,"githubWorkflows":false,"githubCiFinished":false,"signInServer":null,"webhooks":false}),
+        json!({"bots":rows,"botsEnabled":true,"botSidebarFolders":{"folders":folders},"botSidebarView":view,"hideBotCreatedWorkspaces":true,"needsYou":needs,"needsYouAt":now(),"needsYouOthersLast":{},"waits":waits,"pairedServerAskBotIds":[],"threadReplies":false,"githubEvents2":false,"githubWorkflows":false,"githubCiFinished":false,"signInServer":null,"webhooks":false}),
     )
 }
 fn template(p: &mut V) -> Result<()> {
@@ -395,6 +400,7 @@ pub fn input(db: &Store, op: &str, mut p: V) -> Result<V> {
         p = arguments::merge(b, &change)?;
         change
     };
+    validate_choices(&change)?;
     let edit = &change["setupEdit"];
     if edit.is_object() {
         ensure!(
@@ -484,6 +490,8 @@ pub fn input(db: &Store, op: &str, mut p: V) -> Result<V> {
     }
     for k in [
         "permissionMode",
+        "codeWork",
+        "questions",
         "launch",
         "skillProjects",
         "projectSecretGrants",
@@ -743,4 +751,67 @@ pub fn session(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
         fx.wake.push(id.clone());
     }
     Ok(json!({"chat":id,"sessionId":id,"reused":empty.is_some()}))
+}
+
+// Owner choices guide the bot. They do not grant permissions to run Workers.
+pub fn defaults(db: &Store) -> Result<V> {
+    let mut out = json!({"codeWork":"workers","questions":"needs-you"});
+    for r in db.rows(
+        "SELECT name,value FROM settings WHERE name IN ('botCodeWork','botQuestions')",
+        [],
+    )? {
+        out[if r["name"] == "botCodeWork" {
+            "codeWork"
+        } else {
+            "questions"
+        }] = r["value"].clone();
+    }
+    Ok(out)
+}
+pub fn validate_choices(p: &V) -> Result<()> {
+    ensure!(
+        p["codeWork"].is_null() || matches!(p.s("codeWork"), "workers" | "self"),
+        "コード作業の選択を確認してください"
+    );
+    ensure!(
+        p["questions"].is_null() || matches!(p.s("questions"), "needs-you" | "chat"),
+        "質問方法を確認してください"
+    );
+    Ok(())
+}
+pub fn set_defaults(db: &Store, p: &V) -> Result<V> {
+    validate_choices(p)?;
+    for (field, name) in [("codeWork", "botCodeWork"), ("questions", "botQuestions")] {
+        if let Some(value) = p.get(field) {
+            if value.is_null() {
+                db.exec("DELETE FROM settings WHERE name=?", [name])?;
+            } else {
+                db.exec("INSERT INTO settings(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value",params![name,value])?;
+            }
+        }
+    }
+    defaults(db)
+}
+pub fn work_choices(db: &Store, b: &V) -> Result<V> {
+    let mut choices = defaults(db)?;
+    let pref = preferences(b);
+    for k in ["codeWork", "questions"] {
+        if !pref[k].is_null() {
+            choices[k] = pref[k].clone();
+        }
+    }
+    Ok(choices)
+}
+pub fn guidance(choices: &V) -> String {
+    let code = if choices["codeWork"] == "self" {
+        "通常のコード変更は自分で進める。委任の指定がある場合だけ Worker を使う。"
+    } else {
+        "プロジェクトのコード変更は原則 Worker に依頼し、自分で成果を確認する。委任の権限と承認は守る。"
+    };
+    let questions = if choices["questions"] == "chat" {
+        "通常の仕事と質問はチャットで進める。依頼がある場合と既存の仕事を除き自動で仕事を登録せず、判断はチャットで直接尋ねる。"
+    } else {
+        "仕事を引き受けたら成果ごとに登録し状態を更新する。会話・試験だけなら不要。判断が必要なら仕事の needs_you に質問と選択肢を残す。"
+    };
+    format!("{code}{questions}")
 }

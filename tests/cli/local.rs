@@ -8,6 +8,8 @@ cases!(local:
     undo_tidy_keep_new,
     home_folder_reservation,
     former_group_seat,
+    recorded_status_and_sleeping_caller,
+    generated_mutation_receipts,
     reset_scopes_and_stale_preview,
     group_operation_isolated,
     group_delivery_and_membership,
@@ -47,6 +49,121 @@ cases!(local:
 
 fn pair(t: &Lab) -> [V; 2] {
     ["主", "東"].map(|name| t.create_bot(json!({"takingOver":true,"name":name})))
+}
+
+fn recorded_status_and_sleeping_caller(t: &Lab) {
+    let [a, b] = pair(t);
+    let from = format!("orca_session_id:{}", text(&a["chat"]));
+    let to = format!("orca_session_id:{}", text(&b["chat"]));
+    t.reject("orchestration.check", json!({"terminal":from,"peek":true}));
+    t.reject(
+        "orchestration.ask",
+        json!({"from":from,"to":to,"question":"依頼","wait":false}),
+    );
+    let op = "orchestration.send";
+    let note = json!({"from":from,"to":to,"type":"status","subject":"進捗","body":"原文保持"});
+    t.reject(op, note.clone());
+    let add = |title: &str| {
+        t.call(
+            "bots.items.add",
+            json!({"chat":a["chat"],"title":title,"status":"planned"}),
+        )["itemId"]
+            .clone()
+    };
+    let id = add("一つ目");
+    let posted = t.call(op, note.clone());
+    assert_eq!(posted["messages"], json!([]));
+    assert_eq!(posted["recorded"]["item"], id);
+    assert_eq!(posted["recipients"], 0);
+    let mut retry = note.clone();
+    retry["retryRequest"] = posted["mutation"]["requestId"].clone();
+    assert_eq!(t.call(op, retry)["mutation"]["replayed"], true);
+    add("二つ目");
+    t.reject(op, note.clone());
+    let mut explicit = note;
+    explicit["to"] = json!("bot:東");
+    explicit["item"] = id.clone();
+    explicit["body"] = json!("次の段階");
+    assert_eq!(t.call(op, explicit.clone())["recorded"]["item"], id);
+    explicit["files"] = json!(["未送信"]);
+    t.reject(op, explicit);
+    let db = t.db();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM events WHERE item=? AND kind='comment'",
+            [num(&id)],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        2
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM messages WHERE chat=? AND role IN ('peer','notice')",
+            [text(&b["chat"])],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+}
+
+fn generated_mutation_receipts(t: &Lab) {
+    let [a, _] = pair(t);
+    let c = &a["chat"];
+    let created = t.call("orchestration.runCreate", json!({"chat":c,"title":"計画"}));
+    let run = created["run"]["localId"].clone();
+    let key = &created["mutation"]["requestId"];
+    assert!(key.as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(created["mutation"]["replayed"], false);
+    let retry = t.call(
+        "orchestration.runCreate",
+        json!({"chat":c,"title":"計画","retryRequest":key}),
+    );
+    assert_eq!(retry["mutation"], json!({"requestId":key,"replayed":true}));
+    assert_eq!(retry["run"]["localId"], run);
+    t.reject(
+        "orchestration.runCreate",
+        json!({"chat":c,"title":"変更","requestId":key}),
+    );
+    let receipt = t.call("orchestration.requestShow", json!({"request":key}));
+    assert_eq!(receipt["state"], "completed");
+    assert_eq!(receipt["receipt"]["mutation"], created["mutation"]);
+
+    // Only auto-issued completed receipts age out. A missing retry never
+    // starts another run, even after the original result has expired.
+    let db = t.db();
+    db.execute(
+        "UPDATE mutations SET updated=0 WHERE request_id=?",
+        [text(key)],
+    )
+    .unwrap();
+    db.execute_batch("INSERT INTO mutations VALUES ('provided','test','',0,0,'{}',0),
+        ('in-flight','test','',0,0,NULL,1);
+        WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i < 9999)
+        INSERT INTO mutations SELECT 'old-'||i,'test','',0,strftime('%s','now')*1000,'{}',1 FROM ids;").unwrap();
+    t.call(
+        "orchestration.runCreate",
+        json!({"chat":c,"title":"次の計画"}),
+    );
+    assert_eq!(
+        t.call("orchestration.requestShow", json!({"request":key}))["state"],
+        "absent"
+    );
+    t.reject(
+        "orchestration.runCreate",
+        json!({"chat":c,"title":"計画","retryRequest":key}),
+    );
+    let count = |q: &str| db.query_row(q, [], |row| row.get::<_, i64>(0)).unwrap();
+    assert_eq!(
+        count("SELECT count(*) FROM mutations WHERE request_id IN ('provided','in-flight')"),
+        2
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM mutations WHERE generated=1"),
+        9937
+    );
+    assert_eq!(count("SELECT count(*) FROM runs"), 2);
 }
 
 fn reset_scopes_and_stale_preview(t: &Lab) {
@@ -433,6 +550,12 @@ fn mail_targeting_and_consumption(t: &Lab) {
     t.call("orchestration.check", recipient.clone());
     let history = t.call("orchestration.inbox", json!({"terminal":b}));
     assert_eq!(history["messages"][0]["id"], message.to_string());
+    assert_eq!(history["messages"][0]["sequence"], message);
+    assert_eq!(history["messages"][0]["run_id"], "run_unbound");
+    assert_eq!(
+        history["messages"][0]["delivery_contract"],
+        "current_delivery"
+    );
     assert_eq!(history["messages"][0]["read"], 1);
     assert_eq!(
         t.call("orchestration.check", json!({"terminal":b,"peek":true}))["count"],
@@ -731,7 +854,19 @@ fn task_order_and_decision_replay(t: &Lab) {
     let g = ask("端数を丸めるか");
     let h = ask("税込か");
     let answer = t.call("orchestration.gateResolve", respond(&g));
-    assert_eq!(t.call("orchestration.gateResolve", respond(&g)), answer);
+    // Submitting the same answer as a fresh request gets a new receipt.
+    // Neither that submission nor an explicit retry can change the decision.
+    let fresh = t.call("orchestration.gateResolve", respond(&g));
+    let mut expected = answer.clone();
+    assert_ne!(fresh["requestId"], answer["requestId"]);
+    expected["requestId"] = fresh["requestId"].clone();
+    expected["mutation"]["requestId"] = fresh["requestId"].clone();
+    assert_eq!(fresh, expected);
+    let mut replay = respond(&g);
+    replay["retryRequest"] = answer["mutation"]["requestId"].clone();
+    let mut saved = answer.clone();
+    saved["mutation"]["replayed"] = json!(true);
+    assert_eq!(t.call("orchestration.gateResolve", replay), saved);
     t.reject(
         "orchestration.gateResolve",
         json!({"id":g,"resolution":"いいえ"}),
@@ -1032,7 +1167,9 @@ fn package_and_avatar(t: &Lab) {
     t.call("bots.share.view", role.clone());
     assert_eq!(t.call("bots.share.view", out)["name"], "主");
     let rev = t.call("bots.avatar.read", json!({"botId":bot}));
-    let input = json!({"botId":bot,"png":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aMf8AAAAASUVORK5CYII=","expectedAvatarEpoch":rev["avatarEpoch"],"expectedAvatarRevision":rev["avatarRevision"]});
+    t.reject("bots.avatar.upload",json!({"botId":bot,"png":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aMf8AAAAASUVORK5CYII="}));
+    // A 512 x 512 monochrome PNG at the minimum upload size.
+    let input = json!({"botId":bot,"png":"iVBORw0KGgoAAAANSUhEUgAAAgAAAAIAAQAAAADcA+lXAAAANklEQVR42u3BAQEAAACCIP+vbkhAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB8G4IAAAFjdVCkAAAAAElFTkSuQmCC","expectedAvatarEpoch":rev["avatarEpoch"],"expectedAvatarRevision":rev["avatarRevision"]});
     let r = t.call("bots.avatar.upload", input.clone());
     t.reject("bots.avatar.upload", input);
     assert_eq!(
@@ -1674,6 +1811,7 @@ fn item_answer_subset(t: &Lab) {
     let last = &rows(&result["events"]).last().unwrap()["data"];
     assert_eq!(last["text"], "金額 → 46");
     assert_eq!(last["skipped"], json!(["備考"]));
+    assert_eq!(last["answeredText"], "**金額**\n宛先\n備考");
     t.check_db();
 }
 

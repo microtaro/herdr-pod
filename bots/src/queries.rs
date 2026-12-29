@@ -50,6 +50,9 @@ pub(super) fn chats(db: &Store, op: &str, p: &V) -> Result<V> {
             for bot in bots {
                 if bot["id"] == c["bot"] {
                     bot["self"] = json!(true);
+                    if c["kind"] != "worker" {
+                        bot["choices"] = catalog::work_choices(db, &db.bot(c.s("bot"))?)?;
+                    }
                     if bot["chats"].is_object() {
                         bot["chats"]["current"] =
                             json!({"home":c["kind"]=="home","title":c["title"]});
@@ -129,6 +132,9 @@ pub(super) fn chats(db: &Store, op: &str, p: &V) -> Result<V> {
         row["chatId"] = row["id"].clone();
         row["sessionId"] = row["id"].clone();
         row["home"] = json!(row["kind"] == "home");
+        if row["kind"] == "home" && op == "bots.chats" {
+            row["homeOf"] = json!("owner");
+        }
         row["self"] = json!(who == row["id"].as_str());
         row["closed"] = json!(row.yes("closed"));
         row["lastActiveAt"] = row["lastActivityAt"].clone();

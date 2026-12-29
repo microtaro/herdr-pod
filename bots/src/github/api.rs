@@ -37,6 +37,15 @@ fn binary() -> Option<PathBuf> {
     })
 }
 
+#[derive(Debug)]
+pub(super) struct SignedOut;
+impl std::fmt::Display for SignedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("実行先で gh auth login を確認してください")
+    }
+}
+impl std::error::Error for SignedOut {}
+
 // GraphQL queries and comments use JSON on stdin. No shell, token export,
 // command-line comment bodies, or propagation of gh's diagnostic output.
 pub(super) fn request(path: &str, post: Option<&V>) -> Result<V> {
@@ -100,6 +109,13 @@ pub(super) fn request(path: &str, post: Option<&V>) -> Result<V> {
         writer.join().map_err(|_| anyhow!("投稿に失敗しました"))??;
     }
     let data = serde_json::from_slice::<V>(&bytes).unwrap_or_default();
+    // gh exit 4 requires authentication. Timeouts, quota and network
+    // errors cannot tell us whether the account is signed in.
+    if status.code() == Some(4)
+        || (!status.success() && (data.s("status") == "401" || data["status"] == 401))
+    {
+        return Err(SignedOut.into());
+    }
     if path == "graphql"
         && let Some(errors) = data["errors"].as_array()
         && !errors.is_empty()
@@ -114,7 +130,6 @@ pub(super) fn request(path: &str, post: Option<&V>) -> Result<V> {
     }
     if !status.success() {
         match data.s("status") {
-            "401" => bail!("実行先で gh auth login を確認してください"),
             "403" | "429" => bail!("GitHub の権限か利用上限を確認してください"),
             "404" => bail!("GitHub に対象がないか、閲覧できません"),
             _ => bail!(
@@ -174,13 +189,14 @@ pub(super) fn user(login: Option<&str>) -> Result<V> {
     Ok(json!({"login":who["login"],"userId":id(&who)?}))
 }
 
-pub(super) fn signed_in() -> (&'static str, V) {
+pub(super) fn signed_in() -> Result<(&'static str, V)> {
     if binary().is_none() {
-        return ("missing", V::Null);
+        return Ok(("missing", V::Null));
     }
     match user(None) {
-        Ok(u) => ("signed-in", u),
-        Err(_) => ("signed-out", V::Null),
+        Ok(u) => Ok(("signed-in", u)),
+        Err(e) if e.is::<SignedOut>() => Ok(("signed-out", V::Null)),
+        Err(e) => Err(e),
     }
 }
 

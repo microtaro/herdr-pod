@@ -35,6 +35,31 @@ pub(super) fn record(
         "SELECT * FROM questions WHERE item=? AND event_id=? ORDER BY id",
         params![item, question],
     )?;
+    // A reply can reach a different chat. Include the original questions,
+    // even when this reply answers only one line of a set.
+    let asked = if group.is_empty() {
+        db.one(
+            "SELECT body FROM events WHERE id=? AND item=?",
+            params![question, item],
+        )?
+        .s("body")
+        .trim()
+        .to_owned()
+    } else {
+        group
+            .iter()
+            .map(|q| q.s("prompt"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    if !asked.is_empty() {
+        let part = task_text::utf16_prefix(&asked, 2500);
+        data["answeredText"] = if part.len() < asked.len() {
+            json!(format!("{part}…"))
+        } else {
+            json!(asked)
+        };
+    }
     if group.is_empty() {
         return Ok(());
     }

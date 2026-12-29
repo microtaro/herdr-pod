@@ -1,4 +1,4 @@
-# Herdr Pod 0.1.5
+# Herdr Pod 0.1.6
 
 **English** · [日本語](README.ja.md)
 
@@ -25,10 +25,11 @@ The interface runs in Herdr on Windows. Rust and [herdr-core (hc)](https://githu
 
 ## Release history and differences from Orca Bots
 
-**External integrations are partial.** Herdr Pod uses the GitHub CLI on each execution host. Orca Cloud account sharing and invitations, instant delivery via the GitHub App, and dedicated integrations for Slack, Linear, Discord and Google are unavailable. A group and its Workers stay on one host.
+**External integrations are partial.** Herdr Pod uses the GitHub CLI on each execution host. Orca Cloud account sharing and invitations, instant delivery via the GitHub App, and dedicated integrations for Slack, Linear, Discord and Google are unavailable. You can invite bots from other registered hosts to a group or send them work through hc.
 
 | Herdr Pod | Orca reference and release date (JST) | What we adopted |
 | --- | --- | --- |
+| [0.1.6](https://github.com/microtaro/herdr-pod/compare/v0.1.5...v0.1.6) · Dec 29, 2026 | [1.4.326](https://github.com/stablyai/orca/releases/tag/v1.4.326) · Dec 29, 2026 | [Server setup](https://github.com/stablyai/orca/blob/v1.4.326/src/renderer/src/components/settings/runtime-environments/runtime-add-server-menu.tsx), [remote group members](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/groups/bot-group-remote.ts) and [remote Worker records](https://github.com/stablyai/orca/blob/v1.4.326/src/main/runtime/orchestration/federation/remote-owned/remote-owned-reads.ts) over hc. [Changes since 1.4.324](https://github.com/stablyai/orca/compare/v1.4.324...v1.4.326) include defaults for coding and questions, unanswered questions, the scope of shared group history, connector switches and duplicate protection for automation reruns. Mentions can follow Japanese text without a space. Item answers carry their questions, and a local coordinator can send a correction to a Worker without replacing its first answer. |
 | [0.1.5](https://github.com/microtaro/herdr-pod/compare/v0.1.4...v0.1.5) · Dec 29, 2026 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324) · Dec 27, 2026 | Choose the agent, model, [reasoning effort](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/agent/AgentLaunchEffortColumn.tsx) and [permissions](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/agent/AgentLaunchSetupFooter.tsx) in the [new bot dialog](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/create/NewBotDialog.tsx). Group chats flag [messages with no recipient](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/groups/BotGroupUnaskedLine.tsx) and show settings for a single recipient. Picking a bot or [folder](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/folders/BotFolderIconPopover.tsx) image preserves the name you typed. If a remote host rejects a request, Pod shows its reason. |
 | [0.1.4](https://github.com/microtaro/herdr-pod/compare/v0.1.3...v0.1.4) · Dec 28, 2026 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324) · Dec 27, 2026 | We followed Orca’s [settings categories](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/navigation/settings-pages.ts), [accounts and computers](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/bots/BotSettingsGroups.tsx), [connectors for each bot](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/bots/BotConnectorsSection.tsx) and [service picker](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/connectors/AddConnectorDialog.tsx). In Pod, [Mods settings](#mods-settings) lets you control visibility and execution separately. GitHub is built in. Other Herdr mods can [register connectors](#bot-connectors). |
 | [0.1.3](https://github.com/microtaro/herdr-pod/compare/v0.1.2...v0.1.3) · Dec 28, 2026 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324) · Dec 27, 2026 | [Show or hide Automations](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/appearance/AppearanceSidebarAdvancedSettings.tsx#L84-L98). Herdr Pod adds a separate GitHub switch. The optional [Bots Compact layout](#optional-compact-sidebar) lets you set one row height for Spaces, Agents and Bots. Git ahead and behind counts appear next to each project name. |
@@ -86,9 +87,9 @@ bash scripts/bots-mod.sh --install
 
 Both installers default to `%USERPROFILE%\.config\herdr-app\mods\bots`. They stop if that folder already exists.
 
-### Upgrade from 0.1.0 through 0.1.4
+### Upgrade from 0.1.0 through 0.1.5
 
-Finish any work, stop the timer, close Herdr and the Bots terminals, and wait for the background processes to exit. Back up the [data directory](#data-and-permissions) and the old mod. Update both the mod and the Rust executable on each host. Version 0.1.5 uses the same v59 storage format as 0.1.1 through 0.1.4. Upgrading from 0.1.0 converts v58 to v59 on first launch.
+Finish any work, stop the timer, close Herdr and the Bots terminals, and wait for the background processes to exit. Back up the [data directory](#data-and-permissions) and the old mod. Update both the mod and the Rust executable on each host. On first launch, Pod upgrades v58 or v59 databases to v60. Keep your backup if you might return to a previous release.
 
 1. Get the new source in a separate folder. Run the build and checks above.
 2. Move `mods\bots` and `layouts\bots.json` out of `%USERPROFILE%\.config\herdr-app` on Windows. If you use Bots Compact, move `mods\pod-side` and `layouts\bots-compact.json` as well. Keeping an old layout leaves the old controls in Look. Keep the old WSL checkout if you used one.
@@ -121,6 +122,7 @@ Click **Mods 設定** in the sidebar. **Ctrl+Shift+P → Mods 設定** opens the
 | Page | Controls |
 |---|---|
 | 表示 (Appearance) | Set compact mode and row height. Bots Compact also offers Git colors. |
+| [サーバー (Servers)](#register-a-server) | Choose a host already registered in hc or add a new one. Install Pod on the host, disable the connection or remove it from Pod. |
 | Bots | Show or hide the list, create and edit bots, or stop new requests on a host. Work already underway continues. |
 | オートメーション (Automations) | Show or hide the button, manage schedules, or pause scheduled and event runs, automatic GitHub requests and automatic replies. |
 | 連携 (Integrations) | Show or hide GitHub, check sign-in and set the default bot. Disabling GitHub keeps saved connections and the host’s `gh` sign-in. |
@@ -146,7 +148,29 @@ The installer uses a local copy of Herdr's `sheet-side` files. We tested Herdr D
 
 ## Add more hosts
 
-For example, keep Windows as your primary host and list Ubuntu bots in the same sidebar. Each host needs hc, your chosen AI tools and the same version of Herdr Pod. On an additional host, get the source and run `cargo build --release --locked`. You only need the UI mod on the desktop.
+For example, keep Windows as your primary host and list Ubuntu bots in the same sidebar. Set up hc and sign in to the agent CLIs on each host. Install the UI mod on the desktop. Pod can install the matching runtime over hc.
+
+### Register a server
+
+[Orca 1.4.326](https://github.com/stablyai/orca/blob/v1.4.326/src/renderer/src/components/bots/groups/bot-group-members-dialog-roster.ts#L16-L51) mixes bots from paired runtimes. It excludes plain SSH hosts and WSL reached through a paired PC. Pod checks the identity of each remote workspace over a direct hc connection. An SSH or `--via` route becomes eligible for mixed groups after you register the remote Pod in **Mods 設定**. The group lives on the primary host. Each bot keeps its own home, files and login on its host.
+
+1. Open **Mods 設定 → サーバー → ＋ サーバーを追加**. Choose an existing hc machine, SSH, or the other side of a Windows and WSL installation. Available choices depend on your primary host.
+2. For a new connection, enter a unique hc alias. For SSH, use a trusted destination such as `user@host` with keys and host verification already set up. From Windows, enter the WSL distribution name. From WSL, enter the path to Windows hc, such as `/mnt/c/…/hc.exe`. These last two options use hc's `--via`. Leave the session field empty unless the other side uses a named hc session.
+3. If the other host needs Pod, select **接続先に Pod を導入…**. A new connection offers **hc に登録して Pod の導入方法を確認…**. Check the host, platform, transfer size and build method, then choose **導入して接続**. Going back keeps the hc registration. If the same Pod version is already installed, enter the executable path as the destination sees it, such as `/home/me/herdr-pod/target/release/herdr-bots` or `C:\dev\herdr-pod\target\release\herdr-bots.exe`. Choose **接続**. Use only trusted hosts. If hc connects but cannot find Pod, choose **登録済みの hc** to correct the path.
+4. On the primary host choose **＋ → 新規グループチャット**. A mixed group needs at least one bot from the primary host. If all selected bots are on one remote host, that host owns the group. Rename bots first if their names conflict.
+5. Type `@name` or `@everyone`. Each remote bot receives the post and quoted conversation context in its home chat. Image files stay on the sending host. Secrets and paths typed into the message can reach the other host. If delivery is uncertain, Pod checks for a receipt. Stopping a room cannot cancel work already running on another server. Replies appear where they arrived in the conversation. If someone posted in between, select the quote above the answer to return to the question.
+
+In a task, choose **＋ Worker を起動 → 別のサーバーで実行**. The Worker uses the other host's workspace and sends questions, progress and reports back. Open the execution host for terminal output and permissions. **Worker を停止** requests a stop on that host. Pending stop requests resume after reconnection.
+
+Pod installs into a versioned folder under `~/.herdr-pod` on Linux or `%USERPROFILE%\.herdr-pod` on Windows. It verifies the transfer, binary and assets before reusing a version. For a different OS or CPU, put the matching trusted executable under `targets/<os>-<arch>/` in the primary host’s Pod data directory, for example `targets/windows-x86_64/herdr-bots.exe`. Without a matching binary, Pod sends the listed source files and builds on the destination. This needs Cargo, a native build toolchain and access to the locked dependencies. The installer sends no bot data or credentials.
+
+Pod follows hc renames and keeps a custom display name. Removing a machine in hc removes its registration in Pod when the list refreshes. Its history stays available. A temporary registration stays hidden. An offline machine stays on the list.
+
+**無効にする** disables a server in Pod. **外す** removes it from Pod's list. The hc machine, remote bots and records remain. Use the group editor to remove a member.
+
+### Existing hosts.js configuration
+
+Select **グループで使う** in the server list to register a `machine` entry for group use. A direct `wsl` entry supports browsing and switching hosts. Remove that line when migrating to a registered route to avoid duplicates.
 
 Close Herdr and edit `%USERPROFILE%\.config\herdr-app\mods\bots\hosts.js` on Windows. List **additional hosts only**. This example uses Ubuntu directly and a second machine registered as `build` in `hc machine ls`. Remove any unused entry and adjust the names and paths.
 
@@ -159,13 +183,13 @@ export const hosts = [
 
 - Set `name` to the display label. Use either `wsl` for a distribution or `machine` for an hc machine known to the primary host. Set `cli` to the absolute path on the target. Only use trusted machines and executables. Avoid listing the same data directory twice.
 - Start Herdr and select a bot or group from the sidebar. Select a host before creating a bot. The last list of names stays visible while a host is offline. Conversations and drafts are separate for each host.
-- All participants in a group and its Workers run on one host. File transfers and direct access to terminals on other machines are limited.
+- Open the execution host to change a remote bot’s model or permissions.
 
 ## Bot connectors
 
 1. Under **Mods 設定 → Bots**, find the host, click the bot name and choose **コネクター（連携）** (Connectors). If you have no bots, choose **＋ 新規ボット** first. You can also open the **コネクター** tab at the top right of a conversation.
 2. Click **＋ コネクターを追加** (or **＋** for an additional connection), search for a service and confirm the connection. GitHub is built in. Trusted Herdr mods can register additional services.
-3. Each connection has **設定** (Settings) and **外す** (Remove). Removing a connection affects only this bot on the selected host. GitHub removal clears the local inbox for that repository and bot. Conversations, posts and account sign-in remain intact. Hiding a sidebar button leaves connections active.
+3. Each connection has **設定** (Settings) and **外す** (Remove). You can also disable or re-enable GitHub for an individual bot while retaining the connection. Removing a connection affects only this bot on the selected host. GitHub removal clears the local inbox for that repository and bot. Conversations, posts and account sign-in remain intact. Hiding a sidebar button leaves connections active.
 
 The [standalone example](tests/desktop/pod-example/main.js) demonstrates registration and setup without contacting an external service. It is excluded from the normal install. A connector mod registers display information under `herdr-pod.connectors.v1` and handles setup in its own dialog. Shared values are visible to other mods. Keep credentials in the provider. The host stores a connection ID, destination ID and label for each bot. A provider can send events to that connection with `bots.connectors.emit`. For example, a bot can run an automation on `pod-example.ready`.
 
@@ -188,12 +212,16 @@ This integration is optional. On the execution host, check your [GitHub CLI](htt
 
 | Feature | Coverage |
 | --- | --- |
-| Hosts | Windows and WSL bots appeared in the same Windows Herdr window. Drafts stayed separate when switching. We tested hc machine reads, writes and reconnection between sessions on one PC. A second physical PC remains untested. |
-| GitHub | We verified sign-in, user lookup, PR lists, connection settings and disconnection against GitHub. Pod posted one reply to a private issue. We checked the text and the comment count on GitHub. We used test data for incoming mentions, Projects, events and automatic posting. |
+| Hosts | Windows and WSL bots appeared in the same Windows Herdr window. Drafts stayed separate when switching. We tested hc machine reads, writes and reconnection between sessions on one PC. We tested installation and group messages in both directions between Windows and WSL over SSH and `--via` on one PC. SSH used a temporary test server. A group with Codex, Claude Code and agy answered individual mentions. A second physical PC remains untested. |
+| GitHub | We verified sign-in, user lookup, PR lists, connection settings and disconnection against GitHub. During 0.1.5 testing, Pod posted one approved reply to a private issue. We verified the text and comment count on GitHub. In 0.1.6, Codex answered a simulated mention from the account owner. The offline GitHub test recorded one automatic reply, no duplicate on resync and a pending request from a different member. Projects and event tests also used sample data. |
 
 ## Data and permissions
 
 Herdr Pod stores conversations, memories, attachments and tasks as plaintext on the execution host. The default is `%USERPROFILE%\.herdr-bots` on Windows or `~/.herdr-bots` in WSL. Set `HERDR_BOTS_HOME` to change it. The Windows mod folder also stores profile images. In multi-host mode the desktop caches the names of bots and groups for offline display. Each host’s database holds GitHub connections, requesters, received requests and replies. The gh CLI handles authentication.
+
+A bot’s direct `status` report is recorded on its open task. If several tasks are open, specify the task. Use a question or handoff when another bot needs to act. Group messages and Worker instructions keep their delivery routes.
+
+Pod returns a request ID for direct status reports and for creating or selecting runs, creating or updating tasks, and creating or resolving decision gates. Use `retryRequest` with that ID and the original input to recover an earlier result. If no receipt remains, Pod refuses the retry. When Pod issues a new ID, it removes completed automatic receipts older than 30 days and makes room for new ones at 10,000 records. This leaves pending requests and caller-supplied IDs intact.
 
 AI tools receive roles, memories, relevant messages, attachments and task details. Bots and Workers share the execution host user’s permissions. Choose trusted repositories and check the permissions of each CLI.
 

@@ -3,7 +3,7 @@ use super::*;
 use regex::Regex;
 use std::sync::LazyLock;
 
-fn utf16_prefix(text: &str, units: usize) -> &str {
+pub(super) fn utf16_prefix(text: &str, units: usize) -> &str {
     let mut n = 0;
     for (index, ch) in text.char_indices() {
         n += ch.len_utf16();

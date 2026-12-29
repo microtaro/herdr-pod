@@ -1,4 +1,6 @@
+import { askLabel, remoteFace, pendingPeer } from "./remote-members.js";
 import { firstMessage } from "./first-message.js";
+import { roomTimeline } from "./room-timeline.js";
 import { groupAudience } from "./mentions.js";
 import { groupStart, mentionMenu } from "./group-mentions.js";
 import { threadTabs, tabChoices } from "./thread-tabs.js";
@@ -74,11 +76,59 @@ function ownerMessage(m) {
     return m.body;
   }
 }
+function visibleRows(v) {
+  const { messages, setup } = firstMessage(v.data.messages || []);
+  if (!v.room) return { messages, setup };
+  const paired = pairedMessages(v, messages);
+  return { messages: roomTimeline(messages.filter((m) => !paired.has(m.id))), setup };
+}
+export function revealPost(v, id) {
+  const { messages, setup } = visibleRows(v);
+  const index = messages.findIndex((m) => m.id === id);
+  if (index < 0) return false;
+  v.scroll.scroll_to_item(index + Number(!!setup));
+  return true;
+}
+function quoteButton(v, m) {
+  const q = m.quote;
+  const text = (q.text || "（添付）").replace(/\s+/g, " ").trim();
+  return button("return-" + m.id, clip("↖  " + (q.name || "あなた") + "　" + text).text_size(12), (cx) => {
+    if (revealPost(v, q.id)) return;
+    v.page = q.id + 1;
+    v.revealQuestion = { id: q.id, chat: v.cid, page: v.page };
+    v.toEnd = false;
+    v.reload(cx);
+  })
+    .w_full()
+    .min_w(0)
+    .px(4)
+    .py(2)
+    .tooltip("元の質問へ　" + text.slice(0, 240));
+}
+function peerResponse(v, a) {
+  const member = remoteFace(a),
+    t = theme();
+  const head = row(6)
+    .child(avatar(member, 22))
+    .child(clip(a.name).font_semibold())
+    .child(small(a.computer))
+    .child(small(askLabel(a), a.error ? t.blocked : t.muted));
+  if (pendingPeer(a))
+    head.child(
+      button("stop-" + a.requestId, "停止", (cx) =>
+        v.request(cx, "room.stop", { room: v.room.id, bot: member.id }),
+      ),
+    );
+  const response = col(5).w_full().items_start().pt(6).child(head);
+  if (a.reply?.text) response.child(div().child(a.reply.text));
+  return response;
+}
 export function lastIndex(v) {
   const d = v.data;
   const here = (event) =>
     event.chat === v.cid || (v.room && d.chats.find((c) => c.id === event.chat)?.room === v.room.id);
-  return Math.max(0, d.messages.length - pairedMessages(v, d.messages).size + d.streams.filter(here).length);
+  const { messages, setup } = visibleRows(v);
+  return messages.length + Number(!!setup) + d.streams.filter(here).length;
 }
 // ACP may repeat the command in title, args and rawInput. Keep the full request accessible.
 function approvalText(v, a) {
@@ -184,7 +234,7 @@ function entries(v) {
     .px(18)
     .pt(12)
     .gap(14);
-  const { messages, setup } = firstMessage(d.messages || []);
+  const { messages, setup } = visibleRows(v);
   if (setup) body.child(setupStatus(v, setup));
   else if (!messages.length) {
     if (v.room) groupStart(v, body);
@@ -204,9 +254,7 @@ function entries(v) {
       );
     }
   }
-  const paired = pairedMessages(v, messages);
   for (const m of messages) {
-    if (paired.has(m.id)) continue;
     const actor = d.chats.find((c) => c.id === (m.source || m.chat));
     const saved = m.at_turn;
     const b =
@@ -215,7 +263,12 @@ function entries(v) {
         : actor?.former_name
           ? { name: actor.former_name, face: "A1", color: "#c5cfda" }
           : d.bots.find((bot) => bot.id === actor?.bot) || v.bot;
-    const group = col(5).flex_none();
+    const group = col(5).flex_none().min_w(0);
+    if (m.quote) group.child(quoteButton(v, m));
+    if (m.peerAnswer) {
+      body.child(group.child(peerResponse(v,m.peerAnswer)));
+      continue;
+    }
     if (m.roomLine) {
       group.child(
         row()
@@ -306,8 +359,11 @@ function entries(v) {
       );
     } else if (m.role === "owner") {
       group.items_end();
-      if (v.room && !unaskedGroupPost(m))
-        group.child(small("宛先  " + [b.name, ...(m.copies || []).map((x) => x.name)].join("、")));
+      if (v.room && !unaskedGroupPost(m)) {
+        const audience = m.purpose === "remote" ? [] : [b.name, ...(m.copies || []).map((x) => x.name)];
+        for (const a of m.remoteAsks || []) audience.push(a.name + " · " + a.computer);
+        group.child(small("宛先  " + audience.join("、")));
+      }
       group
         .child(
           div()
@@ -391,6 +447,9 @@ function entries(v) {
         small("→ " + to + "　元の依頼 #" + m.root + "　" + state, m.role === "failure" ? t.blocked : t.muted),
       );
     }
+    for (const a of m.remoteAsks || []) {
+      if (!a.answerAfter || !a.reply?.text) group.child(peerResponse(v,a));
+    }
     for (const delivery of [m, ...(m.copies || [])]) {
       const targetName = delivery.name || (v.room && m.role === "owner" ? b.name : "");
       if (delivery.error)
@@ -447,11 +506,11 @@ function entries(v) {
           ),
         );
     }
-    body.child(group);
     if (v.room && unaskedGroupPost(m))
-      body.child(
+      group.child(
         small("どのボットにも依頼していません。@名前 でボットをメンションするか、「返信」の設定を変更してください。").flex_none(),
       );
+    body.child(group);
   }
   if (!v.page) {
     const here = (c) => c && (c.id === v.cid || (v.room && c.room === v.room.id));
@@ -971,7 +1030,8 @@ export function conversation(v) {
     const seats = v.data.chats.filter(
       (c) => !c.closed && c.room === v.room.id && v.data.bots.some((b) => b.id === c.bot && !b.archived),
     );
-    if (seats.some((s) => s.running || s.queued || termFor(s, v.terms)))
+    if (seats.some((s) => s.running || s.queued || termFor(s, v.terms)) ||
+        v.data.messages?.some((m) => m.remoteAsks?.some(pendingPeer)))
       body.child(
         button("room-stop", "全員停止", (cx) =>
           v.confirmAction(

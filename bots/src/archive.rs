@@ -132,7 +132,7 @@ fn validate(files: &[V], m: &V) -> Result<()> {
     );
     Ok(())
 }
-fn append(buf: &mut Vec<u8>, path: &str, exec: bool, bytes: &[u8], flag: u8) {
+pub(crate) fn append(buf: &mut Vec<u8>, path: &str, exec: bool, bytes: &[u8], flag: u8) {
     let name = if path.len() > 100 {
         let text = format!(" path={path}\n");
         let mut n = text.len() + 1;

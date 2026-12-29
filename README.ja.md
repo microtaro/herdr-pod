@@ -1,4 +1,4 @@
-# Herdr Pod 0.1.5
+# Herdr Pod 0.1.6
 
 [English](README.md) ・ **日本語**
 
@@ -24,10 +24,11 @@ Windows版Herdrで Herdr Pod 0.1.0 を撮影しました。会話と仕事は架
 
 ## Orca Bots との違いと更新履歴
 
-**外部連携は一部のみ対応しています。** GitHub は実行先の `gh` を使います。Orca Cloud のアカウント共有、招待、GitHub App の即時配信、Slack・Linear・Discord・Google などの専用連携は未対応です。複数ホストは一覧と操作先をまとめる機能です。ホストをまたいだグループや Worker の派遣はできません。
+**外部連携は一部のみ対応しています。** GitHub は実行先の `gh` を使います。Orca Cloud のアカウント共有、招待、GitHub App の即時配信、Slack・Linear・Discord・Google などの専用連携は未対応です。登録した実行先をまたいでグループを作り、Worker に依頼できます。
 
 | Herdr Pod | 参照した Orca と公開日（日本時間） | 取り込んだところ |
 | --- | --- | --- |
+| [0.1.6](https://github.com/microtaro/herdr-pod/compare/v0.1.5...v0.1.6)　2026-12-29 | [1.4.326](https://github.com/stablyai/orca/releases/tag/v1.4.326)　2026-12-29 | [サーバーの追加](https://github.com/stablyai/orca/blob/v1.4.326/src/renderer/src/components/settings/runtime-environments/runtime-add-server-menu.tsx)、[別ホストのメンバー](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/groups/bot-group-remote.ts)、[Worker の状態](https://github.com/stablyai/orca/blob/v1.4.326/src/main/runtime/orchestration/federation/remote-owned/remote-owned-reads.ts)。[1.4.324 以降](https://github.com/stablyai/orca/compare/v1.4.324...v1.4.326)の質問とコード作業の既定、未回答の質問、履歴の送信範囲、連携先の有効化、オートメーション再実行の重複防止にも追従。日本語の直後に空白なしで指名できます。仕事への回答に元の質問が付き、同じホストの親から Worker へ最初の回答を残して訂正を送れます。接続には hc を使います。 |
 | [0.1.5](https://github.com/microtaro/herdr-pod/compare/v0.1.4...v0.1.5)　2026-12-29 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324)　2026-12-27 | [新規ボット](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/create/NewBotDialog.tsx)で Agent、モデル、[推論レベル](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/agent/AgentLaunchEffortColumn.tsx)、[権限](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/agent/AgentLaunchSetupFooter.tsx)をまとめて選べます。グループでは[宛先がない投稿](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/groups/BotGroupUnaskedLine.tsx)に案内を表示し、1体を指名するとそのメンバーの設定を変更できます。ボットや[フォルダー](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/folders/BotFolderIconPopover.tsx)の画像を選んでも入力中の名前が残ります。別ホストで依頼を拒否された場合は、その理由を表示します。 |
 | [0.1.4](https://github.com/microtaro/herdr-pod/compare/v0.1.3...v0.1.4)　2026-12-28 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324)　2026-12-27 | Orca の[設定の分類](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/navigation/settings-pages.ts)、[アカウントと実行先](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/bots/BotSettingsGroups.tsx)、[ボット別の連携一覧](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/bots/BotConnectorsSection.tsx)、[検索と追加](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/bots/connectors/AddConnectorDialog.tsx)を参考にしました。Pod では [Mods 設定](#mods-設定) で表示と実行を別々に切り替えられます。標準の GitHub に加えて[別の Herdr mod から連携を登録](#ボットごとの連携)できます。 |
 | [0.1.3](https://github.com/microtaro/herdr-pod/compare/v0.1.2...v0.1.3)　2026-12-28 | [1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324)　2026-12-27 | [オートメーションの表示切替](https://github.com/stablyai/orca/blob/v1.4.324/src/renderer/src/components/settings/appearance/AppearanceSidebarAdvancedSettings.tsx#L84-L98)を反映。GitHub も個別に表示を変更できます。任意の [Bots Compact](#左欄の行間を詰める任意) では、Spaces・Agents・Bots の行の高さをまとめて調整できます。プロジェクト名の隣に Git のコミット数の差を表示します。 |
@@ -85,9 +86,9 @@ bash scripts/bots-mod.sh --install
 
 どちらも既定の配置先は `%USERPROFILE%\.config\herdr-app\mods\bots` です。既に同名のmodがある場合は上書きせずに止まります。
 
-### 0.1.0〜0.1.4 から更新する場合
+### 0.1.0〜0.1.5 から更新する場合
 
-仕事を終え、タイマーを停止して Herdr と Bots の端末を閉じ、常駐処理の終了を待ちます。[記録の保存先](#記録と権限)と以前の mod をバックアップします。画面の mod と各実行先の Rust 版プログラムを両方更新してください。0.1.5 の保存形式は 0.1.1〜0.1.4 と同じ v59 です。0.1.0 から更新する場合は初回起動で v58 から v59 に変わります。
+仕事を終え、タイマーを停止して Herdr と Bots の端末を閉じ、常駐処理の終了を待ちます。[記録の保存先](#記録と権限)と以前の mod をバックアップします。画面の mod と各実行先の Rust 版プログラムを両方更新してください。初回起動時に v58 または v59 から v60 に更新します。旧版に戻す可能性がある場合は、更新前のバックアップを保管してください。
 
 1. 新しいソースを別のフォルダーに取得し、上記のビルドとチェックまで進めます。
 2. Windows の `%USERPROFILE%\.config\herdr-app` から `mods\bots` と `layouts\bots.json` を退避します。Bots Compact を使っていたら `mods\pod-side` と `layouts\bots-compact.json` も退避します。古いレイアウトを残すと Look に以前の項目が残ります。WSL の以前のソースも残してください。
@@ -120,6 +121,7 @@ bash scripts/bots-mod.sh --install
 | ページ | できること |
 |---|---|
 | 表示 | コンパクトモードと行の高さを変更します。Bots Compact では Git の色分けも選べます。 |
+| [サーバー](#サーバーを追加する) | 登録済みの hc を選ぶか、新しい接続を追加します。接続先への Pod の導入、接続の無効化、登録の解除もできます。 |
 | Bots | ボットの一覧を表示・非表示にします。実行先ごとに新しい依頼を止めたり、ボットを作成・編集したりできます。実行中の仕事は続きます。 |
 | オートメーション | ボタンを表示・非表示にします。予定を管理し、定期実行、イベント実行、GitHub の自動実行・自動返信をまとめて停止できます。 |
 | 連携 | GitHub ボタンの表示、接続の確認、既定の担当を設定します。GitHub 連携をオフにしても登録済みの接続と `gh` のログインは残ります。 |
@@ -145,7 +147,29 @@ Herdr Desktop 0.1.21で検証しました。導入時にそのPCの `sheet-side`
 
 ## 複数のホストを一緒に表示する
 
-たとえば Windows を主にして、Ubuntu のボットも同じ左欄に並べられます。各実行先に `hc` と AI の CLI、同じ版の Herdr Pod を用意してください。追加先ではソースを取得して `cargo build --release --locked` を実行します。追加先で画面用の mod をもう一つ配置する必要はありません。
+たとえば Windows を主にして、Ubuntu のボットも同じ左欄に並べられます。各実行先に `hc` を用意し、使う AI の CLI にログインします。画面の mod はデスクトップ側に配置します。追加先に同じ版の Pod を hc 経由で導入できます。
+
+### サーバーを追加する
+
+[Orca 1.4.326](https://github.com/stablyai/orca/blob/v1.4.326/src/renderer/src/components/bots/groups/bot-group-members-dialog-roster.ts#L16-L51) の混成グループは、ペアリング済みの実行先が対象です。SSH だけでつないだホストや、別の PC を経由する WSL は含められません。Pod では **Mods 設定** から、hc の SSH または `--via` で直接つないだ相手の Pod を確認・登録すると混成グループに参加できます。グループの記録は主な実行先が持ち、ボットのホーム、ファイル、ログインはそれぞれの実行先に残ります。
+
+1. **Mods 設定 → サーバー → ＋ サーバーを追加** を開きます。登録済みの `hc`、SSH、同じ PC の WSL または Windows を選びます。主な実行先がどちらかによって項目が変わります。
+2. 新しい接続には、固有の登録名と相手の情報を入力します。SSH は鍵と接続先を確認済みの `user@host` などを指定します。Windows から WSL にはディストリビューション名、WSL から Windows には `/mnt/c/…/hc.exe` を指定します。後者の2経路では hc の `--via` を利用します。相手で特定の hc セッションを使うときだけセッション名を入れます。
+3. 未導入なら **接続先に Pod を導入…** を選びます。新しい接続では **hc に登録して Pod の導入方法を確認…** を選びます。相手、OS、容量、ビルドの有無を確認して **導入して接続** を押します。戻っても hc の登録は残ります。同じ版を導入済みなら相手から見た Pod のパス（例 `/home/me/herdr-pod/target/release/herdr-bots` または `C:\dev\herdr-pod\target\release\herdr-bots.exe`）を入力して **接続** を選びます。信頼できる相手に限ってください。接続先に Pod が見つからない場合は **登録済みの hc** でパスを直せます。
+4. 主な実行先の **＋ → 新規グループチャット** で参加者を選びます。複数ホストを含めるときは主な実行先のボットが1体以上必要です。全員が同じ別ホストにいれば、そちらにグループができます。名前が重なる場合は先に変更してください。
+5. `@名前` または `@everyone` で送ります。別ホストには、選んだボットのホーム宛てに本文と必要な引用履歴を送ります。画像ファイルは転送しません。本文に書いた秘密情報やパスは相手に届くことがあります。送信結果が不明な間は到着を確認します。グループの **停止** は別ホストで開始済みの処理を止められません。後から届いた回答は受信時の位置に表示します。別の投稿が間に入ったときは、回答の上の引用を押すと元の質問に戻れます。
+
+仕事の詳細で **＋ Worker を起動 → 別のサーバーで実行** から相手を選べます。相手の作業場所で実行され、質問、進捗、報告が依頼元に戻ります。端末出力と権限の確認は実行先で行います。**Worker を停止** は相手に停止を依頼します。切断中の依頼は再接続後に確認します。
+
+導入先は Linux の `~/.herdr-pod` または Windows の `%USERPROFILE%\.herdr-pod` 内の版別フォルダーです。転送結果を検査し、再利用時は実行ファイルと素材を照合します。OS や CPU が違う場合は、主な実行先の Pod のデータ保存先に `targets/windows-x86_64/herdr-bots.exe` など相手用の信頼できる実行ファイルを置けます。用意がないときは、指定した製品ソースを送り、接続先でビルドします。その場合は相手側に Cargo、ビルド用ツールと依存ライブラリを取得できる環境が必要です。導入時にボットの記録や認証情報は送りません。
+
+hc で名前を変えても、独自の表示名は残ります。hc で削除した接続先は一覧の更新時に Pod の登録から外れます。会話は残ります。一時登録は表示しません。オフラインになった接続先の登録は保持します。
+
+**無効にする** で Pod からの利用を休止できます。**外す** は Pod の一覧から登録を外します。hc のマシン、接続先のボット、記録は残ります。参加中のボットを外すときはグループの編集画面を使います。
+
+### 既存の hosts.js を使う
+
+`machine` の設定をグループで使うには、サーバー画面の **グループで使う** で登録します。直接起動する `wsl` 設定は一覧表示と切り替え用です。同じ保存先が重複しないように、移行時に元の行を外してください。
 
 Herdr を閉じ、Windows の `%USERPROFILE%\.config\herdr-app\mods\bots\hosts.js` に**追加する実行先だけ**を書きます。次の例では Ubuntu を直接起動し、もう一台は `hc machine ls` にある `build` を使います。使わない行は削除し、名前とパスは自分の環境に合わせてください。
 
@@ -158,13 +182,13 @@ export const hosts = [
 
 - `name` は表示名、`wsl` はディストリビューション名、`machine` は主な実行先の hc に登録したマシン名です。`cli` はその実行先で起動するプログラムの絶対パスです。信頼するマシンと実行ファイルだけを指定してください。同じ保存先を二重に登録しないでください。
 - Herdr を開き、左欄のボットかグループを選びます。作成時には先に実行先を選びます。切断したホストの名前は前回の一覧から表示します。会話と下書きはホストごとに分かれます。
-- グループの参加者と Worker は同じ実行先に置きます。別のマシンへのファイル転送や、そのホストの端末を直接開く機能には制限があります。
+- 別ホストのボットのモデルや権限を変えるときは、その実行先を開いてください。
 
 ## ボットごとの連携
 
 1. **Mods 設定 → Bots** で実行先を探し、**ボット名 → コネクター（連携）** を選びます。ボットがなければ **＋ 新規ボット** で作成します。既存のボットは会話右上の **コネクター** タブからも開けます。
 2. **＋ コネクターを追加**（接続済みなら **＋**）でサービスを探し、接続先を確認して追加します。標準で選べるのは GitHub です。信頼できる別の Herdr mod からも候補を登録できます。
-3. 接続ごとに **設定** と **外す** を選べます。解除は選んだホストのそのボットだけに適用されます。GitHub を外すと対応する受信一覧が消えます。会話、投稿、アカウントのログイン状態は残ります。左下のボタンを隠しても接続は続きます。
+3. 接続ごとに **設定** と **外す** を選べます。GitHub の接続を残してボットごとに無効化、再有効化もできます。解除は選んだホストのそのボットだけに適用されます。GitHub を外すと対応する受信一覧が消えます。会話、投稿、アカウントのログイン状態は残ります。左下のボタンを隠しても接続は続きます。
 
 [連携 mod の例](tests/desktop/pod-example/main.js)で外部と通信せずに登録と設定を試せます。通常の導入には含まれません。連携 mod は `herdr-pod.connectors.v1` に表示情報を登録し、自分の画面で接続先を選びます。共有値はほかの mod にも見えるので、認証情報は連携元で管理します。実行先にはボットごとに接続 ID、接続先の識別子と表示名を保存します。連携元が `bots.connectors.emit` でイベントを届けると、たとえば `pod-example.ready` を条件にオートメーションを動かせます。
 
@@ -187,12 +211,16 @@ export const hosts = [
 
 | 機能 | 確認した範囲 |
 | --- | --- |
-| 複数ホスト | Windows 版 Herdr に Windows と WSL のボットを同時表示し、切り替えた後も下書きが分かれることを確認しました。`hc machine` 経由の読み書きと再接続は同じ PC の別セッションで確認しました。別の PC との通信は未確認です。 |
-| GitHub | 実際の GitHub でサインイン、ユーザー検索、PR 一覧の取得、接続設定と解除を確認しました。非公開 Issue に Pod から返信を1件投稿し、GitHub で本文と件数を確認しました。受信メンション、Projects、イベント、自動投稿の確認には試験データを使いました。 |
+| 複数ホスト | Windows 版 Herdr に Windows と WSL のボットを同時表示し、切り替えた後も下書きが分かれることを確認しました。`hc machine` 経由の読み書きと再接続は同じ PC の別セッションで確認しました。同じ PC の Windows と WSL で相互に Pod を導入し、Codex・Claude・agy を含むグループの指名と返信を確認しました。両方向で、hc の SSH と `--via` を使うグループを確認しました。SSH の受信側は試験用です。別の PC との通信は未確認です。 |
+| GitHub | 実際の GitHub でサインイン、ユーザー検索、PR 一覧の取得、接続設定と解除を確認しました。0.1.5 の試験では非公開 Issue に承認付きで1件返信し、GitHub で本文と件数を確認しました。0.1.6 では模擬メンションに実際の Codex が応答し、試験用の GitHub で本人への自動返信が1件、再同期後の重複が0件、別メンバーの依頼が承認待ちになることを確認しました。Projects とイベントも試験データで確認しました。 |
 
 ## 記録と権限
 
 会話、記憶、添付、仕事の記録は実行先に平文で保存します。既定の保存先はWindowsでは `%USERPROFILE%\.herdr-bots`、WSLでは `~/.herdr-bots` です。`HERDR_BOTS_HOME` で変更できます。プロフィール画像はWindowsのmodフォルダーにも保存されます。複数ホストでは切断時の表示用にボットとグループの名前を画面側に保存します。GitHub の接続設定、依頼者、受信した依頼、返信の記録は実行先のDBに残ります。認証は gh に任せます。
+
+ボット同士の個別の進捗報告（`status`）は、送り手の未完了の仕事に記録されます。複数の仕事があれば番号を指定してください。相手に対応を求めるときは質問か引き継ぎを使います。グループのメッセージや Worker への指示は相手に届きます。
+
+個別の進捗報告、実行の作成・選択、タスクの作成・更新、承認の依頼・回答では受付 ID が返ります。同じ入力で `retryRequest` にその ID を指定すると、記録済みの結果を取得できます。受付記録がなければ再実行せずに拒否します。自動発行の記録は次の発行時に30日を過ぎた完了分を削除し、1万件に達すると古い完了分から整理します。処理中の依頼や呼び出し側が指定した ID は残ります。
 
 AIには役割、記憶、関連する発言、添付、仕事の情報が渡ります。ボットとWorkerは実行先のユーザー権限を共有します。信頼できるリポジトリを選び、利用するCLIの権限設定を確認してください。
 

@@ -1,4 +1,5 @@
 import { openFolder, folderBadge } from "./folders.js";
+import { remoteFace } from "./remote-members.js";
 import { groupFace } from "./groups.js";
 import { firstBot, openNewMenu } from "./sidebar-menu.js";
 import { openGitHub } from "./github.js";
@@ -255,7 +256,7 @@ export function sidebar(v, cx) {
     }
     return list;
   }
-  const headButton = (...args) => button(...args).px(4);
+  const headButton = (...args) => button(...args).px(v.rail ? 4 : 2);
   const settings = headButton("mods-settings", "Mods 設定", openModSettings);
   if (!options.bots) {
     left.child(row().child(settings).child(fill()));
@@ -283,11 +284,11 @@ export function sidebar(v, cx) {
       v.botsFolded = false;
     }
   };
-  const heading = row(2)
+  const heading = row(v.rail ? 2 : 1)
     .flex_none()
     .flex_wrap()
     .child(
-      headButton("bots-header", (v.botsFolded ? "›  " : "⌄  ") + "Bots", () => {
+      headButton("bots-header", (v.botsFolded ? "› " : "⌄ ") + "Bots", () => {
         if (Date.now() > (v.noClick || 0)) v.botsFolded = !v.botsFolded;
       })
         .font_semibold()
@@ -603,7 +604,8 @@ export function sidebar(v, cx) {
       );
       const participants = seats
         .sort((a, b) => a.seat - b.seat)
-        .map((c) => d.bots.find((b) => b.id === c.bot));
+        .map((c) => d.bots.find((b) => b.id === c.bot))
+        .concat((room.remoteMembers || []).map(remoteFace));
       const roomContent = row(7)
         .flex_1()
         .child(groupFace(participants, height ? Math.min(height - 2, 24) : 30));

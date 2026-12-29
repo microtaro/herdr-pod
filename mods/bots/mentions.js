@@ -22,12 +22,22 @@ function visibleText(raw) {
     (s) => " ".repeat(s.length),
   );
 }
-function beforeName(text, i) {
-  if (!i) return true;
-  return (
-    !/[\p{L}\p{N}_.@]$/u.test(text.slice(Math.max(0, i - 2), i)) &&
-    !/[/=?#&]\S*[/=#]$/.test(text.slice(Math.max(0, i - 256), i))
-  );
+// Scan addresses once in text order. CJK punctuation ends a URL, so the
+// next Japanese sentence can address a bot without an intervening space.
+function mentionStarts(text) {
+  const urls = /https?:\/\/[^\s\u3000-\u303f\uff00-\uff0f\uff1a-\uff20]*/giu;
+  let url = urls.exec(text);
+  return (i) => {
+    if (!i) return true;
+    const previous = text.slice(Math.max(0, i - 2), i);
+    if (/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}ー]$/u.test(previous)) {
+      while (url && urls.lastIndex <= i - 1) url = urls.exec(text);
+      return !url || url.index >= i;
+    }
+    return (
+      !/[\p{L}\p{N}_.@]$/u.test(previous) && !/[/=?#&]\S*[/=#]$/.test(text.slice(Math.max(0, i - 256), i))
+    );
+  };
 }
 function boundary(s) {
   return (
@@ -38,7 +48,14 @@ function boundary(s) {
     /^\.(?:\s|$)/.test(s)
   );
 }
-const fold = (s) => s.toLowerCase().replace(/ς/g, "σ");
+export const fold = (s) =>
+  s
+    .replace(/[İı]/g, "i")
+    .replace(/([iI])\u0307/g, "$1")
+    .replace(/[‘’‚‛′‵‹›＇]/g, "'")
+    .replace(/[“”„‟″‶«»＂]/g, '"')
+    .toLowerCase()
+    .replace(/ς/g, "σ");
 const words = (s) => fold(s).match(/[\p{L}\p{N}\p{M}]+/gu) || [];
 export const mentionKey = (member) => member.id || "everyone";
 export function recentPick(recent, key) {
@@ -90,7 +107,7 @@ function matchMember(name, query, parts) {
 export function mentionChoices(text, at, bots, recent = []) {
   const prefix = text.slice(0, at);
   const from = prefix.lastIndexOf("@");
-  if (from < 0 || !beforeName(prefix, from) || visibleText(text)[from] !== "@") return null;
+  if (from < 0 || !mentionStarts(prefix)(from) || visibleText(text)[from] !== "@") return null;
   const word = prefix.slice(from + 1);
   if (word.length > 64 || /[\r\n\t]|\s\s$/.test(word)) return null;
   const raw = fold(word.trim()),
@@ -116,6 +133,9 @@ export function mentionChoices(text, at, bots, recent = []) {
   return { from, at, recentCount, options: rows.map((x) => x.member) };
 }
 
+// An ordinary space could extend "QA" to a different member named "QA bot".
+export const mentionToken = (name) => "@" + name + "\t";
+
 export function groupAudience(raw, mode, bots, manual = [], hasFiles = false) {
   const text = visibleText(raw);
   const members = bots.map((b) => b.id);
@@ -125,23 +145,33 @@ export function groupAudience(raw, mode, bots, manual = [], hasFiles = false) {
   let leading = 0;
   if (!manual.length && !isCommand(0)) {
     const roster = [...bots, { id: null, name: "everyone" }];
+    const beforeName = mentionStarts(text);
     for (let i = text.indexOf("@"); i >= 0; i = text.indexOf("@", i + 1)) {
-      if (!beforeName(text, i)) continue;
+      if (!beforeName(i)) continue;
       const first = leading !== null && /^[\s,:!?，、：！？]*$/.test(text.slice(leading, i));
-      const part = text.slice(i + 1, i + 180).toLowerCase();
+      const source = text.slice(i + 1, i + 180);
+      const part = fold(source);
       const found = roster
-        .filter((b) => b.name && part.startsWith(b.name.toLowerCase()) && boundary(part.slice(b.name.length)))
-        .sort((a, b) => b.name.length - a.name.length);
+        .map((b) => ({ ...b, normalized: fold(b.name) }))
+        .filter((b) => b.name && part.startsWith(b.normalized) && boundary(part.slice(b.normalized.length)))
+        .sort((a, b) => b.normalized.length - a.normalized.length);
       const match = found[0];
       if (!match) {
         if (first && /\s/.test(part)) return { invalid: true, ids: [] };
         leading = null;
         continue;
       }
-      if (found[1]?.name.length === match.name.length) return { invalid: true, ids: [] };
+      if (found[1]?.normalized === match.normalized) return { invalid: true, ids: [] };
       if (match.id === null) members.forEach((id) => explicit.add(id));
       else explicit.add(match.id);
-      i += match.name.length;
+      let width = match.normalized.length;
+      while (
+        width < source.length &&
+        (fold(source.slice(0, width)).length < match.normalized.length ||
+          (source[width] === "\u0307" && /[iIİı]/.test(source[width - 1])))
+      )
+        width++;
+      i += width;
       leading = first ? i + 1 : null;
       if (first && isCommand(i + 1)) break;
     }

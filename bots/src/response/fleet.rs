@@ -170,6 +170,9 @@ pub(super) fn list(db: &Store, out: &mut V) -> Result<()> {
         .any(|r| r["address"].is_string())
         .then(|| runtime::hc(&["ls"]));
     for row in rows {
+        if row["server"].is_object() {
+            continue;
+        }
         let d = dispatch(db, &json!({"id":row["dispatchId"]}))?;
         let terminal = row.s("terminalState");
         let observed_status = match &observed {

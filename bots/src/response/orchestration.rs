@@ -200,8 +200,28 @@ pub(super) fn present(db: &Store, op: &str, p: &V, out: &mut V) -> Result<()> {
             out["fetchedAt"] = time(&out["fetchedAt"])?;
         }
         "orchestration.workerDockResult" => *out = dock::report(db, p, out.take())?,
+        "orchestration.dispatchShow" if out["dispatch"].is_object() => {
+            for (key, source) in [("dispatchedAt", "created"), ("completedAt", "ended")] {
+                if out["dispatch"][source].is_number() {
+                    out["dispatch"][key] = time(&out["dispatch"][source])?;
+                }
+            }
+        }
         "orchestration.workerShow" => show(db, p, out)?,
-        "orchestration.workerList" => fleet::list(db, out)?,
+        "orchestration.workerRead" => {
+            let d = dispatch(db, &json!({"id":p["dispatch"],"worker":p["worker"]}))?;
+            let terminal = out.s("terminalState");
+            let resource = fleet::resource(db, &d, terminal)?;
+            let observed = match out["status"].s("liveness") {
+                "unverifiable" => "unavailable",
+                "missing" if d["address"].is_string() => "identity_changed",
+                state => state,
+            };
+            out["projection"] = fleet::projection(&d, terminal, observed, &resource)?;
+        }
+        "orchestration.workerList" => {
+            fleet::list(db, out)?;
+        }
         "orchestration.workerStart" => {
             let chat = db.chat(out.s("chat"))?;
             let d = dispatch(db, &json!({"id":out["dispatchId"]}))?;
@@ -433,7 +453,16 @@ fn message(m: &V) -> Result<V> {
     } else {
         "status"
     };
-    let mut view = json!({"id":id(&m["id"]),"localId":m["id"],"run_id":id(&m["mail_run"]),"from_handle":addr("source"),"to_handle":addr("chat"),
+    // Pod delivers to chats, without a terminal pointer. Message rows have a
+    // durable, monotonically increasing local sequence.
+    let run = if m["mail_run"].is_null() {
+        json!("run_unbound")
+    } else {
+        id(&m["mail_run"])
+    };
+    let mut view = json!({"id":id(&m["id"]),"localId":m["id"],"run_id":run,"from_handle":addr("source"),"to_handle":addr("chat"),
+        "sequence":m["id"],"delivery_contract":"current_delivery","sender_pane_key":null,
+        "whole_offer_operation_id":null,"pointer_enter_pending":0,"pointer_pty_id":null,"pointer_process_incarnation":null,
         "subject":m.s("mail_subject"),"body":m["mail_body"].as_str().unwrap_or(m.s("body")),
         "type":kind,"priority":m["mail_priority"].as_str().unwrap_or("normal"),
         "thread_id":m["mail_thread"],"threadId":m["mail_thread"],"payload":m["mail_payload"],

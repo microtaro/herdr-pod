@@ -4,19 +4,70 @@ use super::*;
 
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
-pub(super) fn dispatch(job: Job, active: Arc<AtomicUsize>) -> Result<()> {
+// A sidebar, a conversation and a settings window often watch the same revision.
+// Share only a concurrent wait. Reads and mutations always make their own calls.
+type Listeners = std::collections::HashMap<String, Vec<(u64, Out)>>;
+static WATCHES: std::sync::LazyLock<Mutex<Listeners>> = std::sync::LazyLock::new(Mutex::default);
+fn join_watch(key: &str, job: &Job) -> Result<bool> {
+    let mut waiting = WATCHES.lock().unwrap();
+    if let Some(others) = waiting.get_mut(key) {
+        if others.len() >= 128 {
+            job.out
+                .send(packet(job.id, Err(anyhow!("別ホストの監視数が多すぎます"))))?;
+        } else {
+            others.push((job.id, job.out.clone()));
+        }
+        return Ok(true);
+    }
+    waiting.insert(key.into(), Vec::new());
+    Ok(false)
+}
+fn finish_watch(key: Option<&str>, result: &Result<V>) {
+    let Some(key) = key else { return };
+    let waiting = WATCHES.lock().unwrap().remove(key).unwrap_or_default();
+    for (id, out) in waiting {
+        let _ = out.send(packet(
+            id,
+            result.as_ref().cloned().map_err(|e| anyhow!("{e:#}")),
+        ));
+    }
+}
+
+pub(super) fn dispatch(
+    mut job: Job,
+    active: Arc<AtomicUsize>,
+    routes: Arc<Mutex<Store>>,
+) -> Result<()> {
+    let key = (job.params["request"]["method"] == "machine.watch")
+        .then(|| store::hash(&job.params.to_string()));
+    if let Some(key) = &key
+        && join_watch(key, &job)?
+    {
+        return Ok(());
+    }
     // A slow machine must not occupy any of the local SQLite worker pool.
     if ACTIVE.fetch_add(1, Ordering::Relaxed) >= 24 {
         ACTIVE.fetch_sub(1, Ordering::Relaxed);
-        job.out.send(packet(
-            job.id,
-            Err(anyhow!("別ホストへの処理が混み合っています")),
-        ))?;
+        let result = Err(anyhow!("別ホストへの処理が混み合っています"));
+        finish_watch(key.as_deref(), &result);
+        job.out.send(packet(job.id, result))?;
         return Ok(());
     }
     active.fetch_add(1, Ordering::Relaxed);
     thread::spawn(move || {
-        let result = forward(&job.params);
+        let result = (|| {
+            // Route by the core id recorded during pairing, never an id supplied by a client.
+            job.params["core"] = V::Null;
+            if let Some(id) = job.params["request"]["destination"].as_str() {
+                let db = routes
+                    .lock()
+                    .map_err(|_| anyhow!("サーバーの登録を確認できません"))?;
+                let core = servers::verify_route(&db, id, &job.params)?;
+                job.params["core"] = json!(core);
+            }
+            forward(&job.params)
+        })();
+        finish_watch(key.as_deref(), &result);
         let _ = job.out.send(packet(job.id, result));
         active.fetch_sub(1, Ordering::Relaxed);
         ACTIVE.fetch_sub(1, Ordering::Relaxed);
@@ -24,14 +75,11 @@ pub(super) fn dispatch(job: Job, active: Arc<AtomicUsize>) -> Result<()> {
     Ok(())
 }
 
-fn forward(p: &V) -> Result<V> {
+pub(crate) fn validate(p: &V) -> Result<()> {
     let machine = p.field("machine", 128)?;
     let exe = p.field("cli", 2048)?;
     ensure!(
-        machine
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            && !machine.starts_with('-'),
+        servers::valid_name(machine),
         "hc のマシン名を確認してください"
     );
     ensure!(
@@ -41,11 +89,22 @@ fn forward(p: &V) -> Result<V> {
             || (exe.as_bytes().get(1..3) == Some(b":\\") && exe.ends_with("\\herdr-bots.exe")),
         "実行先の herdr-bots を指定してください"
     );
+    ensure!(
+        !exe.contains(char::is_control),
+        "実行先のパスを確認してください"
+    );
+    Ok(())
+}
+
+pub(crate) fn forward(p: &V) -> Result<V> {
+    validate(p)?;
+    let machine = p.s("machine");
+    let exe = p.s("cli");
     let mut child = Command::new("hc")
         .args([
             "exec",
             "--on",
-            machine,
+            p["core"].as_str().unwrap_or(machine),
             "-i",
             "--timeout",
             "120",
@@ -85,7 +144,51 @@ fn forward(p: &V) -> Result<V> {
 pub(crate) fn receive(db: &Store) -> Result<V> {
     let mut frame: V = serde_json::from_reader(io::stdin().take(LIMIT as u64 + 1))?;
     let method = frame.field("method", 160)?;
-    ensure!(method != "machine.call", "再転送はできません");
+    ensure!(
+        method != "machine.call" && !method.starts_with("servers."),
+        "再転送はできません"
+    );
+    if !frame["destination"].is_null() && frame["destination"] != servers::identity(db)? {
+        if method == "peer.accept" {
+            return Ok(json!({"result":{"rejected":"接続先が登録時と異なります"}}));
+        }
+        bail!("接続先が登録時と異なります");
+    }
+    if method.starts_with("peer.") {
+        ensure!(
+            matches!(
+                method,
+                "peer.identity"
+                    | "peer.roster"
+                    | "peer.accept"
+                    | "peer.status"
+                    | "peer.cancel"
+                    | "peer.answer"
+            ),
+            "この操作は手元のホストで実行してください"
+        );
+        if method != "peer.identity" {
+            ensure!(
+                !frame["destination"].is_null(),
+                "接続先が指定されていません"
+            );
+        }
+        let p = &frame["params"];
+        let result = match call_owner(db, method, p.clone()) {
+            Ok(v) => v,
+            Err(e) if method == "peer.answer" => json!({"responseError":cut(&e.to_string(),1000)}),
+            Err(e) if method == "peer.accept" => {
+                let receipt = peer::status(db, p)?;
+                if receipt.yes("received") {
+                    receipt
+                } else {
+                    json!({"rejected":cut(&e.to_string(),1200)})
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        return Ok(json!({"result":result}));
+    }
     if method == "machine.watch" {
         let since = frame["params"].s("since");
         let dir = db.root.join("updates");
@@ -101,6 +204,16 @@ pub(crate) fn receive(db: &Store) -> Result<V> {
             }
             watch.wait();
         }
+    }
+    // hc on Windows closes the entire exec job after this command exits.
+    // A listener launched here would die with the job and leave a stale rendezvous.
+    if cfg!(windows) {
+        let result = match method {
+            "runtime.recovery" => runtime::recover_pending(db, runtime::pending(db)?)?,
+            "worker.settings" => workers::set_preferences(db, &frame["params"])?,
+            _ => call_owner(db, method, frame["params"].clone())?,
+        };
+        return Ok(json!({"result":result}));
     }
     // Use the same owner checks, recovery and response shaping as the local UI.
     let info = start(db)?;
@@ -136,4 +249,26 @@ pub(crate) fn receive(db: &Store) -> Result<V> {
             writeln!(socket, "pong")?;
         }
     }
+}
+
+#[test]
+fn peer_hosts_identical_waits_share_once_per_revision() -> Result<()> {
+    let (out, rx) = std::sync::mpsc::sync_channel(2);
+    let mut job = Job {
+        id: 1,
+        method: "machine.call".into(),
+        params: json!({}),
+        out,
+    };
+    let key = uid();
+    assert!(!join_watch(&key, &job)?);
+    job.id = 2;
+    assert!(join_watch(&key, &job)?);
+    finish_watch(Some(&key), &Ok(json!("revision")));
+    let v: V = serde_json::from_str(&rx.try_recv()?)?;
+    assert_eq!(v, json!({"id":2,"result":"revision"}));
+    assert!(!join_watch(&key, &job)?);
+    finish_watch(Some(&key), &Err(anyhow!("offline")));
+    assert!(rx.try_recv().is_err());
+    Ok(())
 }

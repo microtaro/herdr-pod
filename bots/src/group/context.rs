@@ -88,13 +88,25 @@ pub(crate) fn history(db: &Store, seat: &V, before: i64) -> Result<Vec<V>> {
         if !post["compact"].is_null() {
             continue;
         }
+        if seat.s("id").starts_with("remote:")
+            && post.n("sequence") > seat.n("joinedAfter")
+            && post.n("root_sequence") > seat.n("joinedAfter")
+            && !db.has("SELECT 1 FROM peer_posts WHERE post=?", [post.n("root")])?
+        {
+            continue;
+        }
         let turns=db.rows("SELECT m.chat,m.delivery,m.error,json_extract(m.at_turn,'$.id') AS bot,
             json_extract(m.at_turn,'$.name') AS name,coalesce(t.reply,
             (SELECT body FROM messages a WHERE a.chat=m.chat AND a.reply_to=m.id AND a.role='agent' ORDER BY id DESC LIMIT 1)) AS reply
             FROM messages m LEFT JOIN room_turns t ON t.message=m.id
             WHERE (m.id=?1 OR (m.root=?1 AND m.role='copy')) AND m.operation IS NOT NULL
             ORDER BY m.id",[post.n("id")])?;
-        let seen = post["mail_kind"].is_null()
+        let remote = peer::asks(db, post.n("id"))?;
+        let seen = remote.iter().any(|a| {
+            peer::roster::address(a) == seat.s("id")
+                && a["state"] == "sent"
+                && post.n("sequence") > seat.n("joinedAfter")
+        }) || post["mail_kind"].is_null()
             && (post["role"] == "owner" || post["purpose"] == "mention")
             && turns.iter().any(|t| {
                 t["chat"] == seat["id"]
@@ -113,6 +125,12 @@ pub(crate) fn history(db: &Store, seat: &V, before: i64) -> Result<Vec<V>> {
         for t in turns {
             if t["bot"] != seat["bot"] && !t.s("reply").is_empty() {
                 block.push(json!({"author":author(&t),"text":tail(t.s("reply"))}));
+            }
+        }
+        for a in remote {
+            let key = peer::roster::address(&a);
+            if key != seat.s("id") && a["reply"]["kind"] == "answer" {
+                block.push(json!({"author":{"kind":"bot","id":key,"name":a["name"],"computer":a["computer"]},"text":a["reply"]["text"]}));
             }
         }
         blocks.push(block);

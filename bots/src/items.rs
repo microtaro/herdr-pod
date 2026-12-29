@@ -90,6 +90,19 @@ pub fn show(db: &Store, op: &str, p: &V, bot: &V) -> Result<V> {
     let more = events.len() > n as usize;
     events.truncate(n as usize);
     let mut result = json!({"item":row,"questions":db.rows("SELECT * FROM questions WHERE item=? ORDER BY id",[id])?,"links":db.rows("SELECT * FROM links WHERE item=? ORDER BY id",[id])?,"dispatches":db.rows("SELECT * FROM dispatches WHERE item=?",[id])?});
+    if op == "bots.items.show" && !matches!(result["item"].s("state"), "done" | "canceled") {
+        let open=db.rows("SELECT event_id,prompt FROM questions WHERE item=? AND canceled=0 AND answer IS NULL AND event_id IS NOT NULL ORDER BY event_id DESC,id",[id])?;
+        if let Some(q) = open.first()
+            && q["event_id"] != result["item"]["question_event"]
+        {
+            let event = q.n("event_id");
+            let mut qs = vec![];
+            for question in open.iter().filter(|r| r.n("event_id") == event) {
+                qs.push(question["prompt"].clone());
+            }
+            result["openAsk"] = json!({"eventId":event_key(event),"questions":qs});
+        }
+    }
     for e in &mut events {
         read::event(e)?;
     }
@@ -482,6 +495,52 @@ pub fn comment(db: &Store, p: &V, id: i64, by: &str, body: &str) -> Result<(i64,
     )?;
     Ok((eid, payload))
 }
+// Status sent directly by a bot belongs to its work. It is a comment,
+// not a new request in the other bot's mailbox.
+pub(crate) fn status_note(db: &Store, source: &V, dest: &V, item: &V, body: &str) -> Result<V> {
+    let sender = db.bot(source.s("bot"))?;
+    let recipient = db.bot(dest.s("bot"))?;
+    ensure!(
+        !db.has(
+            "SELECT 1 FROM messages m JOIN chats c ON c.id=m.source
+         WHERE m.chat=? AND c.bot=? AND m.purpose='question' AND m.role='peer' AND m.outcome=''",
+            params![source["id"], dest["bot"]]
+        )?,
+        "相手の質問には進捗報告ではなく返信を使ってください"
+    );
+    let active = if item.is_null() {
+        db.rows("SELECT i.id FROM items i JOIN messages m ON m.item=i.id WHERE m.chat=?1 AND m.delivery='running'
+                 AND i.chat=?1 AND i.personal=0 AND i.state NOT IN ('done','canceled') LIMIT 1",
+                 params![source["id"]])?.pop().map(|row|row["id"].clone()).unwrap_or_default()
+    } else {
+        item.clone()
+    };
+    let rows = db.rows(
+        "SELECT id FROM items WHERE chat=?1 AND bot=?2 AND personal=0 AND state NOT IN ('done','canceled')
+         AND (?3 IS NULL OR id=?3) LIMIT 2",params![source["id"],source["bot"],active])?;
+    ensure!(
+        !rows.is_empty(),
+        "この会話に進捗を記録する未完了の仕事がありません"
+    );
+    ensure!(
+        rows.len() == 1,
+        "この会話には複数の仕事があります。進捗を記録する仕事の番号を指定してください"
+    );
+    let id = rows[0].n("id");
+    let note = format!(
+        "Status from {} for {}: {}",
+        sender.s("name"),
+        recipient.s("name"),
+        body
+    );
+    comment(db, &V::Null, id, source.s("id"), &note)?;
+    bump(db, id)?;
+    Ok(
+        json!({"recorded":{"item":id,"bot":sender["name"]},"messages":[],"recipients":0,
+        "next":format!("仕事 {id} に記録しました。相手には送信していません。作業を依頼するときは引き継ぎを使ってください。")}),
+    )
+}
+
 fn bump(db: &Store, id: i64) -> Result<()> {
     db.exec(
         "UPDATE items SET updated=max(updated+1,?),revision=revision+1,checked=0 WHERE id=?",
@@ -761,6 +820,19 @@ fn post(db: &Store, row: &V, p: &V, owner: bool, by: &str, fx: &mut Effects) -> 
             if answer { "回答" } else { "コメント" },
             data.s("text")
         );
+        if let Some(asked) = data["answeredText"].as_str() {
+            let quote = |s: &str| {
+                s.lines()
+                    .map(|line| format!("> {line}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            body = format!(
+                "仕事 #{id} への回答\n質問\n{}\n回答\n{}",
+                quote(asked),
+                quote(data.s("text"))
+            );
+        }
         if let Some(skills) = p["skills"].as_array() {
             body.push_str(&format!("\n指定スキル {}", json!(skills)));
         }
@@ -934,5 +1006,113 @@ pub fn write(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
     if unchanged || !op.ends_with(".reassign") {
         outcome["unchanged"] = json!(unchanged);
     }
+    if !unchanged
+        && op == "bots.items.set"
+        && args["state"] == "needs_you"
+        && (!p.s("comment").trim().is_empty() || !p["ask"].is_null())
+        && catalog::work_choices(db, &db.bot(row.s("bot"))?)?["questions"] == "chat"
+    {
+        outcome["advice"] = json!({"codes":[],"tip":"質問はチャットで受け取る設定です。そこで質問し、この仕事を進行中に戻すか完了してください。"});
+    }
     Ok(outcome)
+}
+
+// A follow-up keeps the original link. Only an explicit origin can consume
+// a wait, and even then the worker must still reach readiness for that wait.
+pub(crate) fn worker_origin(db: &Store, p: &V, bot: &str) -> Result<Option<(i64, Option<String>)>> {
+    let Some(raw) = p["origin"].as_str() else {
+        return Ok(None);
+    };
+    let id = raw
+        .strip_prefix("bot-item:")
+        .context("元の仕事を確認してください")?
+        .parse::<i64>()?;
+    ensure!(db.has("SELECT 1 FROM items WHERE id=? AND bot=? AND personal=0 AND state NOT IN ('done','canceled')",params![id,bot])?,"元の仕事の担当が違います");
+    let linked = db.rows("WITH RECURSIVE lineage(id) AS (
+        SELECT id FROM dispatches WHERE id=?1 AND item=?2
+        UNION SELECT d.retry_of FROM dispatches d JOIN lineage l ON d.id=l.id WHERE d.retry_of IS NOT NULL
+    ) SELECT target FROM links JOIN lineage ON target='dispatch:'||lineage.id
+        WHERE item=?3 AND kind='dispatch' LIMIT 1",params![p["retryOf"],p["item"],id])?.pop();
+    if linked.is_none() {
+        ensure!(
+            !db.has("SELECT 1 FROM links WHERE item=? LIMIT 1 OFFSET 999", [id])?,
+            "資料は1000件までです"
+        );
+    }
+    Ok(Some((id, linked.map(|v| v.s("target").to_owned()))))
+}
+
+pub(crate) fn link_worker(
+    db: &Store,
+    origin: (i64, Option<String>),
+    did: i64,
+    actor: &str,
+    title: &str,
+    fx: &mut Effects,
+) -> Result<()> {
+    let (id, linked) = origin;
+    if let Some(target) = linked {
+        db.exec(
+            "INSERT INTO worker_waits(dispatch,target,wait_event)
+            SELECT ?1,?2,e.id FROM events e JOIN items i ON e.item=i.id
+            WHERE i.id=?3 AND i.state='waiting' AND e.kind='state' AND e.body='waiting'
+            ORDER BY e.id DESC LIMIT 1",
+            params![did, target, id],
+        )?;
+        return Ok(());
+    }
+    let target = format!("dispatch:{did}");
+    db.exec(
+        "INSERT INTO links(item,name,target,kind) VALUES(?,?,?,'dispatch')",
+        params![id, title, target],
+    )?;
+    let eid = work::event(db, id, actor, "link", title)?;
+    db.exec(
+        "UPDATE events SET detail=? WHERE id=?",
+        params![json!({"links":[target]}), eid],
+    )?;
+    bump(db, id)?;
+    let row = db.one("SELECT * FROM items WHERE id=?", [id])?;
+    if matches!(row.s("state"), "planned" | "waiting")
+        || row["state"] == "needs_you" && row["question_event"].is_null()
+    {
+        set(db, &row, &json!({"state":"working"}), actor, fx)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn worker_ready(db: &Store, worker: &str) -> Result<()> {
+    let Some(w) = db
+        .rows(
+            "SELECT w.*, d.parent, c.bot, d.origin_item FROM worker_waits w
+        JOIN dispatches d ON d.id=w.dispatch JOIN chats c ON c.id=d.parent
+        WHERE d.worker=? AND d.state='running' AND d.ready IS NOT NULL",
+            [worker],
+        )?
+        .pop()
+    else {
+        return Ok(());
+    };
+    db.exec(
+        "DELETE FROM worker_waits WHERE dispatch=?",
+        params![w["dispatch"]],
+    )?;
+    let Some(item) = db
+        .rows(
+            "SELECT * FROM items WHERE id=?1 AND bot=?2 AND state='waiting'
+        AND (SELECT max(id) FROM events WHERE item=?1 AND kind='state')=?3
+        AND EXISTS(SELECT 1 FROM links WHERE item=?1 AND kind='dispatch' AND target=?4)",
+            params![w["origin_item"], w["bot"], w["wait_event"], w["target"]],
+        )?
+        .pop()
+    else {
+        return Ok(());
+    };
+    set(
+        db,
+        &item,
+        &json!({"state":"working"}),
+        w.s("parent"),
+        &mut Effects::default(),
+    )
 }

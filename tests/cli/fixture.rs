@@ -157,9 +157,43 @@ fn process(agent: &str, prompt: &str, rid: &V, resumed: bool) -> String {
     // Extract just the mailbox supplied by the real CLI, never execute prompt text as a shell command.
     let submit = |data: V| {
         #[cfg(unix)]
+        let cli = CLI;
+        // In a staged Windows test the original Cargo directory has already
+        // been removed. Trust only the sibling fixture binary, never the prompt.
+        #[cfg(windows)]
+        let staged = env::current_exe().unwrap().with_file_name("herdr-bots.exe");
+        #[cfg(windows)]
+        let cli = if Path::new(CLI).is_file() {
+            CLI
+        } else {
+            staged.to_str().unwrap()
+        };
+        // A remote installation has a different absolute path. Only recognize
+        // the verified duplicate in the test home. Still run the original CLI.
+        let installed = env::var_os("HERDR_BOTS_TEST_INSTALL_ROOT").map(|root| {
+            let slots = fs::read_dir(root)
+                .unwrap()
+                .map(|s| s.unwrap().path())
+                .filter(|p| !p.is_symlink() && p.is_dir())
+                .collect::<Vec<_>>();
+            assert_eq!(slots.len(), 1);
+            let binary = slots[0].join(if cfg!(windows) {
+                "herdr-bots.exe"
+            } else {
+                "herdr-bots"
+            });
+            assert!(!binary.is_symlink());
+            assert!(fs::read(&binary).unwrap() == fs::read(cli).unwrap());
+            binary.to_string_lossy().into_owned()
+        });
+        let expected = installed
+            .as_deref()
+            .filter(|path| prompt.contains(path))
+            .unwrap_or(cli);
+        #[cfg(unix)]
         let path = prompt
             .lines()
-            .find_map(|s| s.strip_prefix(&format!("'{}' act '", CLI.replace('\'', "'\"'\"'"))))
+            .find_map(|s| s.strip_prefix(&format!("'{}' act '", expected.replace('\'', "'\"'\"'"))))
             .unwrap()
             .split_once("' '")
             .unwrap()
@@ -169,12 +203,12 @@ fn process(agent: &str, prompt: &str, rid: &V, resumed: bool) -> String {
             .lines()
             .find_map(|s| s.strip_prefix("PowerShell: "))
             .unwrap()
-            .split_once(&format!("| & '{}' act '", CLI.replace('\'', "''")))
+            .split_once(&format!("| & '{}' act '", expected.replace('\'', "''")))
             .unwrap()
             .1
             .strip_suffix("' -")
             .unwrap();
-        Command::new(CLI)
+        Command::new(cli)
             .args(["act", path, &data.to_string()])
             .output()
             .unwrap()

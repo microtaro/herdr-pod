@@ -88,7 +88,7 @@ pub fn outcome(db: &Store, p: &V) -> Result<V> {
         [mid],
     )?;
     Ok(
-        json!({"outcome":request["outcome"],"answer":answers.last().map(|m|&m["body"]),"mailIds":answers.iter().map(|a|a.n("id").to_string()).collect::<Vec<_>>(),"chatId":request["chat"],"request":request,"answers":answers}),
+        json!({"outcome":request["outcome"],"answer":answers.first().map(|m|&m["body"]),"mailIds":answers.iter().map(|a|a.n("id").to_string()).collect::<Vec<_>>(),"chatId":request["chat"],"request":request,"answers":answers}),
     )
 }
 pub fn location(db: &Store, p: &V) -> Result<V> {
@@ -129,6 +129,41 @@ fn wait_inbox(db: &Store, remaining: Duration) -> Result<()> {
     Ok(())
 }
 
+// Prune completed automatic receipts only. A missing retry may have been
+// evicted, so replay requests never create new work.
+fn reserve(db: &Store, op: &str, key: &str, digest: &str, generated: bool) -> Result<bool> {
+    let stamp = now();
+    let insert = || {
+        db.exec("INSERT OR IGNORE INTO mutations(request_id,method,params_hash,created,updated,generated) VALUES(?1,?2,?3,?4,?4,?5)",
+        params![key,op,digest,stamp,generated]).map(|n| n == 1)
+    };
+    if !generated {
+        return insert();
+    }
+    db.tx(true, || {
+        db.exec(
+            "DELETE FROM mutations WHERE generated=1 AND receipt IS NOT NULL AND updated < ?",
+            [stamp - 30_i64 * 86_400_000],
+        )?;
+        let count = db
+            .one("SELECT count(*) AS n FROM mutations WHERE generated=1", [])?
+            .n("n");
+        if count >= 10_000 {
+            let removed = db.exec(
+                "DELETE FROM mutations WHERE rowid IN (
+                SELECT rowid FROM mutations WHERE generated=1 AND receipt IS NOT NULL
+                ORDER BY updated,rowid LIMIT ?)",
+                [count - 10_000 + 64],
+            )?;
+            ensure!(
+                count - (removed as i64) < 10_000,
+                "未完了の依頼が多すぎます。受付記録を確認してください"
+            );
+        }
+        insert()
+    })
+}
+
 pub fn execute(db: &Store, op: &str, action: &str, p: &mut V) -> Result<V> {
     legacy::validate(p)?;
     p.as_object_mut().unwrap().remove("_mutation");
@@ -158,10 +193,28 @@ pub fn execute(db: &Store, op: &str, action: &str, p: &mut V) -> Result<V> {
         let q=db.one("SELECT id AS message FROM messages WHERE id=? AND role='peer' AND purpose='question' AND source=? AND (?3 IS NULL OR mail_run=?3)",params![p["resume"],p["chat"],p["run"]])?;
         return wait_answer(db, p, q);
     }
-    let key = p["requestId"]
+    // The Orca client supplies an ID for durable changes. Direct Pod callers
+    // can omit it when starting a run or recording a task or gate decision.
+    let durable = matches!(
+        op,
+        "orchestration.runCreate"
+            | "orchestration.runUse"
+            | "orchestration.taskCreate"
+            | "orchestration.taskUpdate"
+            | "orchestration.gateCreate"
+            | "orchestration.gateResolve"
+    ) || (op == "orchestration.send" && p["type"] == "status" && !p.yes("manual"));
+    let supplied = p["requestId"]
         .as_str()
-        .or_else(|| p["retryRequest"].as_str())
-        .map(str::to_owned);
+        .or_else(|| p["retryRequest"].as_str());
+    let generated = supplied.is_none();
+    let retry_only = durable && p["retryRequest"].is_string();
+    if retry_only && let Some(id) = p["requestId"].as_str() {
+        ensure!(id == p.s("retryRequest"), "再試行の依頼 ID が一致しません");
+    }
+    let key = supplied
+        .map(str::to_owned)
+        .or_else(|| durable.then(|| Uuid::new_v4().to_string()));
     if let Some(key) = key.as_deref() {
         text(key, 256)?;
         let mut payload = p.clone();
@@ -169,14 +222,27 @@ pub fn execute(db: &Store, op: &str, action: &str, p: &mut V) -> Result<V> {
             payload.as_object_mut().unwrap().remove(k);
         }
         let digest = store::hash(&payload.to_string());
-        if db.exec("INSERT OR IGNORE INTO mutations(request_id,method,params_hash,created,updated) VALUES(?,?,?,?,?)",params![key,op,digest,now(),now()])?==0{
-            let data=db.one("SELECT * FROM mutations WHERE request_id=?",[key])?;
-            ensure!(data["method"]==op&&data["params_hash"]==digest,"依頼 ID を別の処理には使えません");
-            let receipt=data["receipt"].as_str().context("受付済みです。requestShow で確認してください")?;
-            let saved=serde_json::from_str(receipt)?;
-            return if p.yes("asking") && (p.yes("wait") || p["question"].is_string()){
-                wait_answer(db,p,saved)
-            }else{Ok(saved)};
+        if retry_only || !reserve(db, op, key, &digest, generated)? {
+            let data = db
+                .rows("SELECT * FROM mutations WHERE request_id=?", [key])?
+                .pop()
+                .context("再試行の受付記録がないため実行しません")?;
+            ensure!(
+                data["method"] == op && data["params_hash"] == digest,
+                "依頼 ID を別の処理には使えません"
+            );
+            let receipt = data["receipt"]
+                .as_str()
+                .context("受付済みです。requestShow で確認してください")?;
+            let mut saved: V = serde_json::from_str(receipt)?;
+            if op.starts_with("orchestration.") && saved.is_object() {
+                saved["mutation"] = json!({"requestId":key,"replayed":true});
+            }
+            return if p.yes("asking") && (p.yes("wait") || p["question"].is_string()) {
+                wait_answer(db, p, saved)
+            } else {
+                Ok(saved)
+            };
         }
         p["_mutation"] = json!(key);
     }
@@ -252,7 +318,7 @@ fn wait_answer(db: &Store, p: &V, mut out: V) -> Result<V> {
         } else {
             r["outcome"].clone()
         };
-        if let Some(answer) = r["answers"].as_array().and_then(|answers| answers.last()) {
+        if let Some(answer) = r["answers"].as_array().and_then(|answers| answers.first()) {
             out["answerMessageId"] = json!(answer.n("id").to_string());
             // A waiting worker has taken its answer. A chat-to-chat question
             // continues to deliver the reply to the bot's own conversation.
@@ -596,6 +662,13 @@ fn send(db: &Store, c: &V, p: &V, fx: &mut Effects) -> Result<V> {
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>();
     let worker_question = asking && !worker.is_null();
+    // The initiating computer owns questions for a delegated Worker.
+    let relay = worker_question
+        && target == receiver
+        && db.has(
+            "SELECT 1 FROM peer_receipts WHERE dispatch=?",
+            params![worker["id"]],
+        )?;
     let payload = if worker_question {
         json!({"taskId":worker.n("item").to_string(),"dispatchId":worker.n("id").to_string(),"question":p["body"],"options":options})
     } else {
@@ -632,6 +705,39 @@ fn send(db: &Store, c: &V, p: &V, fx: &mut Effects) -> Result<V> {
         !dests.is_empty() && dests.len() <= 32,
         "宛先を1～32件指定してください"
     );
+    if p["type"] == "status"
+        && !asking
+        && !p.yes("manual")
+        && p["messageId"].is_null()
+        && p["targets"].is_null()
+        && dispatch.is_none()
+        && !address.starts_with('@')
+        && !address.starts_with("run:")
+        && c["room"].is_null()
+        && matches!(c.s("kind"), "chat" | "home")
+    {
+        let peer = db.chat(resolve(db, address)?.as_str().context("宛先がありません")?)?;
+        if peer["room"].is_null() && matches!(peer.s("kind"), "chat" | "home") {
+            db.ready(&peer)?;
+            ensure!(c["id"] != peer["id"], "自分には送信できません");
+            ensure!(
+                p["item"].is_null() || to_bot,
+                "仕事を指定した進捗の宛先は bot:名前 で指定してください"
+            );
+            ensure!(
+                ["files", "images", "attachments"]
+                    .iter()
+                    .all(|k| p[*k].is_null() || p[*k] == json!([])),
+                "進捗にファイルは添付できません。仕事にコメントを追加してください"
+            );
+            let note = if !subject.is_empty() && !p.s("body").trim().is_empty() {
+                format!("{subject}\n\n{}", p.s("body"))
+            } else {
+                body
+            };
+            return items::status_note(db, c, &peer, &p["item"], &note);
+        }
+    }
     let mut direct = None;
     let mut attachments = V::Null;
     if !p["item"].is_null() {
@@ -776,7 +882,7 @@ fn send(db: &Store, c: &V, p: &V, fx: &mut Effects) -> Result<V> {
             });
         }
         let mut no_wake = Effects::default();
-        let effects = if p.yes("manual") {
+        let effects = if relay || p.yes("manual") {
             &mut no_wake
         } else {
             &mut *fx
@@ -796,7 +902,7 @@ fn send(db: &Store, c: &V, p: &V, fx: &mut Effects) -> Result<V> {
         let thread = p["threadId"]
             .as_str()
             .map_or_else(|| mid.to_string(), str::to_owned);
-        db.exec("UPDATE messages SET mail_type=?,mail_priority=?,mail_subject=?,mail_payload=?,mail_body=?,mail_thread=?,mail_options=?,mail_run=?,mail_dispatch=?,steer=?,delivery=CASE WHEN ? THEN 'saved' ELSE delivery END,attachments=coalesce(?,attachments) WHERE id=?",params![kind,priority,mail_subject,payload,if p["targets"].is_null(){&p["body"]}else{&V::Null},thread,options,run,if worker_question{worker["id"].as_i64()}else{dispatch.or(worker["id"].as_i64())},false,p.yes("manual"),attachments,mid])?;
+        db.exec("UPDATE messages SET mail_type=?,mail_priority=?,mail_subject=?,mail_payload=?,mail_body=?,mail_thread=?,mail_options=?,mail_run=?,mail_dispatch=?,steer=?,delivery=CASE WHEN ? THEN 'saved' ELSE delivery END,attachments=coalesce(?,attachments) WHERE id=?",params![kind,priority,mail_subject,payload,if p["targets"].is_null(){&p["body"]}else{&V::Null},thread,options,run,if worker_question{worker["id"].as_i64()}else{dispatch.or(worker["id"].as_i64())},false,relay||p.yes("manual"),attachments,mid])?;
         sent.push(mid);
     }
     let mut result =
@@ -848,14 +954,36 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
             );
             let body = p.field("body", 32000)?;
             if !matches!(m.s("outcome"), "" | "unanswered") {
+                let latest = db.rows(
+                    "SELECT body FROM messages WHERE reply_to=? AND role='answer' ORDER BY id DESC LIMIT 1",
+                    params![m["id"]],
+                )?.pop().context("すでに終了しています")?;
+                if latest["body"] == body {
+                    return Ok(json!({"answered":m["id"],"duplicate":true}));
+                }
+                // Only the local coordinator can send a second answer. Helper
+                // replies and replayed peer receipts must remain idempotent.
                 ensure!(
-                    db.has(
-                        "SELECT 1 FROM messages WHERE reply_to=? AND role='answer' AND body=?",
-                        params![m["id"], body]
-                    )?,
+                    c["kind"] != "worker"
+                        && m["purpose"] == "question"
+                        && m["outcome"] == "answered"
+                        && !p.yes("failed")
+                        && db.has(
+                            "SELECT 1 FROM dispatches d JOIN items i ON d.item=i.id
+                         WHERE d.id=? AND d.worker=? AND d.parent=?
+                         AND d.state IN ('running','waiting','reported')
+                         AND i.state NOT IN ('done','canceled')
+                         AND NOT EXISTS(SELECT 1 FROM peer_receipts WHERE dispatch=d.id)",
+                            params![m["mail_dispatch"], m["source"], cid]
+                        )?,
                     "すでに別の返答があります"
                 );
-                return Ok(json!({"answered":m["id"],"duplicate":true}));
+                db.exec(
+                    "UPDATE dispatches SET release_at=NULL WHERE id=?",
+                    params![m["mail_dispatch"]],
+                )?;
+                rooms::follow_up(db, &c, &m, body, fx)?;
+                return Ok(json!({"answered":m["id"],"duplicate":false}));
             }
             db.exec(
                 "UPDATE messages SET delivery='sent',consumed=1,finished=? WHERE id=?",

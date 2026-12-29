@@ -70,6 +70,7 @@ impl Store {
         )?;
         let mut out =
             json!({"revision":revision,"changedRooms":rooms,"chats":chats,"rooms":room_rows});
+        peer::roster::annotate(self, &mut out["rooms"])?;
         if !p.yes("rail") {
             out["streams"]=json!(self.rows("SELECT s.* FROM streams s JOIN messages m ON m.id=s.message JOIN chats c ON c.id=s.chat WHERE m.delivery='running' AND c.room IN (SELECT value FROM json_each(?))",params![rooms])?);
             out["pending"] = json!(self.rows(PENDING_ROWS, [])?);

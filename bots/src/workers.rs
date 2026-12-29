@@ -79,14 +79,6 @@ pub fn start(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
             "この仕事は開始できません"
         );
     }
-    if let Some(origin) = p["origin"].as_str() {
-        let id = origin
-            .strip_prefix("bot-item:")
-            .context("元の仕事を確認してください")?
-            .parse::<i64>()?;
-        ensure!(db.has("SELECT 1 FROM items WHERE id=? AND bot=? AND personal=0 AND state NOT IN ('done','canceled')",params![id,caller["bot"]])?,"元の仕事の担当が違います");
-        args["originItem"] = json!(id);
-    }
     if let Some(prior) = p["retryOf"].as_i64() {
         let prev=db.one("SELECT d.*,c.agent,c.agent_effort,c.model FROM dispatches d JOIN chats c ON c.id=d.worker WHERE d.id=? AND d.item=? AND d.parent=? AND d.state IN ('failed','stopped','abandoned','quota')",params![prior,args["item"],caller["id"]]).context("この仕事で失敗または停止した Worker を選んでください")?;
         ensure!(
@@ -393,6 +385,8 @@ pub fn launch(db: &Store, parent: &V, bot: &V, input: &V, fx: &mut Effects) -> R
         "初期設定の方法を確認してください"
     );
     let depth = child_depth(db, parent)?;
+    let origin = items::worker_origin(db, p, parent.s("bot"))?;
+    let origin_id = origin.as_ref().map(|(id, _)| *id);
     let (cwd, branch) = placement(db, parent, input, p)?;
     let cid = if let Some(c) = p["reuse"].as_str() {
         db.exec(
@@ -419,19 +413,15 @@ pub fn launch(db: &Store, parent: &V, bot: &V, input: &V, fx: &mut Effects) -> R
     )?;
     let started = now();
     db.exec("INSERT INTO dispatches(item,worker,parent,origin,created,state,worktree,branch,base_branch,placement,retry_of,origin_item,question_link,deadline,setup,label,comment,depth,brief,recipient) VALUES(?,?,?,?,?,'running',?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        params![id,cid,parent["id"],input["origin"],started,cwd,branch,p["baseBranch"],p["worktree"].as_str().unwrap_or("new-child"),p["retryOf"],p["originItem"],V::Null,started+timeout,p["setup"],title,p["comment"],depth,body,cid])?;
+        params![id,cid,parent["id"],input["origin"],started,cwd,branch,p["baseBranch"],p["worktree"].as_str().unwrap_or("new-child"),p["retryOf"],origin_id,V::Null,started+timeout,p["setup"],title,p["comment"],depth,body,cid])?;
     let did = db.last();
     let setup = if !branch.is_empty() {
         setup::plan(db, &cid, &cwd, &p["setup"], None)?
     } else {
         setup::receipt(db, &cid)?
     };
-    if let Some(origin) = p["originItem"].as_i64() {
-        db.exec(
-            "INSERT INTO links(item,name,target,kind) VALUES(?,?,?,'dispatch')",
-            params![origin, title, format!("dispatch:{did}")],
-        )?;
-        work::event(db, origin, parent.s("id"), "link", title)?;
+    if let Some(origin) = origin {
+        items::link_worker(db, origin, did, parent.s("id"), title, fx)?;
     }
     work::event(
         db,

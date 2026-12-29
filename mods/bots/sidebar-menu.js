@@ -28,7 +28,7 @@ export function firstBot(v, cx, create) {
         mod: "bots",
         width: 155,
         height: 45,
-        props: { host: v.host.key, nav: { add: "hide" } },
+        props: { host: v.host.key, binding: v.host, nav: { add: "hide" } },
       });
     });
   if (v.skipIntro || !v.ready) return intro.child(button("first-bot", "＋ 新規ボット", create));
@@ -73,7 +73,15 @@ export function openNewMenu(v) {
     mod: "bots",
     width: 254,
     height: 218,
-    props: { host: v.host.key, nav: { add: id, group: count >= 2, bots: v.data.features?.bots !== false } },
+    props: {
+      host: v.host.key,
+      binding: v.host,
+      nav: {
+        add: id,
+        group: count >= 2 || v.fleet.panels.some((p) => p.host.environmentId),
+        bots: v.data.features?.bots !== false,
+      },
+    },
   });
 }
 

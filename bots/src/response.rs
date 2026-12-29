@@ -95,8 +95,14 @@ pub(crate) fn present(db: &Store, op: &str, p: &V, mut out: V) -> Result<V> {
             out["problemRows"] = out["problems"].take();
             out["problems"] = map;
         }
-        "bots.tools.connect" if out["finished"].is_null() && out["authorizationUrl"].is_null() => {
-            out["finished"] = p["name"].clone();
+        "bots.tools.connect"
+            if out.get("attemptId").is_none() && out["authorizationUrl"].is_null() =>
+        {
+            // A local stdio server completes without an interactive login link.
+            out["authorizationUrl"] = V::Null;
+            if out["finished"].is_null() {
+                out["finished"] = p["name"].clone();
+            }
         }
         "bots.items.owner.opened" => {
             let n = if let Some(id) = out["seenEventId"].as_i64() {

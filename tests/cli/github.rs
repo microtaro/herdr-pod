@@ -42,6 +42,12 @@ pub fn serve() {
     } else {
         assert_eq!(args[4], "GET");
         match path.split('?').next().unwrap() {
+            "user" | "users/bob" if root.join("signed-out").exists() => std::process::exit(4),
+            "user" | "users/bob" if root.join("expired").exists() => {
+                println!("{}", json!({"status":"401"}));
+                std::process::exit(1);
+            }
+            "user" | "users/bob" if root.join("offline").exists() => std::process::exit(1),
             "user" if root.join("switched").exists() => {
                 json!({"login":"alice","type":"User","id":666})
             }

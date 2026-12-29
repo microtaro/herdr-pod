@@ -6,12 +6,20 @@ export function catalog(primary, others) {
   for (const [i, host] of [primary, ...others].entries()) {
     const { name, cli, machine, wsl } = host;
     if (!name?.trim() || !cli?.trim() || (machine && wsl)) throw Error("hosts.js の設定を確認してください。");
-    const key = JSON.stringify([machine || null, wsl || null, cli, host.prefix || []]);
+    const identity = [host.core || machine || null, wsl || null, cli, host.prefix || []];
+    if (host.environmentId) identity.push(host.environmentId);
+    const key = JSON.stringify(identity);
     if (seen.has(key)) throw Error("hosts.js で同じ実行先を複数回指定しています。");
     seen.add(key);
     result.push({ ...host, key, primary: i === 0, windows: /\.exe$/i.test(cli) });
   }
   return result;
+}
+
+// A saved hc route owns its alias while registered (including while disabled).
+export function configuredHosts(defaults, rows) {
+  const extra = defaults.slice(1).filter((h) => !h.machine || !rows.some((r) => r.machine === h.machine));
+  return catalog(defaults[0], [...extra, ...rows.filter((r) => r.enabled)]);
 }
 
 export function roster(data) {
@@ -49,8 +57,9 @@ export function kept(text) {
 // For a machine reached through hc, the local socket multiplexes calls and
 // hc exec carries JSON over stdin. Only a revision wait runs while idle.
 export class MachineRuntime {
-  constructor(local, target) {
+  constructor(local, target, ownsLocal = true) {
     this.local = local;
+    this.ownsLocal = ownsLocal;
     this.target = target;
     this.watches = new Map();
     this.sequence = 0;
@@ -64,7 +73,8 @@ export class MachineRuntime {
       return Promise.resolve({});
     }
     return this.local.call("machine.call", {
-      machine: this.target.machine, cli: this.target.cli, request: { method, params },
+      machine: this.target.machine, cli: this.target.cli,
+      request: this.target.environmentId ? { method, params, destination: this.target.environmentId } : { method, params },
     });
   }
   async subscribe(method, params, update) {
@@ -102,7 +112,7 @@ export class MachineRuntime {
   close() {
     this.stopped = true;
     this.watches.clear();
-    this.local.close();
+    if (this.ownsLocal) this.local.close();
   }
 }
 

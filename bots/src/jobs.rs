@@ -393,8 +393,27 @@ pub(super) fn client(db: &Store, row: &V) -> Result<V> {
     d["executionTargetId"] = json!("local");
     d["schedulerOwner"] = json!("local_host_service");
     d["missedRunPolicy"] = json!("run_once_within_grace");
+    if row["creation_key"].is_string() {
+        d["creationKey"] = row["creation_key"].clone();
+    }
+    // Keep the flattened fields for older clients and return the canonical
+    // launch choices as well. An absent argument is different from an empty one.
+    let mut setup = json!({});
+    for k in [
+        "surface",
+        "extraAgentArgs",
+        "launchPreferences",
+        "agentArgs",
+    ] {
+        if let Some(v) = d.get(k) {
+            setup[k] = v.clone();
+        }
+    }
+    d["launchSetup"] = setup;
     let obj = d.as_object_mut().unwrap();
     for (k, v) in [
+        ("runContext", V::Null),
+        ("sourceContext", V::Null),
         ("workspaceMode", json!("existing")),
         ("baseBranch", V::Null),
         ("precheck", V::Null),
@@ -426,7 +445,7 @@ pub fn query(db: &Store, op: &str, p: &V) -> Result<V> {
             .collect::<Vec<_>>();
         let items = jobs
             .iter()
-            .map(|j| json!({"automationId":j["id"],"selector":j["owner"]["selector"]}))
+            .map(|j| json!({"automationId":j["id"],"selector":j["owner"]["selector"],"usageSummary":null}))
             .collect::<Vec<_>>();
         return Ok(
             json!({"jobs":rows,"automations":jobs,"items":items,"orphanCount":0,"firedWaits":fired}),
@@ -455,6 +474,9 @@ pub fn query(db: &Store, op: &str, p: &V) -> Result<V> {
                 })
         );
         row["precheckResult"] = serde_json::from_str(row.s("precheck")).unwrap_or(V::Null);
+        if p.yes("preview") && p["execution"].is_null() && p.yes("omitOutput") {
+            row["result"] = V::Null;
+        }
         runs.push(receipt::run(row, p.yes("preview")));
         if p.yes("preview") {
             row.as_object_mut().unwrap().remove("spec");
@@ -469,6 +491,7 @@ pub fn query(db: &Store, op: &str, p: &V) -> Result<V> {
     if op.ends_with("show") {
         let row = db.one("SELECT * FROM schedules WHERE id=?", [p.n("job")])?;
         result["automation"] = client(db, &row)?;
+        result["owner"] = result["automation"]["owner"].clone();
         result["job"] = row;
     } else if p["execution"].is_number() {
         ensure!(runs.len() == 1, "実行履歴が見つかりません");

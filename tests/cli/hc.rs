@@ -332,7 +332,9 @@ fn owner_worker_commands(t: &Lab) {
         text(&t.call("orchestration.workerRead", json!({"worker":wid}))["messages"][0]["body"])
             .contains("確認しました")
     );
-    let k = key(&dock(), &wid);
+    let first = dock();
+    assert!(first["hostNow"].is_number());
+    let k = key(&first, &wid);
     let dispatch = k["id"].to_string();
     t.call("orchestration.brief", json!({"dispatch":dispatch}));
     t.call(
@@ -368,6 +370,7 @@ fn owner_worker_commands(t: &Lab) {
         json!({"party":party,"settlements":[ack],"acknowledged":true}),
     );
     assert_eq!(dock()["dispatches"], json!([]));
+    assert!(dock().get("hostNow").is_none());
     t.call(
         "orchestration.workerKeepOpen",
         json!({"sessionId":wid,"paneKey":wid,"terminal":wid,"keep":true}),
@@ -383,10 +386,11 @@ fn owner_worker_commands(t: &Lab) {
         )["kept"],
         1
     );
-    t.call(
+    let close = t.call(
         "orchestration.workerAutoClose",
         json!({"sessionId":wid,"paneKey":wid,"terminal":wid}),
     );
+    assert_eq!(close["worker"], true);
     t.call("orchestration.workerRetain", json!({"dispatch":dispatch}));
     assert_eq!(
         t.call("orchestration.workerAutoClose", k.clone())["autoClose"]["keepOpen"],
@@ -2903,8 +2907,13 @@ fn worker_lifecycle_receipts(t: &Lab) {
         json!({"taskId":task,"dispatchId":d,"outcome":"failed","reportPath":"test.md"}),
     );
     correct["requestId"] = json!("report-001");
-    let report = t.call(op, correct.clone());
+    let mut report = t.call(op, correct.clone());
     assert_eq!(report["settled"], true);
+    assert_eq!(
+        report["mutation"],
+        json!({"requestId":"report-001","replayed":false})
+    );
+    report["mutation"]["replayed"] = json!(true);
     assert_eq!(report, t.call(op, correct));
     fs::write(release, "").unwrap();
     t.reply(who, "さらに遅れて届いた出力");
@@ -2949,6 +2958,13 @@ fn scheduled_workspace_choices(t: &Lab) {
         json!({"reuseSession":true,"launchSetupPatch":{"surface":"chat","choices":{"model":"demo-2","options":{"effort":"high"}}}}),
     );
     let j = create(plan);
+    let saved = t.call("automation.show", json!({"id":j,"expectedOwner":owner}));
+    assert_eq!(saved["owner"], owner);
+    assert_eq!(saved["automation"]["launchSetup"]["surface"], "chat");
+    assert_eq!(
+        saved["automation"]["launchSetup"]["launchPreferences"]["model"],
+        "demo-2"
+    );
     let first = run(&j);
     assert_ne!(first, *c);
     let (_, chat) = t.reply(&first, "照合する");
@@ -3510,9 +3526,13 @@ fn mod_settings(t: &Lab) {
 }
 fn connector_settings(t: &Lab) {
     let inventory = || t.call("bots.connectors.inventory", json!({}));
+    let initial_id = inventory()["environmentId"].take();
+    assert_eq!(text(&initial_id).len(), 32);
     assert_eq!(
         inventory(),
-        json!({"bots":[],"accounts":[],"links":[],"schedules":[],"features":{"bots":true,"automations":true,"github":true}})
+        json!({"environmentId":initial_id,"bots":[],"accounts":[],"links":[],"schedules":[],"servers":[],
+            "workDefaults":{"codeWork":"workers","questions":"needs-you"},
+            "features":{"bots":true,"automations":true,"github":true}})
     );
     let a = github::setup(t);
     let b = t.call("bot.save", json!({"name":"Rio"}));
@@ -3554,6 +3574,35 @@ fn connector_settings(t: &Lab) {
     ] {
         assert!(!data.to_string().contains(private));
     }
+    let local = || t.call("bots.github.state", json!({"includeLocal":true}))["value"].clone();
+    for flag in ["signed-out", "expired", "offline"] {
+        github::feed(t, flag, json!(true));
+        for (op, input) in [
+            ("bots.github.state", json!({})),
+            ("bots.github.unlink", json!({})),
+            ("bots.github.setDefaultBot", json!({"botId":a["bot"]})),
+            ("bots.github.users", json!({"query":"bob"})),
+        ] {
+            if flag == "offline" {
+                t.reject(op, input);
+            } else {
+                assert_eq!(t.call(op, input), json!({"ok":false,"error":"signed_out"}));
+            }
+        }
+        t.reject("bots.github.setDefaultBot", json!({}));
+        t.reject("bots.github.users", json!({}));
+        let saved = local();
+        assert!(saved["current"].is_null());
+        assert_eq!(saved["routes"][0]["repo"], "one/demo");
+        if flag == "offline" {
+            assert!(saved.get("gh").is_none());
+        } else {
+            assert_eq!(saved["gh"], "signed-out");
+        }
+        assert_eq!(inventory(), data);
+        fs::remove_file(t.home.join(flag)).unwrap();
+    }
+    assert_eq!(local()["current"]["userId"], "101");
     t.call("bots.github.setDefaultBot", set(&V::Null));
     assert!(inventory()["accounts"][0]["defaultBotId"].is_null());
     t.call(
@@ -3705,6 +3754,17 @@ fn github_comments(t: &Lab) {
     t.call("bots.github.remove", json!({"userId":"101","route":route}));
     assert_eq!(inbox(t), json!([]));
     link(t, &b, false);
+    for enabled in [false, false, true] {
+        let result = t.call(
+            "bots.connection.set",
+            json!({"botId":b["bot"],"source":"github","id":"123","on":enabled}),
+        );
+        assert_eq!(result["bot"]["id"], b["bot"]);
+    }
+    t.reject(
+        "bots.connection.set",
+        json!({"botId":b["bot"],"source":"github","id":"999","on":false}),
+    );
     assert!(t.call("bots.github.state", json!({}))["value"]["defaultBotId"].is_null());
     t.call("bots.github.unlink", json!({"userId":"101"}));
     assert_eq!(

@@ -13,6 +13,8 @@ import {
   title,
   scroll,
 } from "./ui.js";
+import { otherBots, groupLocation, remoteFace } from "./remote-members.js";
+import { fold } from "./mentions.js";
 import { groupPortraits, missingGroup, suggestGroup, orderMembers, groupMode } from "./group-pick.js";
 
 export function groupMembers(v) {
@@ -20,7 +22,8 @@ export function groupMembers(v) {
     .filter((c) => c.room === v.room.id && !c.closed)
     .sort((a, b) => a.seat - b.seat)
     .map((c) => v.data.bots.find((b) => b.id === c.bot && !b.archived))
-    .filter(Boolean);
+    .filter(Boolean)
+    .concat((v.room.remoteMembers || []).map(remoteFace));
 }
 
 export function groupFace(bots, size = 36, tab = false) {
@@ -85,12 +88,18 @@ function state(v) {
   const editing = v.roomAction === "room.update",
     thread = v.roomAction === "room.thread";
   const selected = orderMembers(v.savedMembers, v.members);
-  const bots = v.data.bots.filter((b) => !b.archived);
+  const bots = v.data.bots
+    .filter((b) => !b.archived)
+    .concat(otherBots(v, editing || thread ? v.parentRoom?.remoteMembers : []));
   const picked = selected.map((id) => bots.find((b) => b.id === id)).filter(Boolean);
   const name = v.inputs.groupName.value(),
     folder = v.inputs.folder.value().trim();
   const suggestion = !name && !thread ? suggestGroup(picked.map((b) => b.name)) : "";
-  const mode = groupMode(v.replyMode, selected);
+  const location = groupLocation(picked, editing || thread);
+  const mode = groupMode(
+    v.replyMode,
+    picked.filter((b) => !b.environmentId || location.target).map((b) => (location.target ? b.botId : b.id)),
+  );
   const unchanged =
     editing &&
     name.trim() === v.parentRoom?.name &&
@@ -99,8 +108,21 @@ function state(v) {
   const problem =
     picked.length !== selected.length
       ? "メンバーの変更を確認してください"
-      : missingGroup(name, selected.length, editing || thread);
-  return { editing, thread, name, folder, bots, picked, selected, mode, suggestion, problem, unchanged };
+      : location.problem || missingGroup(name, selected.length, editing || thread);
+  return {
+    editing,
+    thread,
+    name,
+    folder,
+    bots,
+    picked,
+    selected,
+    mode,
+    suggestion,
+    problem,
+    unchanged,
+    target: location.target,
+  };
 }
 
 export function groupKey(v, key, cx) {
@@ -117,23 +139,49 @@ export function groupKey(v, key, cx) {
 function save(v, s, cx) {
   if (s.unchanged || s.problem || v.busy) return;
   const action = v.roomAction;
-  v.request(
-    cx,
-    action,
-    {
-      room: action !== "room.create" ? v.parentRoom?.id : undefined,
-      revision: s.editing ? v.editRevision : undefined,
-      name: s.name.trim(),
-      folder: s.folder,
-      members: s.selected,
-      mode: s.mode,
-    },
-    (r, c) => {
-      if (v.mode !== "room") return;
-      if (v.fleet.settings) v.dismiss();
-      else v.select(c, r.chat);
-    },
-  );
+  const destination = s.target ? v.fleet.panels.find((p) => p.host.environmentId === s.target) : v;
+  if (!destination || destination.offline || destination.busy) {
+    v.error = "接続先が利用できません";
+    return;
+  }
+  const remote = s.picked.filter((b) => b.environmentId);
+  const args = {
+    room: action !== "room.create" ? v.parentRoom?.id : undefined,
+    revision: s.editing ? v.editRevision : undefined,
+    name: s.name.trim(),
+    folder: s.folder,
+    members: s.target
+      ? s.picked.map((b) => b.botId)
+      : s.picked.filter((b) => !b.environmentId).map((b) => b.id),
+    remoteBots:
+      s.target || s.thread || (!remote.length && !v.parentRoom?.remoteMembers)
+        ? undefined
+        : remote.map(({ environmentId, botId, chatSessionId }) => ({ environmentId, botId, chatSessionId })),
+    mode: s.mode,
+  };
+  if (destination !== v) {
+    v.busy = true;
+    cx.spawn(async (c) => {
+      try {
+        const r = await destination.rpc.call(action, args);
+        if (v.mode === "room") {
+          v.dismiss();
+          if (!v.fleet.settings) v.fleet.activate(destination, c, r.chat);
+        }
+      } catch (e) {
+        v.error = String(e);
+      } finally {
+        v.busy = false;
+        c.notify();
+      }
+    });
+    return;
+  }
+  v.request(cx, action, args, (r, c) => {
+    if (v.mode !== "room") return;
+    if (v.fleet.settings) v.dismiss();
+    else v.select(c, r.chat);
+  });
 }
 
 export function groupDialog(v) {
@@ -287,9 +335,9 @@ export function groupDialog(v) {
         .child(fill())
         .when(s.selected.length > 0, (el) => el.child(small(s.selected.length + " 件選択"))),
     );
-    if (s.bots.length > 10) body.child(field(v.inputs.groupSearch));
-    const q = v.inputs.groupSearch.value().trim().toLowerCase();
-    const rows = s.bots.filter((b) => b.name.toLowerCase().includes(q));
+    const q = fold(v.inputs.groupSearch.value().trim());
+    if (s.bots.length > 10 || q || (!s.editing && v.groupFilterUsed)) body.child(field(v.inputs.groupSearch));
+    const rows = s.bots.filter((b) => fold(b.name).includes(q));
     const list = col(2)
       .p(4)
       .id("member-list")
@@ -300,7 +348,12 @@ export function groupDialog(v) {
       .border_color(t.border);
     if (!rows.length)
       list.child(button("reset-search", "該当なし　検索を解除", () => v.inputs.groupSearch.set_value("")));
+    let previousHost;
+    const showHosts = s.bots.some((b) => b.environmentId);
     for (const b of rows) {
+      const host = b.computer || v.host.name;
+      if (showHosts && previousHost !== host) list.child(small(host).font_semibold().px(8).py(3));
+      previousHost = host;
       const on = v.members.includes(b.id);
       const picture = col(0).relative().size(24).flex_none().child(avatar(b, 24));
       if (s.editing && on)
@@ -317,6 +370,7 @@ export function groupDialog(v) {
             .child(small("✓", t.solid_foreground).text_size(10)),
         );
       const item = row(10).flex_1().child(picture).child(clip(b.name));
+      if (b.offline) item.child(small("切断"));
       if (!s.editing) item.child(small(on ? "☑" : "☐", on ? t.foreground : t.muted).text_size(17));
       list.child(
         button(
@@ -332,7 +386,8 @@ export function groupDialog(v) {
       );
     }
     body.child(list);
-    if (v.fleet.panels.length > 1) body.child(small("このグループの実行先　" + v.host.name));
+    if (v.fleet.panels.length > 1)
+      body.child(small("このグループの実行先　" + (s.target ? s.picked[0].computer : v.host.name)));
     if (s.editing && s.mode !== v.replyMode) {
       const gone = s.bots.find((b) => b.id === v.replyMode);
       body.child(small((gone?.name || "既定のボット") + " を外すと、メンション時のみ返信します。"));
@@ -437,7 +492,9 @@ export function replyPicker(v) {
       .child(option("all", "◎　すべてのボット"))
       .child(option("mention", "＠　メンションされたときのみ"))
       .child(line());
-  for (const b of bots) menu.child(option(b.id, b.name, b));
+  for (const b of bots)
+    if (multi || !b.environmentId)
+      menu.child(option(b.id, b.computer ? b.name + " · " + b.computer : b.name, b));
   menu.child(line()).child(
     button("custom-targets", multi ? "完了" : "今回だけ複数選択…", () => {
       v.replyPopup = multi ? "" : "custom";

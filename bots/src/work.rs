@@ -83,6 +83,7 @@ fn snooze_until(p: &V) -> Result<i64> {
 // commentless close once every linked worker and automation is inactive.
 fn has_active_work(db: &Store, id: i64) -> Result<bool> {
     db.has("SELECT 1 FROM dispatches WHERE item=?1 AND state IN ('running','waiting')
+    UNION ALL SELECT 1 FROM peer_questions WHERE item=?1 AND finished IS NULL
     UNION ALL SELECT 1 FROM links l WHERE l.item=?1 AND (
         (l.kind='dispatch' AND NOT EXISTS(SELECT 1 FROM dispatches d WHERE 'dispatch:'||d.id=l.target AND d.state NOT IN ('running','waiting'))) OR
         (l.kind='automation' AND NOT EXISTS(SELECT 1 FROM schedules s WHERE 'automation:'||s.id=l.target AND s.enabled=0))
@@ -132,6 +133,15 @@ pub fn statuses(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
         version(&row, entry)?;
         let comment = !p.s("comment").trim().is_empty();
         let moved = row["state"] != state || state == "waiting" && row["reason"] != reason;
+        if moved && closed(state) {
+            ensure!(
+                !db.has(
+                    "SELECT 1 FROM peer_questions WHERE item=? AND finished IS NULL",
+                    [id]
+                )?,
+                "別のサーバーで作業中の Worker があります"
+            );
+        }
         let mut eid = None;
         if comment {
             eid = Some(event(db, id, "owner", "comment", p.s("comment"))?);
@@ -712,6 +722,10 @@ fn worker(db: &Store, op: &str, p: &V, actor: Option<&V>, fx: &mut Effects) -> R
     let nested = parent["kind"] == "worker";
     ensure!(
         op == "worker.start"
+            && !db.has(
+                "SELECT 1 FROM peer_questions WHERE item=? AND finished IS NULL",
+                [id]
+            )?
             && !row.yes("personal")
             && !closed(row.s("state"))
             && (if actor.is_none() && p.yes("workerTask") || nested {
@@ -918,6 +932,13 @@ fn answer(db: &Store, row: &V, p: &V, qs: &[V], fx: &mut Effects) -> Result<()> 
     Ok(())
 }
 fn guard(db: &Store, id: i64, done: bool) -> Result<()> {
+    ensure!(
+        !db.has(
+            "SELECT 1 FROM peer_questions WHERE item=? AND finished IS NULL",
+            [id]
+        )?,
+        "別のサーバーで作業中の Worker があります"
+    );
     ensure!(!db.has("SELECT 1 FROM chats c JOIN messages m ON c.id=m.chat WHERE c.kind='worker' AND c.item=? AND m.delivery IN ('running','queued','held')", [id])?, "作業中の Worker があります");
     if done {
         ensure!(!db.has("SELECT 1 FROM messages WHERE item=? AND role='peer' AND outcome='' AND delivery IN ('queued','running')", [id])?, "担当への依頼が残っています");
@@ -1218,7 +1239,12 @@ pub fn report(
         params![state, if pending { None } else { Some(now()) }, summary, if pending || !workers::auto_release(db)? { None } else { Some(now() + dock::GRACE_MS) }, current["id"]],
     )?;
     if !pending && !quota {
-        mail::delivery::hand_back(db, cid, fx)?;
+        mail::delivery::hand_back(
+            db,
+            cid,
+            m["purpose"] == "worker_done" && m["role"] == "outgoing",
+            fx,
+        )?;
     }
     if quota && !db.has("SELECT 1 FROM dispatches d JOIN chats c ON c.id=d.worker WHERE d.item=? AND c.closed=0 AND d.state IN ('running','waiting')", [id])? && db.exec("UPDATE items SET state='waiting',reason='Worker の利用上限',revision=revision+1,updated=?,checked=0 WHERE id=? AND state='working'", params![now(), id])? > 0 {
         event(db, id, cid, "state", "waiting")?;

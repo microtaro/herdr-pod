@@ -77,6 +77,11 @@ pub fn owner(db: &Store, op: &str, mut p: V) -> Result<V> {
     if p.is_null() {
         p = json!({});
     }
+    if op.starts_with("bots.items.")
+        && let Some(item) = p["item"].as_str()
+    {
+        p["item"] = json!(item.trim());
+    }
     // Orca serializes its opaque IDs as strings. SQLite sequence IDs in
     // this store are integers. Leave UUIDs, hashes, names and non-IDs alone.
     for key in [
@@ -153,6 +158,41 @@ pub fn owner(db: &Store, op: &str, mut p: V) -> Result<V> {
                 p["bot"] = caller["bot"].clone();
             }
         }
+    }
+    // The owner's tools and reassignment use Orca's built-in needs-you
+    // policy even if the bot or the server prefers questions in chat.
+    let default_advice = matches!(
+        op,
+        "bots.items.owner.comment"
+            | "bots.items.owner.reassign"
+            | "bots.items.owner.snooze"
+            | "bots.items.reassign"
+    );
+    if (default_advice
+        || matches!(
+            op,
+            "bots.items.show"
+                | "bots.items.set"
+                | "bots.items.comment"
+                | "bots.items.link"
+                | "bots.items.done"
+                | "bots.items.cancel"
+        ))
+        && let Some(key) = p["item"].as_str()
+    {
+        let chat = if default_advice {
+            false
+        } else if let Some(bot) = p["bot"].as_str() {
+            catalog::work_choices(db, &db.bot(bot)?)?["questions"] == "chat"
+        } else {
+            catalog::defaults(db)?["questions"] == "chat"
+        };
+        let tip = if chat {
+            "必要ならチャットで知らせてください。"
+        } else {
+            "必要なら新しい仕事を作成してください。"
+        };
+        bail!("仕事 {} は作成されていません。{tip}", cut(key, 100));
     }
     if op.starts_with("bots.items.")
         && let Some(items) = p["items"].as_array_mut()
@@ -717,6 +757,24 @@ pub fn owner(db: &Store, op: &str, mut p: V) -> Result<V> {
     }
     if op.starts_with("orchestration.") && p["chat"].is_null() {
         mail::address(db, &mut p, "from")?;
+    }
+    // A sleeping agent must not take or reserve the mail that would wake
+    // its session. Owner inbox reads and ordinary hc terminal IDs are separate.
+    let caller = match op {
+        "orchestration.check" => p.s("terminal"),
+        "orchestration.ask" | "orchestration.callerShow" => p.s("from"),
+        _ => "",
+    };
+    if let Some(id) = caller.strip_prefix("orca_session_id:") {
+        ensure!(
+            p["chat"] == id
+                && db.has(
+                    "SELECT 1 FROM chats c JOIN messages m ON m.chat=c.id WHERE c.id=?
+             AND c.closed=0 AND c.token IS NOT NULL AND m.delivery='running'",
+                    [id]
+                )?,
+            "このセッションは実行中ではありません。受信した連絡は次の起動時に確認できます"
+        );
     }
     // A pane lives as long as the chat. The hc address can change on restart.
     let pane = match op {

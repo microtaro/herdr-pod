@@ -347,7 +347,13 @@ test("switches and launch options acknowledge only their own fields in revision 
   assert.match(v.error, /conflict/);
 });
 
-import { groupAudience, mentionChoices, completionEdit, recentPick } from "../../mods/bots/mentions.js";
+import {
+  groupAudience,
+  mentionToken,
+  mentionChoices,
+  completionEdit,
+  recentPick,
+} from "../../mods/bots/mentions.js";
 test("preview chooses one member only for a single unambiguous group recipient", () => {
   const bots = [
     { id: "A", name: "設計" },
@@ -358,6 +364,9 @@ test("preview chooses one member only for a single unambiguous group recipient",
   const preview = (message, mode = "A", override = []) => groupAudience(message, mode, bots, override);
   assert.equal(preview("").bot.id, "A");
   assert.equal(preview("@レビュー これ").bot.id, "B");
+  const names = [...bots, { id: "E", name: "QA" }];
+  assert.equal(groupAudience(mentionToken("QA") + "bot", "mention", names).bot.id, "E");
+  assert.equal(groupAudience("@QA bot", "mention", names).bot.id, "D");
   assert.equal(preview("@レビューから @レビュー です").bot.id, "B");
   assert.equal(preview("@設計図が必要").bot.id, "C");
   assert.equal(preview("a@example.com @QA bot").bot.id, "D");
@@ -375,6 +384,13 @@ test("preview chooses one member only for a single unambiguous group recipient",
   assert.equal(groupAudience("@設計 ", "A", [...bots, { name: "設計", id: "E" }]).invalid, true);
   assert.equal(mentionChoices("@eve", 4, bots).options[0].name, "everyone");
   assert.equal(mentionChoices("a@eve", 5, bots), null);
+  assert.equal(mentionChoices("担当は@設", 5, bots).options.length, 2);
+  assert.equal(mentionChoices("ユーザー@eve", 8, bots).options[0].name, "everyone");
+  assert.equal(preview("宛先は@レビュー").bot.id, "B");
+  const url = "https://example.org/目录@設計";
+  assert.equal(mentionChoices(url, url.length, bots), null);
+  assert.deepEqual(preview(url, "mention").ids, []);
+  assert.deepEqual(preview(url + "。宛先は@レビュー", "mention").ids, ["B"]);
   assert.equal(mentionChoices("メモ @設", 5, bots).options.length, 2);
 });
 
@@ -500,4 +516,12 @@ test("group model search matches the model label and id but cannot switch agents
   assert.deepEqual(searchModels("", rows, "codex"), []);
   assert.deepEqual(searchModels("", rows, "astra"), rows);
   assert.deepEqual(searchModels("codex", rows, "codex"), rows);
+});
+
+import { itemPreview } from "../../mods/bots/model.js";
+test("an opened item section remembers its rows and search always shows all matches", () => {
+  assert.deepEqual(itemPreview(6, false, ""), { shown: 6, more: 0, fewer: false });
+  assert.deepEqual(itemPreview(7, false, ""), { shown: 5, more: 2, fewer: false });
+  assert.deepEqual(itemPreview(9, true, ""), { shown: 9, more: 0, fewer: true });
+  assert.deepEqual(itemPreview(9, true, "検算"), { shown: 9, more: 0, fewer: false });
 });

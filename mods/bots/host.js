@@ -51,11 +51,11 @@ async function launch(target) {
   return value;
 }
 
-export function openRuntime(cx, changed, failed, target = null) {
-  const local = new Runtime(() => launch(target?.machine ? null : target), connect);
+export function openRuntime(cx, changed, failed, target = null, shared = null) {
+  const local = shared || new Runtime(() => launch(target?.machine ? null : target), connect);
   if (target?.machine) {
-    const remote = new MachineRuntime(local, target);
-    cx.spawn((c) => local.run(c, () => {}, () => {}));
+    const remote = new MachineRuntime(local, target, !shared);
+    if (!shared) cx.spawn((c) => local.run(c, () => {}, () => {}));
     cx.spawn((c) => remote.run(c, changed, failed));
     return remote;
   }

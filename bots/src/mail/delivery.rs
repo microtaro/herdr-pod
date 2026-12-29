@@ -77,6 +77,7 @@ pub(crate) fn transfer(
     run: i64,
     old: &str,
     next: &str,
+    continues_worker: bool,
     fx: &mut Effects,
 ) -> Result<()> {
     if old == next || next.is_empty() {
@@ -87,13 +88,18 @@ pub(crate) fn transfer(
         "DELETE FROM mail_receipts WHERE chat=? AND run=?",
         params![old, run],
     )?;
+    // On a worker's own report its coordinator's unread follow-up still belongs
+    // to that worker. Synthetic notices about unanswered questions don't.
     let inbox=db.rows("SELECT id,delivery FROM messages WHERE chat=?1 AND
         (mail_run=?2 OR (mail_run IS NULL AND item IN (SELECT id FROM items WHERE run=?2)))
         AND role IN ('report','failure','notice','peer','answer') AND (
         (role='peer' AND purpose='question' AND outcome='') OR
         (consumed=0 AND coalesce(mail_type,CASE WHEN role IN ('report','failure') THEN 'worker_done' WHEN role='notice' THEN 'status' END)
             IN ('worker_done','escalation','status')))
-        AND delivery NOT IN ('failed','canceled') ORDER BY id",params![old,run])?;
+        AND NOT (?3 AND source IS ?4 AND coalesce(mail_type,'status')='status'
+                 AND role IN ('peer','answer','notice')
+                 AND coalesce(purpose,'') NOT IN ('unanswered','awaiting_owner','question'))
+        AND delivery NOT IN ('failed','canceled') ORDER BY id",params![old,run,continues_worker,next])?;
     if inbox.is_empty() {
         return Ok(());
     }
@@ -117,14 +123,19 @@ pub(crate) fn transfer(
     Ok(())
 }
 
-pub(crate) fn hand_back(db: &Store, old: &str, fx: &mut Effects) -> Result<()> {
+pub(crate) fn hand_back(
+    db: &Store,
+    old: &str,
+    continues_worker: bool,
+    fx: &mut Effects,
+) -> Result<()> {
     let runs = db.rows(
         "SELECT DISTINCT r.id,r.chat FROM dispatches d JOIN items i ON d.item=i.id
         JOIN runs r ON r.id=i.run WHERE d.parent=?1 AND r.chat<>?1 AND d.worker IS NOT NULL",
         [old],
     )?;
     for row in runs {
-        transfer(db, row.n("id"), old, row.s("chat"), fx)?;
+        transfer(db, row.n("id"), old, row.s("chat"), continues_worker, fx)?;
     }
     Ok(())
 }

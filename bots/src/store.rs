@@ -4,11 +4,14 @@ const CHAT_ROWS:&str="SELECT c.*, (SELECT due FROM continuations WHERE chat=c.id
  (SELECT value FROM settings WHERE name='chat.permission/'||c.id) AS permission_choice,
  (SELECT created FROM messages WHERE chat=c.id ORDER BY id DESC LIMIT 1) AS latest_at,
  (SELECT CASE WHEN manual_stop=1 AND delivery='failed' THEN 'stopped' ELSE delivery END FROM messages WHERE chat=c.id AND delivery!='saved' ORDER BY id DESC LIMIT 1) AS last_delivery,
- (SELECT CASE WHEN m.delivery IN ('sent','failed') AND m.manual_stop=0 AND m.purpose NOT IN ('look','tidy','checkback')
+ (SELECT CASE WHEN m.delivery IN ('sent','failed') AND m.manual_stop=0 AND m.purpose NOT IN ('look','tidy','checkback','remote','question')
+             AND (m.delivery='failed' OR (
+                m.role!='report' AND (c.kind!='worker' OR NOT EXISTS(
+                    SELECT 1 FROM dispatches d WHERE d.worker=c.id AND d.state IN ('running','waiting')))))
              AND (m.delivery='failed' OR coalesce(m.error,'')='')
              THEN m.id || ':' || CASE WHEN m.role='automation' THEN 'automation' ELSE c.kind END END
    FROM messages m WHERE m.chat=c.id AND m.delivery!='saved' ORDER BY m.id DESC LIMIT 1) AS result_key,
- (SELECT COUNT(*) FROM messages WHERE chat=c.id AND id>c.seen AND role IN ('agent','peer','report','answer','failure')) AS unread,
+ (SELECT COUNT(*) FROM messages WHERE chat=c.id AND id>c.seen AND role IN ('agent','peer','report','answer','failure')) + (SELECT count(*) FROM peer_questions q JOIN messages pm ON pm.id=q.post WHERE q.unread=1 AND pm.chat=c.id) AS unread,
  (SELECT COUNT(*) FROM messages WHERE chat=c.id AND delivery='running') AS running,
  (SELECT COUNT(*) FROM messages WHERE chat=c.id AND delivery='queued') AS queued FROM chats c";
 const PENDING_ROWS: &str = "SELECT id,chat,source,root,item,body,purpose,created,delivery FROM messages WHERE role='peer' AND outcome='' AND delivery IN ('running','queued','sent','saved') ORDER BY id DESC LIMIT 100";
@@ -92,6 +95,7 @@ impl Store {
             include_str!("../v57.sql"),
             include_str!("../v58.sql"),
             include_str!("../v59.sql"),
+            include_str!("../v60.sql"),
         ];
         let version = || {
             conn.query_row("PRAGMA user_version", [], |r| {
@@ -293,6 +297,12 @@ impl Store {
                 m["card"] = serde_json::from_str(s)?;
             }
             if m["role"] == "owner" && !c["room"].is_null() {
+                if !room_page {
+                    let asks = peer::asks(self, m.n("id"))?;
+                    if !asks.is_empty() {
+                        m["remoteAsks"] = json!(asks);
+                    }
+                }
                 m["copies"] = V::Array(self.rows("SELECT m.id,m.chat,m.reply_to,m.delivery,m.manual_stop,m.error,coalesce(json_extract(m.at_turn,'$.name'),b.name,c.former_name) AS name FROM messages m JOIN chats c ON c.id=m.chat LEFT JOIN bots b ON b.id=c.bot WHERE m.role='copy' AND m.reply_to=?", [m.n("id")])?);
             }
         }
@@ -443,6 +453,11 @@ impl Store {
                 out["persona"] = json!({"chat":id,"text":cut(summary,320)});
             }
         }
+        peer::roster::annotate(self, &mut out["rooms"])?;
+        out["servers"] = json!(servers::listed(self)?);
+        out["workDefaults"] = catalog::defaults(self)?;
+        out["environmentId"] = json!(servers::identity(self)?);
+        out["peerWorkers"] = json!(peer::worker_rows(self)?);
         if p.yes("editor") {
             out["choices"] = queries::agents(self)?;
         }
@@ -457,6 +472,19 @@ impl Store {
         Ok(out)
     }
     pub fn call(&self, op: &str, p: &V) -> Result<V> {
+        if op.starts_with("servers.") || matches!(op, "peer.identity" | "peer.roster") {
+            return servers::call(self, op, p);
+        }
+        if op == "peer.status" {
+            return peer::status(self, p);
+        }
+        let prepared;
+        let p = if matches!(op, "room.create" | "room.update") && !p["remoteBots"].is_null() {
+            prepared = peer::roster::prepare(self, p)?;
+            &prepared
+        } else {
+            p
+        };
         if op == "tick" {
             github::background(self);
         }
@@ -569,7 +597,7 @@ impl Store {
         }
         // Finish an in-flight sync before acknowledging an execution switch.
         // Always acquire this lock before the SQLite write transaction.
-        let switch = (op == "mods.setEnabled")
+        let switch = matches!(op, "mods.setEnabled" | "connection.set")
             .then(|| runtime::lock(self, "github"))
             .transpose()?;
         let mut fx = Effects::default();
@@ -582,6 +610,9 @@ impl Store {
             // Record the committed mutation together with the change, before any worker is woken.
             if let Some(key) = p["_mutation"].as_str() {
                 out["requestId"]=json!(key);
+                if self.has("SELECT 1 FROM mutations WHERE request_id=? AND method GLOB 'orchestration.*'",[key])? {
+                    out["mutation"]=json!({"requestId":key,"replayed":false});
+                }
                 ensure!(self.exec("UPDATE mutations SET receipt=?, updated=? WHERE request_id=? AND receipt IS NULL",params![out,now(),key])?==1,"処理の受付を確認してください");
             }
             Ok(out)
@@ -635,6 +666,13 @@ impl Store {
                 bail!("引き継ぎを取り消しました　{}", errors.join(" / "));
             }
         }
+        if self.group_delivery.is_none()
+            && (matches!(op, "peer.delegate" | "peer.stopWorker" | "peer.respond")
+                || op == "room.post" && result["remoteAsks"].is_array())
+            && let Err(e) = rpc::start(self)
+        {
+            errors.push(e.to_string());
+        }
         if !errors.is_empty() {
             result["errors"] = json!(errors)
         }
@@ -642,6 +680,9 @@ impl Store {
     }
     fn change(&self, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
         match op {
+            _ if op.starts_with("peer.") => return peer::change(self, op, p, fx),
+            "mods.workDefaults" => return catalog::set_defaults(self, p),
+            "connection.set" => return github::connection(self, p),
             "mods.setEnabled" => return features::set(self, p, fx),
             "memory.edit" | "memory.forget" | "memory.undo" | "tidy.undo" => {
                 return memory::change(self, op, p);
@@ -712,6 +753,7 @@ impl Store {
                 );
             }
             "bot.save" => {
+                catalog::validate_choices(p)?;
                 if let Some(existing) = catalog::claimed(self, p)? {
                     return Ok(existing);
                 }
@@ -749,6 +791,17 @@ impl Store {
                 };
                 let info = self.save_bot(p)?;
                 catalog::apply(self, p, &info, fx)?;
+                if p["newPreferences"].is_null() || p.get("editorUpdates").is_some() {
+                    let mut patch = json!({});
+                    for k in ["codeWork", "questions"] {
+                        if let Some(v) = p.get(k) {
+                            patch[k] = v.clone();
+                        }
+                    }
+                    if patch != json!({}) {
+                        self.exec("UPDATE bots SET preferences=json_patch(coalesce(preferences,'{}'),?) WHERE id=?",params![patch,info["bot"]])?;
+                    }
+                }
                 if !p.s("importFolder").is_empty() && p["bot"].is_null() {
                     local::import(self, &info, p)?;
                 }
@@ -950,6 +1003,11 @@ impl Store {
     }
     pub fn profile(&self, b: V) -> Result<V> {
         let mut b = self.runtime_profile(b)?;
+        let prefs: V = serde_json::from_str(b.s("preferences")).unwrap_or_default();
+        for k in ["codeWork", "questions"] {
+            b[k] = prefs[k].clone();
+        }
+        b["workDefaults"] = catalog::defaults(self)?;
         b["facts"] = json!(memory::facts(b.s("memory")));
         b["source"] = self
             .rows(

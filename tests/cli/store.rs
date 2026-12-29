@@ -68,10 +68,9 @@ fn mcp_owner_check_and_cancel(t: &Lab) {
     let p = t.profile(&b["bot"]);
     let args = json!({"bot":b["bot"],"revision":p["revision"],"request":"example123"});
     let server = |name: &str| merge(args.clone(), json!({"name":name}));
-    assert_eq!(
-        t.call("bots.tools.connect", server("stdio"))["tools"],
-        json!(["sample"])
-    );
+    let connected = t.call("bots.tools.connect", server("stdio"));
+    assert_eq!(connected["tools"], json!(["sample"]));
+    assert_eq!(connected.get("authorizationUrl"), Some(&V::Null));
     t.reject("tools.check", server("unsupported"));
     t.reject("tools.check", merge(server("stdio"), json!({"revision":0})));
     let proc = t.begin("tools.check", server("stall"));
@@ -176,6 +175,13 @@ fn mcp_owner_check_and_cancel(t: &Lab) {
 
 fn home_independence_and_memory(t: &Lab) {
     let [a, b] = pair(t);
+    let view = t.call("bots.list", json!({}))["botSidebarView"].take();
+    assert_eq!(view["hidePoppedOutBots"], false);
+    assert_eq!(view["hideSharedBots"], false);
+    assert_eq!(view["workerDisplay"]["projectBadge"], false);
+    assert_eq!(view["workerDisplay"]["timestamp"], true);
+    let list = t.call("bots.chats", json!({"botId":a["bot"]}));
+    assert_eq!(list["chats"][0]["homeOf"], "owner");
     let mut p = t.profile(&a["bot"]);
     let root = path(&p["home"]).to_owned();
     assert_eq!(root.parent().unwrap(), t.home.join("bots"));
@@ -367,6 +373,14 @@ fn group_target_and_boundary(t: &Lab) {
 
 fn named_zone_edits(t: &Lab) {
     let [a, _] = pair(t);
+    let paused=t.call("automation.create",json!({"callerSessionId":a["chat"],"creationKey":"pause-test","name":"停止中","prompt":"点検","agentId":"codex","rrule":"FREQ=DAILY;BYHOUR=9;BYMINUTE=0","timezone":"Asia/Tokyo","timezoneExplicit":true,"dtstart":4102444800000i64,"enabled":false}));
+    let record = &paused["automation"];
+    assert_eq!(record["creationKey"], "pause-test");
+    assert_eq!(record.get("runContext"), Some(&V::Null));
+    assert_eq!(record.get("sourceContext"), Some(&V::Null));
+    assert_eq!(record["enabled"], false);
+    assert_eq!(record["nextRunAt"], 4102444800000i64);
+    assert_eq!(t.db().query_row("SELECT count(*) FROM schedules WHERE creation_key='pause-test' AND enabled=0 AND wake_at IS NULL",[],|r|r.get::<_,i64>(0)).unwrap(),1);
     let job=t.call("automation.create",json!({"callerSessionId":a["chat"],"name":"日本の朝","prompt":"点検","agentId":"codex","rrule":"freq=daily;byhour=9;byminute=0","timezone":"Asia/Tokyo","timezoneExplicit":true,"dtstart":1}));
     assert_eq!(job["automation"]["rrule"], "FREQ=DAILY;BYHOUR=9;BYMINUTE=0");
     let id = &job["job"];
