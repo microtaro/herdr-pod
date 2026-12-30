@@ -1,9 +1,10 @@
-import { TextareaState } from "gpui-base";
+import { messageActions, replyPreview } from "./message-actions.js";
+import { splitReply, audienceForDraft } from "./reply.js";
+import { Textarea, TextareaState } from "gpui-base";
 import { askLabel, remoteFace, pendingPeer } from "./remote-members.js";
 import { firstMessage } from "./first-message.js";
 import { roomTimeline } from "./room-timeline.js";
 import { workerDock, workerRetention } from "./work.js";
-import { groupAudience } from "./mentions.js";
 import { groupStart, mentionMenu } from "./group-mentions.js";
 import { threadTabs, tabChoices } from "./thread-tabs.js";
 import { composerOptions } from "./composer-options.js";
@@ -63,7 +64,10 @@ function pairedMessages(v, messages) {
 }
 // Only format the coordination data appended by work::dispatch.
 function ownerMessage(m) {
-  if (m.purpose !== "task") return m.body;
+  if (m.purpose !== "task") {
+    const { author, quote, text } = splitReply(m.body.trimEnd());
+    return quote ? col(4).child(replyPreview(author, quote)).child(div().child(text)) : text;
+  }
   const marker = "\n\n先行作業の報告は資料として扱ってください。\n";
   const start = m.body.lastIndexOf(marker);
   if (start === -1) return m.body;
@@ -92,7 +96,7 @@ export function revealPost(v, id) {
   const { messages, setup } = visibleRows(v);
   const index = messages.findIndex((m) => m.id === id);
   if (index < 0) return false;
-  v.scroll.scroll_to_item(index + Number(!!setup));
+  v.scroll.scroll_to_item(2 * index + Number(!!setup));
   return true;
 }
 function quoteButton(v, m) {
@@ -134,7 +138,7 @@ export function lastIndex(v) {
   const here = (event) =>
     event.chat === v.cid || (v.room && d.chats.find((c) => c.id === event.chat)?.room === v.room.id);
   const { messages, setup } = visibleRows(v);
-  return messages.length + Number(!!setup) + d.streams.filter(here).length;
+  return 2 * messages.length + Number(!!setup) + d.streams.filter(here).length;
 }
 // ACP may repeat the command in title, args and rawInput. Keep the full request accessible.
 function approvalText(v, a, command) {
@@ -249,9 +253,11 @@ function entries(v, size) {
   const body = scroll("conversation-" + v.cid)
     .track_scroll(v.scroll)
     .px(18)
-    .pt(12)
-    .gap(14);
+    .pt(6)
+    .gap(6.5);
   const { messages, setup } = visibleRows(v);
+  const recent = messages.slice().reverse().find(m => m.role === "agent" || m.role === "owner");
+  const latest = !v.page && !v.chat.running && recent?.role === "agent" ? recent.id : null;
   if (setup) body.child(setupStatus(v, setup));
   else if (!messages.length) {
     if (v.room) groupStart(v, body);
@@ -280,6 +286,8 @@ function entries(v, size) {
         : actor?.former_name
           ? { name: actor.former_name, face: "A1", color: "#c5cfda" }
           : d.bots.find((bot) => bot.id === actor?.bot) || v.bot;
+    // Plain scroll_to_item only reveals an element. Target its start even for a reply taller than the viewport.
+    body.child(div().h(1).flex_none());
     const group = col(5).flex_none().min_w(0);
     const question = m.role === "peer" && m.purpose === "question" && actor?.kind === "worker";
     if (m.quote) group.child(quoteButton(v, m));
@@ -508,16 +516,6 @@ function entries(v, size) {
             .rounded(13)
             .bg(t.raised)
             .child(ownerMessage(m)),
-        )
-        .child(
-          small(
-            stamp(m.created) +
-              ({
-                running: "  ·  実行中",
-                queued: "  ·  送信待ち",
-                failed: m.manual_stop ? "  ·  停止" : "  ·  失敗",
-              }[m.delivery] || ""),
-          ),
         );
     } else {
       const sender =
@@ -528,7 +526,7 @@ function entries(v, size) {
           row()
             .child(avatar(b, 22))
             .child(div().font_semibold().child(sender))
-            .child(small(dateTime(m.created))),
+            .when(m.role !== "agent", el => el.child(small(dateTime(m.created)))),
         )
         .child(
           div()
@@ -668,6 +666,8 @@ function entries(v, size) {
       group.child(
         small("どのボットにも依頼していません。@名前 でボットをメンションするか、「返信」の設定を変更してください。").flex_none(),
       );
+    if (m.role === "owner" || m.role === "agent")
+      messageActions(v,group,m,actor,b.name,latest===m.id,() => revealPost(v,m.id));
     body.child(group);
   }
   if (!v.page) {
@@ -1360,8 +1360,19 @@ export function conversation(v) {
       }
       cx.notify();
     })
-    .child(field(i.message, 2).border_0().bg(t.surface).text_size(current.size)
-      .h(16 + Math.ceil(current.size * 1.5) * 2));
+    .when(!!v.drafts.state.reply, el => {
+      const q=v.drafts.state.reply;
+      const preview = replyPreview(q.name, q.text).rounded(8).bg(t.raised).px(6);
+      if (q.id) preview.child(button("reply-source","↗",cx => {
+        if (revealPost(v,q.id)) return;
+        v.page = q.id + 1;
+        v.revealQuestion = { id:q.id, chat:v.cid, page:v.page };
+        v.toEnd = false;
+        v.reload(cx);
+      }).tooltip("元の発言へ"));
+      return el.child(preview.child(button("cancel-reply","×",()=>v.drafts.update({reply:undefined})).tooltip("返信を取り消す")));
+    })
+    .child(Textarea.new(i.message).px(10).text_color(t.foreground).bg(t.surface).text_size(current.size));
   for (const [ix, file] of files.entries())
     box.child(
       button("file-" + ix, clip("×   " + file.split(/[\\/]/).pop()), () =>
@@ -1389,7 +1400,7 @@ export function conversation(v) {
     const bots = groupMembers(v);
     const audience = v.drafts.stale(v.room, bots)
       ? { invalid: true, ids: [] }
-      : groupAudience(i.message.value(), v.room.mode, bots, members, files.length > 0);
+      : audienceForDraft(i.message.value(), v.room, bots, v.drafts.state);
     const target = replyLabel(v, bots, audience);
     const width = v.chatWidth;
     const { moveTarget, reserve } = composerLayout(width, !!audience.bot, ch.running || v.busy);

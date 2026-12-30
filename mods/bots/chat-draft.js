@@ -31,15 +31,20 @@ function strings(value) {
 
 function decode(raw) {
   if (!raw) return empty();
-  const { body, files, members, revision } = JSON.parse(raw);
+  const { body, files, members, revision, reply } = JSON.parse(raw);
   if (
     typeof body !== "string" ||
+    (reply !== undefined &&
+      (!reply ||
+        typeof reply.name !== "string" ||
+        typeof reply.text !== "string" ||
+        (reply.bot !== undefined && typeof reply.bot !== "string"))) ||
     !strings(files) ||
     !strings(members) ||
     (members.length ? !Number.isSafeInteger(revision) : revision !== null)
   )
     throw Error("下書きの形式を確認できません。");
-  return { body, files, members, revision };
+  return { body, files, members, revision, ...(reply ? { reply } : {}) };
 }
 
 export class ChatDrafts {
@@ -74,8 +79,10 @@ export class ChatDrafts {
   stale(room, bots) {
     const { members, revision } = this.state;
     return (
-      members.length > 0 &&
-      (revision !== room?.revision || members.some((id) => !bots.some((bot) => bot.id === id)))
+      (this.state.reply?.bot &&
+        (this.state.reply.revision !== room?.revision || !bots.some((b) => b.id === this.state.reply.bot))) ||
+      (members.length > 0 &&
+        (revision !== room?.revision || members.some((id) => !bots.some((bot) => bot.id === id))))
     );
   }
   update(change) {
@@ -84,7 +91,7 @@ export class ChatDrafts {
     const current = { ...previous, ...change };
     this.state = current;
     try {
-      if (current.body || current.files.length || current.members.length)
+      if (current.reply || current.body || current.files.length || current.members.length)
         this.storage.setItem(this.key, JSON.stringify(current));
       else this.clearSaved(this.key, previous);
     } catch (error) {

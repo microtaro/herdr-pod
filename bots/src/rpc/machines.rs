@@ -1,6 +1,9 @@
 //! Only desktop connections may use hc to reach another configured machine.
 //! Keep payloads off argv and both runtime credentials on their own machine.
 use super::*;
+mod bridge;
+pub(super) use bridge::accept;
+pub(crate) use bridge::link;
 
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
@@ -98,6 +101,11 @@ pub(crate) fn validate(p: &V) -> Result<()> {
 
 pub(crate) fn forward(p: &V) -> Result<V> {
     validate(p)?;
+    if cfg!(windows)
+        && let Some(result) = bridge::try_call(p)
+    {
+        return result;
+    }
     let machine = p.s("machine");
     let exe = p.s("cli");
     let mut child = Command::new("hc")
@@ -142,7 +150,11 @@ pub(crate) fn forward(p: &V) -> Result<V> {
 }
 
 pub(crate) fn receive(db: &Store) -> Result<V> {
-    let mut frame: V = serde_json::from_reader(io::stdin().take(LIMIT as u64 + 1))?;
+    let frame: V = serde_json::from_reader(io::stdin().take(LIMIT as u64 + 1))?;
+    receive_frame(db, frame)
+}
+
+fn receive_frame(db: &Store, mut frame: V) -> Result<V> {
     let method = frame.field("method", 160)?;
     ensure!(
         method != "machine.call" && !method.starts_with("servers."),

@@ -286,7 +286,7 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
 <div class="sky">
   <section class="hero wrap" aria-labelledby="title">
     <div class="intro">
-      <p class="row kicker">Herdr Desktop mod for Windows · 0.1.9</p>
+      <p class="row kicker">Herdr Desktop mod for Windows · 0.1.10</p>
       <h1 id="title">Your AI team <br><em>in Herdr.</em></h1>
       <p class="desc">Sora designs, Riku builds, and Nagi reviews. They talk to each other in one group chat, and Mina brings their answers together.</p>
       <div class="intro-links">
@@ -339,6 +339,22 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
     <h2 id="changes-title">Release history and differences from Orca Bots</h2>
     <p>We plan to check new Orca Bots releases regularly and record what we bring to Herdr Pod. Dates use Japan Standard Time.</p>
   </div>
+  <article class="release">
+    <div class="version">
+      <h3><a href="https://github.com/microtaro/herdr-pod/compare/v0.1.9...v0.1.10">Herdr Pod 0.1.10</a></h3>
+      <time datetime="2026-12-31">December 31, 2026</time>
+    </div>
+    <div class="adopted">
+      <p>Compared with the Orca 1.4.327 Windows app and 1.4.326 source</p>
+      <ul>
+        <li>Hover over a message to copy or reply. In a one-to-one chat, branch from a bot’s answer or rewind to your own message.</li>
+        <li>Model and reasoning choices in the home chat update the bot. Changes in a project chat apply only to that chat.</li>
+        <li>Pod supplies SOUL.md and MEMORY.md when a session starts and sends updates as they change.</li>
+        <li>Pod reuses connections from Windows to local WSL. The first read can take longer while Pod checks the destination.</li>
+        <li><a href="https://github.com/microtaro/herdr-pod/blob/v0.1.10/README.md#upgrade-to-0110">Upgrade instructions</a></li>
+      </ul>
+    </div>
+  </article>
   <article class="release">
     <div class="version">
       <h3><a href="https://github.com/microtaro/herdr-pod/compare/v0.1.8...v0.1.9">Herdr Pod 0.1.9</a></h3>
@@ -492,13 +508,13 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
       <p>On both computers, open <span lang="ja">Mods 設定 → LAN の依頼 → 接続を設定</span>. One person listens on the LAN and the other connects. Verify and register each other’s public codes. You can leave your colleague’s computer out of your hc machine list.</p>
       <p>Writing by hand requires no AI sign-in. If you choose to consult your own bot, you write the instructions. Only you see the answer. Your colleague receives only the text you review and send.</p>
       <p>With Pod 0.1.9 or later on both sides, open a contact and choose <span lang="ja">ボットの共有</span> to share specific bots. Open the notification and choose <span lang="ja">今回だけ許可</span> to start a new read-only chat for that request. LAN contacts cannot join groups.</p>
-      <p>We tested two participants with no bots and exchanged requests in both directions between Windows and WSL on one PC. Testing on two separate office PCs is still pending. <a href="https://github.com/microtaro/herdr-pod/blob/v0.1.9/README.md#lan-requests">Connection steps and limits</a></p>
+      <p>We tested two participants with no bots and exchanged requests in both directions between Windows and WSL on one PC. Testing on two separate office PCs is still pending. <a href="https://github.com/microtaro/herdr-pod/blob/v0.1.10/README.md#lan-requests">Connection steps and limits</a></p>
     </details>
     <details>
       <summary>How to use multiple hosts and GitHub, and what we tested</summary>
       <p>Go to <span lang="ja">Mods 設定 → サーバー → ＋ サーバーを追加</span>. Select an hc machine, SSH, Windows or WSL. Check the target and choose <span lang="ja">導入して接続</span> to install and connect. If Pod is already installed, enter its path and connect. For another OS or CPU, Pod needs a matching binary or a Rust build environment on that host. We tested both directions between Windows and WSL on one PC. A separate PC remains untested.</p>
       <p>Open GitHub in the sidebar. Select a task under <span lang="ja">仕事</span> and click <span lang="ja">ボットに送る</span> to send it to a bot. To receive requests in comments, open <span lang="ja">Mods 設定</span> → Bots, choose a bot and add GitHub under <span lang="ja">コネクター（連携）</span>. By default you review each request before it runs and each reply before it goes out.</p>
-      <p>We used live GitHub accounts for pull request lists and connection settings. We verified an approved reply to a private issue during 0.1.5 testing. In 0.1.6, a real Codex session answered a simulated mention. We checked automatic posting with an offline GitHub test. Projects and events used test data. <a href="https://github.com/microtaro/herdr-pod/blob/v0.1.9/README.md#github">Setup and testing notes</a></p>
+      <p>We used live GitHub accounts for pull request lists and connection settings. We verified an approved reply to a private issue during 0.1.5 testing. In 0.1.6, a real Codex session answered a simulated mention. We checked automatic posting with an offline GitHub test. Projects and events used test data. <a href="https://github.com/microtaro/herdr-pod/blob/v0.1.10/README.md#github">Setup and testing notes</a></p>
     </details>
   </aside>
 </section>
@@ -594,7 +610,7 @@ cd herdr-pod
   <div class="below">
     <h3>Start a conversation</h3>
     <p>Use <span lang="ja">「＋ 新規ボット」</span> (New bot) to create two bots with different roles. Select both under <span lang="ja">「＋ グループチャット」</span> (Group chat). Choose <span lang="ja">「全員」</span> (Everyone) and ask what the first screen of a focus timer should look like.</p>
-    <a href="https://github.com/microtaro/herdr-pod/blob/v0.1.9/README.md#data-and-permissions">Storage and permissions in the README ↗</a>
+    <a href="https://github.com/microtaro/herdr-pod/blob/v0.1.10/README.md#data-and-permissions">Storage and permissions in the README ↗</a>
   </div>
 </section>
 <div class="sky">

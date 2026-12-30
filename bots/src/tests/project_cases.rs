@@ -220,6 +220,28 @@ fn audit_worker_proposal_destination() -> Result<()> {
     assert_eq!(fs::read_to_string(folder.join("beta/marker"))?, "beta");
     assert!(!folder.join("gamma").exists());
     assert_eq!(db.chat(task.s("chat"))?["cwd"], task["path"]);
+    let original = db.bot(bot)?;
+    let task_chat = task.s("chat");
+    assert_eq!(db.chat(task_chat)?["kind"], "chat");
+    for (agent, model, effort) in [
+        ("codex", "gpt-6.2-astra", "low"),
+        ("claude", "sonnet", "medium"),
+        ("agy", "gemini-4-neon-high", ""),
+    ] {
+        db.call(
+            "chat.configure",
+            &json!({
+                "chat":task_chat, "agent":agent, "model":model, "effort":effort,
+                "expected":compose_expected(db,task_chat)?
+            }),
+        )?;
+        let chat = db.chat(task_chat)?;
+        let cfg = provider::settings(&chat, &db.bot(bot)?, &V::Null);
+        assert_eq!(cfg["model"], model);
+        assert_eq!(cfg["effort"], effort);
+        assert_eq!(cfg["cwd"], task["path"]);
+        assert_eq!(db.bot(bot)?, original);
+    }
     let guide = projects::context(db, &db.bot(bot)?, &db.chat(task.s("chat"))?)?;
     assert!(guide.contains(folder.join("beta").to_str().unwrap()));
     assert!(!guide.contains(b.to_str().unwrap()));

@@ -66,6 +66,20 @@ impl Models {
             }
             model["efforts"] = json!(supported);
         }
+        let default = [
+            row.s("defaultReasoningEffort"),
+            row.s("default_reasoning_level"),
+            row.s("defaultEffort"),
+        ]
+        .into_iter()
+        .find(|s| !s.is_empty());
+        if let Some(level) = default.filter(|s| {
+            model["efforts"]
+                .as_array()
+                .is_some_and(|xs| xs.iter().any(|v| v == *s))
+        }) {
+            model["defaultEffort"] = json!(level);
+        }
         if row.yes("isDefault") {
             model["isDefault"] = json!(true);
         }
@@ -121,6 +135,44 @@ impl Models {
     }
 }
 
+// Only the configured Codex model takes the configured effort as its picker default.
+fn apply_defaults(models: &mut Models, agent: &str, config: &V) {
+    let selected = config.s("model");
+    let effort = if agent == "codex" {
+        config.s("model_reasoning_effort")
+    } else {
+        config.s("effortLevel")
+    };
+    for row in &mut models.0 {
+        if !selected.is_empty() {
+            if row.s("id") == selected {
+                row["isDefault"] = json!(true)
+            } else {
+                row.as_object_mut().unwrap().remove("isDefault");
+            }
+        }
+        if (agent == "claude" || row.yes("isDefault"))
+            && !effort.is_empty()
+            && row["efforts"]
+                .as_array()
+                .is_some_and(|xs| xs.iter().any(|v| v == effort))
+        {
+            row["defaultEffort"] = json!(effort);
+        }
+    }
+}
+
+fn claude_defaults() -> Option<V> {
+    let home = env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or(platform::home().ok()?.join(".claude"));
+    let file = platform::read_regular(&home.join("settings.json"), false).ok()?;
+    let settings: V = serde_json::from_reader(file.take(LIMIT)).ok()?;
+    Some(
+        json!({"model":settings["model"],"effortLevel":env::var("CLAUDE_CODE_EFFORT_LEVEL").ok().or_else(||settings["effortLevel"].as_str().map(str::to_owned))}),
+    )
+}
+
 fn send(input: &mut impl Write, body: V) -> Result<()> {
     writeln!(input, "{body}")?;
     input.flush()?;
@@ -130,6 +182,7 @@ fn send(input: &mut impl Write, body: V) -> Result<()> {
 fn read_listing(agent: &str, mut input: impl Write, out: impl Read) -> Result<Models> {
     let mut models = Models::default();
     let mut seq = 1;
+    let mut config = V::Null;
     let mut cursor = String::new();
     match agent {
         "codex" => send(
@@ -164,12 +217,25 @@ fn read_listing(agent: &str, mut input: impl Write, out: impl Read) -> Result<Mo
             continue;
         };
         match agent {
+            "codex" if msg["id"] == "defaults" => {
+                config = msg["result"]["config"].clone();
+                send(
+                    input.as_mut().unwrap(),
+                    json!({"method":"model/list","id":seq,"params":{"limit":100,"includeHidden":false}}),
+                )?;
+            }
             "codex" if msg["id"] == seq => {
                 let input = input.as_mut().unwrap();
                 ensure!(msg["error"].is_null(), "Codex の一覧を取得できません");
                 let mut params = json!({"limit":100,"includeHidden":false});
                 if seq == 1 {
                     send(input, json!({"method":"initialized"}))?;
+                    seq += 1;
+                    send(
+                        input,
+                        json!({"method":"config/read","id":"defaults","params":{}}),
+                    )?;
+                    continue;
                 } else {
                     let result = &msg["result"];
                     models.codex(&result["data"]);
@@ -207,6 +273,9 @@ fn read_listing(agent: &str, mut input: impl Write, out: impl Read) -> Result<Mo
             }
             _ => {}
         }
+    }
+    if agent == "codex" {
+        apply_defaults(&mut models, agent, &config);
     }
     Ok(models)
 }
@@ -299,7 +368,12 @@ pub fn list(db: &Store, agent: &str) -> Result<V> {
     let Some(exe) = platform::program(agents::launch(agent).0) else {
         return Ok(json!({"source":"missing","models":[]}));
     };
-    let listed = probe(&db.root, agent, &exe).unwrap_or_default();
+    let mut listed = probe(&db.root, agent, &exe).unwrap_or_default();
+    if agent == "claude"
+        && let Some(config) = claude_defaults()
+    {
+        apply_defaults(&mut listed, agent, &config);
+    }
     if !listed.0.is_empty() {
         return Ok(json!({"source":"cli","models":listed.0}));
     }
@@ -341,6 +415,28 @@ mod tests {
     }
 
     #[test]
+    fn configured_defaults_respect_the_model_and_supported_levels() {
+        let mut rows = Models::default();
+        rows.codex(&json!([{"model":"a","supportedReasoningEfforts":["low","max"],"defaultReasoningEffort":"low"},{"model":"b","supported_reasoning_levels":["low","high"],"default_reasoning_level":"high"}]));
+        apply_defaults(
+            &mut rows,
+            "codex",
+            &json!({"model":"a","model_reasoning_effort":"max"}),
+        );
+        assert_eq!(rows.0[0]["defaultEffort"], "max");
+        assert_eq!(rows.0[1]["defaultEffort"], "high");
+        let mut rows = Models::default();
+        rows.claude(&json!([{"value":"opus","supportedEffortLevels":["high","xhigh"]},{"value":"tiny","supportsEffort":false}]));
+        apply_defaults(
+            &mut rows,
+            "claude",
+            &json!({"model":"opus","effortLevel":"xhigh"}),
+        );
+        assert_eq!(rows.0[0]["defaultEffort"], "xhigh");
+        assert!(rows.0[1]["defaultEffort"].is_null());
+    }
+
+    #[test]
     fn speed_comes_from_the_selected_cli_model() {
         let mut models = Models::default();
         models.codex(&json!([
@@ -361,6 +457,7 @@ mod tests {
     fn codex_pages_preserve_order_skip_hidden_and_never_start_a_thread() {
         let lines = br#"{"id":1,"result":{}}
 {"method":"account/updated","params":{}}
+{"id":"defaults","result":{"config":{}}}
 {"id":2,"result":{"data":[{"id":"u1","model":"first","displayName":"First"},{"id":"hidden","hidden":true}],"nextCursor":"next"}}
 {"id":3,"result":{"data":[{"model":"first"},{"model":"second"},{"model":"-bad"}]}}
 "#;
@@ -377,9 +474,15 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             calls.iter().map(|c| c.s("method")).collect::<Vec<_>>(),
-            ["initialize", "initialized", "model/list", "model/list"]
+            [
+                "initialize",
+                "initialized",
+                "config/read",
+                "model/list",
+                "model/list"
+            ]
         );
-        assert_eq!(calls[3]["params"]["cursor"], "next");
+        assert_eq!(calls[4]["params"]["cursor"], "next");
         assert_eq!(calls[3]["params"]["includeHidden"], false);
         let mut cached = Models::default();
         cached.codex(

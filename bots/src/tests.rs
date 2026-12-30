@@ -1915,3 +1915,43 @@ fn project_selection_is_an_independent_update_and_clears_prior_grants() -> Resul
 }
 
 mod peer_hosts;
+
+#[test]
+fn home_and_side_and_group_model_picks_across_agents() -> Result<()> {
+    for (agent, home_model, home_effort, local_model, local_effort) in [
+        ("codex", "gpt-6.3-astra", "medium", "gpt-6.2-astra", "low"),
+        ("claude", "opus", "high", "sonnet", "medium"),
+        ("agy", "gemini-4-neon-high", "", "gemini-4-neon-low", ""),
+    ] {
+        let lab = Lab::new()?;
+        let db = &lab.db;
+        let bot = lab.a.s("bot");
+        let home = lab.a.s("chat");
+        let pick = |id: &str, model: &str, effort: &str| -> Result<()> {
+            let mut request = json!({"chat":id,"expected":compose_expected(db,id)?,"agent":agent,"model":model,"effort":effort});
+            let chat = db.chat(id)?;
+            if let Some(room) = chat["room"].as_str() {
+                request["room"] = json!(room);
+                request["groupRevision"] =
+                    db.one("SELECT revision FROM rooms WHERE id=?", [room])?["revision"].clone();
+            }
+            db.call("chat.configure", &request)?;
+            let cfg = provider::settings(&db.chat(id)?, &db.bot(bot)?, &V::Null);
+            assert_eq!(cfg["agent"], agent);
+            assert_eq!(cfg["model"], model);
+            assert_eq!(cfg["effort"], effort);
+            Ok(())
+        };
+        pick(home, home_model, home_effort)?;
+        let side = db.call("chat.new", &json!({"bot":bot,"agent":agent,"title":"Side"}))?;
+        let seats = lab.room()?;
+        let seat = seats.iter().find(|s| s["bot"] == bot).unwrap();
+        pick(side.s("chat"), local_model, local_effort)?;
+        pick(seat.s("id"), local_model, local_effort)?;
+        assert_eq!(db.bot(bot)?["model"], home_model);
+        assert_eq!(db.bot(bot)?["effort"], home_effort);
+        assert_eq!(db.chat(home)?["model"], home_model);
+        assert_eq!(db.chat(side.s("chat"))?["model"], local_model);
+    }
+    Ok(())
+}

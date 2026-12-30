@@ -30,6 +30,7 @@ pub struct Live {
     pub context: Option<context::Cache>,
     pub edits: Edits,
     pub compacted: bool,
+    pub agy_instructions: bool,
     config: V,
     pub idle: u64,
     pub limit: Option<i64>,
@@ -174,7 +175,13 @@ impl Live {
             && c.s("session") == self.session
             && self.child.try_wait().is_ok_and(|s| s.is_none())
     }
-    pub fn open(config: V, session: &str, idle: i64, sink: &mut impl Sink) -> Result<Self> {
+    pub fn open(
+        config: V,
+        session: &str,
+        idle: i64,
+        sink: &mut impl Sink,
+        launch: Option<(&str, &Path)>,
+    ) -> Result<Self> {
         let a = config.s("agent");
         validate(a)?;
         let mut cmd = agents::command(a, config["permission"] == "read")?;
@@ -258,6 +265,20 @@ impl Live {
                 }
             }
             "claude" => {
+                if let Some((rules, folder)) = launch {
+                    // Do not expose the bot's memory in argv. The opening turn's
+                    // private mailbox owns this file until the prompt is consumed.
+                    let path = folder.join("preamble.txt");
+                    let mut file = fs::OpenOptions::new();
+                    file.write(true).create_new(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        file.mode(0o600);
+                    }
+                    file.open(&path)?.write_all(rules.as_bytes())?;
+                    cmd.arg("--append-system-prompt-file").arg(path);
+                }
                 if config["bot"].is_string() {
                     claude_memory::configure(&mut cmd, Path::new(cwd));
                 }
@@ -348,6 +369,7 @@ impl Live {
             context: None,
             edits: Edits::default(),
             compacted: false,
+            agy_instructions: false,
             seq: 0,
             rx,
             config: config.clone(),
@@ -358,12 +380,16 @@ impl Live {
         if a == "codex" {
             client.call(
                 "initialize",
-                json!({"clientInfo":{"name":"herdr_bots","title":"Herdr Bots","version":"0.1.0"}}),
+                json!({"clientInfo":{"name":"herdr_bots","title":"Herdr Bots","version":"0.1.0"},"capabilities":{"experimentalApi":config["fork"].is_object()}}),
                 sink,
             )?;
             client.write(json!({"method":"initialized"}))?;
             let mut p = codex_policy(mode);
             p["cwd"] = json!(cwd);
+            // Codex needs these again when rebuilding the context on resume.
+            if let Some((rules, _)) = launch {
+                p["developerInstructions"] = json!(rules);
+            }
             if !model.is_empty() {
                 p["model"] = json!(model)
             }
@@ -373,7 +399,19 @@ impl Live {
             if mode == "read" {
                 p["config"] = json!({"mcp_servers":{},"web_search":"disabled"})
             }
-            let method = if session.is_empty() {
+            let method = if session.is_empty() && config["fork"].is_object() {
+                let point = &config["fork"];
+                p["threadId"] = point["threadId"].clone();
+                for key in ["lastTurnId", "beforeTurnId"] {
+                    if point[key].is_string() {
+                        p[key] = point[key].clone();
+                    }
+                }
+                p["excludeTurns"] = json!(true);
+                p["threadSource"] = json!("user");
+                client.config.as_object_mut().unwrap().remove("fork");
+                "thread/fork"
+            } else if session.is_empty() {
                 "thread/start"
             } else {
                 p["threadId"] = json!(session);
@@ -395,6 +433,15 @@ impl Live {
             }
             let mut p = json!({"cwd":cwd,"mcpServers":servers});
             if session.is_empty() || capabilities["agentCapabilities"]["loadSession"] == false {
+                // Antigravity persists this with the session. Never append again on load.
+                if a == "agy"
+                    && let Some((rules, _)) = launch
+                    && capabilities["agentCapabilities"]["_meta"]["antigravity"]["systemPrompt"]["append"]
+                        == true
+                {
+                    p["_meta"] = json!({"antigravity":{"systemPrompt":{"append":rules}}});
+                    client.agy_instructions = true;
+                }
                 client.session = client
                     .call("session/new", p, sink)?
                     .field("sessionId", 300)?
@@ -778,6 +825,10 @@ impl Live {
                 let result = self.call("turn/start", p, sink)?;
                 turn = result["turn"].field("id", 300)?.to_owned();
                 sink.accepted()?;
+                sink.event(
+                    "checkpoint",
+                    &json!({"threadId":sid,"turn":turn}).to_string(),
+                )?;
             }
             "pi" => {
                 self.write(json!({"type":"prompt","id":uid(),"message":body,"images":&parts[1..]}))?
@@ -1166,9 +1217,9 @@ mod tests {
         fs::create_dir(&root)?;
         let mut sink = Probe::default();
         let config = json!({"cwd":root,"agent":agent,"permission":"standard","tools":"{}",
-                            "model":env::var("LIVE_MODEL").unwrap_or_default()});
+                            "effort":env::var("LIVE_EFFORT").unwrap_or_default(),"model":env::var("LIVE_MODEL").unwrap_or_default()});
         let mut start = Instant::now();
-        let mut live = Live::open(config.clone(), "", 30, &mut sink)?;
+        let mut live = Live::open(config.clone(), "", 30, &mut sink, None)?;
         for input in [
             "動作試験です。ツールを使わず「ツバメ609」とだけ答えてください。",
             "今答えた合言葉だけ、もう一度答えてください。ツール不要。",
@@ -1189,7 +1240,7 @@ mod tests {
             start = Instant::now();
         }
         drop(live);
-        let mut resumed = Live::open(config, &sink.session.clone(), 30, &mut sink)?;
+        let mut resumed = Live::open(config, &sink.session.clone(), 30, &mut sink, None)?;
         let answer = resumed.run(
             "先ほどの合言葉だけ答えてください。ツール不要。",
             &[],

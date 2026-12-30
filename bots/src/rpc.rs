@@ -380,7 +380,10 @@ impl Server {
             .get_ref()
             .set_read_timeout(Some(Duration::from_secs(5)))?;
         let mut line = String::new();
-        (&mut input).take(64).read_line(&mut line)?;
+        (&mut input).take(66).read_line(&mut line)?;
+        if line.len() == 65 && line.ends_with('\n') {
+            return machines::accept(self, input, stream, &line[..64]);
+        }
         ensure!(
             line.strip_suffix('\n') == Some(&self.token),
             "接続を確認できません"

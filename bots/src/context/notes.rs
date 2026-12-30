@@ -69,7 +69,7 @@ pub(super) struct Update {
     pub omitted: usize,
 }
 pub(super) fn memory(had: Option<&str>, now: &str) -> Update {
-    let now = now.trim();
+    let now = now.trim_end();
     let loaded = now.lines().take(200).collect::<Vec<_>>().join("\n");
     let omitted = now.lines().count().saturating_sub(200);
     let mut known = loaded.clone();

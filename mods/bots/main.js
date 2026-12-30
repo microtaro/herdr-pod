@@ -1,3 +1,4 @@
+import { withReply, audienceForDraft } from "./reply.js";
 import { ChatDrafts, draftKey } from "./chat-draft.js";
 import { openComment, submitComment } from "./item-comment.js";
 import { appearanceStep, chatActions, chatShortcuts } from "./chat-appearance.js";
@@ -48,7 +49,7 @@ import { colors, faces, nonce, groupMessageId, GroupTranscripts } from "./model.
 import { col, row, fill, small, button, theme } from "./ui.js";
 import { editor, editorLayer, editorChanges, editorGuard, editorShortcut, startEditor, closeEditor } from "./editor.js";
 import { page, popup, modal } from "./editor-parts.js";
-import { closeModels, modelPopup } from "./model-picker.js";
+import { closeModels, modelPopup, discover } from "./model-picker.js";
 import { permissionRows } from "./launch-options.js";
 import { menu, windowBar } from "./selection.js";
 import { sidebar, embedded } from "./sidebar.js";
@@ -225,6 +226,7 @@ class Panel {
     }
     this.rail = !!props()?.rail;
     this.editorFocus = cx.focus_handle();
+    this.postFocus = new Map();
     this.snoozeFocus = cx.focus_handle();
     this.healthFocus = cx.focus_handle();
     this.width = 1100;
@@ -455,6 +457,7 @@ class Panel {
         });
       }
       if (k === "message" || k === "groupMessage") {
+        input.set_auto_grow(1, 10);
         input.on("change", (_, c) => {
           if (input === this.inputs.message) this.saveDraft();
           if (k === "groupMessage" && input === this.inputs.message) mentionChanged(this, input);
@@ -735,6 +738,16 @@ class Panel {
         this.loadedKey = key;
         const data = this.transcripts.merge(old, update);
         this.data = data;
+        const posts = new Set((data.messages || []).filter(m => m.role === "owner" || m.role === "agent").map(m => m.id));
+        for (const [id, handle] of this.postFocus) {
+          if (!posts.has(id)) {
+            handle.release();
+            this.postFocus.delete(id);
+          }
+        }
+        for (const id of posts) if (!this.postFocus.has(id)) this.postFocus.set(id, c.focus_handle());
+        if (!posts.has(this.messageMenu)) this.messageMenu = null;
+        if (!posts.has(this.messageHover)) this.messageHover = null;
         if (this.host.primary) this.fleet.syncServers(update.servers, c);
         // Restored tabs can receive their first group snapshot without select().
         if (!this.rail && !this.fleet.settings && this.chat) this.restoreDraft();
@@ -777,6 +790,8 @@ class Panel {
           this.transcripts.remember(data, this.room, this.page);
         this.armSchedule(c);
         if (data.choices) this.agentOptions = data.choices.agents;
+        if (!compact && !this.fleet.settings && this.chat && !this.modelLists?.has(this.chat.agent) &&
+            ["codex", "claude"].includes(this.chat.agent)) discover(this, this.chat.agent, c);
         if (this.mode === "new" && this.chooseDefault && data.choices) {
           this.agent = this.defaultAgent = data.choices.defaultAgent || this.agent;
           this.chooseDefault = false;
@@ -1730,22 +1745,31 @@ class Panel {
       cx.notify();
       return;
     }
-    const body = [raw, ...state.files.map((f) => "添付ファイル  " + f)].filter(Boolean).join("\n");
+    const body = [raw.trimEnd(), ...state.files.map((f) => "添付ファイル  " + f)].filter(Boolean).join("\n");
     if (!body.trim()) return;
+    const command = !state.files.length && /^\s*\/compact(?:\s|$)/i.test(raw);
+    const audience = room && state.reply && !command ? audienceForDraft(raw, room, groupMembers(this), state) : null;
+    if (audience?.invalid) {
+      this.error = "返信先を確認してください。";
+      cx.notify();
+      return;
+    }
     const p = {
-      body,
+      body: command ? body : withReply(state.reply, body),
       nonce: room ? groupMessageId() : nonce(),
       chat: id,
       room: room?.id,
       revision: room?.revision,
-      members: state.members,
+      members: audience?.ids ?? state.members,
       attachments: state.files,
       steer: this.bot?.follow === "steer" || (this.bot?.follow !== "queue" && !this.data.queueFollow),
     };
     this.request(cx, room ? "room.post" : "chat.send", p, () => {
       try {
-        if (this.drafts.sent(draft, state) && this.inputs.message.value() === raw)
+        if (this.drafts.sent(draft, state) && this.inputs.message.value() === raw) {
           this.inputs.message.set_value("");
+          if (command && state.reply) this.drafts.update({ reply:state.reply });
+        }
       } catch {
         this.error = "送信しましたが、この端末の下書きを削除できませんでした。";
       }
@@ -1818,7 +1842,8 @@ class Panel {
           return;
         }
         if (event.keystroke === "escape") {
-          if (this.confirm) this.confirm = null;
+          if (this.messageMenu) this.messageMenu = null;
+          else if (this.confirm) this.confirm = null;
           else if (this.showAppearance) this.showAppearance = false;
           else if (this.alternatives.get(this.activeAlternative)?.value())
             this.alternatives.get(this.activeAlternative).set_value("");

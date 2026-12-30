@@ -20,6 +20,7 @@ import {
   composerPermission,
   saveChoice,
   effortLevels,
+  resolvedEffort,
   chooseSetup,
   modelRows,
   permissionChoices,
@@ -176,7 +177,7 @@ test("model discovery respects explicit unsupported effort and distinguishes a d
     { id: "six", label: "Astra", efforts: ["high", "ultra", "xhigh", "high"] },
   ];
   assert.deepEqual(effortLevels("codex", rows, "no"), []);
-  assert.deepEqual(effortLevels("codex", rows, "six"), ["", "high", "xhigh", "ultra"]);
+  assert.deepEqual(effortLevels("codex", rows, "six"), ["high", "xhigh", "ultra"]);
   assert.deepEqual(effortLevels("agy", rows, "six"), []);
   assert.equal(searchModels("codex", rows, " AST ")[0].id, "six");
   assert.deepEqual(
@@ -680,4 +681,73 @@ test("an opened item section remembers its rows and search always shows all matc
   assert.deepEqual(itemPreview(7, false, ""), { shown: 5, more: 2, fewer: false });
   assert.deepEqual(itemPreview(9, true, ""), { shown: 9, more: 0, fewer: true });
   assert.deepEqual(itemPreview(9, true, "検算"), { shown: 9, more: 0, fewer: false });
+});
+
+test("effective defaults are shown without manufacturing an unsupported effort", () => {
+  const rows = [{ id: "a", isDefault: true, efforts: ["low", "max"], defaultEffort: "max" }];
+  assert.equal(resolvedEffort("codex", rows, "", ""), "max");
+  assert.equal(resolvedEffort("codex", rows, "a", "low"), "low");
+  assert.equal(resolvedEffort("claude", [], "opus", ""), "");
+  assert.deepEqual(effortLevels("codex", rows, "a"), ["low", "max"]);
+});
+
+test("agy effort selection uses only listed variants of this exact family", () => {
+  const rows = ["neon-low", "neon-high", "other-max", "neon:medium"].map((id) => ({ id }));
+  let id = "neon-low";
+  const v = {
+    composerSetup: { agent: "agy", effort: "" },
+    inputs: { composerModel: { value: () => id, set_value: (x) => (id = x) } },
+    modelLists: new Map([["agy", { rows }]]),
+  };
+  assert.deepEqual(effortLevels("agy", rows, id), ["low", "high"]);
+  chooseSetup(v, "composerModel", "agy", id, "high");
+  assert.equal(id, "neon-high");
+  assert.equal(v.composerSetup.effort, "");
+  assert.equal(resolvedEffort("agy", rows, id, ""), "high");
+  chooseSetup(v, "composerModel", "agy", id, "max");
+  assert.equal(id, "neon-high");
+});
+
+test("a home pick refreshes the open settings panel only for the same bot and chat", async () => {
+  for (const kind of ["home", "chat", "group"]) {
+    const bot = { id: "a", revision: 1, agent: "codex", model: "a", effort: "low" };
+    const chat = { id: "c", kind, agent: "codex", model: "a" };
+    let saved,
+      model = "a";
+    const v = {
+      cid: "c",
+      mode: "edit",
+      profile: { ...bot },
+      chat,
+      composerSetup: composerState(chat, bot),
+      inputs: { composerModel: { value: () => "b" }, model: { set_value: (x) => (model = x) } },
+      reload() {},
+      rpc: {
+        async call() {
+          return { chat: "c", bot: "a", model: "b", revision: 2 };
+        },
+      },
+    };
+    v.composerSetup.effort = "high";
+    saveChoice(v, { spawn: (fn) => (saved = fn({ notify() {} })) });
+    await saved;
+    assert.equal(model, kind === "home" ? "b" : "a");
+    assert.equal(v.profile.effort, kind === "home" ? "high" : "low");
+    assert.equal(v.profile.revision, kind === "home" ? 2 : 1);
+  }
+});
+
+test("a new chat inherits the bot before consulting the CLI default", () => {
+  const v = {
+    bot: { agent: "codex", model: "a", effort: "medium" },
+    inputs: { chatModel: { value: () => "" } },
+    modelLists: new Map([["codex", { rows: [
+      { id: "a", label: "A", isDefault: true, defaultEffort: "max", efforts: ["medium", "max"] },
+    ] }]]),
+  };
+  assert.equal(setupParts(v, "chatModel").level, "中");
+  assert.equal(setupParts(v, "chatModel").name, "A");
+  v.chatEffortChosen = true;
+  v.chatEffort = "max";
+  assert.equal(setupParts(v, "chatModel").level, "最大");
 });

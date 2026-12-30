@@ -280,3 +280,62 @@ fn live_subscriptions(trial: &Trial, info: &V, chat: &V) {
         thread::sleep(Duration::from_millis(25));
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn restricted_machine_link_reuses_socket_and_checks_every_frame() {
+    let trial = Trial(std::env::temp_dir().join(format!("bots-link-{}", uuid::Uuid::new_v4())));
+    let out = trial.command().arg("machine-link").output().unwrap();
+    assert!(out.status.success());
+    let info: V = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(info.get("token").is_none());
+    let port = info["port"].as_u64().unwrap() as u16;
+    let open = || {
+        let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(s);
+        assert!(line(&mut reader) == info["identity"]);
+        reader
+    };
+    let mut bad = open();
+    writeln!(bad.get_mut(), "{}", "0".repeat(64)).unwrap();
+    assert!(matches!(bad.read_line(&mut String::new()), Ok(0) | Err(_)));
+    let mut s = open();
+    writeln!(s.get_mut(), "{}", info["key"].as_str().unwrap()).unwrap();
+    assert_eq!(line(&mut s), "ready");
+    writeln!(s.get_mut(), "ping").unwrap();
+    assert_eq!(line(&mut s), "pong");
+    for method in ["machine.call", "servers.list", "lan.list", "peer.answer"] {
+        writeln!(s.get_mut(), "{}", json!({"method":method,"params":{}})).unwrap();
+        assert!(read(&mut s)["error"].is_string());
+    }
+    writeln!(
+        s.get_mut(),
+        "{}",
+        json!({"method":"snapshot","destination":"other","params":{}})
+    )
+    .unwrap();
+    assert!(read(&mut s)["error"].is_string());
+    for _ in 0..3 {
+        writeln!(
+            s.get_mut(),
+            "{}",
+            json!({"method":"snapshot","params":{"rail":true}})
+        )
+        .unwrap();
+        assert_eq!(read(&mut s)["result"]["bots"], json!([]));
+    }
+    drop(s);
+    let until = Instant::now() + Duration::from_secs(23);
+    while trial
+        .0
+        .join(".runtime")
+        .read_dir()
+        .unwrap()
+        .next()
+        .is_some()
+    {
+        assert!(Instant::now() < until, "link did not release idle listener");
+        thread::sleep(Duration::from_millis(200));
+    }
+}

@@ -6,6 +6,8 @@ import {
   agentName,
   effortName,
   effortLevels,
+  effectiveModel,
+  resolvedEffort,
   permissionRows,
   modelRows,
   searchModels,
@@ -17,7 +19,7 @@ import {
 
 // Per panel (hence per host), per agent. A late answer never selects a model
 // or replaces the list the user is viewing for a different CLI.
-function discover(v, agent, cx, refresh = false) {
+export function discover(v, agent, cx, refresh = false) {
   const cache = (v.modelLists ??= new Map());
   const prev = cache.get(agent);
   if (prev?.loading || (!refresh && prev && Date.now() < prev.until)) return;
@@ -37,6 +39,7 @@ function discover(v, agent, cx, refresh = false) {
               : "";
       entry.until = Date.now() + (models.length ? 300000 : 10000);
     } catch {
+      entry.until = Date.now() + 30000;
       entry.note = "一覧を取得できません。モデル ID を入力できます。";
     } finally {
       entry.loading = false;
@@ -54,9 +57,12 @@ function syncSlider(v) {
   const picked = botSetup(v, key);
   const agent = (key === "model" && v.mode === "edit" && v.modelBrowse) || picked.agent;
   const id = agent === picked.agent ? v.inputs[key].value().trim() : "";
-  const levels = effortLevels(agent, v.modelLists?.get(agent)?.rows || [], id);
-  const value = Math.max(0, levels.indexOf(agent === picked.agent ? picked.effort : ""));
-  const tag = JSON.stringify([key, agent, id, levels]);
+  const active = effectiveModel(v, key, agent, id);
+  const levels = effortLevels(agent, v.modelLists?.get(agent)?.rows || [], active);
+  const current = resolvedEffort(agent, v.modelLists?.get(agent)?.rows || [], active,
+    agent === picked.agent ? picked.effort : "");
+  const value = levels.indexOf(current);
+  const tag = JSON.stringify([key, agent, active, levels, value < 0]);
   if (tag === v.effortBar?.tag) {
     if (v.effortBar.value !== value) {
       v.effortBar.value = value;
@@ -66,7 +72,7 @@ function syncSlider(v) {
   }
   v.effortBar?.state.release();
   v.effortBar = null;
-  if (levels.length < 2) return;
+  if (levels.length < 2 || value < 0) return;
   const state = SliderState.new({ min: 0, max: levels.length - 1, step: 1, value });
   v.effortBar = { tag, state, value };
   state.on("change", (_, c) => c.notify());
@@ -136,7 +142,7 @@ export function openModels(v, key, cx) {
 
 export function modelPicker(v, key, fallback = "") {
   const { agent, name, level, label: summary } = setupParts(v, key);
-  const state = fallback && !v.inputs[key].value() ? " · " + fallback : "";
+  const state = key !== "chatModel" && fallback && !v.inputs[key].value() ? " · " + fallback : "";
   const label = summary + state;
   const trigger = button(
     key + "-picker",
@@ -222,7 +228,7 @@ export function modelPopup(v) {
   const editing = key === "model" && v.mode === "edit";
   const agent = (editing && v.modelBrowse) || picked.agent;
   const browsing = agent !== picked.agent;
-  const effort = browsing ? "" : picked.effort;
+  const requested = browsing ? "" : picked.effort;
   const launch = key === "model" && v.mode === "new";
   const composer = key === "composerModel";
   const fixed = composer && v.composerSetup?.room;
@@ -231,7 +237,9 @@ export function modelPopup(v) {
   const id = browsing ? "" : i[key].value().trim();
   const used = v.agentOptions?.find((a) => a.agent === agent)?.models;
   const rows = modelRows(entry, used, id);
-  const levels = effortLevels(agent, rows, id);
+  const activeModel = effectiveModel(v, key, agent, id);
+  const levels = effortLevels(agent, rows, activeModel);
+  const effort = resolvedEffort(agent, rows, activeModel, requested);
   const target = composer ? v.composerSetup : v;
   const speed = agent === "codex" && id && (composer || key === "model");
   const tier = speed && rows.find((r) => r.id === id)?.fastTier;
@@ -513,8 +521,12 @@ export function modelPopup(v) {
     group.child(side);
   }
   dialog.child(group);
-  if (!wide && (!launch || !query) && ((levels.length && v.effortBar) || toggle)) {
-    const bar = levels.length && v.effortBar ? effortSlider(v.effortBar, levels) : row().child(fill());
+  if (!wide && (!launch || !query) && (levels.length || toggle)) {
+    const bar = levels.length && v.effortBar ? effortSlider(v.effortBar, levels) : row(2).flex_1();
+    if (!v.effortBar && levels.length) {
+      for (const e of levels)
+        bar.child(button("choose-level-" + e, effortName(e), (cx) => setLevel(e, cx), selected(e === effort)).min_w(0));
+    }
     if (toggle) bar.child(toggle);
     dialog.child(line()).child(bar);
   }

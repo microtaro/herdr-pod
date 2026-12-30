@@ -1,8 +1,8 @@
-# Herdr Pod 0.1.9
+# Herdr Pod 0.1.10
 
 [English](README.md) ・ **日本語**
 
-**0.1.9 の変更**　[複数のリポジトリに一度で依頼](#複数のリポジトリに一度で依頼する)できるようになりました。[LAN の依頼](#lan-の依頼)では、相手が共有したボットを指名できます。[更新前にバックアップしてください](#019-への更新)。
+**0.1.10 の変更** · 発言のコピー・返信、会話の分岐と巻き戻しに対応しました。Windows から同じ PC の WSL に接続すると、Pod が接続を再利用します。 [更新方法](#0110-への更新)
 
 **Windows版 [Herdr Desktop](https://github.com/herdrdev/herdr-app) で、役割の違うAIボットを同じ会話に招き、仕事を分担できる非公式modです。**
 
@@ -30,6 +30,7 @@ Windows版Herdrで Herdr Pod 0.1.0 を撮影しました。会話と仕事は架
 
 | Herdr Pod | 参照した Orca と公開日（日本時間） | 取り込んだところ |
 | --- | --- | --- |
+| [0.1.10](https://github.com/microtaro/herdr-pod/compare/v0.1.9...v0.1.10) · 2026-12-31 | Windows 実機 1.4.327、ソース [1.4.326](https://github.com/stablyai/orca/tree/v1.4.326)（12月29日公開） | 発言にマウスを重ねてコピーや返信ができます。個別の会話では、ボットの返答から分岐したり、自分の発言まで巻き戻したりできます。 ホームで選んだモデルと推論レベルをボットの設定に反映します。プロジェクトの会話での変更はその会話だけに適用します。 会話開始時に SOUL.md と MEMORY.md を渡し、以降は変更を伝えます。 WSL の通信改善は Pod 独自です。 |
 | [0.1.9](https://github.com/microtaro/herdr-pod/compare/v0.1.8...v0.1.9)　2026-12-30 | [1.4.326](https://github.com/stablyai/orca/releases/tag/v1.4.326)　2026-12-29 | [プロジェクト](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/workspaces/bot-project-session-context.ts)の作業先と Worker の権限を確認し、複数のリポジトリをまとめて扱えます。[会話の開始時に渡す情報](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/turns/bot-preamble.ts)、[ターンごとの差分](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/turns/bot-turn-context.ts)、[記憶の整理](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/soul-memory/bot-memory-tidy-up.ts)を見直しました。Pod 独自の LAN では、相手ごとのボット共有、指名通知と依頼ごとの承認を追加しました。 |
 | [0.1.8](https://github.com/microtaro/herdr-pod/compare/v0.1.7...v0.1.8)　2026-12-30 | Pod 独自の修正（Orca 1.4.326 を継続参照） | Windows 単独版で、Pod の初期化時に同梱の実行ファイルの場所を取得するようにしました。0.1.7 のショートカットとデータ形式は変わりません。 |
 | [0.1.7](https://github.com/microtaro/herdr-pod/compare/v0.1.6...v0.1.7)　2026-12-29 | [1.4.326](https://github.com/stablyai/orca/releases/tag/v1.4.326)　2026-12-29 | [Agent 設定](https://github.com/stablyai/orca/blob/v1.4.326/src/renderer/src/components/bots/settings-view/use-bot-agent-setup.ts)、[チャットの文字と幅](https://github.com/stablyai/orca/blob/v1.4.326/src/shared/native-chat/settings/native-chat-appearance-settings.ts)、[スヌーズ](https://github.com/stablyai/orca/blob/v1.4.326/src/shared/bots/items/bot-item-snooze.ts)、Worker の質問と承認待ちの表示を調整。下書きでは添付と今回だけの宛先を復元。Pod 独自の機能として、本人が送信内容を確認する LAN の依頼を追加しました。 |
@@ -91,7 +92,11 @@ bash scripts/bots-mod.sh --install
 
 どちらも既定の配置先は `%USERPROFILE%\.config\herdr-app\mods\bots` です。既に同名のmodがある場合は上書きせずに止まります。
 
-### 0.1.9 への更新
+### 0.1.10 への更新
+
+0.1.9 と同じデータベース形式（v64）を使います。接続を再利用するには Windows と WSL の両方を更新してください。 更新前に記録と mod をバックアップしてください。
+
+### 0.1.8 以前からの更新
 
 仕事を終え、タイマーを停止して Herdr と Bots の端末を閉じ、常駐処理の終了を待ちます。[記録の保存先](#記録と権限)と以前の mod をバックアップします。画面の mod と各実行先の Rust 版プログラムを両方更新してください。初回起動時にデータベースを v64 に更新します。**0.1.8 以前では v64 を開けません。** 元に戻すには更新前のバックアップが必要です。
 
@@ -116,7 +121,7 @@ bash scripts/bots-mod.sh --install
 ### モデル、推論レベルと権限を変更する
 
 - ボットの右上の歯車から **Agent とモデル** を開き、モデルと下段のスライダーで推論量を選びます。**権限** は設定一覧の次の行です。モデル、権限、プロジェクト、スイッチの変更はその場で保存します。名前や役割などの文章は **保存** で確定します。
-- ホームの入力欄でモデルを変更すると、ボットの既定にも反映されます。サイドチャットでの指定はその会話に、グループではそのスレッドの選択中の1体に適用されます。会話ごとの権限はボットに許可した範囲で変更できます。
+- ホームの入力欄でモデルや推論レベルを変更すると、ボットの既定にも反映されます。サイドチャットでの指定はその会話に、グループではそのスレッドの選択中の1体に適用されます。会話ごとの権限はボットに許可した範囲で変更できます。
 - 歯車から起動設定を変更すると、同じ Agent で開いている通常の会話にも反映されます。ホームの入力欄から同じ Agent のモデルを変えたときは、既存の別の会話やグループの選択を維持します。
 - 候補は実行ホストの CLI とアカウントによって異なります。**↻** で再取得するか、モデル ID を直接入力します。新しい会話と Worker でもモデルを選べます。
 

@@ -215,6 +215,12 @@ fn run() -> Result<V> {
         }
     };
     let db = Store::open(&root)?;
+    if op == "machine-id" {
+        return Ok(json!({"environment":servers::identity(&db)?}));
+    }
+    if op == "machine-link" {
+        return rpc::machines::link(&db);
+    }
     if op == "machine-request" {
         return rpc::machines::receive(&db);
     }

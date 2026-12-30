@@ -487,7 +487,13 @@ pub fn observation(db: &Store, id: &str, channel: &str, p: &V) -> Result<V> {
         }
         Ok(view)
     })?;
+    // A clock sample lets the UI display elapsed time, but ticking does not
+    // change a worker. Preserve it in the response only.
+    let clock = data.as_object_mut().and_then(|m| m.remove("hostNow"));
     let cursor = hash(&data.to_string());
+    if let Some(clock) = clock {
+        data["hostNow"] = clock;
+    }
     let changed = cursor != p["cursor"];
     let frames = if !changed {
         vec![]

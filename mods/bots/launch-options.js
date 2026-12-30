@@ -3,6 +3,7 @@ const levels = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra", "pe
 export const effortName = (id) =>
   ({
     "": "既定",
+    none: "なし",
     minimal: "最小",
     low: "低",
     medium: "中",
@@ -27,9 +28,27 @@ export const agentName = (id) =>
     kimi: "Kimi",
   })[id] || id;
 
+// Antigravity advertises exact ACP model IDs. Never invent a variant or mix
+// a level-specific ID with an independent effort override.
+function agyLevel(id) {
+  return /^(.+[-:])(none|low|medium|high|xhigh|max)$/.exec(id || "");
+}
+
+export function resolvedEffort(agent, rows, model, effort) {
+  if (agent === "agy") return agyLevel(model)?.[2] || "";
+  if (effort) return effort;
+  const row = rows.find((r) => (model ? r.id === model : r.isDefault));
+  return row?.efforts?.includes(row.defaultEffort) ? row.defaultEffort : "";
+}
+
 export function effortLevels(agent, rows, model) {
+  if (agent === "agy") {
+    const match = agyLevel(model);
+    if (!match || !rows.some((r) => r.id === model)) return [];
+    return ["none", ...levels].filter((e) => rows.some((r) => r.id === match[1] + e));
+  }
   if (!["codex", "claude"].includes(agent)) return [];
-  const picked = model && rows.find((r) => r.id === model);
+  const picked = rows.find((r) => (model ? r.id === model : r.isDefault));
   const known = rows.filter((r) => Array.isArray(r.efforts));
   const choices =
     picked && Array.isArray(picked.efforts)
@@ -40,7 +59,7 @@ export function effortLevels(agent, rows, model) {
           ? ["low", "medium", "high", "xhigh", "max"]
           : ["low", "medium", "high", "xhigh"];
   const available = levels.filter((k) => choices.includes(k));
-  return available.length ? ["", ...available] : [];
+  return available;
 }
 
 export function permissionChoices(agent, readOnly = true) {
@@ -99,10 +118,18 @@ export function searchModels(agent, rows, query) {
     : rows;
 }
 
+export function effectiveModel(v, key, agent, id) {
+  return id || (key === "chatModel" && agent === v.bot?.agent && v.bot.model) || "";
+}
+
 export function botSetup(v, key) {
   if (key === "composerModel") return v.composerSetup;
   if (key === "jobModel") return { agent: v.automation.agent, effort: v.automation.effort };
-  if (key === "chatModel") return { agent: v.nextAgent || v.bot.agent, effort: v.chatEffort || "" };
+  if (key === "chatModel") {
+    const agent = v.nextAgent || v.bot.agent;
+    const follows = agent === v.bot.agent && !v.inputs.chatModel.value().trim() && !v.chatEffortChosen;
+    return {agent, effort: (follows ? v.bot.effort : v.chatEffort) || ""};
+  }
   if (key === "workerModel")
     return { agent: v.workerAgent || v.workerDefault || v.bot.agent, effort: v.workerEffort || "" };
   return { agent: v.agent, effort: v.effort };
@@ -112,10 +139,25 @@ export function chooseSetup(v, key, agent, model, effort) {
   const previous = botSetup(v, key);
   const input = v.inputs[key];
   const changed = previous.agent !== agent;
-  const next = model ?? (changed ? "" : input.value().trim());
+  let next = model ?? (changed ? "" : input.value().trim());
+  const rows = v.modelLists?.get(agent)?.rows || [];
+  if (agent === "agy" && effort) {
+    next = effectiveModel(v, key, agent, next);
+    if (!effortLevels(agent, rows, next).includes(effort)) return;
+    next = agyLevel(next)[1] + effort;
+  }
   const resetSpeed = changed || next !== input.value().trim();
-  const choices = effortLevels(agent, v.modelLists?.get(agent)?.rows || [], next);
-  const value = effort ?? (changed || !choices.includes(previous.effort) ? "" : previous.effort);
+  const choices = effortLevels(agent, rows, next);
+  const prior = resolvedEffort(agent, rows, effectiveModel(v, key, agent, input.value()), previous.effort);
+  const value =
+    agent === "agy"
+      ? ""
+      : (effort ??
+        (!changed && next && choices.includes(prior)
+          ? prior
+          : next
+            ? resolvedEffort(agent, rows, next, "")
+            : ""));
   if (key === "model") {
     if (resetSpeed) v.serviceTier = null;
     v.hostPick = null;
@@ -204,6 +246,29 @@ export function saveChoice(v, cx, permission) {
         const { chat, ...expected } = result;
         if (chat !== setup.chat) throw Error("会話の更新結果を確認してください。");
         setup.expected = expected;
+        // The settings panel stays mounted beside Home. Preserve unsaved text.
+        const profile = v.profile;
+        if (
+          v.mode === "edit" &&
+          profile &&
+          profile.id === expected.bot &&
+          v.chat?.kind === "home" &&
+          v.chat.id === chat &&
+          update.agent
+        ) {
+          Object.assign(profile, {
+            revision: expected.revision,
+            agent: update.agent,
+            model: update.model,
+            effort: update.effort,
+            service_tier: expected.serviceTier || null,
+          });
+          v.inputs.model.set_value(update.model);
+          v.agent = profile.agent;
+          v.effort = profile.effort;
+          v.serviceTier = profile.service_tier;
+          v.modelBrowse = "";
+        }
       }
     } catch (e) {
       if (v.composerSetup === setup) {
@@ -226,8 +291,11 @@ export function setupParts(v, key) {
     const label = "●  チャット既定";
     return { agent: "", name: label, level: "", label };
   }
-  const model = v.modelLists?.get(agent)?.rows.find((r) => r.id === id)?.label || id;
-  const level = effort ? effortName(effort) : "";
+  const rows = v.modelLists?.get(agent)?.rows || [];
+  const active = effectiveModel(v,key,agent,id);
+  const model = rows.find(r => active ? r.id===active : r.isDefault)?.label || active;
+  const shown = resolvedEffort(agent, rows, active, effort);
+  const level = shown ? effortName(shown) : "";
   const label = [agentName(agent), model, level].filter(Boolean).join(" · ");
   return { agent, name: model || agentName(agent), level, label };
 }

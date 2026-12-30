@@ -1,8 +1,8 @@
-# Herdr Pod 0.1.9
+# Herdr Pod 0.1.10
 
 **English** · [日本語](README.ja.md)
 
-**New in 0.1.9** · [Work across repositories in one request](#work-across-repositories-in-one-request) or [address a bot a colleague shares over LAN](#lan-requests). [Back up your data before upgrading](#upgrade-to-019).
+**New in 0.1.10** · Copy or reply to a message, branch from a bot’s answer, or rewind a chat. Pod now reuses connections from Windows to WSL on the same PC. [Upgrade instructions](#upgrade-to-0110).
 
 **Give each AI bot a role, bring the team into a group chat and share work in [Herdr Desktop](https://github.com/herdrdev/herdr-app) for Windows.**
 
@@ -31,6 +31,7 @@ The interface runs in Herdr on Windows. Rust and [herdr-core (hc)](https://githu
 
 | Herdr Pod | Orca reference and release date (JST) | What we adopted |
 | --- | --- | --- |
+| [0.1.10](https://github.com/microtaro/herdr-pod/compare/v0.1.9...v0.1.10) · Dec 31, 2026 | Windows app 1.4.327 and [1.4.326 source](https://github.com/stablyai/orca/tree/v1.4.326) (Dec 29) | Hover over a message to copy or reply. In a one-to-one chat, branch from a bot’s answer or rewind to your own message. Model and reasoning choices in the home chat update the bot. Changes in a project chat apply only to that chat. Pod supplies SOUL.md and MEMORY.md when a session starts and sends updates as they change. WSL connection reuse is specific to Pod. |
 | [0.1.9](https://github.com/microtaro/herdr-pod/compare/v0.1.8...v0.1.9) · Dec 30, 2026 | [1.4.326](https://github.com/stablyai/orca/releases/tag/v1.4.326) · Dec 29, 2026 | Group repositories in a [project](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/workspaces/bot-project-session-context.ts) and check Worker paths and permissions. Updated [session instructions](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/turns/bot-preamble.ts), [context updates between turns](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/turns/bot-turn-context.ts) and [memory upkeep](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/soul-memory/bot-memory-tidy-up.ts). Pod adds per-contact LAN bot sharing, notifications and per-request approval. |
 | [0.1.8](https://github.com/microtaro/herdr-pod/compare/v0.1.7...v0.1.8) · Dec 30, 2026 | Pod-specific fix · Orca 1.4.326 remains the reference | When running on Windows, Pod now locates its bundled executable as the mod initializes. Keyboard shortcuts and the database format are unchanged from 0.1.7. |
 | [0.1.7](https://github.com/microtaro/herdr-pod/compare/v0.1.6...v0.1.7) · Dec 29, 2026 | [1.4.326](https://github.com/stablyai/orca/releases/tag/v1.4.326) · Dec 29, 2026 | Refined [agent setup](https://github.com/stablyai/orca/blob/v1.4.326/src/renderer/src/components/bots/settings-view/use-bot-agent-setup.ts), [chat font and width](https://github.com/stablyai/orca/blob/v1.4.326/src/shared/native-chat/settings/native-chat-appearance-settings.ts), [snoozing](https://github.com/stablyai/orca/blob/v1.4.326/src/shared/bots/items/bot-item-snooze.ts), Worker questions and approval counts. Drafts remember attachments and one-time recipients. Pod adds optional person-to-person LAN requests with manual review. |
@@ -92,7 +93,11 @@ bash scripts/bots-mod.sh --install
 
 Both installers default to `%USERPROFILE%\.config\herdr-app\mods\bots`. They stop if that folder already exists.
 
-### Upgrade to 0.1.9
+### Upgrade to 0.1.10
+
+The database format is unchanged from 0.1.9 (v64). Update both Windows and WSL to reuse the connection. Back up the data directory before replacing the mod and the executable on each host.
+
+### Upgrade from 0.1.8 or earlier
 
 Finish any work, stop the timer, close Herdr and the Bots terminals, and wait for the background processes to exit. Back up the [data directory](#data-and-permissions) and the old mod. Update both the mod and the Rust executable on each host. The first launch upgrades the database to v64. **Pod 0.1.8 and earlier cannot open v64.** Keep your pre-upgrade backup for rollback.
 
@@ -117,7 +122,7 @@ Start a separate thread with **＋** above the group chat. Click the group name 
 ### Change the model, reasoning effort and permissions
 
 - Click the gear on a bot’s home panel. Open **Agent とモデル** (Agent and model) to choose the model and adjust the effort slider. **権限** (Permissions) is the next row in settings. Changes to the model, permissions, project and switches save immediately. Use **保存** (Save) for text such as the name and role.
-- Choosing a model in Home also changes the bot’s default. A side chat keeps its own model. In a group, the choice applies to one member in that conversation. Chat permissions stay within the bot’s allowed access.
+- Choosing a model or reasoning effort in Home also changes the bot’s default. A side chat keeps its own model. In a group, the choice applies to one member in that conversation. Chat permissions stay within the bot’s allowed access.
 - Launch settings saved through the gear also apply to open regular conversations on the same agent. Changing the model on the same agent from the Home composer preserves the choices in other existing chats and groups.
 - Choices depend on the CLI and account on the execution host. Click **↻** to refresh the list or enter a model ID manually. You can also pick a model for a new chat or Worker.
 

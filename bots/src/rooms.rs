@@ -1,3 +1,4 @@
+mod history;
 use super::*;
 use std::collections::HashSet;
 pub fn members(db: &Store, room: &str) -> Result<Vec<V>> {
@@ -578,6 +579,7 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
             let c = db.chat(id)?;
             db.exec("UPDATE chats SET seen=coalesce((SELECT max(id)-1 FROM messages WHERE chat=chats.id AND role IN ('agent','answer','peer','report','failure')),seen) WHERE id=? OR room=?", params![id, c["room"]])?;
         }
+        "chat.fork" | "chat.rewind" => return history::branch(db, p, op == "chat.rewind"),
         "chat.new" => {
             let cwd = if let Some(task) = p["task"].as_str() {
                 let t=db.one("SELECT path FROM task_folders WHERE id=? AND root=(SELECT project FROM bots WHERE id=?)",params![task,p["bot"]])?;
@@ -686,7 +688,7 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
             ensure!(!db.has("SELECT 1 FROM schedules WHERE chat=?1 UNION ALL SELECT 1 FROM workspaces WHERE chat=?1 UNION ALL SELECT 1 FROM chats WHERE parent=?1 UNION ALL SELECT 1 FROM items WHERE chat=?1 UNION ALL SELECT 1 FROM messages WHERE source=?1 AND chat<>?1",[id])?,"この会話を使っている仕事や予定、引き継ぎがあります");
             stop(db, &c, fx)?;
             db.exec(
-                "DELETE FROM settings WHERE name IN ('chat.permission/'||?1,'chat.speed/'||?1)",
+                "DELETE FROM settings WHERE name IN ('chat.permission/'||?1,'chat.speed/'||?1,'chat.branch/'||?1) OR name IN (SELECT 'chat.turn/'||id FROM messages WHERE chat=?1)",
                 [id],
             )?;
             db.exec(

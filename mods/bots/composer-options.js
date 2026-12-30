@@ -4,6 +4,7 @@ import { openModels, modelPopup, closeModels } from "./model-picker.js";
 import {
   composerPermission,
   composerState,
+  resolvedEffort,
   effortName,
   agentName,
   permissionChoices,
@@ -23,7 +24,8 @@ export function composerOptions(v, foot, member = null) {
   }
   const inherit = member && (seat.agent_effort == null || seat.agent !== b.agent);
   const ch = inherit ? { ...seat, agent: b.agent, model: b.model, agent_effort: null } : seat;
-  const canEdit = (member || ch.kind === "chat" || ch.kind === "home") && v.mode === "home";
+  const canEdit = (member || ch.kind === "chat" || ch.kind === "home") &&
+    (v.mode === "home" || (v.mode === "edit" && v.profile?.id === b.id && !v.fleet.settings));
   const state = composerState(ch, b);
   if (member) {
     state.expected = composerState(seat, b).expected;
@@ -32,8 +34,9 @@ export function composerOptions(v, foot, member = null) {
     state.origin = v.cid;
   }
   const name =
-    v.modelLists?.get(ch.agent)?.rows.find((r) => r.id === ch.model)?.label || ch.model || "モデル";
-  const model = [name, state.effort && effortName(state.effort)].filter(Boolean).join(" · ");
+    v.modelLists?.get(ch.agent)?.rows.find((r) => ch.model ? r.id === ch.model : r.isDefault)?.label || ch.model || "モデル";
+  const level = resolvedEffort(ch.agent, v.modelLists?.get(ch.agent)?.rows || [], ch.model, state.effort);
+  const model = [name, level && effortName(level)].filter(Boolean).join(" · ");
   const mode = composerPermission(ch, b);
   const options = permissionChoices(
     ch.agent,
@@ -52,7 +55,7 @@ export function composerOptions(v, foot, member = null) {
     return;
   }
   const allowed = () => {
-    if (ch.running || ch.queued || v.composerSetup?.saving) {
+    if (ch.running || ch.queued || v.composerSetup?.saving || v.controlQueue?.saving) {
       v.error = "処理が終わってから変更してください。";
       return false;
     }
@@ -137,7 +140,7 @@ export function composerOptions(v, foot, member = null) {
           .min_w(0)
           .child(agentIcon(ch.agent, 14))
           .child(clip(name))
-          .when(!!state.effort, (el) => el.child(small(effortName(state.effort), t.foreground).flex_none()))
+          .when(!!level, (el) => el.child(small(effortName(level), t.foreground).flex_none()))
           .child(small("⌄")),
     (c) => {
       if (!allowed()) return;

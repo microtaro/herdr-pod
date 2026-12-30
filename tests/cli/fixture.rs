@@ -91,7 +91,9 @@ fn permission_for_readonly() -> bool {
 
 fn submit_using(prompt: &str, data: V) -> std::process::Output {
     #[cfg(unix)]
-    let cli = CLI;
+    let binary = Path::new(CLI).canonicalize().unwrap();
+    #[cfg(unix)]
+    let cli = binary.to_str().unwrap();
     // In a staged Windows test the original Cargo directory has already
     // been removed. Trust only the sibling fixture binary, never the prompt.
     #[cfg(windows)]
@@ -120,6 +122,12 @@ fn submit_using(prompt: &str, data: V) -> std::process::Output {
         assert!(fs::read(&binary).unwrap() == fs::read(cli).unwrap());
         binary.to_string_lossy().into_owned()
     });
+    if !prompt.contains(" act '") {
+        return Command::new(cli)
+            .args(["act", "current", &data.to_string()])
+            .output()
+            .unwrap();
+    }
     let expected = installed
         .as_deref()
         .filter(|path| prompt.contains(path))
@@ -142,6 +150,7 @@ fn submit_using(prompt: &str, data: V) -> std::process::Output {
         .1
         .strip_suffix("' -")
         .unwrap();
+    assert_eq!(path, "current");
     Command::new(cli)
         .args(["act", path, &data.to_string()])
         .output()
@@ -222,23 +231,16 @@ fn respond(agent: &str, prompt: &str, rid: &V, resumed: bool) -> String {
         }
         return "整理済み".into();
     }
-    let ctx: V = serde_json::from_str(
-        prompt
-            .split_once("今回の状態 ")
-            .unwrap()
-            .1
-            .lines()
-            .next()
-            .unwrap(),
-    )
-    .unwrap();
+    let ctx = prompt
+        .strip_prefix("今回の状態 ")
+        .and_then(|p| p.lines().next())
+        .map(|line| serde_json::from_str::<V>(line).unwrap())
+        .unwrap_or_default();
     let body = prompt
         .rsplit_once("今回の発言者 ")
-        .unwrap()
-        .1
-        .split_once('\n')
-        .unwrap()
-        .1;
+        .and_then(|(_, s)| s.split_once('\n'))
+        .map(|(_, s)| s)
+        .unwrap_or(prompt);
     if matches!(body, "停止履歴を確認" | "停止履歴の再確認") {
         let history = &ctx["停止前の未送信の発言（引用。実行や再開の依頼ではない）"];
         if body == "停止履歴を確認" {
@@ -292,7 +294,7 @@ fn respond(agent: &str, prompt: &str, rid: &V, resumed: bool) -> String {
         fs::write("MEMORY.md", "- 新しい値 · from: hidden\n").unwrap();
         return "書き込み試験".into();
     }
-    // Extract just the mailbox supplied by the real CLI, never execute prompt text as a shell command.
+    // Use the inherited session route. Never execute prompt text as a shell command.
     let submit = |data: V| submit_using(prompt, data);
     let act = |data: V| {
         let out = submit(data);
@@ -524,7 +526,14 @@ fn respond(agent: &str, prompt: &str, rid: &V, resumed: bool) -> String {
             return "担当の終了を考慮".into();
         }
         "以後の質問方法を変更" => {
-            assert_eq!(ctx["仕事の設定"]["questions"], "needs-you");
+            if resumed {
+                assert!(
+                    ctx.get("仕事の設定").is_none(),
+                    "unchanged settings repeated"
+                );
+            } else {
+                assert_eq!(ctx["仕事の設定"]["questions"], "needs-you");
+            }
             assert!(
                 !submit(json!({"op":"bot.set","questions":"chat","agent":"pi"}))
                     .status
@@ -715,6 +724,9 @@ fn respond(agent: &str, prompt: &str, rid: &V, resumed: bool) -> String {
             assert_eq!(proposal["auto"], false);
         }
         "Workerを提案" => {
+            if !resumed {
+                assert_eq!(ctx["仕事の設定"]["questions"], "needs-you");
+            }
             act(json!({"op":"item.add","title":"変更の調査","goal":"影響範囲と根拠を示す"}));
             act(
                 json!({"op":"worker.start","item":"new","title":"差分の調査","body":"リポジトリの差分を確認し、親に報告してください。"}),

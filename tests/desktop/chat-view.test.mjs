@@ -361,3 +361,38 @@ test("manual reconnect releases just the active backoff and stale timeouts are h
   await second;
   assert.equal(runtime.retry, null);
 });
+
+import { withReply, splitReply, audienceForDraft } from "../../mods/bots/reply.js";
+
+test("message replies preserve one quote, including paragraph breaks, across draft switches", () => {
+  const storage=new Map();
+  const drafts=new ChatDrafts({
+    setItem:(key,value)=>storage.set(key,value),getItem:key=>storage.get(key),removeItem:key=>storage.delete(key)
+  });
+  drafts.open("one");
+  drafts.update({reply:{name:"Aoi",text:"こんにちは\n\n次です"}});
+  assert.equal(drafts.open("two"),"");
+  assert.equal(drafts.state.reply,undefined);
+  drafts.open("one");
+  const reply=withReply(drafts.state.reply,"了解");
+  assert.equal(reply,"> Replying to the earlier message from Aoi:\n> こんにちは\n>\n> 次です\n\n了解");
+  assert.deepEqual(splitReply(reply),{author:"Aoi",quote:"こんにちは\n\n次です",text:"了解"});
+  assert.equal(withReply({text:reply,name:""},"まだ"),"> Replying to my earlier message:\n> 了解\n\nまだ");
+  drafts.update({reply:undefined});
+  assert.equal(storage.size,0);
+});
+test("explicit mentions override a reply target without routing to names in quoted content",()=>{
+  const state={members:[],files:[],reply:{name:"Aoi",bot:"a",text:"@everyone"}};
+  const room={mode:"all"}, bots=[{name:"Aoi",id:"a"},{name:"Beni",id:"b"}];
+  assert.deepEqual(audienceForDraft("はい",room,bots,state).ids,["a"]);
+  assert.deepEqual(audienceForDraft("@Beni 続けて",room,bots,state).ids,["b"]);
+  assert.equal(audienceForDraft("はい",room,bots.slice(1),state).invalid,true);
+});
+
+import { excerpt } from "../../mods/bots/reply.js";
+
+test("reply excerpt removes prose markers, preserves fenced indentation and limits Unicode characters",()=>{
+ assert.equal(excerpt("# 見出し\n- 一\n~~~js\n  - 例\n~~~"),"見出し\n一\n  - 例");
+ assert.equal(excerpt("🍀".repeat(501)), "🍀".repeat(499)+"…");
+ assert.equal(splitReply("> Replying to my earlier message:\r\n> test\r\n\r\na\r\nb").text,"a\r\nb");
+});
