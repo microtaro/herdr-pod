@@ -1,8 +1,8 @@
-# Herdr Pod 0.1.8
+# Herdr Pod 0.1.9
 
 **English** · [日本語](README.ja.md)
 
-**New in 0.1.8** · When running on Windows, Pod now locates its bundled executable as the mod initializes. [Upgrade instructions](#upgrade-to-018) · [LAN requests](#lan-requests)
+**New in 0.1.9** · [Work across repositories in one request](#work-across-repositories-in-one-request) or [address a bot a colleague shares over LAN](#lan-requests). [Back up your data before upgrading](#upgrade-to-019).
 
 **Give each AI bot a role, bring the team into a group chat and share work in [Herdr Desktop](https://github.com/herdrdev/herdr-app) for Windows.**
 
@@ -31,6 +31,7 @@ The interface runs in Herdr on Windows. Rust and [herdr-core (hc)](https://githu
 
 | Herdr Pod | Orca reference and release date (JST) | What we adopted |
 | --- | --- | --- |
+| [0.1.9](https://github.com/microtaro/herdr-pod/compare/v0.1.8...v0.1.9) · Dec 30, 2026 | [1.4.326](https://github.com/stablyai/orca/releases/tag/v1.4.326) · Dec 29, 2026 | Group repositories in a [project](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/workspaces/bot-project-session-context.ts) and check Worker paths and permissions. Updated [session instructions](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/turns/bot-preamble.ts), [context updates between turns](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/turns/bot-turn-context.ts) and [memory upkeep](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/soul-memory/bot-memory-tidy-up.ts). Pod adds per-contact LAN bot sharing, notifications and per-request approval. |
 | [0.1.8](https://github.com/microtaro/herdr-pod/compare/v0.1.7...v0.1.8) · Dec 30, 2026 | Pod-specific fix · Orca 1.4.326 remains the reference | When running on Windows, Pod now locates its bundled executable as the mod initializes. Keyboard shortcuts and the database format are unchanged from 0.1.7. |
 | [0.1.7](https://github.com/microtaro/herdr-pod/compare/v0.1.6...v0.1.7) · Dec 29, 2026 | [1.4.326](https://github.com/stablyai/orca/releases/tag/v1.4.326) · Dec 29, 2026 | Refined [agent setup](https://github.com/stablyai/orca/blob/v1.4.326/src/renderer/src/components/bots/settings-view/use-bot-agent-setup.ts), [chat font and width](https://github.com/stablyai/orca/blob/v1.4.326/src/shared/native-chat/settings/native-chat-appearance-settings.ts), [snoozing](https://github.com/stablyai/orca/blob/v1.4.326/src/shared/bots/items/bot-item-snooze.ts), Worker questions and approval counts. Drafts remember attachments and one-time recipients. Pod adds optional person-to-person LAN requests with manual review. |
 | [0.1.6](https://github.com/microtaro/herdr-pod/compare/v0.1.5...v0.1.6) · Dec 29, 2026 | [1.4.326](https://github.com/stablyai/orca/releases/tag/v1.4.326) · Dec 29, 2026 | [Server setup](https://github.com/stablyai/orca/blob/v1.4.326/src/renderer/src/components/settings/runtime-environments/runtime-add-server-menu.tsx), [remote group members](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/groups/bot-group-remote.ts) and [remote Worker records](https://github.com/stablyai/orca/blob/v1.4.326/src/main/runtime/orchestration/federation/remote-owned/remote-owned-reads.ts) over hc. [Changes since 1.4.324](https://github.com/stablyai/orca/compare/v1.4.324...v1.4.326) include defaults for coding and questions, unanswered questions, the scope of shared group history, connector switches and duplicate protection for automation reruns. Mentions can follow Japanese text without a space. Item answers carry their questions, and a local coordinator can send a correction to a Worker without replacing its first answer. |
@@ -91,9 +92,11 @@ bash scripts/bots-mod.sh --install
 
 Both installers default to `%USERPROFILE%\.config\herdr-app\mods\bots`. They stop if that folder already exists.
 
-### Upgrade to 0.1.8
+### Upgrade to 0.1.9
 
-Finish any work, stop the timer, close Herdr and the Bots terminals, and wait for the background processes to exit. Back up the [data directory](#data-and-permissions) and the old mod. Update both the mod and the Rust executable on each host. Like 0.1.7, this release uses v61 and upgrades v58–v60 databases on first launch. Release 0.1.6 cannot open v61. Keep the backup for rollback.
+Finish any work, stop the timer, close Herdr and the Bots terminals, and wait for the background processes to exit. Back up the [data directory](#data-and-permissions) and the old mod. Update both the mod and the Rust executable on each host. The first launch upgrades the database to v64. **Pod 0.1.8 and earlier cannot open v64.** Keep your pre-upgrade backup for rollback.
+
+If you have a pending Worker proposal from 0.1.8 or earlier, ask the bot to propose it again so you can verify the working directory and permissions.
 
 1. Get the new source in a separate folder. Run the build and checks above.
 2. Move `mods\bots` and `layouts\bots.json` out of `%USERPROFILE%\.config\herdr-app` on Windows. If you use Bots Compact, move `mods\pod-side` and `layouts\bots-compact.json` as well. Keeping an old layout leaves the old controls in Look. Keep the old WSL checkout if you used one.
@@ -120,6 +123,41 @@ Start a separate thread with **＋** above the group chat. Click the group name 
 
 To see Bots in the sidebar, switch to the `bots` layout. Use the arrows to swap Bots and the usual Spaces and Agents sections. If the installer could not derive that layout from your default, you can still use the Bots tab.
 
+## Work across repositories in one request
+
+1. Choose the first repository under **Project** in the bot’s settings.
+2. On the right, open **Home → project name → Open project settings → Add**. Select a folder on disk or link an existing repository on the same host.
+3. Use **＋** next to the project name. Enter a branch name, select this task’s repositories and choose **Create**. The first repository stays selected.
+4. Send one request in the new chat.
+
+> Use the same date format across all three repositories. Report the changes and test results together.
+
+Each Git repository gets its own worktree on a branch with the same name. **Plain folders link to the original files.** Changing membership leaves existing worktrees in place. An optional instructions file is relative to the first repository.
+
+To delegate, ask for one Worker per repository in the home chat. Check each proposed path and permission before starting it. Request a fresh proposal if the membership or permissions change. **Ask** starts Codex in read-only mode and routes approval requests to you. Full access requires an explicit selection.
+
+## Suggestions and retries
+
+New Codex and Claude bots start checking for work every four hours on weekdays after your first request. You can turn this off in the bot’s settings. For automations that target a project directly, read the response in the run history.
+
+Choose **Start** to put a suggestion in the home chat as an unsent draft. Check the request and workspace before sending it. Open suggestions stay visible for up to three days. Each successful check keeps only suggestions that still apply. Pod suppresses suggestions you started for 14 days and suggestions you dismissed for 30 days.
+
+If an automation failed before it started, **Send again** sends its original request to the same chat once. The attempt counts even if delivery fails. **Rerun** uses the current automation settings.
+
+## Changing how a bot works in chat
+
+In a private chat, ask your bot to do its own coding from now on or to ask questions in chat. When the bot saves the preference, it takes effect on the next message. You can reset either choice to its default. Open tasks, running Workers and permissions stay as they are.
+
+When a task awaiting your answer changes, the bot receives its number and a short question in the originating chat. If you answer there, Pod prompts the bot to check the latest version and record the answer. Check the task history to see what it saved.
+
+## Worker reports
+
+A Worker sends one `worker_done` report through the turn's `act` command. The final chat reply stays in the conversation. If the turn ends without a report or a pending request, Pod waits 1.5 seconds for another instruction, then alerts the coordinator and leaves the assignment open. Check the same Worker before resending a task when delivery is uncertain.
+
+For local automation scripts that start and stop the coordinator, use `orchestration.coordinatorStart` and `orchestration.coordinatorStop`. The retired Orca calls `orchestration.run` and `orchestration.runStop` now return an error. The plan controls use the new names.
+
+For paged results from `orchestration.runList`, pass `nextCursor` as the next `cursor`. Exclude `run_legacy_local` and `run_unbound` when selecting plans to run. They hold historical state and mail outside a plan. If a Worker launch is uncertain, check its request ID with `orchestration.requestShow`. Use the original arguments and `retryRequest` to recover the receipt. A missing receipt leaves the outcome unknown.
+
 ## Mods settings
 
 Click **Mods 設定** in the sidebar. **Ctrl+Shift+P → Mods 設定** opens the same dialog even if you have hidden the sidebar or have no project open.
@@ -128,7 +166,7 @@ Click **Mods 設定** in the sidebar. **Ctrl+Shift+P → Mods 設定** opens the
 |---|---|
 | 表示 (Appearance) | Set compact mode and row height. Bots Compact also offers Git colors. |
 | [サーバー (Servers)](#register-a-server) | Choose a host already registered in hc or add a new one. Install Pod on the host, disable the connection or remove it from Pod. |
-| [LAN の依頼 (LAN requests)](#lan-requests) | Connect to a contact, read incoming text and review a reply. Off by default. |
+| [LAN の依頼 (LAN requests)](#lan-requests) | Address a person or a bot they share with you. Off by default. |
 | Bots | Show or hide the list, create and edit bots, or stop new requests on a host. Work already underway continues. |
 | オートメーション (Automations) | Show or hide the button, manage schedules, or pause scheduled and event runs, automatic GitHub requests and automatic replies. |
 | 連携 (Integrations) | Show or hide GitHub, check sign-in and set the default bot. Disabling GitHub keeps saved connections and the host’s `gh` sign-in. |
@@ -143,15 +181,19 @@ Both people need Pod 0.1.7 or later. Open Pod on your own primary execution host
 
 1. Open **Mods 設定 → LAN の依頼 → 接続を設定**. One person selects **LAN で待受** (listen on LAN) and enters the host's private IPv4 address and port, e.g. `192.168.1.10:45971`. You can enter the IP and click **空きポートを選ぶ** to pick an available port. For two environments on one PC, use **この PC 内で待受**.
 2. The other person selects **相手に接続** (connect). Both click **保存して有効化**. Check that the listener shows **待受中**. Exchange public codes using **自分のコードをコピー**. Each person chooses **＋ 相手を追加 → 接続先を確認** and verifies the name, public key and endpoint with the other person over a trusted channel before confirming.
-3. In the sidebar open **LAN の依頼**, choose a contact, then **＋ 新しい依頼**. Review the recipient and text before clicking **この内容で送信**. Each message can contain up to 8192 UTF-8 bytes.
-4. Click **返信を書く** to reply by hand. If you have an active bot, you can also click **ボットに相談**, choose your bot and type a separate instruction. Pod starts a fresh, read-only chat. The incoming text stays out of the prompt unless you include it. You can also open requests from the bot's **共有 → 依頼を開く**.
-5. If you consulted a bot, click **回答を下書きに使う** to edit the answer as a draft. Review it before sending. Pod never forwards your transcript or answer automatically. Only send information you can share.
+3. In the sidebar open **LAN の依頼**, choose a contact, then **＋ 新しい依頼**. Select **本人** (the person) or one of the bots they shared. Check the recipient and text before clicking **この内容で送信**. The limit is 8192 UTF-8 bytes.
+4. While Pod is open, click the Herdr notification showing the sender and recipient to see the request. Unread requests remain under **LAN の依頼** in the sidebar.
+5. For personal requests, click **返信を書く** to reply by hand. To ask your own bot for advice, use **ボットに相談** and write a separate instruction. Only the instruction you type enters that chat.
+6. For a request addressed to a bot, open **依頼を確認**, read the text and choose **今回だけ許可** (allow once) or **見送る** (decline). Approval starts a fresh read-only chat with that bot and the exact request. The sender receives your decision.
+7. Answers stay private until you send a reply. Use **回答を下書きに使う** to edit a draft and review it before sending.
+
+**To receive requests for a bot**, both people need Pod 0.1.9 or later. Open a contact and choose **ボットの共有**. All bots start private. Only this contact receives the selected names and contact-specific addresses on the next connection. **共有を解除** revokes access and cancels requests awaiting your approval. Previously approved work continues. LAN contacts cannot join groups.
 
 The execution hosts need a route to the chosen TCP port. Pod uses the [Noise](https://noiseprotocol.org/noise.html) KK pattern with pinned public keys. Each host keeps its own contacts and history. Keep the private `.lan-key` file in your data directory to yourself. If the listener changes networks, the contact can update its code using **編集**.
 
-Queued messages are retried on reconnect. Use **この相手との接続を解除** to revoke one contact or **LAN をオフにする** to disable the feature. These actions cancel pending messages. Already delivered text cannot be recalled. Use **サーバー** for groups spanning your own hosts.
+Queued messages are retried on reconnect. Use **この相手との接続を解除** to revoke one contact or **LAN をオフにする** to disable the feature. These actions remove the affected shares and cancel pending messages. Already delivered text cannot be recalled. Use **サーバー** for groups spanning your own hosts.
 
-We verified manual delivery and replies with no bots on either side in two isolated Windows environments on one PC. We also tested requests in both directions between Windows and WSL, including private consultations with Claude and Codex. We have not tested two separate PCs on a corporate LAN.
+We verified manual delivery and replies with no bots on either side in two isolated Windows environments on one PC. We also tested requests in both directions between Windows and WSL, including private consultations with Claude and Codex. We tested bot notifications, approval, decline, replies and revocation with a simulated agent in two environments on one Windows PC. We have not tested two separate PCs on a corporate LAN.
 
 ## Optional compact sidebar
 

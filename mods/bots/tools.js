@@ -12,7 +12,7 @@ export function toolSettings(v, panel, profile) {
     fields.toolName.set_value("");
     fields.toolConfig.set_value("");
     fields.toolSource.set_value("");
-    v.toolEdit = false;
+    v.toolEdit = v.toolAdvanced = false;
     v.toolDetails = null;
   }
   function done(response) {
@@ -52,16 +52,20 @@ export function toolSettings(v, panel, profile) {
           };
         }),
       );
+    }
+    {
       label.child(
         button("details-" + name, "編集", (cx) =>
           v.request(cx, "bots.tools.details", { ...params, name }, (r) => {
             if (profile !== v.profile || profile.revision !== r.revision) return;
             reset();
-            v.toolDetails = { version: r.version, name };
+            v.toolDetails = { version: r.version, name, remote: !!r.server.url };
             v.toolEdit = true;
-            fields.toolName.set_value(r.server.command);
+            fields.toolName.set_value(r.server.url || r.server.command);
             fields.toolConfig.set_value(JSON.stringify(r.server.args || []));
-            fields.toolSource.set_value((r.server.env || []).map((e) => e.key).join("\n"));
+            fields.toolSource.set_value(
+              (r.server.headers || r.server.env || []).map((e) => e.key).join("\n"),
+            );
           }),
         ),
       );
@@ -88,9 +92,21 @@ export function toolSettings(v, panel, profile) {
     const edit = v.toolDetails;
     if (!edit)
       list
-        .child(form("接続名（省略可）", fields.toolName))
-        .child(form("起動コマンド", fields.toolSource, 2))
-        .child(small("実行ファイルと引数、または codex mcp add や claude mcp add の1行を貼り付けます。"));
+        .child(form("サーバー URL またはコマンド", fields.toolSource, 2))
+        .child(
+          button("tool-advanced", "詳細を編集", () => {
+            v.toolAdvanced = !v.toolAdvanced;
+          }),
+        )
+        .when(!!v.toolAdvanced, (el) => el.child(form("サーバー名（省略可）", fields.toolName)))
+        .when(/^https?:/.test(fields.toolSource.value().trim()), (el) =>
+          el.child(form("ヘッダー　1行に名前と値を入力（名前=値）", fields.toolConfig, 2)),
+        );
+    else if (edit.remote)
+      list
+        .child(title(edit.name + " を編集"))
+        .child(form("URL", fields.toolName))
+        .child(form("ヘッダー　名前のみで保存済みの値を維持", fields.toolSource, 2));
     else
       list
         .child(title(edit.name + " を編集"))
@@ -110,7 +126,26 @@ export function toolSettings(v, panel, profile) {
               const input = fields.toolName.value().trim(),
                 source = fields.toolSource.value().trim();
               let payload;
-              if (!edit) payload = { ...params, name: input || undefined, source };
+              const url = edit ? input : source;
+              if (edit?.remote || (!edit && /^https?:\/\//.test(url))) {
+                const rows = (edit ? source : fields.toolConfig.value())
+                  .split("\n")
+                  .map((s) => s.trim())
+                  .filter(Boolean);
+                const headers = rows.map((k) => {
+                  const pos = k.indexOf("=");
+                  return pos < 0
+                    ? { key: k, keep: true }
+                    : { key: k.slice(0, pos).trim(), value: k.slice(pos + 1).trim() };
+                });
+                const name = edit?.name || input || (url.split("/")[2] || "").replace(/[^A-Za-z0-9_-]/g, "-");
+                payload = {
+                  ...params,
+                  name,
+                  version: edit?.version,
+                  config: { name, url, transport: "http", headers },
+                };
+              } else if (!edit) payload = { ...params, name: input || undefined, source };
               else {
                 try {
                   const args = JSON.parse(fields.toolConfig.value() || "[]");
@@ -132,9 +167,10 @@ export function toolSettings(v, panel, profile) {
                 }
               }
               v.confirm = {
-                message:
-                  "このボットが次のコマンドを起動できるようにします。実行元と引数を確認しましたか？\n" +
-                  (edit ? input : source.split(" ")[0]),
+                message: payload.config?.url
+                  ? "このボットにサーバーへの接続を許可しますか？\n" + payload.config.url.split("?")[0]
+                  : "このボットが次のコマンドを起動できるようにします。実行元と引数を確認しましたか？\n" +
+                    (edit ? input : source.split(" ")[0]),
                 save: (c) => v.request(c, edit ? "bots.tools.update" : "bots.tools.add", payload, done),
               };
             },

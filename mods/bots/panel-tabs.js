@@ -118,7 +118,7 @@ export function chatList(v, pane) {
       .child(small(c === home ? "⌂" : c.kind === "worker" ? "↳" : "◌"))
       .child(info);
     if (c.unread && c.id !== v.cid) r.child(small("●", theme().accent));
-    pane.child(
+    const entry = row(3).child(
       button(
         "side-chat-" + c.id,
         r,
@@ -128,8 +128,61 @@ export function chatList(v, pane) {
           v.panel = 1;
         },
         c.id === v.cid ? "selected" : "quiet",
-      ).tooltip(label),
+      )
+        .tooltip(label)
+        .flex_1(),
     );
+    if (c.kind === "chat")
+      entry.child(
+        button("chat-more-" + c.id, "…", () => {
+          v.chatActions = v.chatActions === c.id ? "" : c.id;
+        }).tooltip("チャットの操作"),
+      );
+    pane.child(entry);
+    if (v.chatActions === c.id && c.kind === "chat") {
+      pane.child(
+        button("open-chat-" + c.id, "開く", (cx) => {
+          v.chatActions = "";
+          v.select(cx, c.id);
+        }),
+      );
+      pane.child(
+        button(
+          "delete-chat-" + c.id,
+          "チャットを削除",
+          (cx) => {
+            v.chatActions = "";
+            const save = (a) =>
+              v.request(a, "chat.delete", { chat: c.id, bot: c.bot, confirm: true }, (r, b) => {
+                if (v.cid === c.id) v.select(b, r.chat);
+              });
+            if (v.skipDelete) save(cx);
+            else {
+              let skip = false;
+              v.confirm = {
+                renderMessage: () =>
+                  col(5)
+                    .child(title("このチャットを削除しますか？"))
+                    .child(clip(label))
+                    .child(small("この操作は元に戻せません。"))
+                    .child(
+                      button("skip-delete", (skip ? "☑ " : "☐ ") + "今後表示しない（このウィンドウ）", () => {
+                        skip = !skip;
+                      }),
+                    ),
+                cancel: "キャンセル",
+                yes: "削除",
+                save: (a) => {
+                  v.skipDelete = skip;
+                  save(a);
+                },
+              };
+            }
+          },
+          "warn",
+        ),
+      );
+    }
   }
   if (chats.length === 1 && !q)
     pane.child(

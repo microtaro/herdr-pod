@@ -478,15 +478,17 @@ dependencies = [
 
 [[package]]
 name = "herdr-bots"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "anyhow",
  "base64",
+ "hmac",
  "libc",
  "regex",
  "rusqlite",
  "serde_json",
  "sha2 0.10.9",
+ "sha2 0.11.3",
  "snow",
  "uuid",
 ]

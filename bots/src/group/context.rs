@@ -79,8 +79,10 @@ pub(crate) fn history(db: &Store, seat: &V, before: i64) -> Result<Vec<V>> {
     // Room and thread seats differ. A replacement seat must not inherit the
     // previous session's read position. Commands never consumed room history.
     let page = db.rows(
-        "SELECT m.* FROM room_lines m JOIN chats c ON c.id=m.chat
-       WHERE c.room=? AND m.id<? ORDER BY m.id DESC LIMIT 40",
+        "SELECT m.*,o.moved,o.whole,o.sequence AS place FROM room_order o JOIN room_lines m ON m.id=o.post
+       WHERE o.room=?1 AND m.id<?2 AND (o.moved IS NULL OR ?2=9223372036854775807 OR
+         o.sequence<coalesce((SELECT sequence FROM messages WHERE id=?2),9223372036854775807))
+       ORDER BY o.sequence DESC LIMIT 40",
         params![seat["room"], before],
     )?;
     let mut blocks = vec![];
@@ -96,17 +98,25 @@ pub(crate) fn history(db: &Store, seat: &V, before: i64) -> Result<Vec<V>> {
             continue;
         }
         let turns=db.rows("SELECT m.chat,m.delivery,m.error,json_extract(m.at_turn,'$.id') AS bot,
-            json_extract(m.at_turn,'$.name') AS name,coalesce(t.reply,
-            (SELECT body FROM messages a WHERE a.chat=m.chat AND a.reply_to=m.id AND a.role='agent' ORDER BY id DESC LIMIT 1)) AS reply
+            json_extract(m.at_turn,'$.name') AS name,CASE WHEN ?2 IS NULL AND
+            EXISTS(SELECT 1 FROM room_ends e WHERE e.message=m.id) THEN NULL ELSE coalesce(t.reply,
+            (SELECT body FROM messages a WHERE a.chat=m.chat AND a.reply_to=m.id AND a.role='agent' ORDER BY id DESC LIMIT 1)) END AS reply
             FROM messages m LEFT JOIN room_turns t ON t.message=m.id
             WHERE (m.id=?1 OR (m.root=?1 AND m.role='copy')) AND m.operation IS NOT NULL
-            ORDER BY m.id",[post.n("id")])?;
-        let remote = peer::asks(db, post.n("id"))?;
+            AND (?2 IS NULL OR ?2=m.id)
+            ORDER BY m.id",params![post["id"],post["moved"]])?;
+        let moved = !post["moved"].is_null();
+        let remote = if moved {
+            vec![]
+        } else {
+            peer::asks(db, post.n("id"))?
+        };
         let seen = remote.iter().any(|a| {
             peer::roster::address(a) == seat.s("id")
                 && a["state"] == "sent"
                 && post.n("sequence") > seat.n("joinedAfter")
-        }) || post["mail_kind"].is_null()
+        }) || !moved
+            && post["mail_kind"].is_null()
             && (post["role"] == "owner" || post["purpose"] == "mention")
             && turns.iter().any(|t| {
                 t["chat"] == seat["id"]
@@ -114,7 +124,10 @@ pub(crate) fn history(db: &Store, seat: &V, before: i64) -> Result<Vec<V>> {
                     && !matches!(t.s("delivery"), "failed" | "canceled")
             });
         let mut block = vec![];
-        if !seen {
+        if !seen
+            && (!moved
+                || post.yes("whole") && matches!(post.s("mail_kind"), "fromChat" | "fromItems"))
+        {
             let mut line = json!({"author":line_author(&post),"text":post["text"]});
             let files: Vec<String> = serde_json::from_str(post.s("attachments"))?;
             if !files.is_empty() && post["role"] == "owner" && post["mail_kind"].is_null() {

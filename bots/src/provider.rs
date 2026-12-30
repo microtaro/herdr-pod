@@ -2,7 +2,9 @@
 use super::*;
 mod claude_memory;
 mod droid;
+mod edits;
 use base64::Engine;
+pub use edits::Edits;
 use std::{
     process::{Child, ChildStdin},
     sync::mpsc::{self, Receiver, RecvTimeoutError},
@@ -24,7 +26,10 @@ pub struct Live {
     rx: Receiver<V>,
     seq: u64,
     agent: String,
-    session: String,
+    pub session: String,
+    pub context: Option<context::Cache>,
+    pub edits: Edits,
+    pub compacted: bool,
     config: V,
     pub idle: u64,
     pub limit: Option<i64>,
@@ -37,6 +42,21 @@ pub enum Approval {
     Session,
 }
 pub trait Sink {
+    fn selected_model(&mut self, _model: &str) {}
+    fn codex_usage(&mut self, _p: &V, _thread: &str, _turn: &str) {}
+    fn claude_usage(&mut self, _frame: &V, _session: &str) {}
+    fn submitting(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn accepted(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn refused(&mut self, _transient: bool) -> Result<()> {
+        Ok(())
+    }
+    fn edited(&mut self, _edits: &Edits) -> Result<()> {
+        Ok(())
+    }
     fn scoped(&mut self, description: &str) -> Result<Approval> {
         Ok(if self.approve(description)? {
             Approval::Once
@@ -47,6 +67,7 @@ pub trait Sink {
     fn tick(&mut self) -> Result<()>;
     fn event(&mut self, kind: &str, body: &str) -> Result<()>;
     fn approve(&mut self, description: &str) -> Result<bool>;
+    fn answer_written(&mut self, _ok: bool) {}
     fn ask(&mut self, _questions: &V) -> Result<Option<Vec<String>>> {
         Ok(None)
     }
@@ -69,14 +90,58 @@ impl Drop for Live {
 pub fn background(msg: &V) -> bool {
     matches!(msg.s("purpose"), "tidy" | "look")
 }
+pub fn permits(agent: &str, mode: &str) -> bool {
+    match mode {
+        "standard" => true,
+        "read" => agents::readable(agent),
+        "ask" | "auto" | "full-access" => matches!(agent, "codex" | "claude"),
+        "accept-edits" => agent == "claude",
+        _ => false,
+    }
+}
+#[test]
+fn project_cases_codex_policy() {
+    assert_eq!(
+        codex_policy("ask"),
+        json!({"sandbox":"read-only","approvalPolicy":"on-request","approvalsReviewer":"user"})
+    );
+    assert_eq!(codex_policy("auto")["approvalsReviewer"], "auto_review");
+    assert_eq!(codex_policy("full-access")["sandbox"], "danger-full-access");
+    assert_eq!(codex_policy("read")["approvalPolicy"], "never");
+}
+fn codex_policy(mode: &str) -> V {
+    match mode {
+        "ask" => {
+            json!({"sandbox":"read-only","approvalPolicy":"on-request","approvalsReviewer":"user"})
+        }
+        "auto" => {
+            json!({"sandbox":"workspace-write","approvalPolicy":"on-request","approvalsReviewer":"auto_review"})
+        }
+        "full-access" => json!({"sandbox":"danger-full-access","approvalPolicy":"never"}),
+        "read" => json!({"sandbox":"read-only","approvalPolicy":"never"}),
+        _ => {
+            json!({"sandbox":"workspace-write","approvalPolicy":"on-request","approvalsReviewer":"user"})
+        }
+    }
+}
 pub fn settings(c: &V, b: &V, msg: &V) -> V {
     let quiet = background(msg);
     // A chat can ask for stricter access. Never weaken a bot policy or an
     // unattended maintenance turn, even if the bot policy changed later.
     let permission = match (b.s("permission"), c.s("permission_choice")) {
         _ if quiet => "read",
+        // A project-only automation has no user bot policy. Its explicit
+        // launch mode belongs to this run, never to another job on the same host.
+        ("standard", mode)
+            if c["kind"] == "auto"
+                && b.s("id").starts_with("project:")
+                && permits(c.s("agent"), mode) =>
+        {
+            mode
+        }
         ("read", _) | (_, "read") => "read",
         ("ask", _) | (_, "ask") => "ask",
+        ("full-access", mode @ ("standard" | "auto" | "accept-edits")) => mode,
         (default, _) => default,
     };
     let inherited = if c["agent"] == b["agent"] && c["model"] == b["model"] {
@@ -98,7 +163,7 @@ pub fn settings(c: &V, b: &V, msg: &V) -> V {
         };
     json!({"agent":c["agent"],"bot":c["bot"],"cwd":c["cwd"],"model":c["model"],"serviceTier":tier,"effort":c["agent_effort"].as_str().unwrap_or(inherited),
  "launchArgs": if quiet {"[]"} else { c.s("launch_arguments") },
- "permission":permission,"tools":if permission=="read"{"{}"}else{b.s("tools")},"quiet":quiet})
+ "permission":permission,"toolsEpoch":if permission=="read"{V::Null}else{b["tool_epoch"].clone()},"tools":if permission=="read"{"{}"}else{b.s("tools")},"quiet":quiet,"look":msg["purpose"]=="look"})
 }
 impl Live {
     pub fn pid(&self) -> u32 {
@@ -118,9 +183,17 @@ impl Live {
         for k in API_KEYS {
             cmd.env_remove(k);
         }
+        cmd.env_remove(arguments::SESSION_ENV);
+        if let Some(claim) = config["localCaller"].as_str() {
+            cmd.env(arguments::SESSION_ENV, claim);
+            if let Some(home) = config["callerHome"].as_str() {
+                cmd.env("HERDR_BOTS_HOME", home);
+            }
+        }
         let cwd = config.s("cwd");
         let model = config.s("model");
         let mode = config.s("permission");
+        ensure!(permits(a, mode), "この Agent に指定の権限を引き継げません");
         let effort = config.s("effort");
         let mut tools: V = if mode == "read" {
             json!({})
@@ -132,6 +205,13 @@ impl Live {
                 && data.get("enabled") == Some(&V::Bool(true))
             {
                 data.remove("enabled");
+            }
+            if tool["url"].is_string() && a == "codex" {
+                let data = tool.as_object_mut().unwrap();
+                data.remove("type");
+                if let Some(headers) = data.remove("headers") {
+                    data.insert("http_headers".into(), headers);
+                }
             }
             if agents::acp(a) && tool["env"].is_object() {
                 tool["env"] = json!(
@@ -189,6 +269,7 @@ impl Live {
                     "stream-json",
                     "--verbose",
                     "--include-partial-messages",
+                    "--replay-user-messages",
                     "--permission-prompt-tool",
                     "stdio",
                 ]);
@@ -201,13 +282,23 @@ impl Live {
                 if !effort.is_empty() {
                     cmd.args(["--effort", effort]);
                 }
-                if mode == "ask" {
-                    cmd.args(["--permission-mode", "default"]);
+                if let Some(flag) = match mode {
+                    "ask" => Some("default"),
+                    "auto" => Some("auto"),
+                    "accept-edits" => Some("acceptEdits"),
+                    "full-access" => Some("bypassPermissions"),
+                    _ => None,
+                } {
+                    cmd.args(["--permission-mode", flag]);
                 }
                 if mode == "read" {
                     cmd.args([
                         "--tools",
-                        "",
+                        if config.yes("look") {
+                            "Read,Glob,Grep"
+                        } else {
+                            ""
+                        },
                         "--strict-mcp-config",
                         "--disable-slash-commands",
                     ]);
@@ -254,6 +345,9 @@ impl Live {
             child,
             agent: a.into(),
             session: session.into(),
+            context: None,
+            edits: Edits::default(),
+            compacted: false,
             seq: 0,
             rx,
             config: config.clone(),
@@ -268,8 +362,8 @@ impl Live {
                 sink,
             )?;
             client.write(json!({"method":"initialized"}))?;
-            let mut p = json!({"cwd":cwd,"sandbox":if mode=="read"{"read-only"}else{"workspace-write"},
- "approvalPolicy":if mode=="read"{"never"}else if mode=="ask"{"untrusted"}else{"on-request"}});
+            let mut p = codex_policy(mode);
+            p["cwd"] = json!(cwd);
             if !model.is_empty() {
                 p["model"] = json!(model)
             }
@@ -287,6 +381,7 @@ impl Live {
             };
             let r = client.call(method, p, sink)?;
             client.session = r["thread"].field("id", 300)?.to_owned();
+            sink.selected_model(r.s("model"));
         } else if a == "pi" {
             client.session = pi_file;
         } else if agents::acp(a) {
@@ -326,6 +421,11 @@ impl Live {
         writeln!(w, "{v}")?;
         w.flush()?;
         Ok(())
+    }
+    fn write_answer(&mut self, frame: V, sink: &mut impl Sink) -> Result<()> {
+        let result = self.write(frame);
+        sink.answer_written(result.is_ok());
+        result
     }
     fn request(&mut self, method: &str, params: V) -> Result<u64> {
         self.seq += 1;
@@ -368,6 +468,9 @@ impl Live {
             if let Some(v) = self.next(sink)?
                 && v["id"] == id
             {
+                if m == "turn/start" && !v["error"].is_null() {
+                    sink.refused(false)?;
+                }
                 return response(v);
             }
         }
@@ -400,7 +503,7 @@ impl Live {
                 _ => return Ok(()),
             }
         }
-        self.write(response)
+        self.write_answer(response, sink)
     }
     fn respond(&mut self, v: &V, sink: &mut impl Sink) -> Result<()> {
         let inputs = &v["params"];
@@ -430,7 +533,7 @@ impl Live {
                 } else {
                     json!({"behavior":"deny","message":"回答を見送りました"})
                 };
-                return self.write(json!({"type":"control_response","response":{"subtype":"success","request_id":v["request_id"],"response":result}}));
+                return self.write_answer(json!({"type":"control_response","response":{"subtype":"success","request_id":v["request_id"],"response":result}}),sink);
             }
             let rules = req["permission_suggestions"].as_array().filter(|list| {
                 !list.is_empty()
@@ -500,7 +603,7 @@ impl Live {
             }
             _ => return self.write(json!({"jsonrpc":"2.0","id":v["id"],"error":{"code":-32601,"message":"Not supported by Bots"}})),
         };
-        self.write(json!({"jsonrpc":"2.0","id":v["id"],"result":value}))
+        self.write_answer(json!({"jsonrpc":"2.0","id":v["id"],"result":value}), sink)
     }
     pub fn compact(&mut self, note: &str, sink: &mut impl Sink) -> Result<String> {
         let agent = self.agent.as_str();
@@ -625,6 +728,9 @@ impl Live {
         compact: bool,
     ) -> Result<String> {
         self.limit = None;
+        self.edits = Edits::default();
+        self.compacted = false;
+        let cwd = PathBuf::from(self.config.s("cwd"));
         let (agent, sid) = (self.agent.clone(), self.session.clone());
         let mut parts = vec![json!({"type":"text","text":body})];
         if agent == "codex" {
@@ -658,6 +764,7 @@ impl Live {
         }
         let mut turn = String::new();
         let mut request = 0;
+        sink.submitting()?;
         match agent.as_str() {
             "codex" => {
                 let mut p = json!({"threadId":sid,"input":parts});
@@ -670,6 +777,7 @@ impl Live {
                 }
                 let result = self.call("turn/start", p, sink)?;
                 turn = result["turn"].field("id", 300)?.to_owned();
+                sink.accepted()?;
             }
             "pi" => {
                 self.write(json!({"type":"prompt","id":uid(),"message":body,"images":&parts[1..]}))?
@@ -683,6 +791,8 @@ impl Live {
         let mut answer = String::new();
         let mut boundary = false;
         let mut steer = None;
+        let mut replay: Option<(String, i64, Instant)> = None;
+        let mut claude_ready = false;
         let started = Instant::now();
         loop {
             ensure!(
@@ -696,7 +806,69 @@ impl Live {
             {
                 steer = Some((self.request("turn/steer", json!({"threadId":sid,"expectedTurnId":turn,"input":[{"type":"text","text":body,"text_elements":[]}]}))?, mid));
             }
+            if agent == "claude"
+                && !compact
+                && claude_ready
+                && replay.is_none()
+                && let Some((mid, body)) = sink.follow()?
+            {
+                let uuid = Uuid::new_v4().to_string();
+                self.write(json!({"type":"user","uuid":uuid,"message":{"role":"user","content":[{"type":"text","text":body}]}}))?;
+                replay = Some((uuid, mid, Instant::now()));
+            }
+            if let Some((_, _, sent)) = &replay {
+                ensure!(
+                    sent.elapsed() < Duration::from_secs(90),
+                    "Claude の追記の受領を確認できません"
+                );
+            }
             let Some(v) = self.next(sink)? else { continue };
+            if agent == "claude"
+                && v["type"] == "system"
+                && v["subtype"] == "init"
+                && v["session_id"].is_string()
+            {
+                sink.selected_model(v.s("model"));
+            }
+            if (agent == "claude"
+                && (v["type"] == "system" && v["subtype"] == "init"
+                    || matches!(v.s("type"), "assistant" | "stream_event")
+                    || v["type"] == "result" && v["is_error"] != true))
+                || (agent == "pi"
+                    && (matches!(
+                        v.s("type"),
+                        "agent_start"
+                            | "message_start"
+                            | "message_update"
+                            | "message_end"
+                            | "tool_execution_start"
+                    ) || v["type"] == "response"
+                        && v["command"] == "prompt"
+                        && v["success"] == true))
+                || (agents::acp(&agent)
+                    && (v["method"] == "session/update" && v["params"]["sessionId"] == sid
+                        || v["id"] == request && v["result"].is_object() && v["error"].is_null()))
+            {
+                sink.accepted()?;
+            }
+            if agent == "claude" {
+                self.edits.claude(&cwd, &v);
+                self.edits.publish(sink)?;
+                self.compacted |= v["type"] == "system" && v["subtype"] == "compact_boundary";
+                claude_ready |= matches!(v.s("type"), "assistant" | "stream_event");
+                if let Some((uuid, id, _)) = &replay
+                    && v["type"] == "user"
+                    && v.s("uuid") == uuid
+                {
+                    let prior = if answer.is_empty() { &stream } else { &answer };
+                    if sink.steered(*id, true, prior)? {
+                        answer.clear();
+                        stream.clear();
+                    }
+                    replay = None;
+                    continue;
+                }
+            }
             if let Some((rid, mid)) = steer
                 && v["id"] == rid
             {
@@ -713,6 +885,11 @@ impl Live {
                 continue;
             }
             let p = &v["params"];
+            if agent == "pi" {
+                self.edits.pi(&cwd, &v);
+                self.edits.publish(sink)?;
+                self.compacted |= v["type"] == "auto_compaction_end" && !v.yes("aborted");
+            }
             let mut delta = "";
             match agent.as_str() {
                 "pi" => match v.s("type") {
@@ -755,6 +932,10 @@ impl Live {
                         continue;
                     }
                     let update = &p["update"];
+                    self.edits.acp(&cwd, update);
+                    self.edits.publish(sink)?;
+                    self.compacted |= update["_meta"]["dev.muse"]["compaction"].is_object()
+                        && update["status"] == "completed";
                     if compact
                         && agent == "muse"
                         && matches!(update.s("sessionUpdate"), "tool_call" | "tool_call_update")
@@ -771,6 +952,9 @@ impl Live {
                     }
                 }
                 "codex" => {
+                    if v["method"] == "thread/tokenUsage/updated" {
+                        sink.codex_usage(p, &sid, &turn);
+                    }
                     if p["threadId"] != sid {
                         continue;
                     }
@@ -779,6 +963,14 @@ impl Live {
                     }
                     let item = &p["item"];
                     match v.s("method") {
+                        "thread/compacted" => self.compacted = true,
+                        "item/completed" if item["type"] == "contextCompaction" => {
+                            self.compacted = true
+                        }
+                        "item/completed" if item["type"] == "fileChange" && p["turnId"] == turn => {
+                            self.edits.codex(&cwd, item);
+                            self.edits.publish(sink)?;
+                        }
                         "item/agentMessage/delta" => delta = p.s("delta"),
                         "item/started" if item["type"] == "agentMessage" => stream.clear(),
                         "item/completed" if item["type"] == "agentMessage" => {
@@ -834,6 +1026,10 @@ impl Live {
                                 v["errors"].to_string()
                             }
                         );
+                        if replay.is_some() {
+                            continue;
+                        }
+                        sink.claude_usage(&v, &self.session);
                         if !v.s("result").is_empty() {
                             answer = v.s("result").to_owned()
                         }

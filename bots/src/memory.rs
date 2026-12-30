@@ -2,6 +2,8 @@
 use super::*;
 use regex::Regex;
 use std::sync::LazyLock;
+pub const SEED: &str =
+    "# Memory\n\nOne line per fact, newest first. Longer notes go in memory/<topic>.md.\n";
 static SKIP: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:#{1,6}(?:\s|$)|\||<!--|[\s*_=:-]+$)").unwrap());
 // Legacy editors sent the date only when the separator was a fullwidth colon.
@@ -56,7 +58,7 @@ pub fn facts(s: &str) -> Vec<V> {
 static NORMALIZE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\s*[\r\n\x0b\x0c\u{2028}\u{2029}]\s*").unwrap());
 static SEPARATOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\s*·\s*(from:)").unwrap());
-fn single(s: &str) -> String {
+pub(super) fn single(s: &str) -> String {
     SEPARATOR
         .replace_all(&NORMALIZE.replace_all(s.trim(), " "), " - $1")
         .into_owned()
@@ -291,6 +293,9 @@ pub fn save_note(db: &Store, p: &V) -> Result<V> {
 }
 
 pub fn change(db: &Store, op: &str, p: &V) -> Result<V> {
+    change_as(db, op, p, None)
+}
+pub fn change_as(db: &Store, op: &str, p: &V, source: Option<&str>) -> Result<V> {
     let b = db.profile(db.bot(p.s("bot"))?)?;
     let prev = b.s("memory");
     if !p["memoryHash"].is_null() {
@@ -342,10 +347,23 @@ pub fn change(db: &Store, op: &str, p: &V) -> Result<V> {
         };
         next
     };
+    let next = if op == "memory.edit" && p["callerSessionId"].is_string() && p["fact"].is_null() {
+        // The mailbox supplies this label from the recorded caller. It is never read from text.
+        memorylog::tag_new(prev, &next, source)
+    } else {
+        next
+    };
     if next == prev {
         return Ok(
             json!({"changed":false,"forgot":false,"undone":false,"tidyUp":if op=="tidy.undo"{tidy::view(db,b.s("id"))?["tidyUp"].take()}else{V::Null}}),
         );
+    }
+    if op == "memory.edit"
+        && p["callerSessionId"].is_string()
+        && p["fact"].is_null()
+        && tidy::exclude(db, &b, prev, &next, p.s("ownerWords"))? != next
+    {
+        return Ok(json!({"changed":false,"keptOut":true}));
     }
     db.update_note(&b, "MEMORY.md", &next)?;
     let actor = if op.ends_with(".undo") {

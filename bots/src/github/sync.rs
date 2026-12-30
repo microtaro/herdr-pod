@@ -39,6 +39,8 @@ pub(super) fn poll(db: &Store, id: i64, background: bool) -> Result<V> {
             let path = api::check_repo(route)?;
             let cutoff = response::iso(now() - 3000)?;
             received += read(db, route, &path)?;
+            // PR decoration is optional. A missing permission must not block mailbox delivery.
+            let _ = refresh_work(db, route, &path);
             db.exec(
                 "UPDATE github_routes SET since=max(since,?) WHERE id=?",
                 params![cutoff, route["id"]],
@@ -70,6 +72,81 @@ pub(super) fn poll(db: &Store, id: i64, background: bool) -> Result<V> {
     Ok(json!({"received":received,"posted":posted,"problems":errors}))
 }
 
+fn owned_pr(r: &V, pr: &V) -> Option<V> {
+    if pr["state"] != "open"
+        || api::id(&pr["user"]).ok()? != r.s("owner")
+        || !pr["head"]["repo"]
+            .s("full_name")
+            .eq_ignore_ascii_case(r.s("repo"))
+    {
+        return None;
+    }
+    let n = pr["number"].as_i64()?;
+    let url = format!("https://github.com/{}/pull/{n}", r.s("repo"));
+    Some(
+        json!({"number":n,"url":url,"title":pr["title"],"draft":pr["draft"],"branch":pr["head"]["ref"],"repo":r["repo"]}),
+    )
+}
+fn refresh_work(db: &Store, r: &V, path: &str) -> Result<()> {
+    let rows=db.rows("SELECT d.id,d.branch,d.repository FROM dispatches d JOIN chats c ON c.id=d.worker WHERE c.bot=? AND d.branch!='' AND d.repository IS NOT NULL ORDER BY d.id DESC LIMIT 100",[r.s("bot")])?;
+    let mut repos = std::collections::HashMap::new();
+    let mut matches = vec![];
+    for row in rows {
+        let known = repos
+            .entry(row.s("repository").to_owned())
+            .or_insert_with(|| {
+                let Ok(url) = workers::git(
+                    Path::new(row.s("repository")),
+                    &["remote", "get-url", "origin"],
+                ) else {
+                    return false;
+                };
+                let short = url.trim_end_matches('/').trim_end_matches(".git");
+                [
+                    "https://github.com/",
+                    "git@github.com:",
+                    "ssh://git@github.com/",
+                ]
+                .iter()
+                .any(|s| {
+                    short
+                        .strip_prefix(s)
+                        .is_some_and(|p| p.eq_ignore_ascii_case(r.s("repo")))
+                })
+            });
+        if *known {
+            matches.push(row)
+        }
+    }
+    if matches.is_empty() {
+        return Ok(());
+    }
+    let mut prs = vec![];
+    api::pages(&format!("{path}/pulls?state=open"), None, |pr| {
+        if let Some(info) = owned_pr(r, pr) {
+            prs.push(info)
+        }
+        Ok(())
+    })?;
+    db.tx(true, || {
+        for m in matches {
+            let pr = prs.iter().find(|pr| pr["branch"] == m["branch"]);
+            db.exec(
+                "UPDATE dispatches SET pull_request=? WHERE id=?",
+                params![pr, m["id"]],
+            )?;
+        }
+        Ok(())
+    })
+}
+#[test]
+fn project_cases_only_own_pr() {
+    let route = json!({"owner":"42","repo":"org/example"});
+    let mut pr = json!({"user":{"id":42},"state":"open","number":11,"draft":true,"head":{"repo":{"full_name":"org/example"},"ref":"branch"}});
+    assert!(owned_pr(&route, &pr).unwrap().yes("draft"));
+    pr["user"]["id"] = json!(17);
+    assert!(owned_pr(&route, &pr).is_none());
+}
 fn read(db: &Store, r: &V, path: &str) -> Result<usize> {
     let mut count = 0;
     let since = r.s("since").get(..19).context("同期日時が不正です")?;
@@ -207,7 +284,7 @@ fn emit(db: &Store, r: &V, name: &str, key: &str, event: &V) -> Result<()> {
     let key = format!("{}:{key}", r.s("repo_id"));
     db.call(
         "event.emit",
-        &json!({"event":event_name,"key":key,"body":event.to_string(),"_eventBot":r["bot"]}),
+        &json!({"event":event_name,"key":key,"body":event.to_string(),"_eventBot":r["bot"],"_eventRepo":r["repo"],"_eventActor":event["author"],"_eventUrl":event["url"]}),
     )?;
     Ok(())
 }

@@ -1,3 +1,4 @@
+import { repositories, taskForm } from "./projects.js";
 import { memoryEditor } from "./editor-memory.js";
 import { noteButton } from "./note-tab.js";
 import { changeControl, changeLaunch, changeSwitch } from "./setting-changes.js";
@@ -47,6 +48,8 @@ const pages = {
   permission: "権限",
   host: "コンピュータ",
   project: "プロジェクト",
+  repositories: "プロジェクト設定",
+  task: "ワークツリーを作成する",
   look: "見回り",
   tidy: "メモリーのメンテナンス",
   role: "ソウル",
@@ -132,7 +135,7 @@ export function startEditor(v, p) {
   const data = p?.maintenance;
   const look = data?.look?.policy
     ? JSON.parse(data.look.policy)
-    : { on: false, every: "every-4h", weekdaysOnly: true, focus: "" };
+    : { on: !p && ["claude", "codex"].includes(v.agent), every: "every-4h", weekdaysOnly: true, focus: "" };
   const tidy = data?.tidyUp?.setting || { on: !!p?.auto_tidy, every: "night", at: "03:00" };
   v.schedule = {
     paused: !!p?.paused,
@@ -250,13 +253,14 @@ function extra(v, panel) {
     if (i.project.value()) delegate(v, panel);
   }
   panel.child(form("接続を保持する時間（分）　0 で無期限", i.idle));
-  if (v.agent === "codex")
+  if (["codex", "claude"].includes(v.agent))
     panel.child(group("実行中の追記")).child(
       row(4)
         .flex_none()
         .flex_wrap()
         .children(
           [
+            ["inherit", "既定"],
             ["queue", "次の順番に入れる"],
             ["steer", "実行中に伝える"],
           ].map(([id, label]) =>
@@ -491,7 +495,7 @@ function rootSettings(v, panel) {
         .child(icon("folder", 14))
         .child(clip("プロジェクト").font_semibold())
         .when(!!i.project.value(), (el) =>
-          el.child(button("project-settings", "Worker  ›", () => page(v, "project")).py(1)),
+          el.child(button("project-settings", "設定  ›", () => page(v, "project")).py(1)),
         ),
     );
   body.child(project.child(row().child(projectButton(v))));
@@ -793,9 +797,19 @@ function settingsContent(v, body) {
         .child(small("コネクター、ツール、ファイルはこのコンピュータにあります。"));
       break;
     }
+    case "repositories":
+      repositories(v, body, page);
+      break;
+    case "task":
+      taskForm(v, body);
+      break;
     case "project":
       body.child(projectButton(v)).child(small(v.inputs.project.value()));
-      if (v.inputs.project.value()) delegate(v, body);
+      if (v.inputs.project.value()) {
+        body.child(button("manage-repositories", "リポジトリとフォルダー  ›", () => page(v, "repositories")));
+        body.child(button("create-task", "＋ ワークツリーを作成する", () => page(v, "task")));
+        delegate(v, body);
+      }
       break;
     case "look":
     case "tidy":

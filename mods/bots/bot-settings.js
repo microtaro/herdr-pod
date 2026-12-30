@@ -381,6 +381,9 @@ function botsPage(fleet, p, index, box) {
         ),
       );
     }
+    box.child(toggle("defaults-follow-" + index, "ボットの作業中は追加メッセージをキューに入れる", !!p.data.queueFollow, (cx) =>
+      p.request(cx, "mods.follow", { queue: !p.data.queueFollow }, (d) => { p.data.queueFollow = d.queue; }),
+    ));
     box.child(small("このサーバーの既定です。個別の設定が優先されます。"));
   }
   if (p.data.bots.length) {

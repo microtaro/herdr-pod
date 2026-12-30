@@ -1,6 +1,6 @@
 use super::*;
 pub(super) mod changes;
-const CHAT_ROWS:&str="SELECT c.*, (SELECT due FROM continuations WHERE chat=c.id) AS resume_at, (SELECT MAX(id) FROM messages WHERE chat=c.id) AS latest,
+const CHAT_ROWS:&str="SELECT c.*, (SELECT placement FROM dispatches WHERE worker=c.id ORDER BY id DESC LIMIT 1) AS workerPlacement, (SELECT due FROM continuations WHERE chat=c.id) AS resume_at, (SELECT MAX(id) FROM messages WHERE chat=c.id) AS latest,
  (SELECT value FROM settings WHERE name='chat.permission/'||c.id) AS permission_choice,
  (SELECT value FROM settings WHERE name='chat.speed/'||c.id) AS service_tier,
  (SELECT created FROM messages WHERE chat=c.id ORDER BY id DESC LIMIT 1) AS latest_at,
@@ -19,6 +19,10 @@ const PENDING_ROWS: &str = "SELECT id,chat,source,root,item,body,purpose,created
 use sha2::{Digest, Sha256};
 pub struct Store {
     pub conn: Connection,
+    // Only directories newly reserved by this write transaction are disposable.
+    reserved: std::cell::RefCell<Vec<PathBuf>>,
+    // The actual Run binding is filled in after insertion, before commit.
+    pending_mail: std::cell::Cell<Option<i64>>,
     pub root: PathBuf,
     pub group_delivery: Option<rpc::GroupDelivery>,
     pub mail_wake: Option<std::sync::mpsc::Receiver<()>>,
@@ -29,76 +33,149 @@ pub struct Effects {
     pub stop: Vec<V>,
     pub launch: Vec<i64>,
 }
+#[test]
+fn lan_address_migration() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch("PRAGMA foreign_keys=OFF;BEGIN IMMEDIATE;")?;
+    for script in &Store::MIGRATIONS[..63] {
+        db.execute_batch(script)?;
+    }
+    db.execute_batch(
+        "INSERT INTO lan_config VALUES(1,1,'','own');
+         INSERT INTO lan_contacts VALUES('peer','key','同僚','',1,42,NULL);
+         INSERT INTO lan_mail VALUES(7,'peer','in',1,'','受信文','unread',12,NULL);
+         INSERT INTO lan_mail VALUES(9,'peer','out',0,'in','手書き','queued',16,NULL);",
+    )?;
+    db.execute_batch(Store::MIGRATIONS[63])?;
+    let check = |sql: &str| db.prepare(sql)?.exists([]);
+    assert!(check(
+        "SELECT 1 FROM lan_contacts WHERE name='同僚' AND enabled=1 AND last_ok=42 AND roster IS NULL"
+    )?);
+    assert!(!check("SELECT 1 FROM lan_shares")?);
+    assert!(!check(
+        "SELECT 1 FROM lan_mail WHERE recipient IS NOT NULL OR decision IS NOT NULL OR report<>0"
+    )?);
+    assert!(check(
+        "SELECT 1 FROM lan_mail WHERE seq=7 AND body='受信文' AND state='unread'"
+    )?);
+    assert!(check(
+        "SELECT 1 FROM lan_mail WHERE seq=9 AND body='手書き' AND reply='in' AND state='queued'"
+    )?);
+    assert!(!check("PRAGMA foreign_key_check")?);
+    db.execute_batch("COMMIT;")?;
+    Ok(())
+}
+
+#[test]
+fn retry_migration() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch("PRAGMA foreign_keys=OFF;BEGIN IMMEDIATE;")?;
+    for script in &Store::MIGRATIONS[..62] {
+        db.execute_batch(script)?;
+    }
+    db.execute_batch(
+        r#"
+        INSERT INTO executions(id,job,created,scheduled_for,spec,rerun_of) VALUES
+          (2,1,11,9,'{"timezone":"Asia/Tokyo"}',NULL),
+          (3,2,12,NULL,NULL,NULL),
+          (4,1,13,NULL,'{"timezone":"UTC"}',2),
+          (5,1,14,NULL,'{"timezone":"UTC"}',4);
+    "#,
+    )?;
+    db.execute_batch(Store::MIGRATIONS[62])?;
+    let row = |id: i64| -> Result<(i64, Option<i64>, Option<i64>, Option<String>)> {
+        Ok(db.query_row(
+            "SELECT run_number,rerun_root,scheduled_for,scheduled_zone FROM executions WHERE id=?",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?)
+    };
+    assert_eq!(row(3)?, (1, None, None, None));
+    assert_eq!(row(5)?, (3, Some(2), Some(9), Some("Asia/Tokyo".into())));
+    // Pruning an intermediate run must never reuse the previous title.
+    db.execute_batch(
+        "DELETE FROM executions WHERE id=4;INSERT INTO executions(id,job,created) VALUES(6,1,20);",
+    )?;
+    assert_eq!(row(6)?.0, 4);
+    assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
+    db.execute_batch("COMMIT;")?;
+    Ok(())
+}
+
 impl Store {
+    const MIGRATIONS: &'static [&'static str] = &[
+        include_str!("../schema.sql"),
+        include_str!("../v2.sql"),
+        include_str!("../v3.sql"),
+        include_str!("../v4.sql"),
+        include_str!("../v5.sql"),
+        include_str!("../v6.sql"),
+        include_str!("../v7.sql"),
+        include_str!("../v8.sql"),
+        include_str!("../v9.sql"),
+        include_str!("../v10.sql"),
+        include_str!("../v11.sql"),
+        include_str!("../v12.sql"),
+        include_str!("../v13.sql"),
+        include_str!("../v14.sql"),
+        include_str!("../v15.sql"),
+        include_str!("../v16.sql"),
+        include_str!("../v17.sql"),
+        include_str!("../v18.sql"),
+        include_str!("../v19.sql"),
+        include_str!("../v20.sql"),
+        include_str!("../v21.sql"),
+        include_str!("../v22.sql"),
+        include_str!("../v23.sql"),
+        include_str!("../v24.sql"),
+        include_str!("../v25.sql"),
+        include_str!("../v26.sql"),
+        include_str!("../v27.sql"),
+        include_str!("../v28.sql"),
+        include_str!("../v29.sql"),
+        include_str!("../v30.sql"),
+        include_str!("../v31.sql"),
+        include_str!("../v32.sql"),
+        include_str!("../v33.sql"),
+        include_str!("../v34.sql"),
+        include_str!("../v35.sql"),
+        include_str!("../v36.sql"),
+        include_str!("../v37.sql"),
+        include_str!("../v38.sql"),
+        include_str!("../v39.sql"),
+        include_str!("../v40.sql"),
+        include_str!("../v41.sql"),
+        include_str!("../v42.sql"),
+        include_str!("../v43.sql"),
+        include_str!("../v44.sql"),
+        include_str!("../v45.sql"),
+        include_str!("../v46.sql"),
+        include_str!("../v47.sql"),
+        include_str!("../v48.sql"),
+        include_str!("../v49.sql"),
+        include_str!("../v50.sql"),
+        include_str!("../v51.sql"),
+        include_str!("../v52.sql"),
+        include_str!("../v53.sql"),
+        include_str!("../v54.sql"),
+        include_str!("../v55.sql"),
+        include_str!("../v56.sql"),
+        include_str!("../v57.sql"),
+        include_str!("../v58.sql"),
+        include_str!("../v59.sql"),
+        include_str!("../v60.sql"),
+        include_str!("../v61.sql"),
+        include_str!("../v62.sql"),
+        include_str!("../v63.sql"),
+        include_str!("../v64.sql"),
+    ];
     pub fn open(path: &Path) -> Result<Self> {
         fs::create_dir_all(path.join("updates"))?;
         let root = path.resolved()?;
         let conn = Connection::open(root.join("bots.sqlite"))?;
         conn.busy_timeout(Duration::from_secs(8))?;
         conn.execute_batch("PRAGMA foreign_keys=ON;PRAGMA synchronous=NORMAL;")?;
-        let scripts = [
-            include_str!("../schema.sql"),
-            include_str!("../v2.sql"),
-            include_str!("../v3.sql"),
-            include_str!("../v4.sql"),
-            include_str!("../v5.sql"),
-            include_str!("../v6.sql"),
-            include_str!("../v7.sql"),
-            include_str!("../v8.sql"),
-            include_str!("../v9.sql"),
-            include_str!("../v10.sql"),
-            include_str!("../v11.sql"),
-            include_str!("../v12.sql"),
-            include_str!("../v13.sql"),
-            include_str!("../v14.sql"),
-            include_str!("../v15.sql"),
-            include_str!("../v16.sql"),
-            include_str!("../v17.sql"),
-            include_str!("../v18.sql"),
-            include_str!("../v19.sql"),
-            include_str!("../v20.sql"),
-            include_str!("../v21.sql"),
-            include_str!("../v22.sql"),
-            include_str!("../v23.sql"),
-            include_str!("../v24.sql"),
-            include_str!("../v25.sql"),
-            include_str!("../v26.sql"),
-            include_str!("../v27.sql"),
-            include_str!("../v28.sql"),
-            include_str!("../v29.sql"),
-            include_str!("../v30.sql"),
-            include_str!("../v31.sql"),
-            include_str!("../v32.sql"),
-            include_str!("../v33.sql"),
-            include_str!("../v34.sql"),
-            include_str!("../v35.sql"),
-            include_str!("../v36.sql"),
-            include_str!("../v37.sql"),
-            include_str!("../v38.sql"),
-            include_str!("../v39.sql"),
-            include_str!("../v40.sql"),
-            include_str!("../v41.sql"),
-            include_str!("../v42.sql"),
-            include_str!("../v43.sql"),
-            include_str!("../v44.sql"),
-            include_str!("../v45.sql"),
-            include_str!("../v46.sql"),
-            include_str!("../v47.sql"),
-            include_str!("../v48.sql"),
-            include_str!("../v49.sql"),
-            include_str!("../v50.sql"),
-            include_str!("../v51.sql"),
-            include_str!("../v52.sql"),
-            include_str!("../v53.sql"),
-            include_str!("../v54.sql"),
-            include_str!("../v55.sql"),
-            include_str!("../v56.sql"),
-            include_str!("../v57.sql"),
-            include_str!("../v58.sql"),
-            include_str!("../v59.sql"),
-            include_str!("../v60.sql"),
-            include_str!("../v61.sql"),
-        ];
+        let scripts = Self::MIGRATIONS;
         let version = || {
             conn.query_row("PRAGMA user_version", [], |r| {
                 r.get::<_, i64>(0).map(|x| x as usize)
@@ -137,25 +214,58 @@ impl Store {
             root,
             group_delivery: None,
             mail_wake: None,
+            reserved: Default::default(),
+            pending_mail: Default::default(),
         })
     }
 
     pub fn tx<T>(&self, write: bool, f: impl FnOnce() -> Result<T>) -> Result<T> {
         self.conn
             .execute_batch(if write { "BEGIN IMMEDIATE" } else { "BEGIN" })?;
-        match f() {
-            Ok(v) => {
-                if let Err(e) = self.conn.execute_batch("COMMIT") {
-                    let _ = self.conn.execute_batch("ROLLBACK");
-                    return Err(e.into());
-                }
-                Ok(v)
+        let value = f();
+        let mail = self.pending_mail.take();
+        let result = value.and_then(|v| {
+            if let Some(first) = mail {
+                self.record_mail_run(first)?;
             }
-            Err(e) => {
+            self.conn.execute_batch("COMMIT")?;
+            Ok(v)
+        });
+        let reserved = self.reserved.take();
+        if let Err(e) = result {
+            if !self.conn.is_autocommit() {
                 self.conn.execute_batch("ROLLBACK")?;
-                Err(e)
             }
+            for home in reserved {
+                if let Err(cleanup) = self.discard_reservation(&home) {
+                    return Err(e.context(format!(
+                        "作成途中のホームを削除できませんでした ({}): {cleanup}",
+                        home.display()
+                    )));
+                }
+            }
+            return Err(e);
         }
+        result
+    }
+    fn discard_reservation(&self, home: &Path) -> Result<()> {
+        ensure!(
+            home.parent() == Some(self.root.join("bots").as_path()) && !home.is_symlink(),
+            "ホームが変更されました"
+        );
+        if !home.try_exists()? {
+            return Ok(());
+        }
+        ensure!(
+            home.resolved()? == home
+                && !self.has(
+                    "SELECT 1 FROM bots WHERE home=?1 UNION SELECT 1 FROM rooms WHERE home=?1",
+                    params![home]
+                )?,
+            "ホームが使用中です"
+        );
+        fs::remove_dir_all(home)?;
+        Ok(())
     }
     pub fn rows(&self, q: &str, p: impl Params) -> Result<Vec<V>> {
         let mut stmt = self.conn.prepare_cached(q)?;
@@ -219,6 +329,10 @@ impl Store {
             .filter(|a| !a.is_empty())
             .unwrap_or(b.s("agent"));
         provider::validate(a)?;
+        ensure!(
+            provider::permits(a, b.s("permission")),
+            "指定した Agent に権限を引き継げません"
+        );
         let model =
             p["model"]
                 .as_str()
@@ -269,7 +383,22 @@ impl Store {
                 group::inbox::item(self, c, id, p)?;
             }
         }
+        if matches!(role, "peer" | "notice" | "failure" | "answer" | "report")
+            || matches!(p.s("purpose"), "item" | "reassign")
+        {
+            if self.conn.is_autocommit() {
+                self.record_mail_run(id)?;
+            } else {
+                self.pending_mail.set(Some(
+                    self.pending_mail.get().map_or(id, |first| first.min(id)),
+                ));
+            }
+        }
         Ok(id)
+    }
+    fn record_mail_run(&self, first: i64) -> Result<()> {
+        self.exec("INSERT OR IGNORE INTO mailbox_runs SELECT 'run_unbound',created FROM unbound_mail WHERE id>=? ORDER BY id LIMIT 1",[first])?;
+        Ok(())
     }
     fn transcript(&self, c: &V, p: &V) -> Result<V> {
         let id = c.s("id");
@@ -290,13 +419,39 @@ impl Store {
         };
         if !room_page {
             ms.reverse();
+            if c["room"].is_null() {
+                let pos = |m: &V| m["queue_pos"].as_i64().unwrap_or(m.n("id"));
+                let mut queue: Vec<_> = ms
+                    .iter()
+                    .filter(|r| r["delivery"] == "queued" && r["role"] == "owner")
+                    .cloned()
+                    .collect();
+                queue.sort_by_key(pos);
+                for (row, msg) in ms
+                    .iter_mut()
+                    .filter(|r| r["delivery"] == "queued" && r["role"] == "owner")
+                    .zip(queue)
+                {
+                    *row = msg
+                }
+            }
         }
         for m in &mut ms {
+            if m["role"] == "tool" && m["purpose"] == "automation-result" {
+                jobs::notes::display(self, c, m)?;
+            }
+            if m["role"] == "automation" && m["delivery"] == "failed" {
+                m["runCard"] = json!(schedule::run_card(self, m.s("chat"), m.n("id"))?);
+            }
             if let Some(s) = m["at_turn"].as_str() {
                 m["at_turn"] = serde_json::from_str(s)?;
             }
             if let Some(s) = m["card"].as_str() {
                 m["card"] = serde_json::from_str(s)?;
+                if m["card"]["botOffer"].is_object() {
+                    let row=self.rows("SELECT o.choice,c.id AS chat FROM bot_offer_choices o LEFT JOIN chats c ON c.bot=o.target AND c.kind='home' WHERE o.source=? AND o.offer=?",params![c["bot"],m["card"]["botOffer"]["offerId"]])?.pop();
+                    m["card"]["botOffer"]["answer"] = json!(row);
+                }
             }
             if m["role"] == "owner" && !c["room"].is_null() {
                 if !room_page {
@@ -357,11 +512,13 @@ impl Store {
         for (k, sql) in [
             (
                 "bots",
-                "SELECT id,name,home,face,outfit,color,folder,project,agent,model,paused,muted,archived,created,revision,delegate,effort,permission,idle,follow,position,portrait,emoji,avatar_revision,auto_tidy,stale_days,(SELECT value FROM settings WHERE name='bot.speed/'||bots.id) AS service_tier,CASE WHEN json_valid(preferences) THEN json_extract(preferences,'$.notifications') END AS notification_prefs FROM bots ORDER BY position,created,rowid",
+                "SELECT id,name,home,face,outfit,color,folder,project,agent,model,paused,muted,archived,created,revision,delegate,effort,permission,idle,follow,position,portrait,emoji,avatar_revision,auto_tidy,stale_days,(SELECT value FROM settings WHERE name='bot.speed/'||bots.id) AS service_tier,CASE WHEN json_valid(preferences) THEN json_extract(preferences,'$.notifications') END AS notification_prefs FROM bots WHERE id NOT LIKE 'project:%' ORDER BY position,created,rowid",
             ),
             (
                 "chats",
-                &format!("{CHAT_ROWS} ORDER BY c.created,c.rowid") as &str,
+                &format!(
+                    "{CHAT_ROWS} WHERE (c.bot IS NULL OR c.bot NOT LIKE 'project:%') ORDER BY c.created,c.rowid"
+                ) as &str,
             ),
             (
                 "workspaces",
@@ -385,6 +542,10 @@ impl Store {
             ),
             ("jobs", "SELECT * FROM schedules ORDER BY id"),
             (
+                "projectJobs",
+                "SELECT c.id,c.bot,b.agent,b.project AS root FROM chats c JOIN bots b ON b.id=c.bot WHERE c.bot LIKE 'project:%' AND c.kind='chat'",
+            ),
+            (
                 "streams",
                 "SELECT s.* FROM streams s JOIN messages m ON m.id=s.message WHERE m.delivery='running'",
             ),
@@ -397,7 +558,7 @@ impl Store {
             ("deps", "SELECT * FROM deps"),
             (
                 "dispatches",
-                "SELECT id,item,worker,parent,origin,created,ended,state,exit_reason,progress_note,branch,substr(summary,1,120) AS summary,settled,acknowledged,kept,release_at FROM dispatches ORDER BY id DESC LIMIT 200",
+                "SELECT id,item,worker,parent,origin,created,ended,state,start_issue,ready,deadline,EXISTS(SELECT 1 FROM worker_rest w WHERE w.dispatch=dispatches.id) AS idle,exit_reason,progress_note,branch,parent_workspace,repository,worktree,placement,pull_request,substr(summary,1,120) AS summary,settled,acknowledged,kept,release_at FROM dispatches ORDER BY id DESC LIMIT 200",
             ),
             (
                 "suggestions",
@@ -409,7 +570,7 @@ impl Store {
             ),
             (
                 "executions",
-                "SELECT e.id,e.job,e.chat,e.message,e.slot,e.created,e.prompt,e.status,e.scheduled_for,m.delivery,m.error,m.purpose FROM executions e JOIN messages m ON m.id=e.message ORDER BY e.id DESC LIMIT 100",
+                "SELECT e.id,e.job,e.chat,e.message,e.slot,e.created,e.prompt,e.status,e.scheduled_for,m.delivery,m.error,m.purpose,CASE WHEN EXISTS (SELECT 1 FROM chats c WHERE c.id=e.chat AND c.bot LIKE 'project:%') THEN (SELECT substr(a.body,1,4000) FROM messages a WHERE a.chat=e.chat AND a.reply_to=e.message AND a.role='agent' ORDER BY a.id DESC LIMIT 1) END AS project_reply FROM executions e JOIN messages m ON m.id=e.message ORDER BY e.id DESC LIMIT 100",
             ),
             ("pending", PENDING_ROWS),
         ] {
@@ -431,6 +592,22 @@ impl Store {
             }
         }
         if !p.yes("rail") {
+            let github = self.features()?.github;
+            for row in out["executions"].as_array_mut().unwrap() {
+                if row["delivery"] == "failed" {
+                    row["runCard"] =
+                        json!(schedule::run_card(self, row.s("chat"), row.n("message"))?);
+                }
+            }
+            for row in out["dispatches"].as_array_mut().unwrap() {
+                if !github {
+                    row["pull_request"] = V::Null
+                }
+                if !row.s("branch").is_empty() {
+                    row["workspace_gone"] = json!(workers::gone(self, row.s("worktree")));
+                }
+            }
+            out["projects"] = projects::list(self)?;
             out["setups"]=json!(self.rows("SELECT chat,receipt,started,finished FROM workspace_setup WHERE chat IN (SELECT worker FROM dispatches WHERE worker IS NOT NULL)",[])?);
         }
         for g in out["gates"].as_array_mut().unwrap() {
@@ -478,18 +655,18 @@ impl Store {
             {
                 let file = files::browse(self, &json!({"bot":c["bot"],"parts":["SOUL.md"]}))
                     .unwrap_or_default();
-                let soul = file.s("text").replace("\r\n", "\n");
-                let summary = soul
-                    .split("\n\n")
-                    .map(str::trim)
-                    .find(|p| !p.is_empty() && !p.starts_with('#'))
-                    .unwrap_or_default();
-                out["persona"] = json!({"chat":id,"text":cut(summary,320)});
+                if let Some(summary) = homes::description(file.s("text")) {
+                    out["persona"] = json!({"chat":id,"text":cut(&summary,320)});
+                }
             }
         }
         peer::roster::annotate(self, &mut out["rooms"])?;
         out["servers"] = json!(servers::listed(self)?);
         out["workDefaults"] = catalog::defaults(self)?;
+        out["queueFollow"] = json!(self.has(
+            "SELECT 1 FROM settings WHERE name='follow.queue' AND value='1'",
+            []
+        )?);
         out["environmentId"] = json!(servers::identity(self)?);
         out["peerWorkers"] = json!(peer::worker_rows(self)?);
         if p.yes("editor") {
@@ -507,6 +684,7 @@ impl Store {
     }
     pub fn call(&self, op: &str, p: &V) -> Result<V> {
         match op {
+            "project.list" => return self.tx(false, || projects::list(self)),
             "lan.status" => return self.tx(false, || lan::status(self)),
             "lan.available" => return lan::available(p),
             "lan.history" => return self.tx(false, || lan::history(self, p)),
@@ -566,10 +744,13 @@ impl Store {
             "memory.draft" => return memory::draft(self, p),
             "template.parts" => {
                 let packages: V = serde_json::from_str(include_str!("../templates/packages.json"))?;
-                return packages
-                    .get(p.field("id", 128)?)
+                let key = p.field("id", 128)?;
+                let mut parts = packages
+                    .get(key)
                     .cloned()
-                    .context("テンプレートが見つかりません");
+                    .context("テンプレートが見つかりません")?;
+                parts["role"] = json!(catalog::template_role(key)?);
+                return Ok(parts);
             }
             "doctor" => return runtime::doctor(self),
             "recover" => return runtime::recover(self),
@@ -589,7 +770,7 @@ impl Store {
                     );
                 }
                 profile["sharedNames"] = json!(
-                    mcp::host(self)?
+                    mcp::shared(self, &profile)?
                         .as_object()
                         .unwrap()
                         .keys()
@@ -636,6 +817,15 @@ impl Store {
         if let Some(res) = local::read(self, op, p) {
             return res;
         }
+        if op == "local.again" {
+            schedule::claim_again(self, p)?;
+        }
+        if op == "message.retry" {
+            ensure!(
+                !self.has("SELECT 1 FROM executions WHERE message=?", params![p["id"]])?,
+                "実行カードから再送してください"
+            );
+        }
         // Finish an in-flight sync before acknowledging an execution switch.
         // Always acquire this lock before the SQLite write transaction.
         let switch = matches!(op, "mods.setEnabled" | "connection.set")
@@ -644,17 +834,13 @@ impl Store {
         let mut fx = Effects::default();
         let before = self.conn.total_changes();
         let mut result = self.tx(true, || {
-            let mut out = self.change(op,p,&mut fx)?;
-            if self.conn.total_changes()!=before {
-                mail::requests::reconcile(self,&mut fx)?;
+            let mut out = self.change(op, p, &mut fx)?;
+            if self.conn.total_changes() != before {
+                mail::requests::reconcile(self, &mut fx)?;
             }
             // Record the committed mutation together with the change, before any worker is woken.
-            if let Some(key) = p["_mutation"].as_str() {
-                out["requestId"]=json!(key);
-                if self.has("SELECT 1 FROM mutations WHERE request_id=? AND method GLOB 'orchestration.*'",[key])? {
-                    out["mutation"]=json!({"requestId":key,"replayed":false});
-                }
-                ensure!(self.exec("UPDATE mutations SET receipt=?, updated=? WHERE request_id=? AND receipt IS NULL",params![out,now(),key])?==1,"処理の受付を確認してください");
+            if op != "local.check" || !mail::waiting(p, &out) {
+                mail::commit(self, p, &mut out)?;
             }
             Ok(out)
         })?;
@@ -723,6 +909,24 @@ impl Store {
         match op {
             _ if op.starts_with("lan.") => return lan::change(self, op, p, fx),
             _ if op.starts_with("peer.") => return peer::change(self, op, p, fx),
+            "offer.answer" => return catalog::answer(self, p, fx),
+            "offer.create" => {
+                let chat = arguments::chat(self, p.field("callerSessionId", 300)?)?;
+                let c = self.chat(chat.as_str().context("会話を確認してください")?)?;
+                self.ready(&c)?;
+                ensure!(!self.has("SELECT 1 FROM messages WHERE chat=? AND delivery='running' AND purpose IN ('look','tidy')",[c.s("id")])?,"見回り中です");
+                return catalog::propose(self, &c, p);
+            }
+            "project.task" => return projects::task(self, p),
+            "project.save" | "project.remove" => return projects::change(self, op, p),
+            "mods.follow" => {
+                let queue = p["queue"].as_bool().context("送信方法を選んでください")?;
+                self.exec(
+                    "INSERT OR REPLACE INTO settings(name,value) VALUES('follow.queue',?)",
+                    [if queue { "1" } else { "0" }],
+                )?;
+                return Ok(json!({"queue":queue}));
+            }
             "mods.workDefaults" => return catalog::set_defaults(self, p),
             "connection.set" => return github::connection(self, p),
             "mods.setEnabled" => return features::set(self, p, fx),
@@ -747,6 +951,7 @@ impl Store {
                             "agent"
                                 | "launch"
                                 | "projectId"
+                                | "skillProjects"
                                 | "permission"
                                 | "muted"
                                 | "paused"
@@ -767,12 +972,22 @@ impl Store {
                 let permission = values.remove("permission");
                 if let Some(level) = &permission {
                     ensure!(
-                        matches!(level.as_str(), Some("standard" | "ask" | "read")),
+                        matches!(
+                            level.as_str(),
+                            Some(
+                                "standard"
+                                    | "ask"
+                                    | "read"
+                                    | "auto"
+                                    | "accept-edits"
+                                    | "full-access"
+                            )
+                        ),
                         "権限設定を確認してください"
                     );
                     values.insert(
                         "permissionMode".to_string(),
-                        if level == "ask" {
+                        if level != "standard" && level != "read" {
                             level.clone()
                         } else {
                             V::Null
@@ -835,8 +1050,30 @@ impl Store {
                 } else {
                     p
                 };
+                let requested;
+                let p = if !p["handOff"].is_null() {
+                    let mut normalized = p.clone();
+                    normalized["handOff"] = catalog::hand_off(&p["handOff"])?;
+                    requested = normalized;
+                    &requested
+                } else {
+                    p
+                };
                 let info = self.save_bot(p)?;
                 catalog::apply(self, p, &info, fx)?;
+                if p["bot"].is_null()
+                    && p.s("importFolder").is_empty()
+                    && p["fromShare"].is_null()
+                    && matches!(self.bot(info.s("bot"))?.s("agent"), "claude" | "codex")
+                    && !self.has("SELECT 1 FROM look_policy WHERE bot=?", [info.s("bot")])?
+                {
+                    schedule::local_change(
+                        self,
+                        "local.policy",
+                        &json!({"bot":info["bot"],"on":true}),
+                        fx,
+                    )?;
+                }
                 if p["newPreferences"].is_null() || p.get("editorUpdates").is_some() {
                     let mut patch = json!({});
                     for k in ["codeWork", "questions"] {
@@ -1067,6 +1304,7 @@ impl Store {
     pub fn profile(&self, b: V) -> Result<V> {
         let mut b = self.runtime_profile(b)?;
         let prefs: V = serde_json::from_str(b.s("preferences")).unwrap_or_default();
+        b["skillProjects"] = prefs["skillProjects"].clone();
         for k in ["codeWork", "questions"] {
             b[k] = prefs[k].clone();
         }
@@ -1171,10 +1409,7 @@ impl Store {
         let e = p.s("effort");
         ensure!(models::valid_effort(a, e), "推論量を確認してください");
         let perm = p["permission"].as_str().unwrap_or("standard");
-        ensure!(
-            matches!(perm, "standard" | "ask" | "read"),
-            "権限設定を確認してください"
-        );
+        ensure!(provider::permits(a, perm), "権限設定を確認してください");
         if perm == "read" {
             ensure!(
                 agents::readable(a),
@@ -1250,7 +1485,7 @@ impl Store {
             }
             // A change on the bot page replaces the Home and group choices.
             // An unrelated profile edit must leave that choice intact.
-            if old.s("permission") != perm || old.s("agent") != a {
+            if old.s("permission") != perm || old.s("agent") != a || p.yes("syncHomePermission") {
                 self.exec("DELETE FROM settings WHERE name IN (SELECT 'chat.permission/'||id FROM chats WHERE bot=? AND kind IN ('home','group'))",[id])?;
             }
             self.exec("UPDATE bots SET name=?,face=?,color=?,folder=?,project=?,agent=?,model=?,delegate=?,revision=revision+1 WHERE id=?", params![name, face, color, folder, project, a, model, delegate, id])?;
@@ -1260,15 +1495,30 @@ impl Store {
         } else {
             let id = uid();
             let home = homes::reserve(self, p["templateFolder"].as_str().unwrap_or(name), false)?;
-            self.exec("INSERT INTO bots(id,name,home,face,color,folder,project,agent,model,delegate,created,auto_tidy,stale_days) VALUES(?,?,?,?,?,?,?,?,?,?,?,1,5)", params![id, name, home.to_string_lossy(), face, color, folder, project, a, model, delegate, now()])?;
+            if !self.conn.is_autocommit() {
+                self.reserved.borrow_mut().push(home.clone());
+            }
+            self.exec("INSERT INTO bots(id,name,home,face,color,folder,project,agent,model,delegate,created,auto_tidy,stale_days,first_run) VALUES(?,?,?,?,?,?,?,?,?,?,?,1,5,1)", params![id, name, home.to_string_lossy(), face, color, folder, project, a, model, delegate, now()])?;
             fs::create_dir_all(home.join("memory"))?;
             fs::create_dir(home.join("skills"))?;
             for d in [".agents", ".claude"] {
                 fs::create_dir(home.join(d))?;
                 platform::symlink(Path::new("..").join("skills"), home.join(d).join("skills"))?;
             }
-            atomic(&home.join("SOUL.md"), role)?;
-            atomic(&home.join("MEMORY.md"), memory)?;
+            // A new blank home starts with directions. Never seed an existing file on edit.
+            let starter = homes::starter(name);
+            atomic(
+                &home.join("SOUL.md"),
+                if role.is_empty() { &starter } else { role },
+            )?;
+            atomic(
+                &home.join("MEMORY.md"),
+                if memory.is_empty() {
+                    memory::SEED
+                } else {
+                    memory
+                },
+            )?;
             let cid = self.new_chat(&self.bot(&id)?, "ホームチャット", "home", &V::Null)?;
             if let Some(key) = p["template"].as_str().filter(|s| !s.is_empty()) {
                 let catalog: V = serde_json::from_str(include_str!("../templates/packages.json"))?;
@@ -1287,22 +1537,23 @@ impl Store {
                     fs::copy(src.join(format!("{k}.md")), target.join("SKILL.md"))?;
                     fs::copy(src.join("LICENSE"), home.join("skills/LICENSE"))?;
                 }
+                package::write_setup(&home, &pkg["setup"])?;
                 for (i, j) in pkg["jobs"].as_array().unwrap().iter().enumerate() {
                     let mut job = j.clone();
                     job["chat"] = json!(cid);
-                    job["title"] = json!(format!("{} · 定期実行 {}", name, i + 1));
+                    job["title"] = pkg["setup"]["schedulesOff"][i].clone();
                     schedule::save(self, &job)?;
                 }
             }
             id
         };
         self.exec(
-            "UPDATE bots SET portrait=coalesce(?,portrait),outfit=coalesce(?,outfit),effort=?,permission=?,idle=?,follow=?,tools=? WHERE id=?",
-            params![p["portrait"], p["outfit"], e, perm, idle, if p["follow"] == "steer" { "steer" } else { "queue" }, tools, bid],
+            "UPDATE bots SET portrait=coalesce(?,portrait),outfit=coalesce(?,outfit),effort=?,permission=?,idle=?,follow=?,tool_epoch=tool_epoch+(tools<>?),tools=? WHERE id=?",
+            params![p["portrait"], p["outfit"], e, perm, idle, match p.s("follow"){"queue"=>"queue","steer"=>"steer",_=>"inherit"}, tools, tools, bid],
         )?;
         if p["host_mcp"].is_boolean() {
             self.exec(
-                "UPDATE bots SET host_mcp=? WHERE id=?",
+                "UPDATE bots SET host_mcp=?1,tool_epoch=tool_epoch+(host_mcp<>?1) WHERE id=?2",
                 params![p["host_mcp"], bid],
             )?;
         }
@@ -1315,27 +1566,7 @@ impl Store {
         Ok(json!({"bot":bid,"chat":home["id"]}))
     }
     pub fn journal(&self) -> Result<()> {
-        if !self.has("SELECT 1 FROM journal WHERE written=0", [])? {
-            return Ok(());
-        }
-        self.tx(true, || {
-            for r in self.rows("SELECT j.*,b.home FROM journal j JOIN bots b ON b.id=j.bot WHERE written=0 ORDER BY event", [])? {
-                let folder = Path::new(r.s("home")).join("memory/journal");
-                fs::create_dir_all(&folder)?;
-                ensure!(folder.resolved()?.starts_with(r.s("home")), "記憶の保存先を確認してください");
-                let d = schedule::local(r.n("created"), "")?;
-                let path = folder.join(format!("{:04}-{:02}.md", d.tm_year + 1900, d.tm_mon + 1));
-                ensure!(!path.is_symlink(), "記録先がリンクです");
-                let k = format!("<!-- bots-event:{} -->", r.n("event"));
-                let mut old = if path.exists() { fs::read_to_string(&path)? } else { String::new() };
-                if !old.contains(&k) {
-                    old.push_str(&format!("\n- {:04}-{:02}-{:02}  #{}  {}  {}  {}\n", d.tm_year + 1900, d.tm_mon + 1, d.tm_mday, r.n("item"), r.s("state"), r.s("title").split_whitespace().collect::<Vec<_>>().join(" "), k));
-                    atomic(&path, &old)?;
-                }
-                self.exec("UPDATE journal SET written=1 WHERE event=?", [r.n("event")])?;
-            }
-            Ok(())
-        })
+        items::journal::pending(self)
     }
 }
 pub fn hash(s: &str) -> String {

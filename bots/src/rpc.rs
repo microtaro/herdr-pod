@@ -249,6 +249,7 @@ impl GroupDelivery {
 
 struct Job {
     id: u64,
+    local_caller: Option<String>,
     method: String,
     params: V,
     out: Out,
@@ -311,7 +312,7 @@ impl Server {
                         if job.method == "worker.settings" {
                             return workers::set_preferences(&db, &job.params);
                         }
-                        call_owner(&db, &job.method, job.params)
+                        call_local(&db, &job.method, job.params, job.local_caller.as_deref())
                     }));
                     let failed = result.is_err();
                     let value = result.unwrap_or_else(|_| {
@@ -427,6 +428,7 @@ impl Server {
             let method = v.field("method", 160)?.to_owned();
             let job = Job {
                 id,
+                local_caller: v["localCaller"].as_str().map(str::to_owned),
                 method,
                 params: v["params"].take(),
                 out: tx.clone(),

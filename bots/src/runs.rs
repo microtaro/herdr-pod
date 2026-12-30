@@ -67,7 +67,97 @@ pub fn gates(db: &Store, p: &V) -> Result<V> {
     }
     Ok(json!({"runId":p["run"],"count":entries.len(),"gates":entries}))
 }
+const LEGACY: &str = "run_legacy_local";
+const UNBOUND: &str = "run_unbound";
+
+fn sort_id(v: &V) -> Result<i64> {
+    match v.as_str() {
+        Some(LEGACY) => Ok(-2),
+        Some(UNBOUND) => Ok(-1),
+        Some(raw) => raw
+            .parse::<i64>()
+            .ok()
+            .filter(|n| *n > 0)
+            .context("計画の番号を確認してください"),
+        _ => bail!("計画の番号を確認してください"),
+    }
+}
+
+pub fn list(db: &Store, p: &V) -> Result<V> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+    let take = if p["limit"].is_null() && p["before"].is_null() {
+        None
+    } else {
+        let count = if p["limit"].is_null() {
+            100
+        } else {
+            p.n("limit")
+        };
+        ensure!((1..=100).contains(&count), "計画の件数は1から100までです");
+        Some(count)
+    };
+    let bad = "計画の一覧の続きが不正です";
+    let (stamp, seq) = if let Some(cursor) = p["before"].as_str() {
+        ensure!(cursor.len() <= 512, bad);
+        let value: V = serde_json::from_slice(&B64.decode(cursor).context(bad)?).context(bad)?;
+        let iso = value["createdAt"].as_str().context(bad)?;
+        let stamp = db.one(
+            "SELECT CAST(round(unixepoch(?,'subsec')*1000) AS INTEGER) AS ms",
+            [iso],
+        )?["ms"]
+            .as_i64()
+            .context(bad)?;
+        ensure!(response::iso(stamp)? == iso, bad);
+        (stamp, sort_id(&value["id"])?)
+    } else if let Some(n) = p["before"].as_i64() {
+        // An existing Pod client may still hold a numeric cursor.
+        (
+            db.one("SELECT created FROM runs WHERE id=?", [n])?
+                .n("created"),
+            n,
+        )
+    } else {
+        ensure!(p["before"].is_null(), bad);
+        (i64::MAX, i64::MAX)
+    };
+    let mut rows=db.rows("WITH visible AS (
+       SELECT id AS seq,created,NULL AS special FROM runs WHERE (created,id)<(?1,?2)
+         AND (?3 IS NULL OR chat=?3 OR id IN (SELECT run FROM items WHERE chat=?3))
+       UNION ALL SELECT CASE id WHEN 'run_legacy_local' THEN -2 ELSE -1 END AS seq,created,id AS special
+         FROM mailbox_runs WHERE ?3 IS NULL AND (created,seq)<(?1,?2)
+       ORDER BY created DESC,seq DESC LIMIT ?4)
+       SELECT r.*,v.special,v.created AS created FROM visible v LEFT JOIN runs r ON r.id=v.seq
+       ORDER BY v.created DESC,v.seq DESC",params![stamp,seq,p["chat"],take.map_or(-1,|n|n+1)])?;
+    let more = take.is_some_and(|n| rows.len() > n as usize);
+    if more {
+        rows.pop();
+    }
+    for row in &mut rows {
+        let special = row.as_object_mut().unwrap().remove("special").unwrap();
+        if special.is_string() {
+            *row = json!({"id":special,"created":row["created"]});
+        }
+    }
+    let mut out = json!({"next":null,"nextCursor":null});
+    if more && let Some(row) = rows.last() {
+        let id = row["id"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| row["id"].to_string());
+        let key = json!({"createdAt":response::iso(row.n("created"))?,"id":id});
+        out["next"] = row["id"].clone();
+        out["nextCursor"] = json!(B64.encode(key.to_string()));
+    }
+    out["runs"] = V::Array(rows);
+    Ok(out)
+}
+
 pub fn show(db: &Store, p: &V) -> Result<V> {
+    if matches!(p.s("run"), LEGACY | UNBOUND) {
+        return Ok(
+            json!({"run":db.one("SELECT * FROM mailbox_runs WHERE id=?",params![p["run"]])?}),
+        );
+    }
     let id = p.n("run");
     let mut run = db.one("SELECT * FROM runs WHERE id=?", [id])?;
     let args = json!({"run":id,"all":true});
@@ -206,7 +296,7 @@ pub fn worker_brief(d: &V, text: &str, limit: i64) -> String {
         d.s("worker"),
         d.n("depth"),
         limit,
-    ) + "作業の結果は最後の応答で親に返してください。"
+    ) + "完了時は act で worker_done を1回送り、成果、未確認の点、成功か失敗かを親に報告して待機してください。"
         + REPORT_PATH
         + "\n\n"
         + text

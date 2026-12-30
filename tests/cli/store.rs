@@ -135,7 +135,11 @@ fn mcp_owner_check_and_cancel(t: &Lab) {
         "bots.tools.problems",
         json!({"botId":bot,"callerSessionId":b["chat"],"scope":"remote"}),
     );
-    assert_eq!(remote["problems"]["unsupported"]["kind"], "failed");
+    let urls = rows(&remote["servers"]);
+    let url = urls.iter().find(|v| v["name"] == "unsupported").unwrap();
+    assert_eq!(url["kind"], "remote");
+    assert_eq!(url["detail"], "localhost:1");
+    assert!(remote["problems"]["unsupported"].is_null());
     assert!(remote["problems"]["stall"].is_null());
     t.reject(
         "bots.tools.update",
@@ -170,7 +174,7 @@ fn mcp_owner_check_and_cancel(t: &Lab) {
     let tested = t.call("bots.tools.problems", json!({"botId":bot}));
     assert_eq!(tested["checked"], 1);
     assert_eq!(tested["problems"]["stdio"], V::Null);
-    assert_eq!(tested["problems"]["unsupported"]["kind"], "failed");
+    assert!(tested["problems"]["unsupported"].is_null());
 }
 
 fn home_independence_and_memory(t: &Lab) {
@@ -217,7 +221,10 @@ fn home_independence_and_memory(t: &Lab) {
         )["body"],
         "前回"
     );
-    assert_eq!(t.profile(&b["bot"])["memory"], "");
+    let other = t.profile(&b["bot"]);
+    assert!(text(&other["memory"]).starts_with("# Memory\n\nOne line per fact"));
+    assert_eq!(other["facts"], json!([]));
+    assert!(!text(&other["memory"]).contains("前回"));
     fs::write(root.join("SOUL.md"), "外部からの変更").unwrap();
     t.reject("bot.save", merge(refreshed, json!({"bot":a["bot"]})));
 }
@@ -670,8 +677,15 @@ fn all_template_packages(t: &Lab) {
     assert_eq!(packages.as_object().unwrap().len(), 24);
     for (key, payload) in packages.as_object().unwrap() {
         assert!(catalog.contains(&format!("\"id\": \"{key}\"")));
-        let b = t.call("bot.save", json!({"name":key,"template":key}));
+        let role = t.call("template.parts", json!({"id":key}))["role"].clone();
+        assert!(text(&role).contains("## Never"));
+        let b = t.call("bot.save", json!({"name":key,"template":key,"role":role}));
         let p = t.profile(&b["bot"]);
+        let setup: V = serde_json::from_slice(
+            &fs::read(path(&p["home"]).join("import/shared-setup.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(setup, payload["setup"]);
         let mut skills = rows(&payload["skills"])
             .iter()
             .map(text)
@@ -691,8 +705,12 @@ fn all_template_packages(t: &Lab) {
         }
     }
     let s = t.snapshot();
-    assert_eq!(rows(&s["jobs"]).len(), 16);
-    assert!(rows(&s["jobs"]).iter().all(|job| job["enabled"] == 0));
+    let template_jobs: Vec<_> = rows(&s["jobs"])
+        .iter()
+        .filter(|j| j["kind"] != "look")
+        .collect();
+    assert_eq!(template_jobs.len(), 16);
+    assert!(template_jobs.iter().all(|job| job["enabled"] == 0));
 }
 
 fn invalid_cron(t: &Lab) {

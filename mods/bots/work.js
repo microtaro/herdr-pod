@@ -1,11 +1,13 @@
 import { otherBots, askLabel } from "./remote-members.js";
+import { permissionChoices } from "./launch-options.js";
 import { threadSwitch } from "./thread-tabs.js";
+import { projectHome } from "./projects.js";
 import { openSchedule } from "./automation-editor.js";
 import { rightFrame, fileList, chatList } from "./panel-tabs.js";
 import { groupFace, groupMembers } from "./groups.js";
 import { div } from "gpui-kit";
 import { modelPicker } from "./model-picker.js";
-import { itemWalk, workerNote, workerSummary } from "./work-view.js";
+import { itemWalk, workerNote, workerSummary, workerActivity } from "./work-view.js";
 import { statusControl } from "./snooze.js";
 import { commentFiles, openComment, submitComment } from "./item-comment.js";
 
@@ -42,9 +44,26 @@ import {
   theme,
 } from "./ui.js";
 
+function workerRepo(v, bot, project) {
+  const entries =
+    v.data.projects?.find((x) => x.root === project)?.members.filter((m) => m.git !== false) || [];
+  const repo = entries.find(
+    (m) => m.path === v.workerRepo?.path && v.workerRepo.bot === bot.id && v.workerRepo.project === project,
+  );
+  return { entries, repo };
+}
 function worktreeFields(v, i, bot, chat, project) {
   const section = col(5).child(small(project)).child(field(i.baseBranch)).child(field(i.branchName));
   if (!bot) return section;
+  const { entries, repo } = workerRepo(v, bot, project);
+  for (const m of entries)
+    section.child(
+      button("worker-repo-" + m.path, ((repo?.path || project) === m.path ? "✓ " : "") + m.name, () => {
+        v.workerRepo = { bot: bot.id, project, path: m.path };
+        i.baseBranch.set_value(m.startRef || m.baseBranch || "");
+        v.setupReview = null;
+      }).tooltip(m.path),
+    );
   const target = { bot: bot.id, chat };
   const review = v.setupReview?.chat === chat ? v.setupReview.data : null;
   section.child(
@@ -117,9 +136,10 @@ export function workerDock(v, body) {
   const saved = (v.data.dispatches || []).filter((d) => d.worker && d.parent === parent);
   const updates = v.workerUpdates?.parent === parent ? v.workerUpdates : null;
   // Both the initial snapshot and the subscription include historical entries.
-  const all = (updates ? updates.rows(saved) : saved).filter(
-    (d) => !["stopped", "abandoned"].includes(d.state) && d.exit_reason !== "operator_close",
-  );
+  const stored = new Map(saved.map((d) => [String(d.id), d]));
+  const all = (
+    updates ? updates.rows(saved).map((d) => ({ ...stored.get(String(d.id)), ...d })) : saved
+  ).filter((d) => !["stopped", "abandoned"].includes(d.state) && d.exit_reason !== "operator_close");
   const visible = all.filter((d) => !d.acknowledged);
   if (!visible.length && !v.dock) return;
   const pending = new Set(updates?.pending);
@@ -172,6 +192,7 @@ function workerCards(v, pane, all, updates) {
     const k = "worker-" + d.id + "-";
     const key = { id: d.id, settled: d.settled, worker: d.worker };
     const state =
+      workerActivity(d) ||
       {
         running: "実行中",
         stopped: "停止",
@@ -194,7 +215,21 @@ function workerCards(v, pane, all, updates) {
       .child(small(c.agent + "　" + state + (c.closed ? "　閉じた会話" : "")));
     if (updates?.pending.has(String(d.id))) box.child(small("操作の承認待ち"));
     if (d.progress_note) box.child(small(d.progress_note));
-    if (d.branch) box.child(small("Git  " + d.branch));
+    if (d.workspace_gone) box.child(small("作業場所は削除されています。", theme().blocked));
+    if (d.branch)
+      box.child(
+        small((d.parent_workspace ? "↳ 子" : "独立") + "　Git  " + d.branch).tooltip(
+          d.parent_workspace || d.worktree || d.branch,
+        ),
+      );
+    if (d.pull_request && v.data.features?.github) {
+      const pr = JSON.parse(d.pull_request);
+      box.child(
+        button("worker-pr-" + d.id, (pr.draft ? "Draft " : "") + "PR #" + pr.number + "  " + pr.title, (c) =>
+          c.open_url(pr.url),
+        ),
+      );
+    }
     const check = v.data.setups?.find((row) => row.chat === c.id);
     if (check) {
       const receipt = JSON.parse(check.receipt);
@@ -461,7 +496,7 @@ function plans(v, pane) {
                 "run-workers",
                 "Worker に分けて実行　最大 " + r.concurrency + " 件",
                 (cx) =>
-                  v.request(cx, "orchestration.run", {
+                  v.request(cx, "orchestration.coordinatorStart", {
                     from: r.chat,
                     expectedRun: r.id,
                     spec: r.title,
@@ -715,7 +750,9 @@ function panelHeader(v, pane) {
 function jobRows(v, pane) {
   if (v.room || v.data.features?.automations === false) return;
   const b = v.bot;
-  const jobs = v.data.jobs.filter((j) => v.data.chats.some((c) => c.bot === b.id && c.id === j.chat));
+  const jobs = v.data.jobs.filter(
+    (j) => j.kind !== "look" && v.data.chats.some((c) => c.bot === b.id && c.id === j.chat),
+  );
   pane.child(
     row()
       .mt(12)
@@ -982,6 +1019,7 @@ function list(v, pane) {
   )
     plans(v, pane);
   jobRows(v, pane);
+  if (!v.room && !v.offline) projectHome(v, pane, b);
   return pane;
 }
 
@@ -1223,17 +1261,26 @@ function detail(v, pane, x) {
   for (const req of data.requests?.filter((r) => r.item === x.id) || []) {
     const by = data.chats.find((c) => c.id === req.chat);
     const choice = JSON.parse(req.placement_args || "{}");
+    const access = permissionChoices(req.agent).find(([key]) => key === choice.permission);
     const place = choice.worktree || (req.project ? "new-child" : "current");
     const folder =
       place === "current"
         ? "同じ作業場所を使います。\n" + (by?.cwd || req.project)
         : place === "new-child" || place === "new-top-level"
-          ? req.project + " の " + (choice.baseBranch || "HEAD") + " から作業用ブランチを作成します。"
+          ? (choice.outside ? "プロジェクト外のリポジトリです。\n" : "") +
+            (choice.repo || req.project) +
+            " の " +
+            (choice.baseBranch || "HEAD") +
+            " から作業用ブランチを作成します。"
           : "指定の作業場所を使います。\n" + place;
     pane.child(
       card()
         .child(small((by?.kind === "worker" ? by.title + " からの" : "") + "Worker の提案", theme().blocked))
         .child(title(req.title))
+        .when(!!choice.permission, (el) => el.child(small("権限　" + (access?.[1] || choice.permission))))
+        .when(place === "new-child" || place === "new-top-level", (el) =>
+          el.child(small(place === "new-child" ? "子ワークツリー" : "独立したワークツリー")),
+        )
         .child(div().child(req.body))
         .child(small([req.agent, req.model, choice.effort].filter(Boolean).join("　")))
         .child(small(folder))
@@ -1284,7 +1331,14 @@ function detail(v, pane, x) {
       ).tooltip(link.target),
     );
   }
-  const related = data.chats.filter((c) => c.id === x.chat || c.item === x.id);
+  pane.child(
+    button("go-item-chat", "チャットを開く", (cx) =>
+      v.request(cx, "bots.items.chatOpenTarget", { item: x.id }, (r, c) => {
+        if (r.sessionId) v.select(c, r.sessionId, x.id);
+      }),
+    ),
+  );
+  const related = data.chats.filter((c) => !c.closed && (c.id === x.chat || c.item === x.id));
   for (const c of related)
     pane.child(button("thread-" + c.id, clip("↳  " + c.title), (cx) => v.select(cx, c.id, x.id), "raised"));
   if (!x.personal && x.state === "planned")
@@ -1453,6 +1507,10 @@ function detail(v, pane, x) {
                     agent: v.workerAgent || bot.agent,
                     model: i.workerModel.value().trim() || undefined,
                     worktree: project ? v.workerPlacement || "current" : "current",
+                    repo:
+                      project && v.workerPlacement !== "current"
+                        ? workerRepo(v, bot, project).repo?.path
+                        : undefined,
                     setup: project && v.workerPlacement !== "current" ? v.setupMode || "inherit" : undefined,
                     baseBranch:
                       project && v.workerPlacement !== "current"

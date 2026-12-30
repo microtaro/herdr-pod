@@ -3,8 +3,8 @@
 use super::*;
 
 pub const ALL: &[&str] = &[
-    "codex",
     "claude",
+    "codex",
     "agy",
     "grok",
     "opencode",
@@ -30,6 +30,15 @@ pub const ALL: &[&str] = &[
     "dsh",
     "qoder-cn",
 ];
+// Antigravity stays third in the catalog, but follows Pi when choosing a default.
+pub fn priority(a: &str) -> usize {
+    let index = |id| ALL.iter().position(|&k| k == id).unwrap_or(ALL.len());
+    if a == "agy" {
+        index("pi") * 2 + 1
+    } else {
+        index(a) * 2
+    }
+}
 pub fn acp(a: &str) -> bool {
     !matches!(a, "codex" | "claude" | "pi") && ALL.contains(&a)
 }

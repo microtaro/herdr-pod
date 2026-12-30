@@ -28,7 +28,7 @@ export const eventNames = {
   assign: "担当変更",
   send: "依頼",
 };
-export const faces = "A1 B1 D1 E1 F1 G1 H1 H2 I1 J1 K2 L2 M1 N1 O1 P3 Q1 R3 S2 T1".split(" ");
+export const faces = "A1 B1 D1 E1 F1 G1 H1 H2 I1 J1 K2 L2 M1 N1 O1 P3 Q1 R3 T1".split(" ");
 /** @type {Array<`#${string}`>} */
 export const colors = [
   "#b3dbf4",
@@ -128,6 +128,13 @@ export function groupMessageId() {
     const digit = Math.floor(Math.random() * 16);
     return (key === "x" ? digit : (digit & 3) | 8).toString(16);
   });
+}
+
+export function sendAgainTarget(row) {
+  const card = row.runCard;
+  if (!row.chat || row.delivery !== "failed" || !card?.notStarted || card.resent || !card.execution)
+    return null;
+  return { sessionId: row.chat, runId: String(card.execution) };
 }
 
 // rooms::post stores an unaddressed post on the first seat for history only.

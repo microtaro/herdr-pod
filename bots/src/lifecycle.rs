@@ -86,12 +86,15 @@ pub fn record(db: &Store, c: &V, d: &V, kind: &str, p: &V, fx: &mut Effects) -> 
     let source = c.s("id");
     let receiver = mail::delivery::receiver(db, d)?;
     let parent = receiver.as_str();
+    // The report is a new envelope but still answers this worker's brief.
+    // A room may subsequently bind it to the parent's actual room request.
+    let brief = db.rows("SELECT root FROM messages WHERE chat=? AND item=? AND purpose='worker' AND role='owner' ORDER BY id DESC LIMIT 1",params![source,d["item"]])?.pop().map(|row|row["root"].clone());
     let outbound = db.add(
         source,
         "outgoing",
         body,
         false,
-        &json!({"item":d["item"],"purpose":kind}),
+        &json!({"item":d["item"],"purpose":kind,"root":brief}),
     )?;
     let m = db.one("SELECT * FROM messages WHERE id=?", [outbound])?;
     let role = if done && failed {
@@ -107,7 +110,7 @@ pub fn record(db: &Store, c: &V, d: &V, kind: &str, p: &V, fx: &mut Effects) -> 
         role,
         body,
         wake,
-        &json!({"source":source,"reply_to":outbound,"item":d["item"],"purpose":kind}),
+        &json!({"source":source,"reply_to":outbound,"root":brief,"item":d["item"],"purpose":kind}),
     )?;
     if done && wake {
         group::inbox::report(db, parent, d.n("id"), mid)?;

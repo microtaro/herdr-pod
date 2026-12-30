@@ -119,6 +119,11 @@ pub(super) fn enrich(db: &Store, items: &mut [V], summary: bool) -> Result<()> {
         } else {
             V::Null
         };
+        for k in ["description", "doneMeans"] {
+            if row.s(k).is_empty() {
+                row[k] = V::Null;
+            }
+        }
         if summary {
             if !row.s("description").is_empty() {
                 row["descriptionSnippet"] = json!(cut(

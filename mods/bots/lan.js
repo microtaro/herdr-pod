@@ -2,22 +2,31 @@ import { div } from "gpui-kit";
 import { openOverlay } from "herdr";
 import { dateTime } from "./model.js";
 import { row, card, line, clip, fill, title, button, small, form, theme, avatar } from "./ui.js";
-import { consultationBots, localQuestion, reviewMessage, confirmedMessage, partnerCode } from "./lan-review.js";
+import {
+  consultationBots,
+  localQuestion,
+  reviewMessage,
+  confirmedMessage,
+  partnerCode,
+  addressedBot,
+  decisionParams,
+  shareChange,
+} from "./lan-review.js";
 
-export function openLan(v, botId) {
+export function openLan(v, botId, lanContact) {
   openOverlay({
     kind: "dialog",
     mod: "bots",
     width: 826,
     height: 682,
-    props: { section: "lan", initialHost: v.host.key, botId },
+    props: { section: "lan", initialHost: v.host.key, botId, lanContact },
   });
 }
 
 function model(v) {
   return (v.lan ||= {
-    screen: "list",
-    peer: "",
+    screen: v.fleet.lanContact ? "history" : "list",
+    peer: v.fleet.lanContact || "",
     bot: v.fleet.shortcutId || "",
     before: 0,
     version: 0,
@@ -315,7 +324,7 @@ function contactList(v, s, list) {
   );
   if (!status.contacts.length)
     list.child(small("自分のコードを渡し、相手から受け取ったコードを登録してください。"));
-  for (const peer of status.contacts) {
+  for (const peer of [...status.contacts].sort((a, b) => Number(!!b.unread) - Number(!!a.unread))) {
     const name =
       peer.name +
       (peer.unread ? "  ·  未読 " + peer.unread : "") +
@@ -361,10 +370,147 @@ function contactList(v, s, list) {
 }
 function compose(v, s, mail, body = "") {
   s.mail = mail || null;
+  s.target = null;
   v.inputs.lanBody.set_value(body);
   go(s, "compose");
   v.inputs.lanBody.focus();
 }
+function shareList(s, peer, list) {
+  list
+    .child(title("ボットの共有"))
+    .child(small(peer.name + " に、選んだボットの名前だけを表示します。依頼は毎回あなたが確認します。"));
+  if (!peer.addressing) list.child(small("相手も指名対応版を使うと、次の接続時に共有が反映されます。"));
+  const bots = [...(s.status.localBots || [])].sort(
+    (a, b) => Number(b.id === s.bot) - Number(a.id === s.bot),
+  );
+  if (!bots.length) list.child(small("この実行先にボットがありません。"));
+  for (const b of bots) {
+    const shared = peer.shares?.some((item) => item.bot === b.id);
+    if (b.archived && !shared) continue;
+    const item = row(6)
+      .child(clip(b.name).font_semibold())
+      .child(small(b.agent))
+      .child(small(shared ? "共有中" : "非公開"));
+    if (!b.available) item.child(small("受付停止中"));
+    if (shared || b.available)
+      item.child(
+        action(
+          s,
+          "share-" + b.id,
+          shared ? "共有を解除" : "共有する",
+          () => {
+            s.change = shareChange(peer, b, !shared);
+            go(s, "share-review");
+          },
+          shared ? "warn" : "raised",
+        ),
+      );
+    list.child(card().child(item));
+  }
+}
+
+function confirmShare(v, s, list) {
+  const p = s.change;
+  const label = p.enabled ? "この相手に共有" : "共有を解除";
+  list.child(
+    card()
+      .child(title(p.name + "　→　" + p.review.name))
+      .child(
+        small(
+          p.enabled
+            ? "この相手だけが、このボットを指名できます。会話やファイルは共有されません。"
+            : "この相手からの新しい指名と、確認待ちの依頼を取り消します。すでに許可した作業は続きます。",
+        ),
+      )
+      .child(
+        action(
+          s,
+          "save-share",
+          label,
+          (c) =>
+            mutate(v, c, "share", p, () => {
+              go(s, "share");
+              s.info = p.enabled ? "次の接続で相手の宛先に表示されます。" : "共有を解除しました。";
+            }),
+          p.enabled ? "primary" : "warn",
+        ),
+      ),
+  );
+}
+
+function targetList(s, peer, list) {
+  const targets = peer.targets || [];
+  const choices = row(4).flex_wrap();
+  const option = (b) => {
+    const selected = b ? s.target?.id === b.id && s.target?.name === b.name : !s.target;
+    const name = b ? "Bot · " + b.name : "本人";
+    choices.child(
+      action(
+        s,
+        "target-" + (b?.id || "person"),
+        (selected ? "✓ " : "") + name,
+        () => {
+          s.target = b && { id: b.id, name: b.name };
+        },
+        selected ? "selected" : "raised",
+      ),
+    );
+  };
+  option(null);
+  for (const b of targets) option(b);
+  list.child(title("宛先")).child(choices);
+  if (s.target && !targets.some((t) => t.id === s.target.id && t.name === s.target.name))
+    list.child(small("選んだ宛先は現在使えません。選び直してください。", theme().blocked));
+  else if (!targets.length)
+    list.child(
+      small(
+        peer.addressing
+          ? "相手が共有中のボットはありません。"
+          : "相手のボットはまだ確認できません。本人宛てに送れます。",
+      ),
+    );
+  else if (s.target) list.child(small("相手が本文を確認して許可すると、指定したボットに届きます。"));
+}
+
+function reviewRequest(v, s, peer, list) {
+  const m = s.mail;
+  const b = addressedBot(peer, m, s.status.localBots);
+  const box = card()
+    .child(title(peer.name + "　→　" + m.recipient_name))
+    .child(div().child(m.body))
+    .child(line());
+  if (m.decision !== "pending") {
+    list.child(box.child(small("この依頼の確認は完了しています。")));
+    return;
+  }
+  if (b?.available) {
+    if (b.name !== m.recipient_name) box.child(small("このボットの現在の名前は " + b.name + " です。"));
+    box.child(small("許可すると、上の本文を " + b.name + " の新しい会話で読み取り専用で実行します。"));
+  } else {
+    box.child(small("指定されたボットは現在使えません。", theme().blocked));
+  }
+  box.child(
+    small("許可または見送りだけを相手に知らせます。回答は自分だけに表示され、返信は別に確認します。"),
+  );
+  const decide = (accept) =>
+    action(
+      s,
+      accept ? "accept" : "decline",
+      accept ? "今回だけ許可" : "見送る",
+      (c) => {
+        const p = decisionParams(peer, m, b, accept);
+        mutate(v, c, accept ? "accept" : "decline", p, () => {
+          go(s, "history");
+          s.info = accept ? b.name + " に依頼しました。" : "今回は見送りました。";
+        });
+      },
+      accept ? "primary" : "quiet",
+    );
+  const actions = row().child(fill()).child(decide(false));
+  if (b?.available) actions.child(decide(true));
+  list.child(box.child(actions));
+}
+
 function history(v, s, peer, list, canAsk) {
   const head = row()
     .flex_none()
@@ -384,6 +530,8 @@ function history(v, s, peer, list, canAsk) {
         "raised",
       ),
     );
+  if (peer.enabled && s.status.localBots)
+    head.child(action(s, "shares", "ボットの共有", () => go(s, "share"), "raised"));
   if (peer.enabled) head.child(action(s, "new", "＋ 新しい依頼", () => compose(v, s), "primary"));
   list.child(head);
   if (s.before)
@@ -408,9 +556,35 @@ function history(v, s, peer, list, canAsk) {
         .child(small(dateTime(m.created)))
         .child(small(names[m.state], m.state === "unread" ? theme().foreground : theme().muted)),
     );
+    if (m.recipient) {
+      const label = {
+        pending: "確認待ち",
+        accepted: "今回のみ許可",
+        declined: "見送り",
+        unavailable: "宛先無効",
+      };
+      const state = label[m.decision] || (m.state === "delivered" ? "相手の確認待ち" : "");
+      panel.child(small("宛先　" + m.recipient_name + (state ? "　·　" + state : "")));
+    }
     if (m.reply) panel.child(small("↩ " + (m.context || "以前のメッセージ")));
     panel.child(div().child(m.body));
     if (m.incoming && peer.enabled) {
+      if (m.decision === "pending") {
+        panel.child(
+          action(
+            s,
+            "review-" + m.seq,
+            "依頼を確認",
+            () => {
+              s.mail = m;
+              go(s, "decision");
+            },
+            "primary",
+          ),
+        );
+        list.child(panel);
+        continue;
+      }
       if (m.chat) {
         panel.child(line()).child(small((m.bot || "ボット") + " · 自分だけに表示"));
         if (m.answer) panel.child(div().child(m.answer));
@@ -425,7 +599,7 @@ function history(v, s, peer, list, canAsk) {
             mutate(v, c, "read", { contact: peer.id, id: m.id }),
           ),
         );
-      if (!m.chat && canAsk)
+      if (!m.chat && !m.recipient && canAsk)
         controls.child(
           action(
             s,
@@ -549,7 +723,8 @@ export function lanPage(v, list) {
           return;
         }
         if (s.screen === "preview") return go(s, "compose");
-        if (["compose", "ask"].includes(s.screen)) return go(s, "history");
+        if (s.screen === "share-review") return go(s, "share");
+        if (["compose", "ask", "share", "decision"].includes(s.screen)) return go(s, "history");
         s.peer = "";
         s.before = 0;
         s.mail = null;
@@ -560,13 +735,15 @@ export function lanPage(v, list) {
   header.child(title(peer?.name || "LAN の依頼"));
   if (s.busy) header.child(small("処理中…"));
   const canAsk = consultationBots(v.data).length > 0;
-  list.child(header).child(
-    small(
-      canAsk
-        ? "受信は本人が確認します。ボットへの依頼も相手への返信も、自動では行いません。"
-        : "ボットがいなくても、依頼や返信を手入力で送れます。送信前に本文を確認します。",
-    ),
-  );
+  list
+    .child(header)
+    .child(
+      small(
+        canAsk
+          ? "受信は本人が確認します。ボットへの依頼も相手への返信も、自動では行いません。"
+          : "ボットがいなくても、依頼や返信を手入力で送れます。送信前に本文を確認します。",
+      ),
+    );
   if (s.error || s.loadError) list.child(small(s.error || s.loadError, theme().blocked));
   if (s.info) list.child(small(s.info));
   if (!status || s.loadError) return;
@@ -580,7 +757,7 @@ export function lanPage(v, list) {
           small(
             op === "trim"
               ? "最新100件を残し、既読・送信済み・送信取消の古い本文を削除します。自分のボットの会話は残ります。"
-              : "新たな配達を停止し、送信待ちを取り消します。すでに相手に届いた文は回収できません。",
+              : "ボットの共有を解除し、確認待ちの指名と送信待ちを取り消します。すでに相手に届いた文は回収できません。",
           ),
         )
         .child(
@@ -611,16 +788,20 @@ export function lanPage(v, list) {
   if (!peer) return;
   if (s.screen === "history") return history(v, s, peer, list, canAsk);
   if (!peer.enabled) return;
+  if (s.screen === "share") return shareList(s, peer, list);
+  if (s.screen === "share-review") return confirmShare(v, s, list);
+  if (s.screen === "decision") return reviewRequest(v, s, peer, list);
   if (s.screen === "ask") return privateChat(v, s, peer, list);
   if (s.screen === "compose") {
     if (s.mail) list.child(card().child(small("返信元")).child(div().child(s.mail.body)));
+    else targetList(s, peer, list);
     list.child(form("送信する本文 · " + peer.name, v.inputs.lanBody, 6)).child(
       action(
         s,
         "preview",
         "送信内容を確認",
         () => {
-          const review = reviewMessage(peer, s.mail, v.inputs.lanBody.value());
+          const review = reviewMessage(peer, s.mail, v.inputs.lanBody.value(), s.target);
           go(s, "preview");
           s.review = review;
         },
@@ -630,7 +811,14 @@ export function lanPage(v, list) {
   } else if (s.screen === "preview") {
     list.child(
       card()
-        .child(title("送信先　" + s.review.name))
+        .child(
+          title(
+            "送信先　" +
+              s.review.name +
+              "　→　" +
+              (s.review.params.recipientName ? "Bot · " + s.review.params.recipientName : "本人"),
+          ),
+        )
         .child(div().child(s.review.params.body))
         .child(line())
         .child(small("上の本文だけを送ります。接続できない間は送信待ちになります。"))

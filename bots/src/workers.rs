@@ -1,6 +1,7 @@
 //! Resolve ownership, placement and retry preferences before launching an hc
 //! terminal. A timeout is for launch readiness, never the model's answer.
 use super::*;
+pub(crate) mod rest;
 
 const START_TIMEOUT_MS: i64 = 60_000;
 
@@ -24,7 +25,8 @@ pub fn retry_launch(db: &Store, c: &V, m: &V) -> Result<()> {
     ensure!(
         c["item"] == m["item"]
             && db.exec(
-                "UPDATE dispatches SET deadline=?1, ready=NULL
+                "UPDATE dispatches SET deadline=?1, ready=NULL,start_issue=NULL,
+                 start_facts=json_remove(start_facts,'$.terminal','$.unknown','$.options.runtime')
                  WHERE worker=?2 AND item=?3 AND id=(SELECT max(id) FROM dispatches WHERE worker=?2)
                    AND NOT EXISTS (SELECT 1 FROM dispatches next WHERE next.retry_of=dispatches.id)",
                 params![now() + START_TIMEOUT_MS, c["id"], m["item"]],
@@ -215,6 +217,13 @@ pub(super) fn operator_close(db: &Store, c: &V, fx: &mut Effects) -> Result<()> 
     Ok(())
 }
 
+// Only a missing direct child of this host's reachable worktree directory
+// is known to be gone. A disconnected or inaccessible mount is inconclusive.
+pub fn gone(db: &Store, cwd: &str) -> bool {
+    let path = Path::new(cwd);
+    let parent = db.root.join("worktrees");
+    path.parent() == Some(&parent) && parent.is_dir() && matches!(path.try_exists(), Ok(false))
+}
 pub(super) fn git(project: &Path, args: &[&str]) -> Result<String> {
     let v = Command::new("git")
         .arg("-C")
@@ -228,6 +237,27 @@ pub(super) fn git(project: &Path, args: &[&str]) -> Result<String> {
         cut(&String::from_utf8_lossy(&v.stderr), 400)
     );
     Ok(String::from_utf8(v.stdout)?.trim().to_owned())
+}
+pub(super) fn repo_path(db: &Store, bot: &str, default: &str, selector: &str) -> Result<PathBuf> {
+    let id = selector.strip_prefix("id:").unwrap_or(selector);
+    ensure!(!id.is_empty(), "リポジトリを指定してください");
+    let dir = if id == bot {
+        PathBuf::from(default)
+    } else if Path::new(id).is_absolute() {
+        PathBuf::from(id)
+    } else if let Some(member) = projects::member(db, default, id)? {
+        PathBuf::from(member.s("path"))
+    } else {
+        PathBuf::from(
+            db.one("SELECT project FROM bots WHERE id=?1 OR name=?1", [id])?
+                .s("project"),
+        )
+    };
+    ensure!(
+        dir.is_absolute() && dir.is_dir(),
+        "指定したリポジトリが見つかりません"
+    );
+    dir.resolved().context("リポジトリを確認してください")
 }
 pub fn placement(db: &Store, parent: &V, input: &V, p: &V) -> Result<(PathBuf, String)> {
     let place = p["worktree"].as_str().unwrap_or("new-child");
@@ -246,22 +276,22 @@ pub fn placement(db: &Store, parent: &V, input: &V, p: &V) -> Result<(PathBuf, S
             let candidate=db.one("SELECT cwd FROM chats WHERE bot=?1 AND (id=?2 OR cwd=?2) UNION SELECT folder FROM workspaces w JOIN chats c ON c.id=w.chat WHERE c.bot=?1 AND w.space=?2 UNION SELECT project FROM bots WHERE id=?1 AND project=?2 AND project!=''",params![parent["bot"],selector])?;
             PathBuf::from(candidate.s("cwd"))
         };
+        if let Some(expected) = p["cwd"].as_str() {
+            ensure!(
+                dir.resolved()? == Path::new(expected),
+                "承認した作業先が変わりました"
+            );
+        }
         ensure!(dir.is_dir(), "元の作業場所が見つかりません");
         return Ok((dir.resolved()?, String::new()));
     }
-    let project = if let Some(repo) = p["repo"].as_str() {
-        let selector = repo.strip_prefix("id:").unwrap_or(repo);
-        if selector == parent.s("bot") {
-            PathBuf::from(input.s("project"))
-        } else if Path::new(selector).is_absolute() {
-            PathBuf::from(selector)
-        } else {
-            let b = db.one(
-                "SELECT project FROM bots WHERE id=?1 OR name=?1",
-                [selector],
-            )?;
-            PathBuf::from(b.s("project"))
-        }
+    let project = if !p["repo"].is_null() {
+        repo_path(
+            db,
+            parent.s("bot"),
+            input.s("project"),
+            p.field("repo", 4096)?,
+        )?
     } else {
         PathBuf::from(
             input
@@ -273,7 +303,20 @@ pub fn placement(db: &Store, parent: &V, input: &V, p: &V) -> Result<(PathBuf, S
         project.is_absolute() && project.is_dir(),
         "リポジトリを確認してください"
     );
-    let base = p["baseBranch"].as_str().unwrap_or("HEAD");
+    let linked = if p["baseBranch"].is_null() && !input.s("project").is_empty() {
+        projects::member(
+            db,
+            input.s("project"),
+            project.to_str().context("作業先が不正です")?,
+        )?
+        .unwrap_or_default()
+    } else {
+        V::Null
+    };
+    let base = p["baseBranch"]
+        .as_str()
+        .or_else(|| linked["startRef"].as_str().filter(|s| !s.is_empty()))
+        .unwrap_or("HEAD");
     ensure!(
         !base.starts_with('-') && !base.contains(['\0', '\n', '\r']),
         "開始ブランチが違います"
@@ -387,6 +430,32 @@ pub fn child_depth(db: &Store, parent: &V) -> Result<i64> {
     );
     Ok(active.n("depth") + 1)
 }
+// Keep the requested launch separate from the settings actually selected
+// for this chat. A later edit, retry or reuse must not rewrite its history.
+fn start_options(p: &V, chat: &V, bot: &V, timeout: i64, created: bool) -> V {
+    let string = |v: &V| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    let agent = |v: &V| {
+        if v == "agy" {
+            Some("antigravity".to_owned())
+        } else {
+            string(v)
+        }
+    };
+    let chosen = provider::settings(chat, bot, &V::Null);
+    let requested = json!({"agent":agent(&p["agent"]),"model":string(&p["model"]),"effort":string(&p["effort"])});
+    let effective = json!({"agent":agent(&chat["agent"]),"model":string(&chosen["model"]),"effort":string(&chosen["effort"])});
+    let explicit = string(&p["setup"]);
+    json!({
+        "worktree":p["worktree"].as_str().unwrap_or("new-child"),
+        "mode":{"mode":"structured","preferred":"structured","reason":"chat_lineage","detail":"Bot の会話から起動した Worker は専用の会話で作業します。"},
+        "resolvedWorktreeId":if created {V::Null} else {chat["cwd"].clone()},
+        "name":string(&p["name"]),"repo":string(&p["repo"]),"baseBranch":string(&p["baseBranch"]),
+        "terminal":string(&p["terminal"]),"agent":effective["agent"],"launch":{"requested":requested,"effective":effective},
+        "timeoutMs":timeout,
+        "setup":if created {explicit.as_deref().unwrap_or("run")} else {"not_applicable"},
+        "setupSource":if !created {"existing_worktree"} else if explicit.is_some() {"explicit_request"} else {"orchestration_default"}
+    })
+}
 pub fn launch(db: &Store, parent: &V, bot: &V, input: &V, fx: &mut Effects) -> Result<V> {
     let p = &input["options"];
     let id = input.n("item");
@@ -408,16 +477,34 @@ pub fn launch(db: &Store, parent: &V, bot: &V, input: &V, fx: &mut Effects) -> R
     let depth = child_depth(db, parent)?;
     let origin = items::worker_origin(db, p, parent.s("bot"))?;
     let origin_id = origin.as_ref().map(|(id, _)| *id);
+    let permission = provider::settings(parent, bot, &V::Null)["permission"].clone();
+    ensure!(
+        provider::permits(input.s("agent"), permission.as_str().unwrap_or("")),
+        "委任元の権限を維持できる Agent を選んでください"
+    );
     let (cwd, branch) = placement(db, parent, input, p)?;
     let cid = if let Some(c) = p["reuse"].as_str() {
         db.exec(
-            "UPDATE chats SET kind='worker',parent=?,item=? WHERE id=?",
+            "UPDATE chats SET kind='worker',parent=?,item=?,
+               launch=CASE WHEN kind='worker' THEN launch ELSE (SELECT coalesce(max(id),0) FROM messages) END,
+               session=CASE WHEN kind='worker' THEN session END WHERE id=?",
             params![parent["id"], id, c],
         )?;
         c.to_owned()
     } else {
         db.new_chat(bot,title,"worker",&json!({"cwd":cwd,"parent":parent["id"],"item":id,"agent":input["agent"],"model":input["model"]}))?
     };
+    if permission != bot["permission"] {
+        let existing = provider::settings(&db.chat(&cid)?, bot, &V::Null);
+        if existing["permission"] != "read"
+            && (existing["permission"] != "ask" || permission == "read")
+        {
+            db.exec(
+                "INSERT OR REPLACE INTO settings(name,value) VALUES(?,?)",
+                params![format!("chat.permission/{cid}"), permission],
+            )?;
+        }
+    }
     if !p["effort"].is_null() {
         db.exec(
             "UPDATE chats SET agent_effort=? WHERE id=?",
@@ -436,11 +523,45 @@ pub fn launch(db: &Store, parent: &V, bot: &V, input: &V, fx: &mut Effects) -> R
     db.exec("INSERT INTO dispatches(item,worker,parent,origin,created,state,worktree,branch,base_branch,placement,retry_of,origin_item,question_link,deadline,setup,label,comment,depth,brief,recipient) VALUES(?,?,?,?,?,'running',?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         params![id,cid,parent["id"],input["origin"],started,cwd,branch,p["baseBranch"],p["worktree"].as_str().unwrap_or("new-child"),p["retryOf"],origin_id,V::Null,started+timeout,p["setup"],title,p["comment"],depth,body,cid])?;
     let did = db.last();
+    let task=db.one("SELECT d.id,d.item,d.worker,d.parent,d.depth,i.run FROM dispatches d JOIN items i ON i.id=d.item WHERE d.id=?",[did])?;
+    let prefix = runs::worker_brief(&task, "", max_depth(db)?);
+    let name = if parent["kind"] == "worker" {
+        parent.s("title")
+    } else {
+        bot.s("name")
+    };
+    let sender = json!({"kind":"agent","senders":[{
+        "party":{"orcaSessionId":parent["id"],"terminalHandle":null,"address":format!("orca_session_id:{}", parent.s("id"))},
+        "name":name,"relation":"coordinator","agent":if parent["agent"]=="agy"{"antigravity"}else{parent.s("agent")},
+        "bot":parent["kind"]!="worker"}],
+        "orchestration":{"message":"task","runId":task["run"].as_i64().map(|v|v.to_string()),"taskId":id.to_string(),"dispatchId":did.to_string()}});
+    db.exec(
+        "INSERT INTO worker_inputs(message,dispatch,sender,prefix) VALUES(?,?,?,?)",
+        params![mid, did, sender, prefix],
+    )?;
+    let ancestor = if p["worktree"].as_str().unwrap_or("new-child") == "new-child" {
+        Some(parent.s("cwd"))
+    } else {
+        None
+    };
+    let repo = p["repo"].as_str().unwrap_or(input.s("project"));
+    db.exec(
+        "UPDATE dispatches SET parent_workspace=?, repository=? WHERE id=?",
+        params![ancestor, repo, did],
+    )?;
     let setup = if !branch.is_empty() {
         setup::plan(db, &cid, &cwd, &p["setup"], None)?
     } else {
         setup::receipt(db, &cid)?
     };
+    let options = start_options(p, &db.chat(&cid)?, bot, timeout, !branch.is_empty());
+    db.exec(
+        "UPDATE dispatches SET start_facts=? WHERE id=?",
+        params![
+            json!({"reused":p["reuse"].is_string(),"setup":setup["state"],"options":options}),
+            did
+        ],
+    )?;
     if let Some(origin) = origin {
         items::link_worker(db, origin, did, parent.s("id"), title, fx)?;
     }
@@ -458,31 +579,69 @@ pub fn launch(db: &Store, parent: &V, bot: &V, input: &V, fx: &mut Effects) -> R
     db.exec("UPDATE items SET state=CASE WHEN state='needs_you' THEN state ELSE 'working' END,reason=CASE WHEN state='needs_you' THEN reason ELSE '' END,snoozed=0,revision=revision+1,updated=? WHERE id=?",params![now(),id])?;
     fx.wake.push(cid.clone());
     Ok(
-        json!({"chat":cid,"worker":cid,"dispatchId":did,"taskId":id,"message":mid,"setup":setup,"state":"starting","worktree":{"id":cid,"path":cwd,"branch":branch},"mode":{"mode":"chat"},"keepOpen":false,"timeoutMs":timeout}),
+        json!({"chat":cid,"worker":cid,"dispatchId":did,"taskId":id,"message":mid,"setup":setup,"state":"starting","worktree":{"id":cid,"path":cwd,"branch":branch},"mode":options["mode"],"launch":options["launch"],"keepOpen":false,"timeoutMs":timeout}),
     )
 }
+pub(crate) const UNCONFIRMED: &str =
+    "Worker が依頼を受け取ったか不明です。二重実行を避けるため、再送せず委任先を確認してください。";
+
 pub fn readiness(db: &Store, result: &mut V) -> Result<()> {
     let did = result.n("dispatchId");
     let id = result.s("chat").to_owned();
-    let bound = Instant::now() + Duration::from_millis(result.n("timeoutMs").clamp(1, 1500) as u64);
+    // The timeout covers setup and the first submission, not generation.
+    // A write outstanding at the deadline is observed in the background.
+    let bound = Instant::now() + Duration::from_millis(result.n("timeoutMs").max(1) as u64);
+    let mut delay = 12;
     loop {
-        let d=db.one("SELECT d.state,d.deadline,d.ready,c.address FROM dispatches d JOIN chats c ON c.id=d.worker WHERE d.id=? AND c.id=?",params![did,id])?;
+        let mut d=db.one("SELECT d.state,d.deadline,d.ready,d.start_issue,d.summary,c.address FROM dispatches d JOIN chats c ON c.id=d.worker WHERE d.id=? AND c.id=?",params![did,id])?;
         if d["ready"].is_number()
             || d["state"] != "running"
             || now() >= d.n("deadline")
             || Instant::now() >= bound
         {
+            if d["ready"].is_null() && d["state"] == "running" {
+                // The provider write was attempted. Only a positive submission
+                // receipt may settle it, even after our RPC stops waiting.
+                db.exec(
+                    "UPDATE dispatches SET start_issue='unconfirmed',start_facts=json_set(start_facts,'$.unknown',1)
+                     WHERE id=?1 AND worker=?2 AND ready IS NULL AND state='running'
+                     AND EXISTS(SELECT 1 FROM messages m JOIN timings t ON m.id=t.message
+                     WHERE m.chat=?2 AND m.item=dispatches.item AND m.purpose='worker'
+                     AND m.delivery='running' AND t.dispatch_failure='unconfirmed')",
+                    params![did, id],
+                )?;
+                d=db.one("SELECT d.state,d.deadline,d.ready,d.start_issue,d.summary,c.address FROM dispatches d JOIN chats c ON c.id=d.worker WHERE d.id=? AND c.id=?",params![did,id])?;
+            }
             result["state"] = if d["ready"].is_number() {
                 json!("ready")
+            } else if matches!(d.s("state"), "waiting" | "running")
+                && d["start_issue"] == "unconfirmed"
+            {
+                json!("outcome_unknown")
             } else if d["state"] != "running" {
                 d["state"].clone()
             } else {
                 json!("starting")
             };
+            if d["start_issue"].is_string() {
+                result["failedStage"] = json!(if d["start_issue"] == "transport" {
+                    "agent_starting"
+                } else {
+                    "dispatch_input"
+                });
+                result["lastError"] = if d["state"] == "running" {
+                    json!(UNCONFIRMED)
+                } else {
+                    d["summary"].clone()
+                };
+            }
             result["terminal"] = d["address"].clone();
             result["setup"] = setup::receipt(db, &id)?;
             return Ok(());
         }
-        thread::sleep(Duration::from_millis(12));
+        thread::sleep(
+            Duration::from_millis(delay).min(bound.saturating_duration_since(Instant::now())),
+        );
+        delay = (delay + 4).min(70);
     }
 }

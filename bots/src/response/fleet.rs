@@ -23,6 +23,7 @@ pub(super) fn status(d: &V) -> &'static str {
     match dock::worker_state(d) {
         "failed" | "stopped" | "abandoned" => "failed",
         "succeeded" => "completed",
+        "starting" | "start_unknown" => "pending",
         _ if d["ended"].is_null() => "dispatched",
         _ => "completed",
     }

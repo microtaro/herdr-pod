@@ -3,7 +3,8 @@ import { appHome, pickFiles, pickFolder } from "herdr";
 import { openLan } from "./lan.js";
 import { hostName, hostPath } from "./host.js";
 import { colors } from "./model.js";
-import { page, projectButton } from "./editor-parts.js";
+import { skillSources } from "./projects.js";
+import { page } from "./editor-parts.js";
 import { col, row, title, small, button, card, field, clip, line, theme } from "./ui.js";
 
 export function importFields(v, panel) {
@@ -201,7 +202,7 @@ export function shareFields(v, panel) {
     panel.child(
       card()
         .child(title("LAN の依頼"))
-        .child(small("登録した相手と文章を交換します。依頼は自分で確認し、返信を選んで送れます。"))
+        .child(small("相手の名前から「ボットの共有」を開き、指名を受ける相手を選べます。依頼のたびに本人が許可します。"))
         .child(button("shared-lan", "依頼を開く…", () => openLan(v, profile.id), "raised")),
     );
   sharing(v, panel, profile);
@@ -222,16 +223,12 @@ export function shareFields(v, panel) {
 export function skillFields(v, panel) {
   const profile = v.profile;
   panel.child(title("スキル")).child(small(profile.skills.length + " 件"));
-  const list = card().child(clip(profile.name + " 自身のスキル").font_semibold());
+  const list = card().child(clip(profile.name + " が使えるスキル").font_semibold());
   for (const name of profile.skills) list.child(small(name));
   if (!profile.skills.length) list.child(small("このボットにはまだスキルがありません。"));
   panel.child(list);
-  if (!profile.project) {
-    panel.child(projectButton(v));
-    if (v.inputs.project.value())
-      panel.child(small("プロジェクトを保存すると、リンクできるスキルを確認できます。"));
-    return;
-  }
+  skillSources(v, panel, profile);
+  if (!profile.project) return;
   function refresh(cx) {
     v.request(cx, "skills", { bot: profile.id }, (p) => {
       v.skills = p.skills;
@@ -305,7 +302,7 @@ function sharing(v, panel, profile) {
         skillsSession: v.shareSession,
         reuseSkills: !!draft,
         localOnly: true,
-        purpose: fields.sharePurpose.value(),
+        purpose: draft ? fields.sharePurpose.value() : undefined,
         setupNote: fields.shareNote.value(),
         ...(keys ? selection(keys) : {}),
         last,

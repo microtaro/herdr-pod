@@ -9,7 +9,20 @@
         "prompt": "List new questions nobody has answered in the Slack channels my owner picked, oldest first, with links. Note which already have an issue.",
         "days": "cron"
       }
-    ]
+    ],
+    "setup": {
+      "template": "Support triage",
+      "firstSteps": "Lists unanswered questions in the Slack channels you pick, with links, and notes which already have an issue.",
+      "connectors": [
+        "slack",
+        "linear"
+      ],
+      "toolsToSignIn": [],
+      "schedulesOff": [
+        "Support triage: Unanswered questions"
+      ],
+      "eventsSuggested": []
+    }
   },
   "feedback": {
     "skills": [
@@ -21,19 +34,67 @@
         "prompt": "Group last week’s feedback in the channels my owner picked into themes with the feedback-themes skill, biggest first.",
         "days": "cron"
       }
-    ]
+    ],
+    "setup": {
+      "template": "Feedback digest",
+      "firstSteps": "Groups the last month of feedback in the channels you pick into themes, with counts and quotes.",
+      "connectors": [
+        "slack",
+        "linear"
+      ],
+      "toolsToSignIn": [],
+      "schedulesOff": [
+        "Feedback digest: Themes of the week"
+      ],
+      "eventsSuggested": []
+    }
   },
   "bug-intake": {
     "skills": [
       "issue-triage"
     ],
-    "jobs": []
+    "jobs": [],
+    "setup": {
+      "template": "Bug report intake",
+      "firstSteps": "Reads the channel you pick and drafts an issue for each new bug report. It files them only after you approve.",
+      "connectors": [
+        "slack",
+        "linear"
+      ],
+      "toolsToSignIn": [],
+      "schedulesOff": [],
+      "eventsSuggested": [
+        {
+          "name": "When someone posts in your bugs channel: draft an issue",
+          "source": "slack",
+          "event": "message",
+          "prompt": "Someone posted in the bugs channel. If it reports a bug, draft an issue with the issue-triage skill: title, steps, expected and actual result, and any likely duplicate. Post the draft here; file it only after my owner approves."
+        }
+      ]
+    }
   },
   "issue-triage": {
     "skills": [
       "issue-triage"
     ],
-    "jobs": []
+    "jobs": [],
+    "setup": {
+      "template": "GitHub issue triage",
+      "firstSteps": "Goes through the last week of new issues in a repo you pick and proposes labels and duplicates here.",
+      "connectors": [
+        "github"
+      ],
+      "toolsToSignIn": [],
+      "schedulesOff": [],
+      "eventsSuggested": [
+        {
+          "name": "When an issue is opened: propose labels and duplicates",
+          "source": "github",
+          "event": "issue_opened",
+          "prompt": "An issue was opened. Triage it with the issue-triage skill and post the proposed labels, likely duplicate and missing details here. Change nothing on GitHub unless my owner said I can."
+        }
+      ]
+    }
   },
   "release": {
     "skills": [
@@ -45,13 +106,35 @@
         "prompt": "Update the release readiness list with the release-readiness skill: failing checks, pull requests waiting for review, open blockers. Lead with blocked or ready.",
         "days": "cron"
       }
-    ]
+    ],
+    "setup": {
+      "template": "Release readiness",
+      "firstSteps": "Keeps a short readiness list: failing checks, pull requests waiting for review, open blockers.",
+      "connectors": [
+        "github"
+      ],
+      "toolsToSignIn": [],
+      "schedulesOff": [
+        "Release readiness: Readiness list"
+      ],
+      "eventsSuggested": []
+    }
   },
   "release-notes": {
     "skills": [
       "release-notes-style"
     ],
-    "jobs": []
+    "jobs": [],
+    "setup": {
+      "template": "Release notes",
+      "firstSteps": "Finds the last release tag and drafts notes in three groups: new, fixed, changed. You edit them here.",
+      "connectors": [
+        "github"
+      ],
+      "toolsToSignIn": [],
+      "schedulesOff": [],
+      "eventsSuggested": []
+    }
   },
   "ci-failures": {
     "skills": [
@@ -63,11 +146,49 @@
         "prompt": "Read the last week of check runs in the repos my owner picked and update the list of flaky checks with the ci-failure-triage skill, worst first.",
         "days": "cron"
       }
-    ]
+    ],
+    "setup": {
+      "template": "CI failures",
+      "firstSteps": "Reads the last two weeks of check runs and lists the flaky ones, then explains each failing check on your open pull requests. It starts a fix only after you agree.",
+      "connectors": [
+        "github"
+      ],
+      "toolsToSignIn": [],
+      "schedulesOff": [
+        "CI failures: Flaky checks"
+      ],
+      "eventsSuggested": [
+        {
+          "name": "When a check fails: say whether it’s flaky or real",
+          "source": "github",
+          "event": "ci_failed",
+          "prompt": "A check failed. If it isn’t on a branch my owner cares about, stop without posting. Otherwise sort it with the ci-failure-triage skill and post whether it is real, flaky or infrastructure, with the cause."
+        }
+      ],
+      "sharerNote": "GitHub can’t filter failures by branch yet, so the bot looks at every failure in the repo and skips the ones that don’t matter. Each one costs a turn."
+    }
   },
   "deploy-watch": {
     "skills": [],
-    "jobs": []
+    "jobs": [],
+    "setup": {
+      "template": "Deploy watch",
+      "firstSteps": "Gives you an automation address for your deploy tool to call, then summarizes each deploy from the pull requests it shipped.",
+      "connectors": [
+        "github"
+      ],
+      "toolsToSignIn": [],
+      "schedulesOff": [],
+      "eventsSuggested": [
+        {
+          "name": "When your deploy tool calls: summarize the deploy",
+          "source": "webhook",
+          "event": "call",
+          "prompt": "The deploy tool called. Read what it sent, find the pull requests this deploy shipped, and post a short summary here. Lead with a failure if it failed."
+        }
+      ],
+      "sharerNote": "No deploy-tool connector: you add the automation’s address to your deploy tool by hand."
+    }
   },
   "briefing": {
     "skills": [
@@ -79,7 +200,20 @@
         "prompt": "Write this week’s brief on the projects my owner picked with the status-brief skill: changed, blocked, needs a decision.",
         "days": "cron"
       }
-    ]
+    ],
+    "setup": {
+      "template": "Project briefing",
+      "firstSteps": "Writes what changed, what’s blocked and what needs a decision for the projects you pick.",
+      "connectors": [
+        "github",
+        "linear"
+      ],
+      "toolsToSignIn": [],
+      "schedulesOff": [
+        "Project briefing: The brief"
+      ],
+      "eventsSuggested": []
+    }
   },
   "docs-upkeep": {
     "skills": [],
@@ -89,13 +223,36 @@
         "prompt": "Read last week’s merged pull requests in the repos my owner picked and list docs pages that now say something wrong, with the page, the line and what changed.",
         "days": "cron"
       }
-    ]
+    ],
+    "setup": {
+      "template": "Docs upkeep",
+      "firstSteps": "Reads last week’s merged pull requests and lists docs pages that now say something wrong.",
+      "connectors": [
+        "github"
+      ],
+      "toolsToSignIn": [],
+      "schedulesOff": [
+        "Docs upkeep: Docs to update"
+      ],
+      "eventsSuggested": []
+    }
   },
   "spec-drafts": {
     "skills": [
       "spec-format"
     ],
-    "jobs": []
+    "jobs": [],
+    "setup": {
+      "template": "Spec drafting",
+      "firstSteps": "Give it a Slack thread or a doc. It drafts a one-page spec and asks about anything left open.",
+      "connectors": [
+        "slack",
+        "google"
+      ],
+      "toolsToSignIn": [],
+      "schedulesOff": [],
+      "eventsSuggested": []
+    }
   },
   "backlog-cleanup": {
     "skills": [
@@ -107,13 +264,42 @@
         "prompt": "List the team’s Linear issues untouched for 60 days, likely duplicates (using the issue-triage skill) and issues with no owner. Change nothing until my owner says so.",
         "days": "cron"
       }
-    ]
+    ],
+    "setup": {
+      "template": "Backlog cleanup",
+      "firstSteps": "Lists issues untouched for 60 days, likely duplicates and issues with no owner, for a team you pick.",
+      "connectors": [
+        "linear"
+      ],
+      "toolsToSignIn": [],
+      "schedulesOff": [
+        "Backlog cleanup: Cleanup list"
+      ],
+      "eventsSuggested": []
+    }
   },
   "incident-notes": {
     "skills": [
       "incident-timeline"
     ],
-    "jobs": []
+    "jobs": [],
+    "setup": {
+      "template": "Incident notes",
+      "firstSteps": "Follows the incident channel you pick and its threads, keeps a timestamped timeline, and drafts a blameless write-up when it’s over.",
+      "connectors": [
+        "slack"
+      ],
+      "toolsToSignIn": [],
+      "schedulesOff": [],
+      "eventsSuggested": [
+        {
+          "name": "When someone posts in an incident channel: add it to the timeline",
+          "source": "slack",
+          "event": "message",
+          "prompt": "Someone posted in the incident channel. Add what matters to the timeline with the incident-timeline skill, and read the thread it starts too. Post only when the timeline changes."
+        }
+      ]
+    }
   },
   "oncall-handoff": {
     "skills": [
@@ -125,7 +311,21 @@
         "prompt": "Write the on-call handoff for the past week: alerts by count, incidents with a one-line summary each, and open follow-ups with owners.",
         "days": "cron"
       }
-    ]
+    ],
+    "setup": {
+      "template": "On-call handoff",
+      "firstSteps": "Reads your alert channel and incident issues from the past week and writes the handoff.",
+      "connectors": [
+        "slack",
+        "linear"
+      ],
+      "toolsToSignIn": [],
+      "schedulesOff": [
+        "On-call handoff: Handoff"
+      ],
+      "eventsSuggested": [],
+      "sharerNote": "No paging-tool connector: it reads alerts only where they’re posted in Slack."
+    }
   },
   "followup": {
     "skills": [],
@@ -135,7 +335,20 @@
         "prompt": "Find questions to my owner with no reply, and things my owner said they’d do, in Slack threads and Linear comments. Oldest first, with links.",
         "days": "cron"
       }
-    ]
+    ],
+    "setup": {
+      "template": "Replies you owe",
+      "firstSteps": "Finds questions to you with no reply, and things you said you’d do, in Slack threads and issue comments.",
+      "connectors": [
+        "slack",
+        "linear"
+      ],
+      "toolsToSignIn": [],
+      "schedulesOff": [
+        "Replies you owe: What you still owe"
+      ],
+      "eventsSuggested": []
+    }
   },
   "standup": {
     "skills": [
@@ -147,7 +360,20 @@
         "prompt": "Write my owner’s standup notes with the status-brief skill: what they and their agents did yesterday (workspaces, merged pull requests, moved issues) and what is next.",
         "days": "cron"
       }
-    ]
+    ],
+    "setup": {
+      "template": "Daily standup notes",
+      "firstSteps": "Writes yesterday’s notes from your workspaces, merged pull requests and moved issues. You copy them where your team reads them.",
+      "connectors": [
+        "github",
+        "linear"
+      ],
+      "toolsToSignIn": [],
+      "schedulesOff": [
+        "Daily standup notes: Standup notes"
+      ],
+      "eventsSuggested": []
+    }
   },
   "email-digest": {
     "skills": [],
@@ -162,23 +388,90 @@
         "prompt": "List emails since this morning that need a reply from my owner, newest first, one line each. Skip newsletters and notifications. Never send email.",
         "days": "cron"
       }
-    ]
+    ],
+    "setup": {
+      "template": "Email digest",
+      "firstSteps": "Reads today’s inbox and lists emails that need your reply, newest first. It never sends email.",
+      "connectors": [
+        "google"
+      ],
+      "toolsToSignIn": [],
+      "schedulesOff": [
+        "Email digest: Emails that need you",
+        "Email digest: Emails that need you"
+      ],
+      "eventsSuggested": []
+    }
   },
   "meeting-prep": {
     "skills": [],
-    "jobs": []
+    "jobs": [],
+    "setup": {
+      "template": "Meeting prep",
+      "firstSteps": "Looks at today’s calendar and writes a short prep note for each meeting.",
+      "connectors": [
+        "google",
+        "github",
+        "linear"
+      ],
+      "toolsToSignIn": [],
+      "schedulesOff": [],
+      "eventsSuggested": [
+        {
+          "name": "15 minutes before a meeting: prep note",
+          "source": "calendar",
+          "event": "starting_soon",
+          "prompt": "A meeting starts in 15 minutes. Write a short prep note: who is in it, and the issues, pull requests and docs it is about, with links."
+        }
+      ]
+    }
   },
   "pr-review": {
     "skills": [
       "pr-review-checklist"
     ],
-    "jobs": []
+    "jobs": [],
+    "setup": {
+      "template": "Pull request review",
+      "firstSteps": "Asks which repos to cover, then reviews the open pull requests waiting on your review and posts its findings here, with file and line. It doesn’t comment on GitHub until you say it can.",
+      "connectors": [
+        "github"
+      ],
+      "toolsToSignIn": [],
+      "schedulesOff": [],
+      "eventsSuggested": [
+        {
+          "name": "When you’re asked to review a pull request: review it and post here",
+          "source": "github",
+          "event": "review_requested",
+          "prompt": "A pull request is waiting on my owner’s review. Review it with the pr-review-checklist skill and post the findings here, with file and line. Don’t comment on GitHub unless my owner said I can."
+        }
+      ]
+    }
   },
   "bug-investigation": {
     "skills": [
       "bug-reproduction"
     ],
-    "jobs": []
+    "jobs": [],
+    "setup": {
+      "template": "Bug investigation",
+      "firstSteps": "Give it a bug report or an issue link. It starts an agent in a new workspace that writes down how to reproduce it, then reports the cause. It writes a fix only after you agree.",
+      "connectors": [
+        "github",
+        "linear"
+      ],
+      "toolsToSignIn": [],
+      "schedulesOff": [],
+      "eventsSuggested": [
+        {
+          "name": "When a Linear issue is assigned to you: investigate it",
+          "source": "linear",
+          "event": "assigned",
+          "prompt": "A Linear issue was assigned to my owner. If it is a bug, reproduce it with the bug-reproduction skill in a new workspace and report the steps and the cause here. Don’t start a fix until my owner agrees."
+        }
+      ]
+    }
   },
   "dependency-updates": {
     "skills": [
@@ -190,7 +483,19 @@
         "prompt": "Check the repos my owner picked for new security advisories and new major versions since last week. List them here, most urgent first, grouped the way the dependency-upgrade skill says.",
         "days": "cron"
       }
-    ]
+    ],
+    "setup": {
+      "template": "Dependency updates",
+      "firstSteps": "Lists outdated and vulnerable packages in a repo you pick, most urgent first. After you agree, an agent opens one pull request per group.",
+      "connectors": [
+        "github"
+      ],
+      "toolsToSignIn": [],
+      "schedulesOff": [
+        "Dependency updates: New advisories and major versions"
+      ],
+      "eventsSuggested": []
+    }
   },
   "unreviewed-work": {
     "skills": [],
@@ -200,7 +505,17 @@
         "prompt": "List my owner’s workspaces whose agent finished with changes that have no pull request and no review yet, with the size of each diff and when it finished. Judge folder workspaces by activity only.",
         "days": "cron"
       }
-    ]
+    ],
+    "setup": {
+      "template": "Unreviewed agent work",
+      "firstSteps": "Lists workspaces whose agent finished with changes you haven’t reviewed or turned into a pull request. Orca already tells you when an agent is waiting on you; this covers what’s done.",
+      "connectors": [],
+      "toolsToSignIn": [],
+      "schedulesOff": [
+        "Unreviewed agent work: Finished work waiting for review"
+      ],
+      "eventsSuggested": []
+    }
   },
   "workspace-cleanup": {
     "skills": [
@@ -212,7 +527,19 @@
         "prompt": "List my owner’s workspaces that look done or abandoned, using the workspace-hygiene skill, with anything uncommitted or unpushed. Remove nothing until my owner picks.",
         "days": "cron"
       }
-    ]
+    ],
+    "setup": {
+      "template": "Workspace cleanup",
+      "firstSteps": "Lists workspaces whose pull request merged or that haven’t changed in two weeks, with any uncommitted changes. It removes only the ones you pick.",
+      "connectors": [
+        "github"
+      ],
+      "toolsToSignIn": [],
+      "schedulesOff": [
+        "Workspace cleanup: Workspaces ready to remove"
+      ],
+      "eventsSuggested": []
+    }
   },
   "security-check": {
     "skills": [
@@ -224,6 +551,25 @@
         "prompt": "Review last week’s merged pull requests in the repos my owner picked with the security-checklist skill. List anything that needs a second look, with file and line, or say nothing was found.",
         "days": "cron"
       }
-    ]
+    ],
+    "setup": {
+      "template": "Security check",
+      "firstSteps": "Reviews last week’s merged pull requests in a repo you pick and lists anything that needs a second look, with file and line.",
+      "connectors": [
+        "github"
+      ],
+      "toolsToSignIn": [],
+      "schedulesOff": [
+        "Security check: The week’s merged changes"
+      ],
+      "eventsSuggested": [
+        {
+          "name": "When a pull request merges: check it",
+          "source": "github",
+          "event": "pr_merged",
+          "prompt": "A pull request merged. Check it with the security-checklist skill and post anything that needs a second look here, with file and line. Stay quiet if nothing does."
+        }
+      ]
+    }
   }
 }

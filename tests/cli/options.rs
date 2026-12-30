@@ -1,7 +1,7 @@
 //! Optional arguments of the upstream RPCs, through the public Rust entry point.
 use super::*;
 
-cases!(local: worker_snapshot_pages, declared_project_skills,removed_work_history,legacy_mail_receipts,cancel_running_automation, run_pages_and_mail, item_pages, item_transitions, group_images, creation_sources, session_filters);
+cases!(local: worker_snapshot_pages, declared_project_skills,removed_work_history,legacy_mail_receipts,cancel_running_automation, item_mail_history, run_pages_and_mail, item_pages, item_transitions, group_images, creation_sources, session_filters);
 
 pub(super) fn creation_sources(t: &Lab) {
     let source = t.root.join("previous");
@@ -38,9 +38,20 @@ pub(super) fn creation_sources(t: &Lab) {
     {
         assert!(text(&p["role"]).contains(term));
     }
-    assert_eq!(rows(&t.snapshot()["jobs"]).len(), 0);
+    assert!(
+        rows(&t.snapshot()["jobs"])
+            .iter()
+            .all(|j| j["kind"] == "look" && j["enabled"] == 1)
+    );
     let m=t.create_bot(json!({"name":"レビュー係 2","templateNameShown":"レビュー係","fromTemplate":{"id":"pr-review","skills":[]},"takingOver":true}));
-    assert!(text(&t.profile(&m["bot"])["role"]).contains("レビュー"));
+    let profile = t.profile(&m["bot"]);
+    assert!(text(&profile["role"]).contains("レビュー"));
+    let setup: V = serde_json::from_slice(
+        &fs::read(Path::new(text(&profile["home"])).join("import/shared-setup.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(setup["connectors"], json!(["github"]));
+    assert_eq!(setup["eventsSuggested"][0]["source"], "github");
     for bad in [
         json!({"app":"export","path":source}),
         json!({"app":"export","path":source,"name":"旧担当","reply":"x".repeat(200001)}),
@@ -248,6 +259,64 @@ pub(super) fn item_transitions(t: &Lab) {
     assert_eq!(show(&out)["item"]["assignee"]["kind"], "owner");
 }
 
+fn item_mail_history(t: &Lab) {
+    let a = bot(t, "Aoi");
+    let b = bot(t, "Beni");
+    let item = t.call(
+        "bots.items.add",
+        json!({"callerSessionId":a["chat"],"title":"引継ぎ"}),
+    )["uid"]
+        .take();
+    let comment = json!({"botId":a["bot"],"item":item,"text":"追記","plain":true,"requestId":"6843e2c4-d9dc-42b6-b226-b50864cc9992"});
+    t.call("bots.items.owner.comment", comment.clone());
+    t.call("bots.items.owner.comment", comment);
+    t.call("bots.items.reassign",json!({"callerSessionId":a["chat"],"item":item,"to":"bot:Beni","note":"照合","retryRequest":"assign"}));
+    t.call("bots.items.owner.reassign",json!({"botId":b["bot"],"item":item,"assignee":{"kind":"owner"},"note":"受取","requestId":"6843e2c4-d9dc-42b6-b226-b50864cc9993"}));
+    let all = t.call("orchestration.inbox", json!({"limit":8}));
+    assert_eq!(all["count"], 2, "{all}");
+    for (m, (c, subject)) in rows(&all["messages"]).iter().zip([
+        (&b["chat"], "Aoi reassigned it to you"),
+        (&a["chat"], "Your owner commented"),
+    ]) {
+        assert_eq!(m["from_handle"], "orca:items");
+        assert_eq!(m["to_handle"], format!("orca_session_id:{}", text(c)));
+        assert!(text(&m["subject"]).starts_with(subject), "{m}");
+        let payload: V = serde_json::from_str(text(&m["payload"])).unwrap();
+        let reference = &payload["botItems"][0];
+        assert_eq!(reference["uid"], item);
+        assert!(text(&reference["eventId"]).starts_with('e'));
+        assert!(text(&m["body"]).contains(text(&reference["eventId"])));
+        if c == &a["chat"] {
+            assert_eq!(payload["ownerSourced"], true);
+            assert_eq!(reference["kind"], "commented");
+            assert_eq!(payload["itemOwner"]["botId"], a["bot"]);
+            assert!(text(&m["body"]).contains("<<<\n追記\n>>>"));
+        } else {
+            assert!(payload.get("ownerSourced").is_none());
+            assert_eq!(reference["kind"], "reassigned");
+            assert_eq!(payload["itemOwner"]["botId"], b["bot"]);
+        }
+        let mine = t.call("orchestration.inbox", json!({"terminal":c}));
+        assert_eq!(mine["count"], 1);
+        assert_eq!(mine["messages"][0]["id"], m["id"]);
+    }
+    t.call("automation.create",json!({"chat":a["chat"],"title":"点検","prompt":"確認","days":"weekdays","at":"08:30","enabled":false}));
+    let task = t.call(
+        "bots.items.add",
+        json!({"callerSessionId":a["chat"],"title":"確認"}),
+    )["uid"]
+        .take();
+    t.call("bots.items.owner.status",json!({"botId":a["bot"],"items":[task],"status":"waiting","note":"確認待ち","requestId":"a13c9705-1050-4891-b898-d8a1dc304045"}));
+    let latest = t.call("orchestration.inbox", json!({"terminal":a["chat"]}));
+    assert_eq!(latest["count"], 2, "{latest}");
+    assert!(text(&latest["messages"][0]["subject"]).contains("moved it to Waiting"));
+    let message = &latest["messages"][0];
+    assert!(text(&message["body"]).contains("確認待ち"));
+    assert!(text(&message["body"]).contains("待ちの条件"));
+    let payload: V = serde_json::from_str(text(&message["payload"])).unwrap();
+    assert_eq!(payload["botItems"][0]["kind"], "status");
+}
+
 fn run_pages_and_mail(t: &Lab) {
     let a = bot(t, "連絡係");
     let b = bot(t, "集計係");
@@ -326,8 +395,16 @@ fn run_pages_and_mail(t: &Lab) {
     assert_eq!(sent["message"]["subject"], "明細");
     let inbox = t.call("orchestration.inbox", json!({"run":run,"terminal":to}));
     assert_eq!(rows(&inbox["messages"]).len(), 2);
+    assert_eq!(inbox["count"], 2);
+    let single = t.call(
+        "orchestration.inbox",
+        json!({"run":run,"terminal":to,"limit":1}),
+    );
+    assert_eq!(single["count"], 1);
+    assert_eq!(rows(&single["messages"]).len(), 1);
     let other_inbox = t.call("orchestration.inbox", json!({"run":other,"terminal":to}));
     assert!(rows(&other_inbox["messages"]).is_empty());
+    assert_eq!(other_inbox["count"], 0);
 }
 
 fn declared_project_skills(t: &Lab) {
@@ -479,9 +556,21 @@ fn cancel_running_automation(t: &Lab) {
     let db = t.db();
     assert_eq!(db.execute("UPDATE messages SET delivery='running' WHERE id=(SELECT message FROM executions WHERE id=1)",[]).unwrap(),1);
     let args = json!({"automationId":job.to_string(),"runId":"1"});
+    t.reject("automation.cancelRun", args.clone());
+    assert_eq!(
+        db.execute("UPDATE executions SET ack_at=created WHERE id=1", [])
+            .unwrap(),
+        1
+    );
+    t.reject(
+        "automation.cancelRun",
+        json!({"automationId":(job.as_i64().unwrap()+1).to_string(),"runId":"1"}),
+    );
     for _ in 0..2 {
         let out = t.call("automation.cancelRun", args.clone());
         assert_eq!(out["run"]["status"], "dispatch_failed", "{out}");
+        assert_eq!(out["run"]["errorCode"], "runCancelled");
+        assert_eq!(out["run"]["dispatchedAt"], out["run"]["launchedAt"]);
         assert_eq!(db.query_row("SELECT delivery FROM messages WHERE id=(SELECT message FROM executions WHERE id=1)",[],|r|r.get::<_,String>(0)).unwrap(),"running");
     }
 }

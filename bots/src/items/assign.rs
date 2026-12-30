@@ -93,6 +93,7 @@ pub(crate) fn reassign(db: &Store, row: &V, p: &V, by: &str, fx: &mut Effects) -
         detail["note"] = json!(note);
     }
     db.exec("UPDATE messages SET delivery='canceled',outcome='stopped',finished=?,error='担当が変わりました' WHERE item=? AND purpose='reassign' AND delivery IN ('queued','held')",params![now(),id])?;
+    let mut notice = None;
     let name = if personal {
         db.exec("UPDATE items SET personal=1 WHERE id=?", [id])?;
         detail["to"] = json!({"kind":"owner"});
@@ -129,7 +130,7 @@ pub(crate) fn reassign(db: &Store, row: &V, p: &V, by: &str, fx: &mut Effects) -
         if by == "owner" && p.yes("planOnly") {
             db.exec("UPDATE items SET state='planned' WHERE id=?", [id])?;
         } else if c["id"] != by {
-            db.add(
+            notice=Some(db.add(
                 c.s("id"),
                 if by == "owner" { "owner" } else { "handoff" },
                 &format!(
@@ -140,8 +141,10 @@ pub(crate) fn reassign(db: &Store, row: &V, p: &V, by: &str, fx: &mut Effects) -
                     note
                 ),
                 true,
-                &json!({"item":id,"source":row["chat"],"purpose":"reassign"}),
-            )?;
+                &json!({"item":id,"source":row["chat"],"purpose":"reassign",
+                    "actorName":if by=="owner"{"Your owner"}else{previous.s("name")},
+                    "change":if note.is_empty(){"reassigned it to you".to_owned()}else{format!("reassigned it to you: \"{note}\"")}}),
+            )?);
             fx.wake.push(c.s("id").into());
         }
         bot.s("name").to_owned()
@@ -151,6 +154,9 @@ pub(crate) fn reassign(db: &Store, row: &V, p: &V, by: &str, fx: &mut Effects) -
         "UPDATE events SET detail=? WHERE id=?",
         params![detail, eid],
     )?;
+    if let Some(mid) = notice {
+        notice::record(db, mid, &[eid])?;
+    }
     bump(db, id)?;
     if let Some(run) = row["run"].as_i64() {
         work::advance(db, run, fx)?;

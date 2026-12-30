@@ -185,7 +185,55 @@ fn masked(s: &V, field: &str) -> V {
     V::Array(rows)
 }
 
-// Translate only explicit, saved stdio settings on the local owner API.
+fn http(cfg: &V, old: &V) -> Result<V> {
+    let url = cfg.field("url", 2048)?;
+    let addr = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .context("http または https の URL を入力してください")?;
+    ensure!(
+        !addr.split(['/', '?', '#']).next().unwrap_or("").is_empty()
+            && !addr.contains(['@', '\\', '#'])
+            && !addr.contains(char::is_whitespace)
+            && !addr.contains(char::is_control)
+            && cfg["command"].is_null()
+            && (cfg["transport"].is_null() || cfg["transport"] == "http"),
+        "サーバー URL を確認してください"
+    );
+    let mut headers = json!({});
+    let empty = vec![];
+    let rows = if cfg["headers"].is_null() {
+        &empty
+    } else {
+        cfg["headers"]
+            .as_array()
+            .context("ヘッダーを確認してください")?
+    };
+    ensure!(rows.len() <= 64, "ヘッダーが多すぎます");
+    for row in rows {
+        let key = row.field("key", 128)?.to_ascii_lowercase();
+        ensure!(
+            key.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+                && headers.get(&key).is_none(),
+            "ヘッダーの名前または重複を確認してください"
+        );
+        let val = if row.yes("keep") && old["url"] == url {
+            old["headers"][&key]
+                .as_str()
+                .context("ヘッダーを再入力してください")?
+        } else {
+            row.field("value", 4096)?
+        };
+        ensure!(
+            !val.contains(char::is_control),
+            "ヘッダーの値を確認してください"
+        );
+        headers[key] = json!(val);
+    }
+    Ok(json!({"url":url,"headers":headers,"type":"http"}))
+}
+// Translate only explicit, saved MCP settings on the local owner API.
 // Compare the existing record before reusing a masked value.
 pub fn input(db: &Store, op: &str, p: &mut V) -> Result<()> {
     if let Some(id) = p["callerSessionId"].as_str() {
@@ -219,7 +267,16 @@ pub fn input(db: &Store, op: &str, p: &mut V) -> Result<()> {
             op.ends_with(".add") && p["config"].is_null() && p["server"].is_null(),
             "接続の指定が重複しています"
         );
-        let (name, mut cfg) = pasted(p.field("source", 4096)?)?;
+        let source = p.field("source", 4096)?.trim();
+        let (name, mut cfg) = if source.starts_with("https://") || source.starts_with("http://") {
+            let host = source.split('/').nth(2).unwrap_or("server");
+            (
+                host.replace(['.', ':'], "-"),
+                json!({"url":source,"transport":"http","headers":[]}),
+            )
+        } else {
+            pasted(source)?
+        };
         cfg["name"] = json!(p["name"].as_str().unwrap_or(&name));
         p["config"] = cfg;
     }
@@ -258,6 +315,12 @@ pub fn input(db: &Store, op: &str, p: &mut V) -> Result<()> {
             old.is_object() && p["version"] == hash(&previous.to_string()),
             "接続が更新されました"
         );
+    }
+    if !cfg["url"].is_null() {
+        let v = http(cfg, old)?;
+        p["name"] = json!(name);
+        p["server"] = v;
+        return Ok(());
     }
     ensure!(
         cfg["url"].is_null()
@@ -414,6 +477,132 @@ fn probe(db: &Store, key: &str, cmd: &mut Command) -> Result<V> {
     result
 }
 
+// Settings include saved credentials. Only a keyed, process-local token may leave the host.
+// Keep the server's display name out so a rename preserves the last check.
+fn settings_revision(server: &V) -> V {
+    use hmac::{Hmac, KeyInit, Mac};
+    type Signer = Hmac<sha2_11::Sha256>;
+    static RUN: std::sync::LazyLock<(String, Signer)> = std::sync::LazyLock::new(|| {
+        let mut key = [0u8; 32];
+        for chunk in key.chunks_exact_mut(16) {
+            chunk.copy_from_slice(Uuid::new_v4().as_bytes());
+        }
+        (
+            Uuid::new_v4().to_string(),
+            Signer::new_from_slice(&key).unwrap(),
+        )
+    });
+    let mut settings = server.clone();
+    if let Some(obj) = settings.as_object_mut() {
+        obj.remove("name");
+    }
+    let mut signer = RUN.1.clone();
+    signer.update(settings.to_string().as_bytes());
+    let digest = signer
+        .finalize()
+        .into_bytes()
+        .iter()
+        .map(|v| format!("{v:02x}"))
+        .collect::<String>();
+    json!({"hostRun":RUN.0, "digest":digest})
+}
+
+#[test]
+fn private_revision() {
+    let token = |name: &str, value: &str| {
+        settings_revision(&json!({"name":name,"headers":{"Authorization":value}}))
+    };
+    let a = token("a", "confidential");
+    assert_eq!(a, token("b", "confidential"));
+    assert_ne!(a["digest"], token("a", "changed")["digest"]);
+    assert_eq!(a.s("digest").len(), 64);
+    assert!(!a.to_string().contains("confidential"));
+}
+
+// The conversation and list only receive a display value, never headers, env,
+// URL user info or the value of credential flags. Keep the editor independent.
+fn tool_detail(server: &V) -> String {
+    fn safe(value: &str) -> String {
+        if look::sensitive(value)
+            || value.contains("://")
+                && (value.contains('@') || value.contains('?') || value.contains('#'))
+        {
+            return "[redacted]".into();
+        }
+        value.to_owned()
+    }
+    if let Some(url) = server["url"].as_str() {
+        let url = url.split(['?', '#']).next().unwrap_or("");
+        let Some((scheme, location)) = url.split_once("://") else {
+            return "[redacted]".into();
+        };
+        let location = location.rsplit('@').next().unwrap_or("");
+        return safe(&format!("{scheme}://{location}"));
+    }
+    let mut parts = vec![safe(server.s("command"))];
+    let mut previous = "";
+    for arg in server["args"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(V::as_str)
+    {
+        let (flag, prefix, value) = if arg.starts_with("-H") && arg.contains(':') {
+            ("-H", "-H", &arg[2..])
+        } else if arg.starts_with('-')
+            && let Some((flag, value)) = arg.split_once('=')
+        {
+            (flag, &arg[..=flag.len()], value)
+        } else {
+            (previous, "", arg)
+        };
+        let lower = flag.to_ascii_lowercase();
+        let masked = if matches!(flag, "--header" | "-H") {
+            if let Some((key, _)) = value.split_once(':') {
+                format!("{prefix}{}: [redacted]", safe(key))
+            } else {
+                format!("{prefix}[redacted]")
+            }
+        } else if flag == "-p"
+            || flag.starts_with('-')
+                && [
+                    "password",
+                    "passwd",
+                    "key",
+                    "secret",
+                    "token",
+                    "session",
+                    "auth",
+                    "cookie",
+                    "credential",
+                    "signature",
+                    "bearer",
+                    "access",
+                ]
+                .iter()
+                .any(|word| lower.contains(word))
+        {
+            format!("{prefix}[redacted]")
+        } else {
+            safe(arg)
+        };
+        parts.push(masked);
+        previous = arg;
+    }
+    parts.join(" ")
+}
+#[test]
+fn no_argument_values() {
+    let launch = json!({"command":"bin","args":["one","--api-key=hidden","-HSecret: hidden","--header","Authorization: hidden","--password","hidden","https://name:hidden@example.test/x","--user","u"]});
+    let shown = tool_detail(&launch);
+    assert!(!shown.contains("hidden"));
+    assert!(shown.starts_with("bin one --api-key=[redacted]"));
+    assert_eq!(
+        tool_detail(&json!({"url":"https://name:hidden@example.test/path?key=hidden"})),
+        "https://example.test/path"
+    );
+}
+
 pub fn info(db: &Store, p: &V, op: &str) -> Result<V> {
     let b = db.bot(p.s("bot"))?;
     let cfg = resolve(db, &b)?;
@@ -425,23 +614,24 @@ pub fn info(db: &Store, p: &V, op: &str) -> Result<V> {
     let mut problems = vec![];
     for (name, s) in cfg.as_object().context("MCP 設定が不正です")? {
         let remote = s["url"].is_string();
-        let detail = if remote {
-            s.s("url")
-                .split_once("://")
-                .map(|(_, v)| v)
-                .unwrap_or("")
-                .split(['/', '?', '#'])
-                .next()
-                .unwrap_or("")
-                .rsplit('@')
-                .next()
-                .unwrap_or("")
-        } else {
-            s.s("command")
-        };
+        let detail = tool_detail(s);
         let row = json!({"name":name,"enabled":s["enabled"]!=false,"program":s["command"],"detail":detail,"remote":remote,"kind":if remote{"remote"}else{"stdio"}});
-        servers.push(row.clone());
+        let mut summary = row.clone();
+        // The local host health card is intentionally compact.
+        summary["detail"] = if remote {
+            json!(
+                detail
+                    .split_once("://")
+                    .map(|(_, rest)| rest.split('/').next().unwrap_or(""))
+                    .unwrap_or("")
+            )
+        } else {
+            s["command"].clone()
+        };
+        servers.push(summary);
         if own.get(name).is_some() {
+            let mut row = row;
+            row["revision"] = settings_revision(s);
             owned.push(row);
         } else {
             inherited.push(row);
@@ -449,14 +639,15 @@ pub fn info(db: &Store, p: &V, op: &str) -> Result<V> {
         if public && own.get(name).is_none() || p["scope"] == "remote" && s["url"].is_null() {
             continue;
         }
-        if s["enabled"] != false
+        if !remote
+            && s["enabled"] != false
             && let Err(err) = command(&b, s)
         {
             problems.push(json!({"name":name,"problem":err.to_string()}));
         }
         if let Some(last)=db.rows("SELECT error,created FROM probes WHERE bot=? AND name=? AND config=? AND error IS NOT NULL",params![b["id"],name,hash(&s.to_string())])?.pop(){problems.push(json!({"name":name,"problem":last["error"],"created":last["created"]}));}
     }
-    let mut out = json!({"bot":b["id"],"revision":b["revision"],"servers":servers,"problems":problems,"own":owned,"inherited":inherited,"hostMcpServers":b.yes("host_mcp"),"hostMcpWorkspaceKey":format!("folder:{}",b.s("id")),"agent":b["agent"],"cwd":b["home"],"folder":b["home"],"platform":if cfg!(windows) {"win32"} else {"linux"}});
+    let mut out = json!({"bot":b["id"],"revision":b["revision"],"servers":servers,"problems":problems,"own":owned,"inherited":inherited,"hostMcpServers":b.yes("host_mcp"),"hostMcpWorkspaceKey":format!("folder:{}",if b.s("project").is_empty(){b.s("id")}else{b.s("project")}),"agent":b["agent"],"cwd":b["home"],"folder":b["home"],"platform":if cfg!(windows) {"win32"} else {"linux"}});
     if public && op.ends_with(".problems") {
         let mut map = json!({});
         for problem in problems {
@@ -488,7 +679,7 @@ pub fn change(db: &Store, p: &V) -> Result<V> {
             "ホスト設定のオンまたはオフを指定してください"
         );
         db.exec(
-            "UPDATE bots SET host_mcp=?,revision=revision+1 WHERE id=?",
+            "UPDATE bots SET host_mcp=?,revision=revision+1,tool_epoch=tool_epoch+1 WHERE id=?",
             params![p["enabled"], b["id"]],
         )?;
         store::manifest(&db.bot(b.s("id"))?)?;
@@ -520,7 +711,7 @@ pub fn change(db: &Store, p: &V) -> Result<V> {
     let data = cfg.to_string();
     ensure!(data.len() <= 8192, "設定が大きすぎます");
     db.exec(
-        "UPDATE bots SET tools=?,revision=revision+1 WHERE id=?",
+        "UPDATE bots SET tools=?,revision=revision+1,tool_epoch=tool_epoch+1 WHERE id=?",
         params![data, b["id"]],
     )?;
     store::manifest(&db.bot(b.s("id"))?)?;
@@ -551,8 +742,11 @@ pub fn change(db: &Store, p: &V) -> Result<V> {
 }
 
 pub fn host(db: &Store) -> Result<V> {
+    scoped(db, "host.mcp")
+}
+fn scoped(db: &Store, key: &str) -> Result<V> {
     let data = db
-        .rows("SELECT value FROM settings WHERE name='host.mcp'", [])?
+        .rows("SELECT value FROM settings WHERE name=?", [key])?
         .pop();
     let value = match data {
         None => json!({}),
@@ -566,13 +760,34 @@ pub fn host_update(db: &Store, p: &V) -> Result<V> {
         .as_object()
         .context("servers で接続一覧を指定してください")?;
     ensure!(p["servers"].to_string().len() <= 8192, "設定が大きすぎます");
+    let mut normalized = p["servers"].clone();
     for (key, s) in servers {
         text(key, 200)?;
-        command(&json!({"home":db.root}), s)?;
+        if s["url"].is_string() {
+            normalized[key] = http(s, &V::Null)?;
+        } else {
+            command(&json!({"home":db.root}), s)?;
+        }
     }
-    let prev = host(db)?;
-    let affected = db.rows("SELECT id,name FROM bots WHERE host_mcp=1 ORDER BY id", [])?;
-    let check = hash(&json!([prev, servers, affected]).to_string());
+    let root = if p.s("project").is_empty() {
+        String::new()
+    } else {
+        Path::new(p.field("project", 4096)?)
+            .resolved()?
+            .to_string_lossy()
+            .into_owned()
+    };
+    let key = if root.is_empty() {
+        "host.mcp".to_owned()
+    } else {
+        format!("host.mcp/{root}")
+    };
+    let prev = scoped(db, &key)?;
+    let affected = db.rows(
+        "SELECT id,name FROM bots WHERE host_mcp=1 AND (?1='' OR project=?1) ORDER BY id",
+        [&root],
+    )?;
+    let check = hash(&json!([key, prev, servers, affected]).to_string());
     if p["confirm"].is_null() {
         return Ok(
             json!({"confirm":check,"affected":affected,"names":servers.keys().collect::<Vec<_>>()}),
@@ -583,14 +798,25 @@ pub fn host_update(db: &Store, p: &V) -> Result<V> {
         "設定が変わりました。もう一度確認してください"
     );
     db.exec(
-        "INSERT OR REPLACE INTO settings(name,value) VALUES('host.mcp',?)",
-        params![servers],
+        "INSERT OR REPLACE INTO settings(name,value) VALUES(?,?)",
+        params![key, normalized],
     )?;
     Ok(json!({"saved":true,"affected":affected}))
 }
+pub fn shared(db: &Store, b: &V) -> Result<V> {
+    let mut values = host(db)?;
+    if !b.s("project").is_empty() {
+        let extra = scoped(db, &format!("host.mcp/{}", b.s("project")))?;
+        values
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+    }
+    Ok(values)
+}
 pub fn resolve(db: &Store, b: &V) -> Result<V> {
     let mut cfg = if b.yes("host_mcp") {
-        host(db)?
+        shared(db, b)?
     } else {
         json!({})
     };

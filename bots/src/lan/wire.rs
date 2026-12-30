@@ -129,11 +129,14 @@ impl Link {
         let n = state.write_message(&bytes, &mut buf)?;
         self.put(&buf[..n])
     }
-    fn get(&mut self, state: &mut snow::TransportState) -> Result<V> {
+    fn value(&mut self, state: &mut snow::TransportState) -> Result<V> {
         let bytes = self.frame(MAX)?;
         let mut buf = vec![0; bytes.len()];
         let n = state.read_message(&bytes, &mut buf)?;
-        let v: V = serde_json::from_slice(&buf[..n])?;
+        Ok(serde_json::from_slice(&buf[..n])?)
+    }
+    fn get(&mut self, state: &mut snow::TransportState) -> Result<V> {
+        let v = self.value(state)?;
         ensure!(
             v.as_object()
                 .is_some_and(|o| o.len() == 2 && o.contains_key("post") && o.contains_key("ack")),
@@ -141,8 +144,74 @@ impl Link {
         );
         Ok(v)
     }
+    // Version 1 ends after the third frame. Never put a directed request in
+    // that exchange: an older peer must not display it as personal mail.
+    fn more(&mut self) -> Result<bool> {
+        self.stream.set_read_timeout(Some(self.deadline()?))?;
+        match self.stream.peek(&mut [0u8; 1]) {
+            Ok(n) => Ok(n != 0),
+            Err(e) if closed(&e) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+    fn directed(
+        &mut self,
+        db: &Store,
+        id: &str,
+        client: bool,
+        state: &mut snow::TransportState,
+    ) -> Result<()> {
+        let hello = json!({"lan":2});
+        if client {
+            if !self.more()? {
+                return targets::legacy(db, id);
+            }
+            ensure!(self.value(state)? == hello, "宛先の形式を確認してください");
+            let offer = targets::offer(db, id)?;
+            self.send(state, &offer)?;
+            let response = self.value(state)?;
+            targets::confirm(db, id, &offer, &response["ack"])?;
+            let ack = targets::receive_offer(db, id, &response["offer"])?;
+            self.send(state, &ack)?;
+        } else {
+            if let Err(e) = self.send(state, &hello) {
+                if e.downcast_ref::<std::io::Error>().is_some_and(closed) {
+                    return targets::legacy(db, id);
+                }
+                return Err(e);
+            }
+            if !self.more()? {
+                return targets::legacy(db, id);
+            }
+            let ack = targets::receive_offer(db, id, &self.value(state)?)?;
+            let offer = targets::offer(db, id)?;
+            self.send(state, &json!({"ack":ack,"offer":offer}))?;
+            targets::confirm(db, id, &offer, &self.value(state)?)?;
+        }
+        Ok(())
+    }
 }
+
+fn closed(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(e.kind(), ConnectionReset | ConnectionAborted | BrokenPipe)
+}
+
 pub(super) fn exchange(db: &Store, stream: TcpStream, dial: Option<&V>) -> Result<String> {
+    exchange_inner(db, stream, dial, true)
+}
+
+#[cfg(test)]
+pub(super) fn legacy_exchange(db: &Store, stream: TcpStream, dial: Option<&V>) -> Result<String> {
+    exchange_inner(db, stream, dial, false)
+}
+
+fn exchange_inner(
+    db: &Store,
+    stream: TcpStream,
+    dial: Option<&V>,
+    extended: bool,
+) -> Result<String> {
     stream.set_nodelay(true)?;
     let mut link = Link {
         stream,
@@ -193,6 +262,9 @@ pub(super) fn exchange(db: &Store, stream: TcpStream, dial: Option<&V>) -> Resul
         let done = link.get(&mut state)?;
         ensure!(done["post"].is_null(), "終了形式が違います");
         receipt(db, &id, &out, &done["ack"])?;
+    }
+    if extended {
+        link.directed(db, &id, dial.is_some(), &mut state)?;
     }
     Ok(id)
 }

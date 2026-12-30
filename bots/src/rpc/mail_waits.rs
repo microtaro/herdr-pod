@@ -55,7 +55,7 @@ impl Waits {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut db = Store::open(&this.root)?;
                 db.mail_wake = Some(rx);
-                call_owner(&db, &job.method, job.params)
+                call_local(&db, &job.method, job.params, job.local_caller.as_deref())
             }))
             .unwrap_or_else(|_| Err(anyhow!("受信の待機に失敗しました")));
             this.pending.lock().unwrap().remove(&ticket);

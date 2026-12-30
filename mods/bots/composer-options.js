@@ -97,7 +97,7 @@ export function composerOptions(v, foot, member = null) {
       });
     for (const [key, name, description] of options) {
       const enabled =
-        key === b.permission || key === "read" || (key === "ask" && b.permission === "standard");
+        key === b.permission || key === "read" || b.permission === "full-access" || (key === "ask" && b.permission !== "read");
       const choice = row(7)
         .flex_1()
         .child(small(mode === key ? "●" : "", t.foreground).w(12))

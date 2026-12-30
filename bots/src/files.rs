@@ -169,6 +169,17 @@ pub fn skills(db: &Store, p: &V, link: Option<bool>) -> Result<V> {
         folder.is_dir() && !folder.is_symlink(),
         "スキルの保存先を確認してください"
     );
+    // Project-wide subscriptions are independent of legacy, individually
+    // selected skills. Only the latter follow changes of the working project.
+    let subscriptions = db.rows(
+        "SELECT name,path FROM bot_skill_links WHERE bot=?",
+        [b.s("id")],
+    )?;
+    let subscribed = |name: &std::ffi::OsStr, path: &Path| {
+        subscriptions.iter().any(|row| {
+            name == std::ffi::OsStr::new(row.s("name")) && path == Path::new(row.s("path"))
+        })
+    };
     if let Some(link) = link {
         ensure!(p["revision"] == b["revision"], "設定が更新されました");
         let name = p.field("name", 255)?;
@@ -185,6 +196,10 @@ pub fn skills(db: &Store, p: &V, link: Option<bool>) -> Result<V> {
             );
             symlink(source, dst)?;
         } else {
+            ensure!(
+                !subscribed(name.as_ref(), Path::new(p.s("source"))),
+                "提供元のプロジェクトから解除してください"
+            );
             ensure!(
                 platform::link_target(&dst)?.to_string_lossy() == p.s("source"),
                 "リンク先が変わりました"
@@ -209,6 +224,9 @@ pub fn skills(db: &Store, p: &V, link: Option<bool>) -> Result<V> {
     for e in fs::read_dir(folder)? {
         let e = e?;
         if let Ok(target) = platform::link_target(&e.path()) {
+            if subscribed(&e.file_name(), &target) {
+                continue;
+            }
             options.push(json!({"name":e.file_name().to_str(),"source":target,"linked":true}));
         }
     }
@@ -394,16 +412,7 @@ pub fn projects(db: &Store, p: &V) -> Result<V> {
             continue;
         }
         let root = path.resolved()?;
-        let mut skills_dir = V::Null;
-        let mut skills = vec![];
-        for rel in [".agents/skills", ".claude/skills"] {
-            let dir = root.join(rel);
-            skills = declared_skills(&dir);
-            if !skills.is_empty() {
-                skills_dir = json!(dir);
-                break;
-            }
-        }
+        let (skills_dir, mut skills) = project_skills(&root)?;
         for row in &mut skills {
             row.as_object_mut().unwrap().remove("folder");
         }
@@ -418,75 +427,73 @@ pub fn projects(db: &Store, p: &V) -> Result<V> {
 
 // Read declared skill metadata only. A linked directory may point at a
 // shared skill, but the SKILL.md itself must be an ordinary bounded file.
-fn declared_skill(path: &Path) -> Option<V> {
-    let folder = path.resolved().ok()?;
-    let file = folder.join("SKILL.md");
-    let meta = file.symlink_metadata().ok()?;
-    if !meta.is_file() || meta.len() > 256 * 1024 {
-        return None;
+mod skill;
+pub(super) fn declared_skill(path: &Path) -> Option<V> {
+    skill::read(path)
+}
+// A directory at depth four is the deepest allowed parent of SKILL.md.
+// Resolve once per path to break cycles, including directory junctions on Windows.
+fn walk_skills(
+    dir: &Path,
+    depth: u8,
+    boundary: &Path,
+    synced: Option<&Path>,
+    visited: &mut std::collections::BTreeSet<PathBuf>,
+    out: &mut Vec<V>,
+) -> Result<()> {
+    let root = dir.resolved()?;
+    if root == boundary
+        || !root.starts_with(boundary)
+        || synced.is_some_and(|p| root.starts_with(p))
+        || !visited.insert(root.clone())
+    {
+        return Ok(());
     }
-    let text = fs::read_to_string(file).ok()?;
-    let mut lines = text.trim_start_matches('\u{feff}').lines();
-    if lines.next()?.trim_end() != "---" {
-        return None;
+    if let Some(skill) = declared_skill(&root) {
+        out.push(skill);
     }
-    let mut current = "";
-    let mut values = BTreeMap::new();
-    let mut closed = false;
-    for line in lines {
-        if line.trim_end() == "---" {
-            closed = true;
-            break;
-        }
-        if line.trim().is_empty() {
-            continue;
-        }
-        if line.starts_with(char::is_whitespace) {
-            if !current.is_empty() {
-                values
-                    .entry(current)
-                    .or_insert_with(Vec::new)
-                    .push(line.trim().to_owned());
-            }
-            continue;
-        }
-        current = "";
-        let Some((k, v)) = line.split_once(':') else {
-            continue;
-        };
-        let key = k.trim_matches(['"', '\'', ' ']);
-        if !matches!(key, "name" | "description") {
-            continue;
-        }
-        let val = v.trim();
-        if matches!(val, "" | "|" | ">" | ">-" | "|-" | "|+" | ">+") {
-            current = key;
-            continue;
-        }
-        let value = if val.starts_with('"') {
-            serde_json::from_str::<String>(val).ok()?
-        } else if val.starts_with('\'') {
-            val.strip_prefix('\'')?
-                .strip_suffix('\'')?
-                .replace("''", "'")
-        } else {
-            val.split(" #").next()?.to_string()
-        };
-        values.insert(key, vec![value]);
+    if depth == 4 {
+        return Ok(());
     }
-    if !closed {
-        return None;
+    for entry in fs::read_dir(root)? {
+        let file = entry?;
+        let name = file.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let path = file.path();
+        if path.is_dir() {
+            walk_skills(&path, depth + 1, boundary, synced, visited, out)?;
+        }
     }
-    let line = |k: &str| -> Option<String> {
-        let s = values
-            .get(k)?
-            .join(" ")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        (!s.is_empty()).then_some(s)
-    };
-    Some(json!({"folder":folder,"name":line("name")?,"description":line("description")?}))
+    Ok(())
+}
+pub(super) fn project_skills(root: &Path) -> Result<(V, Vec<V>)> {
+    ensure!(
+        dir(root),
+        "スキルのプロジェクトの場所が変わりました。登録先を確認してください。"
+    );
+    let synced = root.join(".claude/skills/synced").resolved().ok();
+    for rel in [".agents/skills", ".claude/skills"] {
+        let dir = root.join(rel);
+        if !dir.try_exists()? || !dir.is_dir() {
+            continue;
+        }
+        let mut rows = vec![];
+        walk_skills(
+            &dir,
+            0,
+            root,
+            synced.as_deref(),
+            &mut Default::default(),
+            &mut rows,
+        )?;
+        if !rows.is_empty() {
+            rows.sort_by(|a, b| (a.s("name"), a.s("folder")).cmp(&(b.s("name"), b.s("folder"))));
+            return Ok((json!(dir), rows));
+        }
+    }
+    Ok((V::Null, vec![]))
 }
 fn declared_skills(dir: &Path) -> Vec<V> {
     let mut folders = BTreeMap::new();

@@ -59,8 +59,20 @@ export function permissionChoices(agent, readOnly = true) {
     choices.push([
       "ask",
       "承認を求める",
-      codex ? "未信頼のコマンドを実行する前に確認します。" : "Claude の標準の確認モードで実行します。",
+      codex
+        ? "読み取り専用で開始し、書き込みには本人の承認を求めます。"
+        : "Claude の標準の確認モードで実行します。",
     ]);
+  if (claude) choices.push(["accept-edits", "編集を許可", "Claude がファイルの編集を承認します。"]);
+  if (codex || claude)
+    choices.push(
+      ["auto", "代わりに承認", "Agent による自動審査を使います。"],
+      [
+        "full-access",
+        "フルアクセス",
+        "確認なしで作業領域外のファイルやネットワークにもアクセスできます。Worker にも適用します。",
+      ],
+    );
   if (readOnly)
     choices.push([
       "read",
@@ -158,7 +170,7 @@ export function composerState(ch, b) {
 export function composerPermission(ch, b) {
   if (b.permission === "read" || ch.permission_choice === "read") return "read";
   if (b.permission === "ask" || ch.permission_choice === "ask") return "ask";
-  return "standard";
+  return (b.permission === "full-access" && ch.permission_choice) || b.permission || "standard";
 }
 
 // A model and an effort pick often arrive in quick succession. Serialize

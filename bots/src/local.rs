@@ -11,6 +11,20 @@ pub fn route(db: &Store, op: &str, p: &V) -> Option<Result<V>> {
     }
     let mut args = p.clone();
     let action = match op {
+        // Orca's migration fence runs before dispatch, even though both
+        // handlers still exist. The desktop has a separate local scheduler.
+        "orchestration.run" | "orchestration.runStop" => {
+            return Some(Err(anyhow!(
+                "この計画操作は廃止されています。操作は実行されませんでした"
+            )));
+        }
+        "bots.templates.suggest" => {
+            return Some(Ok(
+                json!({"ok":false,"error":"Bot suggestions were removed. Update Orca on this computer."}),
+            ));
+        }
+        "bots.createOffer" => "offer.create",
+        "bots.offer.answer" => "offer.answer",
         "bots.connection.set" => "connection.set",
         "bots.connectors.link" => "connector.link",
         "bots.connectors.remove" => "connector.remove",
@@ -49,6 +63,7 @@ pub fn route(db: &Store, op: &str, p: &V) -> Option<Result<V>> {
         "bots.import.sources" => return Some(grouped_sources(db)),
         "bots.import.plan" => "local.plan",
         "bots.import.done" => "local.done",
+        "bots.items.chatOpenTarget" => return None,
         _ if op.starts_with("bots.items.") && !op.ends_with(".list") && !op.ends_with(".show") => {
             args["operation"] = json!(op);
             "local.items"
@@ -89,6 +104,7 @@ pub fn route(db: &Store, op: &str, p: &V) -> Option<Result<V>> {
             args["operation"] = json!(op);
             "local.tools"
         }
+        "orchestration.reset" => "local.reset",
         "orchestration.approvalAnswer" => "approval.answer",
         "orchestration.ask" | "orchestration.send" => {
             args["asking"] = json!(op.ends_with("ask"));
@@ -107,13 +123,13 @@ pub fn route(db: &Store, op: &str, p: &V) -> Option<Result<V>> {
         "orchestration.dispatch" => "local.dispatch",
         "orchestration.gateCreate" => "gate.create",
         "orchestration.gateResolve" => "gate.resolve",
-        "orchestration.run" if p["spec"].is_string() => "local.run",
-        "orchestration.run" => "run.start",
+        "orchestration.coordinatorStart" if p["spec"].is_string() => "local.run",
+        "orchestration.coordinatorStart" => "run.start",
         "orchestration.runCreate" => "run.create",
         "orchestration.runCurrent" => "run.current",
         "orchestration.runUse" => "local.bind",
-        "orchestration.runStop" if p["run"].is_null() => "local.run-stop",
-        "orchestration.runStop" => {
+        "orchestration.coordinatorStop" if p["run"].is_null() => "local.run-stop",
+        "orchestration.coordinatorStop" => {
             if p.yes("cancel") {
                 "run.cancel"
             } else {
@@ -135,8 +151,10 @@ pub fn route(db: &Store, op: &str, p: &V) -> Option<Result<V>> {
             args["keep"] = json!(op.ends_with("Retain") || p["keep"] != false);
             "worker.keep"
         }
-        "orchestration.workerChatTouch" if !p.yes("wake") => return Some(Ok(json!({"changed":0}))),
-        "orchestration.workerChatTouch" => "local.touch",
+        // Typing or viewing cannot restart a worker or extend its lease.
+        "orchestration.workerChatTouch" | "orchestration.workerTerminalUserInput" => {
+            return Some(Ok(json!({"changed":0})));
+        }
         "orchestration.workerStop" => "local.workerStop",
         "orchestration.workerDockStop" => "local.dockStop",
         "orchestration.workerApprovalsSubscribe"
@@ -279,13 +297,25 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
                 .as_array()
                 .context("報告を指定してください")?;
             ensure!(
-                (1..=1000).contains(&entries.len()) && p["ack"].is_boolean(),
+                entries.len() <= 1000 && p["ack"].is_boolean(),
                 "報告と既読の指定を確認してください"
             );
             for entry in entries {
                 let id = entry.field("dispatchId", 32)?.parse::<i64>()?;
-                let stamp = entry.field("settlement", 32)?.parse::<i64>()?;
-                ensure!(db.exec("UPDATE dispatches SET acknowledged=? WHERE id=? AND settled=? AND parent=? AND worker IS NOT NULL AND ended IS NOT NULL",params![p["ack"],id,stamp,cid])?==1,"担当または報告が変わりました");
+                let stamp = entry.field("settlement", 128)?;
+                let row=db.one("SELECT * FROM dispatches WHERE id=? AND parent=? AND worker IS NOT NULL AND ended IS NOT NULL",params![id,cid])?;
+                if let Ok(legacy) = stamp.parse::<i64>() {
+                    ensure!(legacy == row.n("settled"), "担当または報告が変わりました");
+                } else if !matches!(dock::worker_state(&row), "failed" | "stopped" | "abandoned")
+                    || dock::settlement(&row)? != stamp
+                {
+                    // Late acknowledgment for a replaced outcome does not clear its successor.
+                    continue;
+                }
+                db.exec(
+                    "UPDATE dispatches SET acknowledged=? WHERE id=? AND acknowledged!=?",
+                    params![p["ack"], id, p["ack"]],
+                )?;
             }
             Ok(json!({"count":entries.len(),"acknowledged":p["ack"]}))
         }
@@ -324,15 +354,17 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
         "local.session" => catalog::session(db, p, fx),
         "local.adopt" => {
             let old = db.chat(cid)?;
-            let new = db.chat(p.s("next"))?;
-            ensure!(
-                old["kind"] == "home"
-                    && new["kind"] == "chat"
-                    && old["bot"] == new["bot"]
-                    && !new.yes("closed")
-                    && new["cwd"] == db.bot(old.s("bot"))?["home"],
-                "同じ担当の通常の会話を選んでください"
-            );
+            let upstream = p["replacedSessionId"].is_string();
+            let target = p.field("next", 128)?;
+            let bot = db.bot(old.s("bot"))?;
+            let eligible=old["kind"]=="home" && !old.yes("closed") && !bot.yes("archived")
+                && db.has("SELECT 1 FROM chats WHERE id=? AND bot=? AND kind='chat' AND closed=0 AND room IS NULL AND cwd=?",
+                   params![target,old["bot"],bot["home"]])?;
+            if !eligible && upstream {
+                return Ok(json!({"adopted":false}));
+            }
+            ensure!(eligible, "同じ担当の通常の会話を選んでください");
+            let new = db.chat(target)?;
             chats::replaceable(db, cid)?;
             ensure!(!db.has("SELECT 1 FROM messages WHERE chat=? AND delivery IN ('queued','held','running')", [new.s("id")])?, "作業中の会話です");
             db.exec(
@@ -340,7 +372,7 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
                 [cid],
             )?;
             db.exec(
-                "UPDATE chats SET kind='home',title='ホームチャット' WHERE id=?",
+                "UPDATE chats SET kind='home',title='ホームチャット',tab_hidden=0 WHERE id=?",
                 [new.s("id")],
             )?;
             db.exec(
@@ -348,20 +380,20 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
                 params![new["agent"], new["model"], old["bot"]],
             )?;
             chats::hand_over(db, cid, new.s("id"), fx)?;
+            rooms::stop(db, &old, fx)?;
             store::manifest(&db.bot(old.s("bot"))?)?;
-            Ok(json!({"adopted":true,"chat":new["id"]}))
+            if upstream {
+                Ok(json!({"adopted":true}))
+            } else {
+                Ok(json!({"adopted":true,"chat":new["id"]}))
+            }
         }
         "local.kickoff" => {
             let c = db.one(
                 "SELECT * FROM chats WHERE bot=? AND kind='home'",
                 [p.s("bot")],
             )?;
-            let mid = db.one("SELECT id,delivery FROM messages WHERE chat=? AND purpose='greeting' ORDER BY id LIMIT 1", [c.s("id")])?;
-            db.ready(&c)?;
-            ensure!(matches!(mid.s("delivery"), "failed" | "sent") && !db.has("SELECT 1 FROM messages WHERE chat=? AND (role IN ('owner','agent') OR purpose='greeting-retry')", [c.s("id")])?, "紹介済みまたは再試行済みです");
-            db.exec("UPDATE messages SET purpose='greeting-retry',delivery='queued',finished=NULL,error='' WHERE id=?", [mid.n("id")])?;
-            fx.wake.push(c.s("id").into());
-            Ok(json!({"retried":true}))
+            Ok(json!({"retried":chats::retry_kickoff(db,c.s("id"),true,fx)?}))
         }
         "local.rename" => {
             ensure!(
@@ -389,7 +421,7 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
             )?;
             Ok(json!({"forgotten":active||n>0}))
         }
-        "local.touch" | "local.workerStop" | "local.dockStop" => {
+        "local.workerStop" | "local.dockStop" => {
             let c = db.chat(p.s("worker"))?;
             ensure!(c["kind"] == "worker", "Worker を指定してください");
             if op == "local.dockStop" {
@@ -405,14 +437,7 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
                     );
                 }
             }
-            if op == "local.touch" {
-                db.ready(&c)?;
-                let changed=db.exec("UPDATE dispatches SET release_at=? WHERE worker=? AND release_at IS NOT NULL AND kept=0", params![now() + dock::GRACE_MS, c["id"]])?;
-                if p.yes("wake") {
-                    fx.wake.push(c.s("id").into());
-                }
-                Ok(json!({"changed":changed}))
-            } else {
+            {
                 let settled = db.has(
                     "SELECT 1 FROM dispatches WHERE worker=? AND ended IS NOT NULL AND id=?",
                     params![c["id"], p["id"]],

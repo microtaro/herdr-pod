@@ -75,6 +75,7 @@ pub fn apply(db: &Store, op: &str, p: &V) -> Result<V> {
         let key = hash(&format!("{op}|{preview}|{}|{target}|{rev}", bot["id"]));
         if p.s("confirm").is_empty() {
             preview["confirm"] = json!(key);
+            if op=="orchestration.reset"{mail::commit(db,p,&mut preview)?;}
             return Ok(preview);
         }
         ensure!(key == p["confirm"], "件数または記録が変わりました。もう一度確認してください");
@@ -87,6 +88,10 @@ pub fn apply(db: &Store, op: &str, p: &V) -> Result<V> {
         }
         let watermark=db.one("SELECT coalesce(max(seq),0) AS seq FROM removed_work",[])?.n("seq");
         db.conn.execute_batch(include_str!("../cleanup.sql"))?;
+        if scope=="all" {
+            db.exec("DELETE FROM mailbox_runs",[])?;
+            db.exec("INSERT INTO mailbox_runs VALUES('run_legacy_local',?)",[now()])?;
+        }
         db.exec("UPDATE removed_work SET record=json_set(record,'$.deps',json(t.deps),'$.createdAt',t.created,'$.status',t.status) FROM reset_tasks t
             WHERE seq>? AND kind='task' AND entity=CAST(t.id AS TEXT)",[watermark])?;
         if tasks{
@@ -135,6 +140,7 @@ pub fn apply(db: &Store, op: &str, p: &V) -> Result<V> {
         mail::requests::reconcile(db,&mut fx)?;
         ensure!(!db.has("PRAGMA foreign_key_check", [])?, "記録に参照が残っています");
         preview["applied"] = json!(true);
+        if op=="orchestration.reset"{mail::commit(db,p,&mut preview)?;}
         Ok(preview)
     });
     if result.is_err()

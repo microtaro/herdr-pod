@@ -105,7 +105,14 @@ pub fn location(db: &Store, p: &V) -> Result<V> {
             );
         }
     }
-    let loc = if let Some(h) = c["address"].as_str() {
+    // A session is still a chat while its provider owns a live hc pane.
+    // Only an explicit terminal handle (or a terminal worker) targets that pane.
+    let loc = if let Some(h) = c["address"].as_str()
+        && (p["address"] == h
+            || (c["kind"] == "worker"
+                && !p.s("address").starts_with("orca_session_id:")
+                && !p["sessionId"].is_string()))
+    {
         json!({"kind":"terminal","handle":h})
     } else {
         json!({"kind":"chat","sessionId":cid,"botId":c["bot"],"worktreeId":format!("folder:{}",c.s("bot"))})
@@ -164,27 +171,85 @@ fn reserve(db: &Store, op: &str, key: &str, digest: &str, generated: bool) -> Re
     })
 }
 
-pub fn execute(db: &Store, op: &str, action: &str, p: &mut V) -> Result<V> {
-    legacy::validate(p)?;
-    p.as_object_mut().unwrap().remove("_mutation");
+// Separate a pure inbox read and a dispatch preview from a change. These
+// methods share the durable request contract at both local transports.
+fn durable(op: &str, p: &V) -> bool {
+    match op {
+        "orchestration.check" => {
+            p["ack"].is_string() || !(p.yes("peek") || p.yes("all") || p["unread"] == false)
+        }
+        "orchestration.dispatch" => !p.yes("dryRun"),
+        "orchestration.runCreate"
+        | "orchestration.runUse"
+        | "orchestration.taskCreate"
+        | "orchestration.taskUpdate"
+        | "orchestration.gateCreate"
+        | "orchestration.gateResolve"
+        | "orchestration.send"
+        | "orchestration.reply"
+        | "orchestration.ask"
+        | "orchestration.workerStart"
+        | "orchestration.workerStop"
+        | "orchestration.workerDockStop"
+        | "orchestration.workerDockAcknowledge"
+        | "orchestration.workerRelease"
+        | "orchestration.workerRetain"
+        | "orchestration.workerAbandon"
+        | "orchestration.approvalAnswer"
+        | "orchestration.reset" => true,
+        _ => false,
+    }
+}
+
+pub(crate) fn commit(db: &Store, p: &V, out: &mut V) -> Result<()> {
+    if let Some(key) = p["_mutation"].as_str() {
+        out["requestId"] = json!(key);
+        if db.has(
+            "SELECT 1 FROM mutations WHERE request_id=? AND method GLOB 'orchestration.*'",
+            [key],
+        )? {
+            out["mutation"] = json!({"requestId":key,"replayed":false});
+        }
+        ensure!(
+            db.exec(
+                "UPDATE mutations SET receipt=?,updated=? WHERE request_id=? AND receipt IS NULL",
+                params![*out, now(), key]
+            )? == 1,
+            "処理の受付を確認してください"
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn waiting(p: &V, out: &V) -> bool {
+    p.yes("wait") && out["messages"] == json!([]) && !out["legacyCompatibility"].yes("acknowledged")
+}
+
+fn invoke(db: &Store, action: &str, p: &V) -> Result<V> {
+    if action == "local.reset" {
+        return cleanup::apply(db, "orchestration.reset", p);
+    }
     if action == "local.check" {
         let start = Instant::now();
         let timeout = timeout(p, 30_000);
         loop {
             let mut out = db.call(action, p)?;
-            if !p.yes("wait")
-                || out["messages"] != json!([])
-                || out["legacyCompatibility"].yes("acknowledged")
-            {
+            if !waiting(p, &out) {
                 return Ok(out);
             }
             if start.elapsed() >= timeout {
                 out["timedOut"] = json!(true);
+                commit(db, p, &mut out)?;
                 return Ok(out);
             }
             wait_inbox(db, timeout.saturating_sub(start.elapsed()))?;
         }
     }
+    db.call(action, p)
+}
+pub fn execute(db: &Store, op: &str, action: &str, p: &mut V) -> Result<V> {
+    legacy::validate(p)?;
+    p.as_object_mut().unwrap().remove("_mutation");
     if p.yes("asking") && !p["resume"].is_null() {
         ensure!(
             p["question"].is_null() && p["body"].is_null(),
@@ -193,28 +258,40 @@ pub fn execute(db: &Store, op: &str, action: &str, p: &mut V) -> Result<V> {
         let q=db.one("SELECT id AS message FROM messages WHERE id=? AND role='peer' AND purpose='question' AND source=? AND (?3 IS NULL OR mail_run=?3)",params![p["resume"],p["chat"],p["run"]])?;
         return wait_answer(db, p, q);
     }
-    // The Orca client supplies an ID for durable changes. Direct Pod callers
-    // can omit it when starting a run or recording a task or gate decision.
-    let durable = matches!(
-        op,
-        "orchestration.runCreate"
-            | "orchestration.runUse"
-            | "orchestration.taskCreate"
-            | "orchestration.taskUpdate"
-            | "orchestration.gateCreate"
-            | "orchestration.gateResolve"
-    ) || (op == "orchestration.send" && p["type"] == "status" && !p.yes("manual"));
+    let durable = durable(op, p);
+    if action == "local.check" && !durable {
+        ensure!(
+            p["retryRequest"].is_null(),
+            "読み取りだけの操作に再試行番号はありません"
+        );
+        return invoke(db, action, p);
+    }
     let supplied = p["requestId"]
         .as_str()
         .or_else(|| p["retryRequest"].as_str());
     let generated = supplied.is_none();
-    let retry_only = durable && p["retryRequest"].is_string();
+    let retry_only = p["retryRequest"].is_string();
     if retry_only && let Some(id) = p["requestId"].as_str() {
         ensure!(id == p.s("retryRequest"), "再試行の依頼 ID が一致しません");
     }
     let key = supplied
         .map(str::to_owned)
         .or_else(|| durable.then(|| Uuid::new_v4().to_string()));
+    // Bound the number of files. The same worker request joins an in-flight
+    // operation even across CLI processes. Never hold this lock while waiting
+    // for an answer to a question or for the inbox to change.
+    let _guard = if let Some(key) = &key
+        && durable
+        && response::snapshot(op)
+    {
+        Some(runtime::lock(
+            db,
+            &format!("request-{}", &store::hash(key)[..2]),
+        )?)
+    } else {
+        None
+    };
+    let mut resuming = false;
     if let Some(key) = key.as_deref() {
         text(key, 256)?;
         let mut payload = p.clone();
@@ -231,30 +308,49 @@ pub fn execute(db: &Store, op: &str, action: &str, p: &mut V) -> Result<V> {
                 data["method"] == op && data["params_hash"] == digest,
                 "依頼 ID を別の処理には使えません"
             );
-            let receipt = data["receipt"]
-                .as_str()
-                .context("受付済みです。requestShow で確認してください")?;
-            let mut saved: V = serde_json::from_str(receipt)?;
-            if op.starts_with("orchestration.") && saved.is_object() {
-                saved["mutation"] = json!({"requestId":key,"replayed":true});
-            }
-            return if p.yes("asking") && (p.yes("wait") || p["question"].is_string()) {
-                wait_answer(db, p, saved)
+            if data["receipt"].is_null()
+                && matches!(
+                    op,
+                    "orchestration.workerStop" | "orchestration.workerRelease"
+                )
+            {
+                // These two handlers repeat safely. A start without a receipt
+                // stays unknown because it could already own a live worker.
+                resuming = true;
             } else {
-                Ok(saved)
-            };
+                let receipt = data["receipt"]
+                    .as_str()
+                    .context("受付済みです。requestShow で確認してください")?;
+                let mut saved: V = serde_json::from_str(receipt)?;
+                if op.starts_with("orchestration.") && saved.is_object() {
+                    saved["mutation"] = json!({"requestId":key,"replayed":true});
+                    if response::snapshot(op) && !data.yes("presented") {
+                        response::receipt(db, op, p, &mut saved)?;
+                    }
+                }
+                return if p.yes("asking") && (p.yes("wait") || p["question"].is_string()) {
+                    wait_answer(db, p, saved)
+                } else {
+                    Ok(saved)
+                };
+            }
         }
         p["_mutation"] = json!(key);
     }
-    let result = db.call(action, p);
+    let mut result = invoke(db, action, p);
     if let Some(key) = key {
-        match &result {
+        match &mut result {
             Ok(out) => {
+                let presented = response::snapshot(op) && out["mutation"].is_object();
+                if presented {
+                    response::receipt(db, op, p, out)?;
+                }
                 db.exec(
-                    "UPDATE mutations SET receipt=?,updated=? WHERE request_id=?",
-                    params![out, now(), key],
+                    "UPDATE mutations SET receipt=?,updated=?,presented=? WHERE request_id=?",
+                    params![*out, now(), presented, key],
                 )?;
             }
+            Err(_) if resuming => {}
             Err(_) => {
                 db.exec(
                     "DELETE FROM mutations WHERE request_id=? AND receipt IS NULL",
@@ -359,7 +455,8 @@ pub fn inbox(db: &Store, p: &V, check: bool) -> Result<V> {
         p["run"].is_null() || p["dispatch"].is_null(),
         "Run か Dispatch の片方を指定してください"
     );
-    if !p["run"].is_null() {
+    let unbound = check && p["run"] == "run_unbound";
+    if !unbound && !p["run"].is_null() {
         db.one("SELECT id FROM runs WHERE id=?", params![p["run"]])?;
     }
     let mut chat = p["chat"].clone();
@@ -383,13 +480,13 @@ pub fn inbox(db: &Store, p: &V, check: bool) -> Result<V> {
         types.iter().all(|t| TYPES.contains(t)),
         "種類を確認してください"
     );
-    let mut scope = if check {
+    let mut scope = if check && !unbound {
         delivery::scope(db, p, &chat)?
     } else {
         V::Null
     };
     let compatibility = check && legacy::check(p);
-    if compatibility && scope.is_null() {
+    if compatibility && !unbound && scope.is_null() {
         // Old clients can still acknowledge retained mail after settlement.
         scope=db.rows("SELECT d.id AS dispatch,i.run,d.id AS generation FROM dispatches d JOIN items i ON i.id=d.item WHERE d.worker=? ORDER BY d.id DESC LIMIT 1",params![chat])?.pop().unwrap_or_default();
     }
@@ -419,12 +516,14 @@ pub fn inbox(db: &Store, p: &V, check: bool) -> Result<V> {
     let before = p["before"].as_i64().unwrap_or(i64::MAX);
     let ascending = check && !all;
     let order = if ascending { "ASC" } else { "DESC" };
+    // Item notifications belong to the recipient's direct mailbox. A check can
+    // read the notice, but it must not cancel the separate owner chat turn.
     let mut rows=db.rows(&format!("SELECT *,coalesce(mail_type,CASE WHEN purpose='question' THEN 'question' WHEN role='report' THEN 'worker_done' ELSE 'status' END) AS type,coalesce(mail_priority,'normal') AS priority,mail_thread AS threadId,mail_subject AS subject,mail_payload AS payload,mail_run AS runId,mail_dispatch AS dispatchId FROM messages
-        WHERE role IN ('peer','notice','failure','answer','report') AND (?1 IS NULL OR chat=?1) AND id<?2 AND (consumed=0 OR ?3)
-        AND (?4 IS NULL OR mail_run=?4 OR item IN (SELECT id FROM items WHERE run=?4))
+        WHERE (role IN ('peer','notice','failure','answer','report') OR (role IN ('owner','item','handoff') AND purpose IN ('item','reassign') AND (mail_payload IS NOT NULL OR ?8))) AND purpose NOT IN ('bot-offer','offer-answer','bot-created','schedule') AND (?1 IS NULL OR chat=?1) AND id<?2 AND (consumed=0 OR ?3)
+        AND (?4 IS NULL OR (?4='run_unbound' AND mail_run IS NULL) OR mail_run=?4 OR item IN (SELECT id FROM items WHERE run=?4))
         AND (?5=0 OR (role='peer' AND purpose='question' AND outcome='' AND mail_dispatch IS NOT NULL AND mail_subject='Question'))
         AND (?6='[]' OR type IN (SELECT value FROM json_each(?6))) ORDER BY id {order} LIMIT ?7"),
-        params![chat,before,all||pending,p["run"],pending,types,lim+1])?;
+        params![chat,before,all||pending,p["run"],pending,types,lim+1,!check])?;
     let more = rows.len() > lim as usize;
     rows.truncate(lim as usize);
     for m in &mut rows {
@@ -448,7 +547,7 @@ pub fn inbox(db: &Store, p: &V, check: bool) -> Result<V> {
             }
         }
         if take {
-            db.exec("UPDATE messages SET consumed=1,delivery=CASE WHEN delivery='queued' THEN 'saved' ELSE delivery END WHERE id=?", [m.n("id")])?;
+            db.exec("UPDATE messages SET consumed=1,delivery=CASE WHEN delivery='queued' AND purpose NOT IN ('item','reassign') THEN 'saved' ELSE delivery END WHERE id=?", [m.n("id")])?;
         }
     }
     let next = rows.last().filter(|_| more).map(|r| r.n("id"));
@@ -926,6 +1025,15 @@ fn send(db: &Store, c: &V, p: &V, fx: &mut Effects) -> Result<V> {
 }
 pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
     if op == "local.check" {
+        if let Some(generation) = p["_checkGeneration"].as_str() {
+            // Waiters wake in a new transaction. A replacement may own the chat by then.
+            let c = db.chat(p.s("chat"))?;
+            db.ready(&c)?;
+            ensure!(
+                c.n("pid") > 0 && !c.s("token").is_empty() && generation == hash(c.s("token")),
+                "待機中に会話の接続が変わりました"
+            );
+        }
         return inbox(db, p, true);
     }
     let cid = p.s("chat");
@@ -940,9 +1048,9 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
                     "UPDATE dispatches SET kept=1,release_at=NULL WHERE worker=?",
                     [cid],
                 )?;
+                db.ready(&db.chat(cid)?)?;
+                fx.wake.push(cid.into());
             }
-            db.ready(&db.chat(cid)?)?;
-            fx.wake.push(cid.into());
             Ok(out)
         }
         "local.mail" => send(db, &c, p, fx),

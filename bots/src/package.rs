@@ -25,8 +25,19 @@ pub fn prepare(db: &Store, p: &V, write: bool) -> Result<V> {
     } else {
         b.s("agent")
     };
+    let inferred;
+    let purpose = if reviewed && p["purpose"].is_null() {
+        let first = homes::description(&role).unwrap_or_default();
+        inferred = content::clean(&first)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        task_text::utf16_prefix(&inferred, 200).trim_end()
+    } else {
+        p.s("purpose")
+    };
     let mut manifest = json!({
-        "schemaVersion":1,"name":name,"purpose":p.s("purpose"),"agentHint":agent,
+        "schemaVersion":1,"name":name,"purpose":purpose,"agentHint":agent,
         "avatar":{"mascot":b["face"],"color":b["color"]},
         "skills":[],"tools":[],"connectors":[],"schedules":[],"eventSuggestions":[],"memory":[]
     });
@@ -536,9 +547,63 @@ pub fn write_parts(dir: &Path, contents: &V) -> Result<()> {
     }
     Ok(())
 }
+pub(super) fn write_setup(home: &Path, setup: &V) -> Result<()> {
+    let dir = home.join("import");
+    if !dir.try_exists()? {
+        fs::create_dir(&dir)?;
+    }
+    let path = dir.join("shared-setup.json");
+    ensure!(
+        setup.is_object()
+            && !dir.is_symlink()
+            && dir.resolved()? == dir
+            && !path.is_symlink()
+            && !path.try_exists()?,
+        "初期設定の保存先を確認してください"
+    );
+    atomic(
+        &path,
+        &format!("{}\n", serde_json::to_string_pretty(setup)?),
+    )
+}
+
+fn shared_setup(preview: &V) -> V {
+    let manifest = &preview["manifest"];
+    let schedules = preview["jobs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|j| j.s("title"))
+        .collect::<Vec<_>>();
+    let connectors = manifest["connectors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(V::as_str)
+        .collect::<Vec<_>>();
+    let events = manifest["eventSuggestions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| {
+            ["name", "source", "event"]
+                .iter()
+                .all(|k| !e.s(k).is_empty())
+        })
+        .map(|e| json!({"name":e["name"],"source":e["source"],"event":e["event"]}))
+        .collect::<Vec<_>>();
+    let mut setup = json!({"sharedBy":null,"connectors":connectors,"toolsToSignIn":[],"schedulesOff":schedules,"eventsSuggested":events});
+    if !preview.s("setupNote").is_empty() {
+        setup["sharerNote"] = preview["setupNote"].clone();
+    }
+    setup
+}
+
 pub fn unpack(db: &Store, info: &V, preview: &V) -> Result<()> {
     let b = db.bot(info.s("bot"))?;
-    write_parts(Path::new(b.s("home")), &preview["contents"])?;
+    let home = Path::new(b.s("home"));
+    write_parts(home, &preview["contents"])?;
+    write_setup(home, &shared_setup(preview))?;
     for mut job in preview["jobs"].as_array().cloned().unwrap_or_default() {
         job["chat"] = info["chat"].clone();
         schedule::save(db, &job)?;

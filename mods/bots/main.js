@@ -10,7 +10,8 @@ import {
   mentionChanged,
   mentionKeyUp,
 } from "./group-mentions.js";
-import { notifications } from "./notifications.js";
+import { notifications, lanNotice, lanContact } from "./notifications.js";
+import { openLan } from "./lan.js";
 import { renameFolderPin, pinState } from "./pins.js";
 import { automations } from "./automations.js";
 import { endSchedule, commitSchedule } from "./automation-editor.js";
@@ -30,6 +31,7 @@ import {
   terminals,
   machines,
   notify,
+  nextCommand,
   window,
   focused,
   shared,
@@ -42,7 +44,7 @@ import {
 import { kept, remember } from "./fleet.js";
 import { executionHosts, openRuntime } from "./host.js";
 import { WorkerSubscriptions } from "./rpc.js";
-import { colors, nonce, groupMessageId, GroupTranscripts } from "./model.js";
+import { colors, faces, nonce, groupMessageId, GroupTranscripts } from "./model.js";
 import { col, row, fill, small, button, theme } from "./ui.js";
 import { editor, editorLayer, editorChanges, editorGuard, editorShortcut, startEditor, closeEditor } from "./editor.js";
 import { page, popup, modal } from "./editor-parts.js";
@@ -85,6 +87,7 @@ export default class Bots extends View {
       this.serverMenu = !!props()?.addServer;
       this.shortcut = props()?.shortcut;
       this.shortcutId = props()?.botId;
+      this.lanContact = props()?.lanContact;
       this.section =
         props()?.section ||
         { github: "github", auto: "automations", new: "bots" }[this.shortcut] ||
@@ -95,6 +98,22 @@ export default class Bots extends View {
     this.active = this.panels.find((p) => p.host.key === last) || this.panels[0];
     this.waitingHost = last && this.active?.host.key !== last ? last : null;
     for (const p of this.panels) p.init(cx);
+    const local = this.panels.find((p) => p.host.primary);
+    if (local && !checking() && !props()?.nav && !props()?.document && !this.settings) {
+      cx.spawn(async () => {
+        while (!local.closed) {
+          const peer = lanContact(await nextCommand());
+          if (peer && !local.closed) {
+            // If both a tab and the sidebar receive the command, open one dialog.
+            const key = local.key("lanOpen");
+            const previous = shared(key);
+            if (previous?.peer === peer && Date.now() - previous.time < 400) continue;
+            setShared(key, { peer, time: Date.now() });
+            openLan(local, undefined, peer);
+          }
+        }
+      });
+    }
   }
   syncServers(rows, cx) {
     if (this.fixed || !Array.isArray(rows)) return;
@@ -299,7 +318,7 @@ class Panel {
       jobBranch: "ブランチ名",
       jobArgs: "Agent の追加引数",
       job: "オートメーションの名前",
-      prompt: "ボットへの依頼",
+      prompt: "依頼内容",
       at: "09:00",
       idle: "30",
       tools: "MCP サーバーの設定（JSON）",
@@ -321,7 +340,7 @@ class Panel {
       mail: "質問または連絡の本文",
       toolName: "接続名",
       toolSource: "コマンドまたは環境変数名",
-      toolConfig: "接続の設定（JSON）",
+      toolConfig: "値を入力",
       connectorSearch: "連携先を検索",
       ghRepo: "owner/repo",
       ghTaskRepo: "owner/repo",
@@ -730,6 +749,14 @@ class Panel {
             try {
               localStorage.setItem(this.cacheKey, cache);
             } catch {}
+          }
+        }
+        if (this.host.primary && !this.nav && !this.fleet.settings && data.lan?.latest) {
+          const key = this.key("lanSeen");
+          const notice = lanNotice(data.lan, shared(key));
+          if (notice) {
+            notify(notice);
+            setShared(key, data.lan.latest.seq);
           }
         }
         if (!this.tabs && !this.fleet.settings && this.ready && (this.rail || !embedded()))
@@ -1211,6 +1238,19 @@ class Panel {
   }
   select(cx, id, item = null) {
     if (this.rail || this.fleet.settings) return this.openPanel("home", id);
+    const row = this.data?.chats?.find((ch) => ch.id === id);
+    if (row?.tab_hidden && !row.closed && !this.offline && !this.tabs) {
+      const rpc = this.rpc;
+      cx.spawn(async (c) => {
+        try {
+          await rpc.call("chat.tab", { chat: id, visible: true });
+          if (this.rpc === rpc) this.reload(c);
+        } catch (e) {
+          if (this.rpc === rpc) this.error = String(e);
+        }
+        c.notify();
+      });
+    }
     this.composerMore = this.showAppearance = false;
     this.composerPermissions = false;
     if (id !== this.cid) {
@@ -1405,6 +1445,7 @@ class Panel {
     this.template = null;
     this.keptSkills = this.templateParts = null;
     this.profile = profile;
+    this.projectDraft = this.skillLinks = this.skillSources = this.fromOffer = this.offeredWorktrees = null;
     this.toolEdit = false;
     this.toolDetails = null;
     this.inputs.toolSource.set_value("");
@@ -1430,7 +1471,7 @@ class Panel {
     this.inputs.shareNote.set_value("");
     this.savedFolder = "";
     this.inputs.source.set_value("");
-    this.face = profile?.face || "A1";
+    this.face = profile ? profile.face || "A1" : faces[Math.floor(Math.random() * faces.length)];
     this.outfit = profile?.outfit || "";
     this.color = profile?.color || colors[0];
     this.agent = profile?.agent || this.data?.choices?.defaultAgent || "codex";
@@ -1443,7 +1484,7 @@ class Panel {
     this.effort = profile?.effort || "";
     this.serviceTier = profile?.service_tier || null;
     this.permission = profile?.permission || "standard";
-    this.follow = profile?.follow || "queue";
+    this.follow = profile?.follow || "inherit";
     this.inputs.idle.set_value(String(profile?.idle ?? 30));
     this.inputs.tools.set_value(profile?.tools || "{}");
     this.mode = profile ? "edit" : "new";
@@ -1463,6 +1504,10 @@ class Panel {
   }
   moveDraft(target, cx) {
     if (this === target) return popup(this, "");
+    if (this.fromOffer) {
+      this.error = "作成提案には提案元のホストで回答してください。";
+      return popup(this, "");
+    }
     if (this.importFolder || this.parts || this.portrait) {
       this.error = "取り込んだ資料や画像は元のホストでのみ使えます。";
       return popup(this, "");
@@ -1603,6 +1648,8 @@ class Panel {
       roleHash: p?.roleHash,
       memoryHash: p?.memoryHash,
       template: this.template,
+      fromOffer: !p && this.fromOffer || undefined,
+      handOff: !p && this.fromOffer && this.offeredWorktrees || undefined,
       fromTemplate: this.template && this.keptSkills ? { skills: this.keptSkills } : undefined,
       model: this.inputs.model.value().trim(),
       emoji: this.emoji,
@@ -1631,7 +1678,7 @@ class Panel {
     const save = (c) =>
       this.request(c, "bot.save", data, (r, a) => {
         if (this.fleet.settings) this.dismiss();
-        else this.select(a, p ? this.cid : r.chat);
+        else this.select(a, p || data.fromOffer ? this.cid : r.chat);
       });
     if (data.importFolder && !data.importHash) {
       this.error = "取り込み元を再確認してください";
@@ -1693,7 +1740,7 @@ class Panel {
       revision: room?.revision,
       members: state.members,
       attachments: state.files,
-      steer: this.bot?.follow === "steer",
+      steer: this.bot?.follow === "steer" || (this.bot?.follow !== "queue" && !this.data.queueFollow),
     };
     this.request(cx, room ? "room.post" : "chat.send", p, () => {
       try {
@@ -1991,7 +2038,7 @@ class Panel {
               .w_full()
               .max_w(430)
               .items_center()
-              .child(q.message)
+              .child(q.renderMessage ? q.renderMessage() : q.message)
               .child(
                 row()
                   .child(

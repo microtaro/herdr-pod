@@ -33,6 +33,7 @@ mod catalog;
 mod chats;
 mod cleanup;
 mod connectors;
+mod context;
 mod coordinator;
 mod dock;
 mod features;
@@ -57,6 +58,7 @@ mod models;
 mod package;
 mod peer;
 mod platform;
+mod projects;
 mod provider;
 mod queries;
 mod response;
@@ -271,7 +273,21 @@ fn run() -> Result<V> {
         );
         return queries::stream(&db, op, p);
     }
-    call_owner(&db, op, p)
+    let claim = env::var(arguments::SESSION_ENV).ok();
+    call_local(&db, op, p, claim.as_deref())
+}
+
+fn call_local(db: &Store, op: &str, p: V, claim: Option<&str>) -> Result<V> {
+    if arguments::session_method(op).is_some() && claim.is_some() {
+        ensure!(
+            p.is_object() || p.is_null(),
+            "引数には JSON オブジェクトを指定してください"
+        );
+        let p = arguments::local(db, op, p, claim)?;
+        let result = db.call(op, &p)?;
+        return response::present(db, op, &p, result);
+    }
+    call_owner(db, op, p)
 }
 
 // Both transports must apply the same argument checks, mutations and reply shaping.

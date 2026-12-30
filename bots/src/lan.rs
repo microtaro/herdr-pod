@@ -6,6 +6,7 @@ use std::sync::{
     Mutex,
     mpsc::{self, SyncSender},
 };
+mod targets;
 mod wire;
 
 const MAX_TEXT: usize = 8192;
@@ -63,7 +64,11 @@ pub fn summary(db: &Store) -> Result<V> {
     if !db.has("SELECT 1 FROM lan_config WHERE enabled=1", [])? {
         return Ok(V::Null);
     }
-    db.one("SELECT count(*) AS unread FROM lan_mail m JOIN lan_contacts c ON c.id=m.contact WHERE m.state='unread' AND c.enabled=1",[])
+    let mut out = db.one("SELECT count(*) AS unread FROM lan_mail m JOIN lan_contacts c ON c.id=m.contact WHERE m.state='unread' AND c.enabled=1",[])?;
+    if out.n("unread") > 0 {
+        out["latest"] = db.one("SELECT m.seq,m.contact,c.name AS sender,m.recipient_name AS recipient FROM lan_mail m JOIN lan_contacts c ON c.id=m.contact WHERE m.state='unread' AND c.enabled=1 ORDER BY m.seq DESC LIMIT 1",[])?;
+    }
+    Ok(out)
 }
 pub fn status(db: &Store) -> Result<V> {
     let cfg = config(db)?;
@@ -74,16 +79,18 @@ pub fn status(db: &Store) -> Result<V> {
     } else {
         String::new()
     };
-    let contacts = db.rows(
-        "SELECT id,name,address,public,enabled,last_ok,last_error,
+    let mut contacts = db.rows(
+        "SELECT id,name,address,public,enabled,last_ok,last_error,roster,
         (SELECT count(*) FROM lan_mail WHERE contact=c.id AND state='unread') AS unread,
         (SELECT count(*) FROM lan_mail WHERE contact=c.id AND state='queued') AS pending
         FROM lan_contacts c ORDER BY enabled DESC, name",
         [],
     )?;
+    let local = targets::choices(db)?;
+    targets::describe(db, &mut contacts)?;
     let listening = enabled && !addr.is_empty() && *LISTENING.lock().unwrap() == addr;
     Ok(
-        json!({"enabled":enabled,"address":addr,"code":code,"listening":listening,"contacts":contacts}),
+        json!({"enabled":enabled,"address":addr,"code":code,"listening":listening,"contacts":contacts,"localBots":local}),
     )
 }
 pub fn history(db: &Store, p: &V) -> Result<V> {
@@ -149,6 +156,7 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
             params![on, addr, public],
         )?;
         if !on {
+            targets::forget(db, None)?;
             db.exec(
                 "UPDATE lan_mail SET state='cancelled' WHERE state='queued'",
                 [],
@@ -227,6 +235,7 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
         return Ok(json!({"removed":count}));
     }
     if op == "lan.revoke" {
+        targets::forget(db, Some(id))?;
         db.exec("UPDATE lan_contacts SET enabled=0 WHERE id=?", [id])?;
         db.exec(
             "UPDATE lan_mail SET state='cancelled' WHERE contact=? AND state='queued'",
@@ -236,6 +245,8 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
     }
     let c = contact(db, id)?;
     match op {
+        "lan.share" => targets::share(db, &c, p),
+        "lan.accept" | "lan.decline" => targets::decide(db, &c, op, p, fx),
         "lan.send" => {
             // The contact might be edited from another window while the preview is open.
             if let Some(review) = p.get("review") {
@@ -249,7 +260,7 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
             if !reply.is_empty() {
                 ensure!(
                     db.has(
-                        "SELECT 1 FROM lan_mail WHERE contact=? AND incoming=1 AND state<>'removed' AND id=?",
+                        "SELECT 1 FROM lan_mail WHERE contact=? AND incoming=1 AND state<>'removed' AND coalesce(decision,'')<>'pending' AND id=?",
                         params![id, reply]
                     )?,
                     "この相手から届いた文を選んでください"
@@ -257,21 +268,22 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
             }
             capacity(db, id, false)?;
             let mid = uid();
-            db.exec("INSERT INTO lan_mail(contact,id,incoming,reply,body,state,created) VALUES(?,?,0,?,?,'queued',?)",
-                params![id,mid,reply,body,now()])?;
+            let target = targets::destination(&c, p)?;
+            db.exec("INSERT INTO lan_mail(contact,id,incoming,reply,body,state,created,recipient,recipient_name) VALUES(?,?,0,?,?,'queued',?,?,?)",
+                params![id,mid,reply,body,now(),target["id"],target["name"]])?;
             if !reply.is_empty() {
                 db.exec(
-                    "UPDATE lan_mail SET state='read' WHERE contact=? AND incoming=1 AND state<>'removed' AND id=?",
+                    "UPDATE lan_mail SET state='read' WHERE contact=? AND incoming=1 AND state<>'removed' AND coalesce(decision,'')<>'pending' AND id=?",
                     params![id, reply],
                 )?;
             }
             Ok(json!({"id":mid}))
         }
         "lan.read" => {
-            db.exec(
-                "UPDATE lan_mail SET state='read' WHERE contact=? AND incoming=1 AND state<>'removed' AND id=?",
+            ensure!(db.exec(
+                "UPDATE lan_mail SET state='read' WHERE contact=? AND incoming=1 AND state<>'removed' AND coalesce(decision,'')<>'pending' AND id=?",
                 params![id, p["id"]],
-            )?;
+            )?==1,"指名された依頼には許可か見送りを選んでください");
             Ok(json!({}))
         }
         "lan.ask" => {
@@ -282,24 +294,37 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
                 agents::readable(bot.s("agent")),
                 "読み取り専用で使えるボットを選んでください"
             );
-            let row=db.one("SELECT seq FROM lan_mail WHERE contact=? AND incoming=1 AND id=? AND state<>'removed' AND chat IS NULL",params![id,p["id"]])
+            let row=db.one("SELECT seq FROM lan_mail WHERE contact=? AND incoming=1 AND id=? AND state<>'removed' AND chat IS NULL AND recipient IS NULL",params![id,p["id"]])
                 .context("未依頼の受信メッセージを選んでください")?;
-            let chat = db.new_chat(&bot, &format!("LAN · {}", c.s("name")), "chat", &V::Null)?;
-            db.exec(
-                "INSERT INTO settings(name,value) VALUES(?,'read')",
-                [format!("chat.permission/{chat}")],
-            )?;
-            db.ready(&db.chat(&chat)?)?;
+            let chat = consult(db, &c, &bot, prompt, fx)?;
             db.exec(
                 "UPDATE lan_mail SET chat=?,state='read' WHERE seq=?",
                 params![chat, row["seq"]],
             )?;
-            db.add(&chat, "owner", prompt, true, &V::Null)?;
-            fx.wake.push(chat.clone());
             Ok(json!({"chat":chat}))
         }
         _ => bail!("LAN の操作を確認してください"),
     }
+}
+
+fn consult(db: &Store, c: &V, bot: &V, prompt: &str, fx: &mut Effects) -> Result<String> {
+    ensure!(
+        agents::readable(bot.s("agent")),
+        "読み取り専用に対応していません"
+    );
+    ensure!(
+        !bot.s("id").starts_with("project:"),
+        "実行できるボットを選んでください"
+    );
+    let chat = db.new_chat(bot, &format!("LAN · {}", c.s("name")), "chat", &V::Null)?;
+    db.exec(
+        "INSERT INTO settings(name,value) VALUES(?,'read')",
+        [format!("chat.permission/{chat}")],
+    )?;
+    db.ready(&db.chat(&chat)?)?;
+    db.add(&chat, "owner", prompt, true, &V::Null)?;
+    fx.wake.push(chat.clone());
+    Ok(chat)
 }
 
 // A received envelope has no method, bot ID, file, tool, host or execution fields.
@@ -318,7 +343,8 @@ fn receive(db: &Store, id: &str, post: &V) -> Result<()> {
     let body = validate_text(post.s("body"))?;
     let changed=db.tx(true,||{
         contact(db,id)?;
-        if let Some(prior)=db.rows("SELECT body,reply,state FROM lan_mail WHERE contact=? AND incoming=1 AND id=?",params![id,mid])?.first(){
+        if let Some(prior)=db.rows("SELECT body,reply,state,recipient FROM lan_mail WHERE contact=? AND incoming=1 AND id=?",params![id,mid])?.first(){
+            ensure!(prior["recipient"].is_null(), "宛先が異なります");
             if prior["state"]=="removed"{return Ok(false)}
             ensure!(prior["body"]==body && prior["reply"]==reply,"受信済みの番号です");
             return Ok(false)
@@ -338,7 +364,7 @@ fn receive(db: &Store, id: &str, post: &V) -> Result<()> {
 }
 fn pending(db: &Store, id: &str) -> Result<V> {
     contact(db, id)?;
-    Ok(db.rows("SELECT id,reply,body FROM lan_mail WHERE contact=? AND state='queued' ORDER BY seq LIMIT 1",[id])?
+    Ok(db.rows("SELECT id,reply,body FROM lan_mail WHERE contact=? AND state='queued' AND recipient IS NULL ORDER BY seq LIMIT 1",[id])?
         .pop().unwrap_or(V::Null))
 }
 fn receipt(db: &Store, id: &str, post: &V, ack: &V) -> Result<()> {
@@ -491,7 +517,7 @@ fn dialer(root: &Path) -> Result<SyncSender<()>> {
         let mut next=std::collections::HashMap::<String,Instant>::new();
         loop{
             if matches!(rx.recv_timeout(Duration::from_secs(4)),Err(mpsc::RecvTimeoutError::Disconnected)){break;}
-            let Ok(contacts)=db.rows("SELECT c.id,c.last_error, EXISTS(SELECT 1 FROM lan_mail WHERE contact=c.id AND state='queued') AS pending
+            let Ok(contacts)=db.rows("SELECT c.id,c.last_error, EXISTS(SELECT 1 FROM lan_mail WHERE contact=c.id AND (state='queued' OR report=1)) AS pending
                 FROM lan_contacts c JOIN lan_config l ON l.enabled=1 WHERE c.enabled=1 AND c.address<>'' ORDER BY pending DESC",[]) else{continue};
             for c in contacts{
                 let id=c.s("id");

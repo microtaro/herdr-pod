@@ -1,4 +1,6 @@
 use super::*;
+mod project_cases;
+mod turn_context;
 
 #[test]
 fn portrait_files_leave_mod_drafts_intact() -> Result<()> {
@@ -811,6 +813,7 @@ fn group_status_and_mail_roots() -> Result<()> {
     assert_eq!(line["text"], "統括 told 東");
     assert!(line["requester"].yes("told"));
     assert_eq!(line["rootRequestId"], "request-1");
+    assert_eq!(line["serves"], json!({"id":"request-1","text":"検算"}));
     assert!(line["turns"][0].yes("mailbox"));
     assert!(!line.to_string().contains("内部の数値"));
     let display = group::pages::desktop(db, seat, &V::Null)?;
@@ -840,6 +843,7 @@ fn group_status_and_mail_roots() -> Result<()> {
     )?;
     let line = group::posted(db, sent.n("message"))?;
     assert!(line.yes("fromChat"));
+    assert!(line.yes("mailFollowUp"));
     assert_eq!(
         line["text"],
         "統括 followed up from another of its chats: 題名"
@@ -901,7 +905,6 @@ fn group_dispatch_returns_to_its_turn_even_after_stop() -> Result<()> {
             &mut fx,
         )?;
         let worker = db.chat(child.s("chat"))?;
-        let msg = db.one("SELECT * FROM messages WHERE id=?", [child.n("message")])?;
         assert_eq!(
             group::posted(db, root)?["turns"][0]["workerDispatchIds"],
             json!([child.n("dispatchId").to_string()])
@@ -910,7 +913,19 @@ fn group_dispatch_returns_to_its_turn_even_after_stop() -> Result<()> {
         if stopped {
             rooms::change(db, "room.stop", &json!({"room":seat["room"]}), &mut fx)?;
         }
-        work::report(db, &worker, &msg, "非公開の計算", false, &mut fx)?;
+        let d = db.one(
+            "SELECT d.*,i.run FROM dispatches d JOIN items i ON i.id=d.item WHERE d.id=?",
+            [child.n("dispatchId")],
+        )?;
+        let payload = json!({"taskId":d.n("item").to_string(),"dispatchId":d.n("id").to_string(),"outcome":"succeeded"});
+        lifecycle::record(
+            db,
+            &worker,
+            &d,
+            "worker_done",
+            &json!({"payload":payload.to_string(),"body":"非公開の計算","subject":"結果"}),
+            &mut fx,
+        )?;
         let report = db.one(
             "SELECT * FROM messages WHERE role='report' AND chat=?",
             [seat.s("id")],
@@ -961,9 +976,22 @@ fn group_dispatch_returns_to_its_turn_even_after_stop() -> Result<()> {
             false,
         )?;
         assert_eq!(page["replyCursor"], 1);
-        assert!(page["messages"][1].get("mailFollowUp").is_none());
+        assert_eq!(page["messages"][1]["id"], "later");
+        assert!(page["messages"][2].get("mailFollowUp").is_none());
+        assert_eq!(page["messages"][2]["sequence"], 4);
+        assert_eq!(page["messages"][2]["id"], line["id"]);
+        assert_eq!(page["messages"][2]["text"], "");
+        assert_eq!(visible[1]["body"], "次の投稿");
         assert_eq!(
-            page["messages"][1]["turns"][0]["reply"],
+            page["messages"][2]["serves"]["id"],
+            if stopped {
+                line["id"].clone()
+            } else {
+                json!("check")
+            }
+        );
+        assert_eq!(
+            page["messages"][2]["turns"][0]["reply"],
             format!("{}…", "あ".repeat(3999))
         );
         let read = |range: V| {
@@ -984,6 +1012,91 @@ fn group_dispatch_returns_to_its_turn_even_after_stop() -> Result<()> {
             read(json!({"first":1,"last":2,"throughId":1,"afterId":0}))?["replies"],
             json!([reply])
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn late_post_after_newer() -> Result<()> {
+    for outcome in ["success", "quiet", "failure"] {
+        let lab = Lab::new()?;
+        let db = &lab.db;
+        let seats = lab.room()?;
+        let seat = &seats[0];
+        let mut fx = Effects::default();
+        let send = |member: &V, nonce: &str, fx: &mut Effects| -> Result<V> {
+            let receipt = rooms::change(
+                db,
+                "room.post",
+                &json!({"room":seat["room"],"nonce":nonce,
+                "body":nonce,"members":[member["bot"]]}),
+                fx,
+            )?;
+            db.one("SELECT * FROM messages WHERE id=?", [receipt.n("message")])
+        };
+        let first = send(seat, "最初", &mut fx)?;
+        db.exec(
+            "UPDATE messages SET delivery='running' WHERE id=?",
+            [first.n("id")],
+        )?;
+        send(&seats[1], "途中", &mut fx)?;
+        match outcome {
+            "success" => {
+                db.add(
+                    seat.s("id"),
+                    "agent",
+                    "返答",
+                    false,
+                    &json!({"reply_to":first["id"],"root":first["root"]}),
+                )?;
+                rooms::finish(db, seat, &first, "返答", &mut fx)?;
+            }
+            "quiet" => rooms::finish(db, seat, &first, "", &mut fx)?,
+            _ => turns::fail_delivery(db, seat, &first, "running", "失敗", &mut fx)?,
+        }
+        let p = json!({"room":seat["room"]});
+        let page = group::read(db, &p, false)?;
+        let posts = page["messages"].as_array().unwrap();
+        assert_eq!(
+            posts.len(),
+            if outcome == "quiet" { 2 } else { 3 },
+            "{page}"
+        );
+        assert_eq!(posts[0]["id"], "最初");
+        assert_eq!(posts[1]["id"], "途中");
+        if outcome == "quiet" {
+            continue;
+        }
+        assert!(posts[0]["turns"][0].yes("openerKeepsTurn"));
+        assert!(posts[0]["turns"][0]["reply"].is_null());
+        assert_eq!(posts[2]["serves"], json!({"id":"最初","text":"最初"}));
+        assert_eq!(posts[2]["id"], format!("reply:{}", first.s("operation")));
+        assert!(posts[2].yes("answersPerson"));
+        assert!(posts[2]["turns"][0].yes("mailbox"));
+        assert_eq!(posts[2]["turns"][0]["operationId"], first["operation"]);
+        if outcome == "failure" {
+            assert_eq!(posts[2]["turns"][0]["error"], "失敗");
+            continue;
+        }
+        let lines = group::context::history(db, &seats[2], i64::MAX)?;
+        assert_eq!(
+            lines.iter().map(|l| l.s("text")).collect::<Vec<_>>(),
+            ["最初", "途中", "返答"]
+        );
+        for k in 0..39 {
+            send(&seats[1], &format!("確認{k}"), &mut fx)?;
+        }
+        let snap = |before: V| {
+            db.call(
+                "snapshot",
+                &json!({"roomPage":true,"chat":seat["id"],"before":before}),
+            )
+        };
+        let top = snap(V::Null)?;
+        assert_eq!(top["messages"][0]["body"], "返答");
+        let earlier = snap(top["messages"][0]["olderThan"].clone())?;
+        assert_eq!(earlier["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(earlier["messages"][1]["body"], "途中");
     }
     Ok(())
 }
@@ -1490,12 +1603,12 @@ fn individual_bot_controls_do_not_save_unrelated_drafts_or_replace_worker_choice
         )
     };
     assert!(apply(&original, json!({"role":"not allowed"})).is_err());
-    assert!(apply(&original, json!({"permission":"full-access"})).is_err());
+    assert!(apply(&original, json!({"permission":"unknown"})).is_err());
     let before = db.new_chat(
         &original,
         "Separate",
-        "chat",
-        &json!({"agent":"codex","model":"private","effort":"low"}),
+        "worker",
+        &json!({"parent":lab.a["chat"],"agent":"codex","model":"private","effort":"low"}),
     )?;
     let mut ack = apply(
         &original,
@@ -1674,13 +1787,15 @@ fn blank_bot_chat_exposes_only_the_first_description_on_request() -> Result<()> 
     let bot = db.bot(lab.a.s("bot"))?;
     let chat = db.new_chat(&bot, "New", "chat", &json!({}))?;
     let file = Path::new(bot.s("home")).join("SOUL.md");
+    atomic(&file, &homes::starter("Before"))?;
+    assert!(db.call("snapshot", &json!({"chat":chat,"persona":true}))?["persona"].is_null());
     atomic(
         &file,
         "# Bot\r\n\r\n試験担当。\r\n読みます。\r\n\r\n## 後続\r\n別の指示",
     )?;
     let snapshot = |show| db.call("snapshot", &json!({"chat":chat,"persona":show}));
     assert!(snapshot(false)?["persona"].is_null());
-    assert_eq!(snapshot(true)?["persona"]["text"], "試験担当。\n読みます。");
+    assert_eq!(snapshot(true)?["persona"]["text"], "試験担当。 読みます。");
     db.add(&chat, "owner", "hello", false, &V::Null)?;
     assert!(snapshot(true)?["persona"].is_null());
     Ok(())

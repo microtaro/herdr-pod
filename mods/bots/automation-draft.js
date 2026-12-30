@@ -18,7 +18,7 @@ export function scheduleText(j) {
 // move it to a new chat or replace its launch parameters.
 export function draftFor(job, chat, bot) {
   const d = JSON.parse(job?.definition || "{}");
-  const project = !d.bot && !!(d.workspaceMode || d.repo || d.workspace);
+  const project = !!chat?.projectTarget || (!d.bot && !!(d.workspaceMode || d.repo || d.workspace));
   const setup = d.bot?.agentSetup;
   const agent = setup?.agent || d.agentId || chat?.agent || bot?.agent || "";
   return {
@@ -42,6 +42,7 @@ export function draftFor(job, chat, bot) {
     react: d.bot?.letBotReact === true,
     reuse: !!d.reuseSession,
     projectMode: d.workspaceMode || "existing",
+    permission: d.launchPreferences?.permissionMode || "standard",
     baseBranch: d.baseBranch || "",
     args: d.agentArgs || d.extraAgentArgs || "",
     agent: agent === "antigravity" ? "agy" : agent,
@@ -84,9 +85,11 @@ export function saveSchedule(d, chat, bot) {
       if (d.react && d.results === "chat") p.bot.letBotReact = true;
       else delete p.bot.letBotReact;
     }
+    if (chat?.projectTarget && d.permission !== (def.launchPreferences?.permissionMode || "standard"))
+      p.launchSetupPatch = { choices: { permissionMode: d.permission } };
     return { op: "automation.update", params: { id: d.id, expectedVersion: d.version, updates: p } };
   }
-  p.chat = chat.id;
+  if (!chat.projectTarget) p.chat = chat.id;
   p.kind = d.kind;
   if (d.destination === "project") {
     if (!bot.project) throw Error("設定でプロジェクトをリンクしてください。");
@@ -97,7 +100,10 @@ export function saveSchedule(d, chat, bot) {
       p.workspace = bot.project;
       p.reuseSession = d.reuse;
     } else if (d.baseBranch.trim()) p.baseBranch = d.baseBranch.trim();
-    if (d.args.trim()) p.extraAgentArgs = d.args.trim();
+    if (chat.projectTarget && d.permission !== "standard") {
+      p.launchSetupPatch = { choices: { permissionMode: d.permission } };
+      if (d.args.trim()) p.launchSetupPatch.arguments = { kind: "value", value: d.args.trim() };
+    } else if (d.args.trim()) p.extraAgentArgs = d.args.trim();
   } else if (d.destination === "new") {
     p.bot = { botId: bot.id, runsIn: "new", resultsTo: d.results };
     if (d.react && d.results === "chat") p.bot.letBotReact = true;

@@ -3,6 +3,30 @@
 use super::*;
 mod orchestration;
 
+// Snapshot outcomes while the request lock is held. Inbox reads and answers
+// retain their delivery cursors and use mailbox-specific recovery.
+pub(super) fn snapshot(op: &str) -> bool {
+    matches!(
+        op,
+        "orchestration.workerStart"
+            | "orchestration.workerStop"
+            | "orchestration.workerDockStop"
+            | "orchestration.workerAbandon"
+            | "orchestration.workerRetain"
+            | "orchestration.workerRelease"
+            | "orchestration.gateCreate"
+            | "orchestration.gateResolve"
+            | "orchestration.taskCreate"
+            | "orchestration.taskUpdate"
+            | "orchestration.runCreate"
+            | "orchestration.runUse"
+            | "orchestration.reset"
+    )
+}
+pub(super) fn receipt(db: &Store, op: &str, p: &V, out: &mut V) -> Result<()> {
+    orchestration::present(db, op, p, out)
+}
+
 pub(super) fn iso(ms: i64) -> Result<String> {
     let t = schedule::local(ms, "UTC")?;
     Ok(format!(
@@ -36,7 +60,11 @@ pub(crate) fn present(db: &Store, op: &str, p: &V, mut out: V) -> Result<V> {
             out["itemId"] = out["item"].take();
             out["item"] = items::receipt(db, out.n("itemId"))?;
         }
-        _ if op.starts_with("orchestration.") => orchestration::present(db, op, p, &mut out)?,
+        _ if op.starts_with("orchestration.") => {
+            if !snapshot(op) || !out["mutation"].is_object() {
+                orchestration::present(db, op, p, &mut out)?;
+            }
+        }
         "bots.share.review" if out.get("review").is_none() => out["review"] = V::Null,
         "bots.share.view" if !out["files"].is_array() => {
             let full = out["files"].is_null();

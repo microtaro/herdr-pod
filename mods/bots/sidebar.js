@@ -135,6 +135,7 @@ function botRows(v, nav, bot, q) {
   const descendants = new Map(),
     placed = new Set();
   for (const c of shown) {
+    if (c.workerPlacement === "new-top-level") continue;
     if (!descendants.has(c.parent)) descendants.set(c.parent, []);
     descendants.get(c.parent).push(c);
   }
@@ -161,7 +162,7 @@ function botRows(v, nav, bot, q) {
     }
     for (const worker of descendants.get(c.id) || []) renderChat(worker, level + 1);
   }
-  for (const c of shown) if (!c.parent) renderChat(c, 0);
+  for (const c of shown) if (!c.parent || c.workerPlacement === "new-top-level") renderChat(c, 0);
   // A closed or group parent can be outside this visible tree.
   for (const c of shown) if (!placed.has(c.id)) renderChat(c, 0);
   if (v.bot?.id === bot.id && !v.room) {
@@ -259,8 +260,24 @@ export function sidebar(v, cx) {
   }
   const headButton = (...args) => button(...args).px(v.rail && v.width >= 315 ? 4 : 2);
   const settings = headButton("mods-settings", "Mods 設定", openModSettings);
+  const local = v.fleet.panels.find((p) => p.host.primary);
+  const lan = local?.data?.lan;
+  const showInbox = (panel) => {
+    if (!lan || (!v.host.primary && !lan.unread)) return;
+    panel.child(
+      button(
+        "lan-mail",
+        row(5).flex_1()
+          .child(clip("LAN の依頼"))
+          .child(small(lan.unread ? "未読 " + lan.unread : "›", lan.unread ? t.foreground : t.muted)),
+        () => openLan(local, undefined, lan.unread === 1 ? lan.latest?.contact : undefined),
+        lan.unread ? "selected" : "quiet",
+      ).py(3),
+    );
+  };
   if (!options.bots || (d.features?.bots === false && !d.bots.some((b) => !b.archived))) {
     left.child(row().child(settings).child(fill()));
+    showInbox(left);
     if (v.fleet.panels.length > 1)
       for (const [n, p] of v.fleet.panels.entries())
         left.child(
@@ -331,10 +348,7 @@ export function sidebar(v, cx) {
       }).tooltip("新規ボット、グループチャット、フォルダー"),
     );
   botPanel.child(heading);
-  if (v.host.primary && d.lan)
-    botPanel.child(button("lan-mail",row(5).flex_1().child(clip("LAN の依頼"))
-      .child(small(d.lan.unread ? "未読 " + d.lan.unread : "›",d.lan.unread ? t.foreground : t.muted)),
-      ()=>openLan(v)).py(3));
+  showInbox(botPanel);
   if (v.findOpen || i.find.value())
     botPanel.child(
       row(3)

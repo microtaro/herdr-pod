@@ -1,3 +1,4 @@
+import { TextareaState } from "gpui-base";
 import { askLabel, remoteFace, pendingPeer } from "./remote-members.js";
 import { firstMessage } from "./first-message.js";
 import { roomTimeline } from "./room-timeline.js";
@@ -9,14 +10,14 @@ import { composerOptions } from "./composer-options.js";
 import { appearance, appearanceMenu } from "./appearance-menu.js";
 import { chatLimit, composerLayout } from "./chat-appearance.js";
 import { groupFace, groupMembers, replyLabel, replyPicker } from "./groups.js";
-import { agentName } from "./launch-options.js";
+import { agentName, chooseSetup } from "./launch-options.js";
 import { hostPath, hostName } from "./host.js";
 import { modelPicker } from "./model-picker.js";
 import { openConnectors } from "./connectors.js";
 import { div } from "gpui-kit";
 import { Popup, TextView } from "gpui-base";
 import { run, pickFiles, spaces, openOverlay } from "herdr";
-import { termFor, dateTime, stamp, eventNames, names, groupPeerLine, unaskedGroupPost } from "./model.js";
+import { termFor, dateTime, stamp, eventNames, names, groupPeerLine, sendAgainTarget, unaskedGroupPost } from "./model.js";
 import {
   agentIcon,
   icon,
@@ -80,7 +81,9 @@ function ownerMessage(m) {
   }
 }
 function visibleRows(v) {
-  const { messages, setup } = firstMessage(v.data.messages || []);
+  const { messages, setup } = firstMessage(
+    (v.data.messages || []).filter((m) => m.purpose !== "offer-answer"),
+  );
   if (!v.room) return { messages, setup };
   const paired = pairedMessages(v, messages);
   return { messages: roomTimeline(messages.filter((m) => !paired.has(m.id))), setup };
@@ -307,6 +310,50 @@ function entries(v, size) {
           .justify_center()
           .child(small(m.roomLine === true ? m.body : groupPeerLine(m.roomLine))),
       );
+    } else if (m.card?.botOffer) {
+      const o = m.card.botOffer,
+        box = card().gap(5).child(title(o.name)).child(small(o.purpose));
+      const actions = row(4).flex_wrap();
+      const role = o.role || [o.purpose, o.watches, o.does, o.reports].filter(Boolean).join("\n");
+      const create = (cx, edit) => {
+        v.createFrom("new");
+        v.inputs.name.set_value(o.name);
+        v.inputs.role.set_value(role);
+        chooseSetup(v, "model", o.agent, o.model || "", o.effort || "");
+        v.offeredWorktrees = o.worktrees;
+        v.fromOffer = { botId: o.botId, offerId: o.offerId, notify: true };
+        if (!edit) v.commit(cx);
+      };
+      actions.child(
+        button("offer-details-" + m.id, "詳細", () => {
+          v.offerDetails = v.offerDetails === m.id ? null : m.id;
+        }),
+      );
+      if (v.offerDetails === m.id)
+        box.child(small([o.agent, o.model, o.effort, o.watches, o.does, o.reports, ...(o.automations || [])].filter(Boolean).join("\n")));
+      if (o.worktrees?.length)
+        box.child(small("作成後に引き継ぎを確認　" + o.worktrees.map((w) => w.name).join("、")));
+      if (o.answer) {
+        actions.child(small(o.answer.choice === "created" ? "作成済み" : "回答済み"));
+        if (o.answer.chat)
+          actions.child(button("offer-open-" + m.id, "開く", (c) => v.select(c, o.answer.chat)));
+      } else
+        actions
+          .child(
+            button("offer-dismiss-" + m.id, "今はしない", (c) =>
+              v.request(
+                c,
+                "bots.offer.answer",
+                { botId: o.botId, sessionId: m.chat, offerId: o.offerId, text: "Dismiss" },
+                (r) => {
+                  if (!r.sent) v.error = "ボットを再開してから回答してください。";
+                },
+              ),
+            ),
+          )
+          .child(button("offer-edit-" + m.id, icon("edit"), (c) => create(c, true)).tooltip("編集"))
+          .child(button("offer-create-" + m.id, "ボットを作成", (c) => create(c, false), "primary"));
+      group.child(box.child(actions));
     } else if (m.card?.botImportPlan) {
       const plan = m.card.botImportPlan,
         key = "import-" + m.id;
@@ -383,6 +430,23 @@ function entries(v, size) {
       group.child(
         button("item-" + m.id, "▤   #" + m.item + "  " + m.body, (cx) => v.detail(cx, m.item), "raised"),
       );
+    } else if (m.automationResult) {
+      const note = m.automationResult;
+      const who = note.botName || b.name;
+      const state = note.outcome === "finished" ? "完了" : "未完了";
+      const caption = note.cleared
+        ? "会話をクリアする前の結果です。Bot には渡しません。"
+        : note.readWith
+          ? who + " に発言と一緒に送りました。"
+          : who + " に次の発言と一緒に送ります。";
+      const box = card().gap(5)
+        .child(small(stamp(m.created) + "　" + state))
+        .child(title(note.automationName))
+        .child(div().child(m.body).selectable(true))
+        .child(small(caption));
+      if (actor && !actor.closed)
+        box.child(button("note-run-" + m.id, "実行を開く", (cx) => v.select(cx, actor.id), "quiet"));
+      group.child(box);
     } else if (m.role === "tool") {
       group.child(
         small("›  " + (m.body.includes("herdr-bots") && m.body.includes(" act ") ? "Bots の操作" : m.body))
@@ -391,6 +455,43 @@ function entries(v, size) {
       );
     } else if (m.role === "owner") {
       group.items_end();
+      if (
+        !v.room &&
+        m.delivery === "queued" &&
+        !m.item &&
+        !m.purpose &&
+        ["home", "chat"].includes(v.chat.kind)
+      ) {
+        const apply = (cx, action, body) =>
+          v.request(cx, "chat.queue", { chat: m.chat, id: m.id, expected: m.body, action, body }, () => {
+            v.editQueue = null;
+          });
+        const controls = row(4);
+        if (v.editQueue?.id === m.id) {
+          group.child(form("送信待ち", v.editQueue.input, 3));
+          controls
+            .child(
+              button("queue-back-" + m.id, "キャンセル", () => {
+                v.editQueue = null;
+              }),
+            )
+            .child(button("queue-save-" + m.id, "保存", (c) => apply(c, "edit", v.editQueue.input.value())));
+        } else if (m.steer !== 2) {
+          controls.child(
+            button("queue-edit-" + m.id, "編集", () => {
+              v.editQueue = { id: m.id, input: TextareaState.new({ value: m.body }) };
+            }),
+          );
+          for (const [key, label] of [
+            ["up", "↑"],
+            ["down", "↓"],
+            ["send", "今すぐ送信"],
+            ["cancel", "取り消す"],
+          ])
+            controls.child(button("queue-" + key + "-" + m.id, label, (c) => apply(c, key)));
+        }
+        group.child(controls);
+      }
       if (v.room && !unaskedGroupPost(m)) {
         const audience = m.purpose === "remote" ? [] : [b.name, ...(m.copies || []).map((x) => x.name)];
         for (const a of m.remoteAsks || []) audience.push(a.name + " · " + a.computer);
@@ -508,7 +609,7 @@ function entries(v, size) {
           ),
         );
       const wait = d.chats.find((c) => c.id === delivery.chat && c.retry_message === delivery.id);
-      if (wait && delivery.delivery === "failed" && m.role !== "peer") {
+      if (wait && delivery.delivery === "failed" && m.role !== "peer" && !delivery.runCard) {
         const at = wait.resume_at || wait.retry_at;
         group
           .child(
@@ -541,7 +642,16 @@ function entries(v, size) {
             ),
           );
       }
-      if (delivery.delivery === "failed")
+      if (delivery.runCard) {
+        const target = sendAgainTarget(delivery);
+        if (delivery.runCard.resent) group.child(small("再送済み"));
+        else if (target)
+          group.child(
+            button("again-" + target.runId, "同じ依頼を再送", (cx) =>
+              v.request(cx, "bots.sendRunAgain", target),
+            ),
+          );
+      } else if (delivery.delivery === "failed")
         group.child(
           button("retry-" + delivery.id, (targetName ? targetName + " に" : "") + "再送する", (cx) =>
             v.confirmAction(
@@ -943,7 +1053,7 @@ function chatTabs(v, head) {
   const chats = v.data.chats
     .filter(
       (ch) =>
-        ch.bot === v.bot.id && ["home", "chat"].includes(ch.kind) && (!ch.closed || current.id === ch.id),
+        ch.bot === v.bot.id && ["home", "chat"].includes(ch.kind) && ((!ch.closed && !ch.tab_hidden) || current.id === ch.id),
     )
     .sort((a, b) => Number(b.kind === "home") - Number(a.kind === "home") || a.created - b.created);
   const home = chats.find((c) => c.kind === "home");
@@ -977,14 +1087,14 @@ function chatTabs(v, head) {
       tab.child(
         button("close-tab-" + ch.id, "×", (cx) =>
           v.switchChat(cx, (c) =>
-            v.request(c, "chat.close", { chat: ch.id }, (_, a) => {
+            v.request(c, "chat.tab", { chat: ch.id, visible: false }, (_, a) => {
               if (ch.id === v.cid && home) v.select(a, home.id);
             }),
           ),
         )
           .px(5)
           .py(3)
-          .tooltip("チャットを閉じる"),
+          .tooltip("タブを閉じる（作業は続きます）"),
       );
     tabs.child(tab);
   }
@@ -1056,7 +1166,11 @@ export function conversation(v) {
   if (limit) body.max_w(limit);
   const finish = () => shell.child(head).child(col(0).flex_1().items_center().child(body));
   if (ch.kind === "worker" && !v.offline) workerRetention(v, body);
-  if (ch.kind === "chat" && ch.cwd !== b.home)
+  const task = ch.kind === "chat" && ch.cwd !== b.home
+    ? v.data.projects?.find((p) => p.tasks?.some((t) => t.path === ch.cwd))
+    : null;
+  const branch = task?.tasks.find((t) => t.path === ch.cwd)?.branch;
+  if (ch.kind === "chat" && ch.cwd !== b.home && (!task || ch.closed))
     body.child(
       row()
         .px(10)
@@ -1086,12 +1200,16 @@ export function conversation(v) {
           ),
         ),
     );
-  if (ch.kind === "worker") {
+  if (ch.kind === "worker" || (task && !ch.closed)) {
     const space = spaces().find((s) => v.matchesSpace(s) && s.folder === ch.cwd);
     body.child(
       row()
         .px(10)
-        .child(button("parent", "親の会話", (cx) => v.select(cx, ch.parent, ch.item)))
+        .child(
+          task
+            ? clip(task.name + " / " + branch).tooltip(ch.cwd)
+            : button("parent", "親の会話", (cx) => v.select(cx, ch.parent, ch.item)),
+        )
         .child(
           button(
             "worktree",
@@ -1297,7 +1415,8 @@ export function conversation(v) {
       v.busy
         ? "処理中…"
         : ch.running
-          ? ch.agent === "codex" && b.follow === "steer"
+          ? ["codex", "claude"].includes(ch.agent) &&
+            (b.follow === "steer" || (b.follow !== "queue" && !v.data.queueFollow))
             ? "実行中に追記"
             : "順番待ちに追加"
           : "↑",
@@ -1333,7 +1452,7 @@ export function conversation(v) {
     );
     mentionMenu(v, composer);
   } else {
-    const folder = ch.cwd === b.home ? b.name : ch.cwd?.split(/[\\/]/).filter(Boolean).pop();
+    const folder = branch || (ch.cwd === b.home ? b.name : ch.cwd?.split(/[\\/]/).filter(Boolean).pop());
     composer.child(
       row(4)
         .px(6)

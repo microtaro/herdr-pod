@@ -28,7 +28,19 @@ export function changeControl(v, cx, changes) {
           profile.agent = updates.agent;
         }
         if (updates.permission) profile.permission = updates.permission;
+        if (updates.skillProjects) {
+          profile.skillProjects = updates.skillProjects;
+          v.skills = null;
+          try {
+            const current = await v.rpc.call("profile", { bot: profile.id, toolSummary: true });
+            if (v.profile === profile) profile.skills = current.skills;
+          } catch (e) {
+            if (v.profile === profile) v.error = "保存済みです。スキル一覧を再取得できません。" + String(e);
+          }
+          if (v.profile !== profile) continue;
+        }
         if ("projectId" in updates) {
+          v.skills = null;
           profile.project = result.project;
           profile.delegate = result.delegate;
           if (v.inputs.project.value() === (updates.projectId || "")) {
@@ -43,6 +55,12 @@ export function changeControl(v, cx, changes) {
     } catch (e) {
       queue.pending = {};
       if (v.profile === profile) {
+        v.skillLinks = null;
+        if (v.inputs.project && v.inputs.project.value() !== profile.project) {
+          v.inputs.project.set_value(profile.project || "");
+          v.delegate = !!profile.delegate;
+          v.projectDraft = null;
+        }
         v.error = "変更はまだ保存されていません。" + String(e);
         v.openModels = null;
       }

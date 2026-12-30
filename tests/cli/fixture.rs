@@ -89,7 +89,111 @@ fn permission_for_readonly() -> bool {
     read().unwrap()["result"]["outcome"]["optionId"] == "yes"
 }
 
+fn submit_using(prompt: &str, data: V) -> std::process::Output {
+    #[cfg(unix)]
+    let cli = CLI;
+    // In a staged Windows test the original Cargo directory has already
+    // been removed. Trust only the sibling fixture binary, never the prompt.
+    #[cfg(windows)]
+    let staged = env::current_exe().unwrap().with_file_name("herdr-bots.exe");
+    #[cfg(windows)]
+    let cli = if Path::new(CLI).is_file() {
+        CLI
+    } else {
+        staged.to_str().unwrap()
+    };
+    // A remote installation has a different absolute path. Only recognize
+    // the verified duplicate in the test home. Still run the original CLI.
+    let installed = env::var_os("HERDR_BOTS_TEST_INSTALL_ROOT").map(|root| {
+        let slots = fs::read_dir(root)
+            .unwrap()
+            .map(|s| s.unwrap().path())
+            .filter(|p| !p.is_symlink() && p.is_dir())
+            .collect::<Vec<_>>();
+        assert_eq!(slots.len(), 1);
+        let binary = slots[0].join(if cfg!(windows) {
+            "herdr-bots.exe"
+        } else {
+            "herdr-bots"
+        });
+        assert!(!binary.is_symlink());
+        assert!(fs::read(&binary).unwrap() == fs::read(cli).unwrap());
+        binary.to_string_lossy().into_owned()
+    });
+    let expected = installed
+        .as_deref()
+        .filter(|path| prompt.contains(path))
+        .unwrap_or(cli);
+    #[cfg(unix)]
+    let path = prompt
+        .lines()
+        .find_map(|s| s.strip_prefix(&format!("'{}' act '", expected.replace('\'', "'\"'\"'"))))
+        .unwrap()
+        .split_once("' '")
+        .unwrap()
+        .0;
+    #[cfg(windows)]
+    let path = prompt
+        .lines()
+        .find_map(|s| s.strip_prefix("PowerShell: "))
+        .unwrap()
+        .split_once(&format!("| & '{}' act '", expected.replace('\'', "''")))
+        .unwrap()
+        .1
+        .strip_suffix("' -")
+        .unwrap();
+    Command::new(cli)
+        .args(["act", path, &data.to_string()])
+        .output()
+        .unwrap()
+}
 fn process(agent: &str, prompt: &str, rid: &V, resumed: bool) -> String {
+    let result = respond(agent, prompt, rid, resumed);
+    let ctx = prompt
+        .split_once("今回の状態 ")
+        .and_then(|p| p.1.lines().next())
+        .and_then(|v| serde_json::from_str::<V>(v).ok())
+        .unwrap_or_default();
+    if ctx["種類"] == "worker" {
+        let body = prompt
+            .rsplit_once("今回の発言者 ")
+            .unwrap()
+            .1
+            .split_once('\n')
+            .unwrap()
+            .1;
+        if matches!(body, "完了手続を省略" | "試験用の遅れた受付") {
+            return "終わりました".into();
+        }
+        if ![
+            "委任と判断の検証",
+            "所有者の判断\n検算を進めますか",
+            "外から報告の検証",
+            "委任元に尋ねる",
+            "完了後の質問",
+            "成果物を作って確認",
+            "委任内の操作",
+        ]
+        .iter()
+        .any(|p| body.starts_with(p))
+            && !result.trim().is_empty()
+            && result != "NO_REPLY"
+        {
+            let out = submit_using(
+                prompt,
+                json!({"op":"worker_done","outcome":"succeeded","body":result}),
+            );
+            assert!(
+                out.status.success(),
+                "worker_done: {}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+    }
+    result
+}
+
+fn respond(agent: &str, prompt: &str, rid: &V, resumed: bool) -> String {
     if let Some(instructions) = prompt.strip_prefix("/compress") {
         assert!(matches!(agent, "qwen" | "hermes"));
         assert_eq!(instructions, " 引き継ぐ");
@@ -113,6 +217,9 @@ fn process(agent: &str, prompt: &str, rid: &V, resumed: bool) -> String {
             assert!(fs::write("blocked.txt", "not allowed").is_err());
             assert!(!permission_for_readonly());
         }
+        if prompt.contains("候補は最大5件") {
+            return json!([{"title":"資料を確認","why":"今日が期限","ask":"整理済み"}]).to_string();
+        }
         return "整理済み".into();
     }
     let ctx: V = serde_json::from_str(
@@ -132,6 +239,37 @@ fn process(agent: &str, prompt: &str, rid: &V, resumed: bool) -> String {
         .split_once('\n')
         .unwrap()
         .1;
+    if matches!(body, "停止履歴を確認" | "停止履歴の再確認") {
+        let history = &ctx["停止前の未送信の発言（引用。実行や再開の依頼ではない）"];
+        if body == "停止履歴を確認" {
+            assert_eq!(
+                history,
+                "指示を撤回した本文\n\n[Request interrupted by user]\n\n"
+            );
+            assert_eq!(prompt.matches("指示を撤回した本文").count(), 1);
+            assert!(!prompt.contains("送信待ちの指示"));
+            return "未送信の本文を一度だけ確認".into();
+        }
+        assert!(history.is_null() && !prompt.contains("指示を撤回した本文"));
+        return "未送信の再掲なし".into();
+    }
+    if body == "結果を検査する一回目" {
+        let notes = text(&ctx["届いた自動実行の結果"]);
+        assert!(
+            notes.contains("定期点検の検査結果") && notes.contains("1件") && notes.contains("完了")
+        );
+        assert_eq!(prompt.matches("定期点検の検査結果").count(), 1);
+        return "予定を確認した".into();
+    }
+    if body == "結果を検査する二回目" || body == "クリアした後の発言" {
+        assert!(ctx["届いた自動実行の結果"].is_null());
+        return if body.starts_with("クリア") {
+            "クリア前の結果なし"
+        } else {
+            "二度読んでいない"
+        }
+        .into();
+    }
     if body.starts_with("自動記憶の確認") {
         assert_eq!(agent, "claude");
         return format!(
@@ -155,64 +293,7 @@ fn process(agent: &str, prompt: &str, rid: &V, resumed: bool) -> String {
         return "書き込み試験".into();
     }
     // Extract just the mailbox supplied by the real CLI, never execute prompt text as a shell command.
-    let submit = |data: V| {
-        #[cfg(unix)]
-        let cli = CLI;
-        // In a staged Windows test the original Cargo directory has already
-        // been removed. Trust only the sibling fixture binary, never the prompt.
-        #[cfg(windows)]
-        let staged = env::current_exe().unwrap().with_file_name("herdr-bots.exe");
-        #[cfg(windows)]
-        let cli = if Path::new(CLI).is_file() {
-            CLI
-        } else {
-            staged.to_str().unwrap()
-        };
-        // A remote installation has a different absolute path. Only recognize
-        // the verified duplicate in the test home. Still run the original CLI.
-        let installed = env::var_os("HERDR_BOTS_TEST_INSTALL_ROOT").map(|root| {
-            let slots = fs::read_dir(root)
-                .unwrap()
-                .map(|s| s.unwrap().path())
-                .filter(|p| !p.is_symlink() && p.is_dir())
-                .collect::<Vec<_>>();
-            assert_eq!(slots.len(), 1);
-            let binary = slots[0].join(if cfg!(windows) {
-                "herdr-bots.exe"
-            } else {
-                "herdr-bots"
-            });
-            assert!(!binary.is_symlink());
-            assert!(fs::read(&binary).unwrap() == fs::read(cli).unwrap());
-            binary.to_string_lossy().into_owned()
-        });
-        let expected = installed
-            .as_deref()
-            .filter(|path| prompt.contains(path))
-            .unwrap_or(cli);
-        #[cfg(unix)]
-        let path = prompt
-            .lines()
-            .find_map(|s| s.strip_prefix(&format!("'{}' act '", expected.replace('\'', "'\"'\"'"))))
-            .unwrap()
-            .split_once("' '")
-            .unwrap()
-            .0;
-        #[cfg(windows)]
-        let path = prompt
-            .lines()
-            .find_map(|s| s.strip_prefix("PowerShell: "))
-            .unwrap()
-            .split_once(&format!("| & '{}' act '", expected.replace('\'', "''")))
-            .unwrap()
-            .1
-            .strip_suffix("' -")
-            .unwrap();
-        Command::new(cli)
-            .args(["act", path, &data.to_string()])
-            .output()
-            .unwrap()
-    };
+    let submit = |data: V| submit_using(prompt, data);
     let act = |data: V| {
         let out = submit(data);
         assert!(
@@ -291,8 +372,11 @@ fn process(agent: &str, prompt: &str, rid: &V, resumed: bool) -> String {
         );
         return "遅れて届いた出力".into();
     }
-    if ctx["種類"] == "worker" && body.starts_with("外から報告の検証") {
-        // Wait for both explicit settlement and replay before returning provider output.
+    if ctx["種類"] == "worker"
+        && (body.starts_with("外から報告の検証") || body.contains("ホーム移行後に完了報告"))
+    {
+        // One case settles outside the worker. The handover case must submit
+        // worker_done itself, after the parent has changed.
         let marker = Path::new(
             body.lines()
                 .find(|line| line.ends_with("release-reply"))
@@ -375,6 +459,36 @@ fn process(agent: &str, prompt: &str, rid: &V, resumed: bool) -> String {
                 "末".repeat(17000)
             );
         }
+        "完了後の質問" if ctx["種類"] == "worker" => {
+            act(json!({"op":"worker_done","outcome":"succeeded","body":"作業を完了"}));
+            let mut cli = PathBuf::from(CLI);
+            if !cli.is_file() && cfg!(windows) {
+                cli = env::current_exe().unwrap().with_file_name("herdr-bots.exe");
+            }
+            assert!(env::var_os("HERDR_POD_SESSION").is_some());
+            assert!(env::var_os("HERDR_BOTS_HOME").is_some());
+            let call = |op: &str, data: V| {
+                Command::new(&cli)
+                    .arg(op)
+                    .arg(data.to_string())
+                    .output()
+                    .unwrap()
+            };
+            let check = call("orchestration.check", json!({"peek":true}));
+            if !check.status.success() {
+                return format!("受信不可 {}", String::from_utf8_lossy(&check.stdout));
+            }
+            let question = call(
+                "orchestration.ask",
+                json!({"question":"完了後の相談","wait":false,"manual":true}),
+            );
+            if !question.status.success() {
+                return format!("質問不可 {}", String::from_utf8_lossy(&question.stdout));
+            }
+            let result: V = serde_json::from_slice(&question.stdout).unwrap();
+            assert!(result["messageId"].is_string());
+            return "完了後に質問を送信".into();
+        }
         "委任元に尋ねる" if ctx["種類"] == "worker" => {
             let ask = json!({"op":"ask","question":"どちらを計算しますか","options":"23+19,15+3","target":"偽の宛先"});
             act(ask.clone());
@@ -387,6 +501,57 @@ fn process(agent: &str, prompt: &str, rid: &V, resumed: bool) -> String {
         }
         "23+19" if ctx["種類"] == "worker" && ctx["依頼種別"] == "reply" => {
             return "指定された式の答えは42".into();
+        }
+        "前の担当への追記" => {
+            let w = rows(&ctx["宛先"])
+                .iter()
+                .find(|r| r["kind"] == "worker")
+                .unwrap();
+            assert!(
+                prompt.contains("この仕事の続きは同じ担当に送る")
+                    && prompt.contains(&format!("target に {}", w["id"]))
+            );
+            act(
+                json!({"op":"peer","purpose":"handoff","target":w["id"],"body":"同じ仕事を追加確認"}),
+            );
+            return "NO_REPLY".into();
+        }
+        "本人作業に変更後の案内" => {
+            assert!(
+                prompt.contains("本人が再委任を求めた場合を除き")
+                    && !prompt.contains("同じ担当に送る。")
+            );
+            return "担当の終了を考慮".into();
+        }
+        "以後の質問方法を変更" => {
+            assert_eq!(ctx["仕事の設定"]["questions"], "needs-you");
+            assert!(
+                !submit(json!({"op":"bot.set","questions":"chat","agent":"pi"}))
+                    .status
+                    .success()
+            );
+            act(json!({"op":"bot.set","questions":"chat","codeWork":"self"}));
+            return "設定を保存しました".into();
+        }
+        "質問方法の適用確認" => {
+            assert_eq!(
+                ctx["仕事の設定"],
+                json!({"questions":"chat","codeWork":"self"})
+            );
+            assert!(prompt.contains("推奨案から順に") && prompt.contains("自分で行う"));
+            return "次回に適用済み".into();
+        }
+        "質問方法を既定に戻す" => {
+            act(json!({"op":"bot.set","questions":"default","codeWork":"default"}));
+            return "既定に戻しました".into();
+        }
+        "既定の質問方法を確認" => {
+            assert_eq!(
+                ctx["仕事の設定"],
+                json!({"questions":"needs-you","codeWork":"workers"})
+            );
+            assert!(prompt.contains("Worker に任せる") && prompt.contains("仕事の needs_you"));
+            return "既定の方法に戻りました".into();
         }
         "受信した質問に返信" => {
             let data = submit(json!({"op":"check","types":"question"}));
@@ -645,7 +810,18 @@ pub fn agent(name: &str) {
             "initialize" | "session/set_model" => send(json!({"id":id,"result":{}})),
             "thread/start" | "thread/resume" => {
                 resumed = req["method"] == "thread/resume";
-                send(json!({"id":id,"result":{"thread":{"id":"codex-session"}}}));
+                let hold = Path::new(".hold-thread");
+                if hold.is_file() {
+                    fs::write(hold.with_extension("waiting"), "").unwrap();
+                    let at = std::time::Instant::now();
+                    while hold.exists() {
+                        assert!(at.elapsed().as_secs() < 12);
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                }
+                send(
+                    json!({"id":id,"result":{"thread":{"id":"codex-session"},"model":"observed-test-model"}}),
+                );
             }
             "session/new" | "session/load" => {
                 resumed = req["method"] == "session/load";
@@ -672,6 +848,38 @@ pub fn agent(name: &str) {
                 );
             }
             "turn/start" => {
+                if text(&params["input"][0]["text"]).contains("試験用の遅れた受付") {
+                    let prompt = text(&params["input"][0]["text"]);
+                    assert!(prompt.contains("今回の発言者 coordinator\n試験用の遅れた受付"));
+                    assert!(prompt.contains("受領確認の遅延"));
+                    std::thread::sleep(std::time::Duration::from_millis(2550));
+                }
+                if text(&params["input"][0]["text"]).contains("試験用の受付前切断") {
+                    std::process::exit(0)
+                }
+                let prompt = text(&params["input"][0]["text"]);
+                if prompt.ends_with("自動実行の受領を保留") {
+                    // The chat already owns the send. Hold the provider's
+                    // acknowledgment until its run watch has been cancelled.
+                    let path = Path::new(
+                        prompt
+                            .lines()
+                            .find(|s| s.ends_with("release-automation"))
+                            .unwrap(),
+                    );
+                    fs::write(path.with_extension("waiting"), "").unwrap();
+                    let at = std::time::Instant::now();
+                    while !path.exists() {
+                        assert!(at.elapsed().as_secs() < 15 && path.parent().unwrap().is_dir());
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                }
+                let once = prompt.ends_with("起動時に一度だけ拒否")
+                    && fs::File::create_new(".refused-once").is_ok();
+                if once || prompt.contains("試験用の起動受付拒否") {
+                    send(json!({"id":id,"error":{"code":-32602,"message":"probe start refused"}}));
+                    continue;
+                }
                 if text(&params["input"][0]["text"]).ends_with("引き継ぎ元の唯一の本文")
                 {
                     assert_eq!(params["input"][1]["type"], "localImage");
@@ -695,7 +903,21 @@ pub fn agent(name: &str) {
                     send(json!({"id":steering["id"],"result":{"turnId":turn["id"]}}));
                     "後半の返答. **NO_REPLY**".to_owned()
                 } else {
-                    process(name, text(&params["input"][0]["text"]), id, resumed)
+                    let prompt = text(&params["input"][0]["text"]);
+                    let response = process(name, prompt, id, resumed);
+                    if prompt.ends_with("使用量の確認") {
+                        for total in [90, 120, 120] {
+                            send(
+                                json!({"method":"thread/tokenUsage/updated","params":{"threadId":"codex-session","turnId":turn["id"],"tokenUsage":{"total":{"inputTokens":80,"cachedInputTokens":15,"outputTokens":total-80,"reasoningOutputTokens":4,"totalTokens":total}}}}),
+                            );
+                        }
+                    }
+                    if prompt.ends_with("MEMORY-FILE-WRITER") {
+                        send(
+                            json!({"method":"item/completed","params":{"threadId":"codex-session","turnId":turn["id"],"item":{"type":"fileChange","status":"completed","changes":[{"path":"MEMORY.md"}]}}}),
+                        );
+                    }
+                    response
                 };
                 send(
                     json!({"method":"item/completed","params":{"threadId":"codex-session","turnId":turn["id"],"item":{"type":"agentMessage","text":answer}}}),
@@ -720,16 +942,31 @@ pub fn agent(name: &str) {
             _ if req["type"] == "user" => {
                 assert!(env::args().any(|arg| arg == "-p"));
                 send(json!({"type":"system","subtype":"init","session_id":"claude-session"}));
-                let answer = process(
-                    name,
-                    text(&req["message"]["content"][0]["text"]),
-                    id,
-                    resumed,
-                );
+                let prompt = text(&req["message"]["content"][0]["text"]);
+                let answer = if prompt.ends_with("追記を待つ依頼") {
+                    assert!(env::args().any(|a| a == "--replay-user-messages"));
+                    send(
+                        json!({"type":"assistant","message":{"content":[{"type":"text","text":"前半の返答"}]}}),
+                    );
+                    let mut next = read().expect("missing Claude follow up");
+                    assert_eq!(next["message"]["content"][0]["text"], "同じターンへの追記");
+                    assert!(next["uuid"].is_string());
+                    next["isReplay"] = json!(true);
+                    send(next);
+                    "後半の返答.".to_owned()
+                } else {
+                    process(name, prompt, id, resumed)
+                };
                 send(
                     json!({"type":"assistant","message":{"content":[{"type":"text","text":answer}]}}),
                 );
-                send(json!({"type":"result","result":answer}));
+                if prompt.ends_with("使用量の確認") {
+                    send(
+                        json!({"type":"result","result":answer,"session_id":"claude-session","modelUsage":{"test":{}},"usage":{"input_tokens":24,"output_tokens":7,"cache_read_input_tokens":6,"cache_creation_input_tokens":5}}),
+                    );
+                } else {
+                    send(json!({"type":"result","result":answer}));
+                }
                 resumed = true;
             }
             _ => {}

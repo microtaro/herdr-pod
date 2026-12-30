@@ -126,7 +126,7 @@ pub(super) fn acknowledge(db: &Store, p: &V, chat: &V, scope: &V) -> Result<V> {
     }
     for id in unique {
         ensure!(db.has("SELECT 1 FROM messages WHERE id=? AND chat=? AND role IN ('peer','notice','failure','answer','report')",params![id,chat])?,"この受信箱の連絡ではありません");
-        db.exec("UPDATE messages SET consumed=1,delivery=CASE WHEN delivery='queued' THEN 'saved' ELSE delivery END WHERE id=?", [id])?;
+        db.exec("UPDATE messages SET consumed=1,delivery=CASE WHEN delivery='queued' AND purpose NOT IN ('item','reassign') THEN 'saved' ELSE delivery END WHERE id=?", [id])?;
         db.exec("INSERT INTO legacy_receipts VALUES(?,?,?,?) ON CONFLICT(chat,principal,message) DO UPDATE SET received=coalesce(received,excluded.received)",params![chat,who,id,now()])?;
     }
     Ok(

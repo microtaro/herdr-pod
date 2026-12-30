@@ -1,6 +1,14 @@
-//! An automated edit can only move the original lines, never substitute the response
-//! text for somebody's notes. Unstructured legacy replies still go through review.
+//! Normal tidy-up accepts a checked draft. Pilot operations can only move original lines.
+mod draft;
+mod pilot;
+pub(crate) use pilot::exclude;
+mod salvage;
+pub fn pilot_snapshot(s: &str, month: String) -> Result<(V, V)> {
+    ensure!(pilot::fits(s), "一覧にできない記憶の行が5件を超えています");
+    Ok(salvage::start(s, month))
+}
 use super::*;
+pub use draft::{DRAFT, details, pilot};
 use std::collections::{BTreeMap, BTreeSet};
 pub const PROMPT: &str = r#"長期記憶の整理。記憶は番号付き資料。返信は操作のJSON配列のみ。変更しない場合は []。新規作成や言い換えは禁止。日付なし、所有者の決定・希望・規則は残す。重複は {"op":"merge","lines":["L1#...","L2#..."],"keep":"L2#..."}。不要な行は {"op":"retire","line":"L1#...","reason":"stale"}。理由は stale, done, wrong, not-a-lesson のいずれか。統合と除外は合計25%まで。詳細の移動は {"op":"demote","lines":["L1#..."],"topic":"notes"}。topic は英小文字、数字、ハイフンのみ。"#;
 pub fn snapshot(s: &str) -> V {
@@ -30,12 +38,32 @@ fn pick<'a>(
     rows: &'a [V],
     used: &BTreeSet<i64>,
 ) -> Result<(String, Vec<&'a V>, Option<i64>)> {
+    ensure!(
+        matches!(op.s("op"), "retire" | "merge" | "demote"),
+        "操作が不明です"
+    );
+    if op["op"] == "merge" {
+        ensure!(
+            op["lines"]
+                .as_array()
+                .is_some_and(|a| (2..=8).contains(&a.len())),
+            "まとめる行は2～8件です"
+        );
+    }
+    if op["op"] == "demote" && !op["range"].is_null() {
+        ensure!(
+            op["range"].as_array().is_some_and(|a| a.len() == 2),
+            "範囲の指定を確認してください"
+        );
+    }
     let at = |key: &V| {
         rows.iter()
-            .position(|row| row["ref"] == *key)
+            .position(|row| Some(row.s("ref")) == key.as_str().map(str::trim))
             .context("参照が無効です")
     };
     let movable = |r: &&V| !r.yes("keep") && !used.contains(&r.n("line"));
+    let selectable =
+        |row: &&V| !used.contains(&row.n("line")) && (!row.yes("keep") || row.yes("decision"));
     let mut chosen = if op["op"] == "retire" {
         ensure!(
             matches!(op.s("reason"), "stale" | "done" | "wrong" | "not-a-lesson"),
@@ -46,7 +74,13 @@ fn pick<'a>(
         let first = at(&op["range"][0])?;
         let last = at(&op["range"][1])?;
         ensure!(first <= last, "範囲が逆です");
-        rows[first..=last].iter().filter(movable).collect()
+        let slice = &rows[first..=last];
+        let moving = slice.iter().filter(movable).collect::<Vec<_>>();
+        ensure!(
+            !moving.is_empty() || slice.iter().filter(selectable).next().is_none(),
+            "本人の決定を保護しました"
+        );
+        moving
     } else {
         op["lines"]
             .as_array()
@@ -55,6 +89,10 @@ fn pick<'a>(
             .map(|s| Ok(&rows[at(s)?]))
             .collect::<Result<Vec<_>>>()?
     };
+    ensure!(
+        !chosen.iter().any(|r| r.yes("decision")),
+        "本人の決定を保護しました"
+    );
     let mut unique = BTreeSet::new();
     ensure!(
         chosen
@@ -67,14 +105,14 @@ fn pick<'a>(
         "merge" => {
             let i = chosen
                 .iter()
-                .position(|r| r["ref"] == op["keep"])
+                .position(|r| r["ref"] == op.s("keep").trim())
                 .context("残す行が不明です")?;
             keep = Some(chosen.remove(i).n("line"));
             "archive"
         }
         "retire" => "archive",
         "demote" => {
-            let topic = op.field("topic", 40)?;
+            let topic = text(op.s("topic").trim(), 40)?;
             ensure!(
                 topic != "archive"
                     && !topic.starts_with('-')
@@ -97,25 +135,75 @@ pub fn apply(db: &Store, bot: &str, source: i64, base: &str, result: &str) -> Re
         .trim_start_matches("```")
         .trim_end_matches("```")
         .trim();
-    if data.starts_with("MEMORY.md unchanged") {
-        return Ok(true);
+    let mode = db
+        .rows(
+            "SELECT pilot,move_plan FROM draft_memory WHERE message=?",
+            [source],
+        )?
+        .pop();
+    let use_pilot = mode.as_ref().is_some_and(|m| m.yes("pilot"));
+    if !use_pilot && (data == "MEMORY.md unchanged" || data == "[]" && mode.is_some()) {
+        let b = db.profile(db.bot(bot)?)?;
+        ensure!(
+            b["memoryHash"] == base,
+            "記憶が変更されたため整理を中止しました"
+        );
+        return store(
+            db,
+            &b,
+            source,
+            base,
+            b.s("memory").into(),
+            BTreeMap::new(),
+            json!({"removed":0,"archived":0,"merged":0,"moved":0}),
+        );
     }
-    let Ok(ops) = serde_json::from_str::<Vec<V>>(data) else {
+    if !use_pilot && data.contains("BEGIN MEMORY.md") {
+        return draft::apply(db, bot, source, base, data);
+    }
+    if !use_pilot && mode.is_some() {
+        ensure!(
+            !data.starts_with('['),
+            "通常の整理には MEMORY.md の区画が必要です"
+        );
         return Ok(false);
+    }
+    let parsed = if use_pilot {
+        pilot::reply(result)
+    } else {
+        serde_json::from_str::<Vec<V>>(data).ok()
     };
+    let unreadable = parsed.is_none();
+    if unreadable && !use_pilot {
+        return Ok(false);
+    }
+    let ops = parsed.unwrap_or_default();
     ensure!(ops.len() <= 512, "整理の操作が多すぎます");
     let b = db.profile(db.bot(bot)?)?;
     ensure!(
         b["memoryHash"] == base,
         "記憶が変更されたため整理を中止しました"
     );
-    let prev = b.s("memory");
-    let snapshot = snapshot(prev);
+    let selection: V = if use_pilot {
+        serde_json::from_str(mode.as_ref().unwrap().s("move_plan"))
+            .context("整理を開始し直してください")?
+    } else {
+        V::Null
+    };
+    let (shown, snapshot, status) = if use_pilot {
+        salvage::materialize(b.s("memory"), &selection)?
+    } else {
+        (b.s("memory").to_string(), snapshot(b.s("memory")), vec![])
+    };
+    let prev = shown.as_str();
     let rows = snapshot.as_array().unwrap();
     let lines = prev.lines().collect::<Vec<_>>();
     let mut used = BTreeSet::new();
     let mut removed = BTreeSet::new();
     let mut moves = BTreeMap::<String, Vec<&str>>::new();
+    if !status.is_empty() {
+        moves.insert(format!("journal/{}", selection.s("month")), status);
+    }
     let mut skipped = vec![];
     let mut lost = 0;
     let mut merged = 0;
@@ -151,16 +239,54 @@ pub fn apply(db: &Store, bot: &str, source: i64, base: &str, result: &str) -> Re
                 .push(lines[i as usize]);
         }
     }
-    let mut next = prev
+    let next = prev
         .split_inclusive('\n')
         .enumerate()
         .filter_map(|(i, l)| (!removed.contains(&(i as i64))).then_some(l))
         .collect::<String>();
+    let issue = if unreadable {
+        Some("整理の操作を一つに特定できません")
+    } else if use_pilot && removed.is_empty() {
+        skipped
+            .iter()
+            .find(|s| s.as_str() != "本人の決定を保護しました")
+            .map(String::as_str)
+    } else {
+        None
+    };
+    let mut meta = json!({"removed":removed.len(),"archived":lost,"skipped":skipped,"merged":merged,"moved":lost-merged});
+    if let Some(why) = issue {
+        ensure!(!moves.is_empty(), "{why}");
+        meta["moreToAdd"] = json!(true);
+        meta["opsError"] = json!(format!("進捗だけを日誌へ移しました。{why}"));
+    }
+    store(db, &b, source, base, next, moves, meta)
+}
+
+fn store(
+    db: &Store,
+    b: &V,
+    source: i64,
+    base: &str,
+    mut next: String,
+    moves: BTreeMap<String, Vec<&str>>,
+    mut meta: V,
+) -> Result<bool> {
+    let bot = b.s("id");
+    let prev = b.s("memory");
     let dir = Path::new(b.s("home")).join("memory");
     ensure!(!dir.is_symlink(), "分類の保存先を確認してください");
     fs::create_dir_all(&dir)?;
     let mut writes = vec![];
     for (name, lines) in &moves {
+        if name.starts_with("journal/") {
+            let journal = dir.join("journal");
+            ensure!(
+                !journal.is_symlink(),
+                "記憶の日誌の保存先を確認してください"
+            );
+            fs::create_dir_all(&journal)?;
+        }
         let path = dir.join(format!("{name}.md"));
         ensure!(!path.is_symlink(), "分類のファイルを確認してください");
         let mut body = if path.exists() {
@@ -168,6 +294,16 @@ pub fn apply(db: &Store, bot: &str, source: i64, base: &str, result: &str) -> Re
         } else {
             String::new()
         };
+        if let Some(month) = name.strip_prefix("journal/") {
+            let title = format!("# Status moved out of MEMORY.md, {month}");
+            if !body.lines().any(|s| s == title) {
+                if !body.is_empty() && !body.ends_with('\n') {
+                    body.push('\n');
+                }
+                body.push_str(&title);
+                body.push('\n');
+            }
+        }
         for &line in lines {
             if !body.lines().any(|s| s == line) {
                 if !body.is_empty() && !body.ends_with('\n') {
@@ -177,7 +313,11 @@ pub fn apply(db: &Store, bot: &str, source: i64, base: &str, result: &str) -> Re
                 body.push('\n');
             }
         }
-        if name != "archive" && !next.contains(&format!("memory/{name}.md")) {
+        if !name.starts_with("journal/")
+            && meta["moreToAdd"].is_null()
+            && name != "archive"
+            && !next.contains(&format!("memory/{name}.md"))
+        {
             if !next.is_empty() && !next.ends_with('\n') {
                 next.push('\n');
             }
@@ -197,12 +337,30 @@ pub fn apply(db: &Store, bot: &str, source: i64, base: &str, result: &str) -> Re
     } else {
         None
     };
+    if let Some(revision) = rev {
+        for (topic, lines) in &moves {
+            if let Some(month) = topic.strip_prefix("journal/") {
+                salvage::record(db, bot, revision, month, lines)?;
+            }
+        }
+    }
     let topics = moves
         .iter()
         .filter(|(name, _)| name.as_str() != "archive")
         .map(|(name, lines)| json!({"topic":name,"count":lines.len()}))
         .collect::<Vec<_>>();
-    let meta = json!({"removed":removed.len(),"archived":lost,"filed":topics,"skipped":skipped,"rowId":rev.map(|n|n.to_string()),"merged":merged,"moved":lost-merged});
+    if let Some(r) = db
+        .rows(
+            "SELECT input_chats FROM draft_memory WHERE message=?",
+            [source],
+        )?
+        .pop()
+        && r["input_chats"].is_number()
+    {
+        meta["chats"] = r["input_chats"].clone();
+    }
+    meta["filed"] = json!(topics);
+    meta["rowId"] = json!(rev.map(|n| n.to_string()));
     db.exec("INSERT INTO suggestions(bot,body,created,kind,base,source,state,revision,plan) VALUES(?,?,?,'tidy',?,?,?,?,?)",params![bot,next,now(),base,source,if rev.is_some(){"accepted"}else{"unchanged"},rev,meta])?;
     Ok(true)
 }
@@ -211,6 +369,9 @@ pub fn view(db: &Store, bot: &str) -> Result<V> {
     if !last.is_null() {
         let info: V = serde_json::from_str(last.s("plan")).unwrap_or_default();
         last["summary"] = info.clone();
+        if info["opsError"].is_string() {
+            last["error"] = info["opsError"].clone();
+        }
         let (count, took) = if let Some(source) = last["source"].as_i64() {
             let timing = db
                 .one(
@@ -218,13 +379,14 @@ pub fn view(db: &Store, bot: &str) -> Result<V> {
                     [source],
                 )
                 .unwrap_or_default();
-            let n=db.one("SELECT count(DISTINCT chat) AS chats FROM (SELECT m.chat FROM messages m JOIN chats c ON c.id=m.chat
+            let count = if let Some(count) = info["chats"].as_i64() {
+                count
+            } else {
+                db.one("SELECT count(DISTINCT chat) AS chats FROM (SELECT m.chat FROM messages m JOIN chats c ON c.id=m.chat
                 WHERE c.bot=?1 AND c.kind!='worker' AND m.role IN ('owner','agent','answer','peer') AND m.purpose NOT IN ('look','tidy') AND m.id<?2 AND m.created>coalesce(
-                (SELECT max(t.created) FROM messages t JOIN chats k ON k.id=t.chat WHERE k.bot=?1 AND t.purpose='tidy' AND t.delivery='sent' AND t.id<?2),?3) ORDER BY m.id DESC LIMIT 48)",params![bot,source,last.n("created")-DAY])?;
-            (
-                n.n("chats"),
-                (timing.n("finished") - timing.n("started")).max(0),
-            )
+                (SELECT max(t.created) FROM messages t JOIN chats k ON k.id=t.chat WHERE k.bot=?1 AND t.purpose='tidy' AND t.delivery='sent' AND t.id<?2),?3) ORDER BY m.id DESC LIMIT 48)",params![bot,source,last.n("created")-DAY])?.n("chats")
+            };
+            (count, (timing.n("finished") - timing.n("started")).max(0))
         } else {
             (0, 0)
         };
@@ -245,7 +407,7 @@ pub fn view(db: &Store, bot: &str) -> Result<V> {
             .map_or_else(|| json!(info.n("archived")), V::from);
         last["merged"] = json!(info.n("merged"));
     }
-    let running=db.rows("SELECT id,purpose,delivery FROM messages WHERE purpose IN ('look','tidy') AND chat IN (SELECT id FROM chats WHERE bot=?) AND delivery IN ('running','queued')",[bot])?;
+    let running=db.rows("SELECT id,purpose,delivery FROM messages WHERE purpose IN ('look','tidy') AND chat IN (SELECT id FROM chats WHERE bot=?) AND delivery IN ('running','queued') AND NOT EXISTS(SELECT 1 FROM tidy_wait WHERE message=messages.id AND urgent=0)",[bot])?;
     let b = db.bot(bot)?;
     let preferences: V = serde_json::from_str(b.s("preferences")).unwrap_or_else(|_| json!({}));
     let options = &preferences["tidyUp"];
@@ -298,6 +460,41 @@ fn offset(bot: &str) -> i64 {
     let digest = Sha256::digest(bot.as_bytes());
     i64::from(u32::from_be_bytes(digest[..4].try_into().unwrap())) % 3_600_000
 }
+// One host has at most two running tidy-ups. Order waiters by manual
+// priority and then by admission order, without pre-empting active turns.
+pub(crate) fn admit(db: &Store, m: &V) -> Result<bool> {
+    let mid = m.n("id");
+    db.exec(
+        "INSERT OR IGNORE INTO tidy_wait(message,urgent)
+        SELECT ?1,NOT EXISTS(SELECT 1 FROM executions WHERE message=?1) WHERE NOT EXISTS
+        (SELECT 1 FROM tidy_wait WHERE message=?1)",
+        [mid],
+    )?;
+    db.has("SELECT 1 FROM (SELECT w.message FROM tidy_wait w
+        JOIN messages m ON m.id=w.message JOIN chats c ON c.id=m.chat JOIN bots b ON b.id=c.bot
+        WHERE m.delivery='queued' AND c.closed=0 AND b.paused=0 AND b.archived=0
+        AND (m.id=?1 OR c.token IS NOT NULL)
+        ORDER BY w.urgent DESC,w.seq LIMIT (SELECT max(0,2-count(*)) FROM messages WHERE purpose='tidy' AND delivery='running'))
+        WHERE message=?1",[mid])
+}
+pub(crate) fn promote(db: &Store, chat: &str) -> Result<Option<i64>> {
+    let Some(r) = db
+        .rows(
+            "SELECT w.message FROM tidy_wait w JOIN messages m ON m.id=w.message
+        WHERE m.chat=? AND m.purpose='tidy' AND m.delivery='queued' LIMIT 1",
+            [chat],
+        )?
+        .pop()
+    else {
+        return Ok(None);
+    };
+    db.exec(
+        "UPDATE tidy_wait SET urgent=1 WHERE message=?",
+        [r.n("message")],
+    )?;
+    Ok(Some(r.n("message")))
+}
+
 pub fn busy(db: &Store, id: &str) -> Result<bool> {
     db.has("SELECT 1 FROM messages m JOIN chats c ON c.id=m.chat WHERE c.bot=? AND m.delivery IN ('running','queued','held')",[id])
 }
@@ -347,7 +544,70 @@ pub fn tick(db: &Store, ms: i64, fx: &mut Effects) -> Result<()> {
     Ok(())
 }
 pub fn recent(db: &Store, bot: &str, ms: i64) -> Result<Vec<V>> {
-    db.rows("SELECT c.id AS chatId,c.title,m.role,substr(m.body,1,1400) AS body,m.created AS at FROM messages m JOIN chats c ON c.id=m.chat WHERE c.bot=?1 AND c.kind!='worker' AND m.purpose NOT IN ('look','tidy') AND m.role IN ('owner','agent','answer','peer') AND m.created>coalesce((SELECT max(t.created) FROM messages t JOIN chats k ON k.id=t.chat WHERE k.bot=?1 AND t.purpose='tidy' AND t.delivery='sent'),?2) ORDER BY m.id DESC LIMIT 48",params![bot,ms-DAY])
+    // Use persisted origin and accepted turns. A reply after consuming outside
+    // messages isn't evidence that the owner said what that reply contains.
+    let since=db.one("SELECT coalesce(max(t.created),?2) AS at FROM messages t JOIN chats c ON c.id=t.chat
+      WHERE c.bot=?1 AND t.purpose='tidy' AND t.delivery='sent' AND NOT EXISTS(
+        SELECT 1 FROM suggestions s WHERE s.source=t.id AND json_valid(s.plan) AND json_extract(s.plan,'$.moreToAdd')=1)",params![bot,ms-DAY])?.n("at");
+    let chats=db.rows("SELECT c.id,c.title,max(m.created) AS stamp FROM chats c JOIN messages m ON m.chat=c.id AND m.id>coalesce(c.launch,0)
+      WHERE c.bot=? AND c.kind IN ('chat','home','group') AND m.created>=? AND m.role IN ('owner','agent','copy')
+      GROUP BY c.id ORDER BY stamp DESC,c.id LIMIT 20",params![bot,since])?;
+    let mut total = 40_000;
+    let mut out = vec![];
+    for c in chats {
+        let mut remaining = total.min(4000);
+        if remaining == 0 {
+            break;
+        }
+        let records=db.rows("SELECT c.id AS chatId,c.title,m.role,substr(m.body,-4000) AS body,m.created AS at FROM messages m JOIN chats c ON c.id=m.chat
+          LEFT JOIN messages q ON q.id=m.reply_to AND q.chat=m.chat
+          WHERE c.id=?1 AND m.id>coalesce(c.launch,0) AND m.created>=?2 AND
+          ((m.role IN ('owner','copy') AND m.delivery='sent' AND m.source IS NULL AND m.purpose IN ('','task','owner') AND m.compact IS NULL)
+           OR (m.role='agent' AND c.kind IN ('home','chat') AND q.id>coalesce(c.launch,0) AND q.role='owner'
+             AND q.source IS NULL AND q.delivery='sent' AND q.purpose IN ('','task','owner') AND q.compact IS NULL
+             AND NOT EXISTS(SELECT 1 FROM turn_inputs i LEFT JOIN messages s ON s.id=i.message WHERE i.opener=q.id
+                AND (i.kind!='steer' OR s.id IS NULL OR s.role!='owner' OR s.source IS NOT NULL OR s.purpose!=''))
+             AND NOT EXISTS(SELECT 1 FROM messages s WHERE s.reply_to=q.id AND s.steer=1 AND s.delivery='sent' AND (s.role!='owner' OR s.source IS NOT NULL))))
+          ORDER BY m.id DESC LIMIT 800",params![c["id"],since])?;
+        let mut lines = vec![];
+        for mut r in records {
+            if remaining <= 8 {
+                break;
+            }
+            if look::sensitive(r.s("body")) {
+                continue;
+            }
+            let mut cost = 8;
+            let text = r
+                .s("body")
+                .chars()
+                .rev()
+                .take_while(|c| {
+                    if cost + c.len_utf16() > remaining {
+                        return false;
+                    }
+                    cost += c.len_utf16();
+                    true
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<String>();
+            if text.trim().is_empty() {
+                continue;
+            }
+            r["body"] = json!(text);
+            r["title"] = json!(context::inline(r.s("title"), 80));
+            if r["role"] == "copy" {
+                r["role"] = json!("owner")
+            }
+            lines.push(r);
+            remaining -= cost;
+            total -= cost;
+        }
+        out.extend(lines.into_iter().rev())
+    }
+    Ok(out)
 }
 pub fn check_failures(db: &Store, bot: &str, kind: &str, reason: &str) -> Result<()> {
     if !matches!(kind, "look" | "tidy") {
@@ -361,7 +621,15 @@ pub fn check_failures(db: &Store, bot: &str, kind: &str, reason: &str) -> Result
             .first()
             .map_or(0, |r| r.n("enabled_at"));
     }
-    let count=db.one("SELECT count(*) AS n FROM (SELECT delivery FROM messages m JOIN chats c ON m.chat=c.id WHERE c.bot=? AND m.purpose=? AND m.created>=? ORDER BY m.id DESC LIMIT 10) WHERE delivery='failed'",params![bot,kind,since])?;
+    let count = db.one(
+        "WITH recent AS (
+        SELECT m.id,m.delivery,t.background_pause FROM messages m JOIN chats c ON m.chat=c.id
+        LEFT JOIN timings t ON t.message=m.id WHERE c.bot=? AND m.purpose=? AND m.created>=?
+        ORDER BY m.id DESC LIMIT 50)
+        SELECT count(*) AS n FROM (SELECT delivery FROM recent WHERE background_pause IS NULL
+        AND delivery IN ('failed','sent') ORDER BY id DESC LIMIT 10) WHERE delivery='failed'",
+        params![bot, kind, since],
+    )?;
     if count.n("n") < 10 {
         return Ok(());
     }

@@ -251,6 +251,21 @@ pub(super) fn choices(d: &V, c: &V, b: &V) -> Result<V> {
     {
         out["effort"] = json!(v);
     }
+    if d.yes("projectOnly") {
+        let mode = match prefs.get("permissionMode") {
+            None | Some(V::Null) => "standard",
+            Some(value) => match value.as_str().context("予定の権限を確認してください")?
+            {
+                "default" => "standard",
+                mode => mode,
+            },
+        };
+        ensure!(
+            provider::permits(a, mode),
+            "予定の Agent に指定できない権限です"
+        );
+        out["permission"] = json!(mode);
+    }
     if !bot {
         let raw = d["agentArgs"].as_str().unwrap_or(d.s("extraAgentArgs"));
         if !raw.trim().is_empty() {
@@ -330,6 +345,24 @@ pub(super) fn target(db: &Store, d: &mut V, input: &mut V) -> Result<()> {
         mode == "existing" || !d.yes("reuseSession"),
         "セッションの再利用には既存の作業場所を選んでください"
     );
+    if input["chat"].is_null()
+        && (d["repo"].is_string() || Path::new(d.s("workspace")).is_absolute())
+    {
+        let repo = project(db, d["repo"].as_str().unwrap_or(d.s("workspace")))?;
+        if mode == "existing" {
+            ensure!(
+                project(db, d.field("workspace", 4096)?)? == repo,
+                "指定した作業場所とプロジェクトが違います"
+            );
+            d["workspace"] = json!(repo);
+            d["workspaceId"] = json!(repo);
+        }
+        d["projectId"] = json!(repo);
+        d["repo"] = json!(repo);
+        d["workspaceMode"] = json!(mode);
+        d["projectOnly"] = json!(true);
+        return Ok(());
+    }
     if input["chat"].is_null() {
         let key = d["workspace"]
             .as_str()

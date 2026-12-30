@@ -123,7 +123,9 @@ pub fn schedule(db: &Store, op: &str, p: &V) -> Result<V> {
         params![id, c["id"]],
     )?;
     ensure!(
-        m["role"] != "peer" && m.n("root") > c.n("stopped"),
+        m["role"] != "peer"
+            && m.n("root") > c.n("stopped")
+            && !db.has("SELECT 1 FROM executions WHERE message=?", [id])?,
         "依頼元から再度送ってください"
     );
     ensure!(
@@ -160,7 +162,7 @@ pub fn tick(db: &Store, fx: &mut Effects) -> Result<()> {
         db.exec("DELETE FROM continuations WHERE chat=?",[cid])?;
         if row.yes("closed")||row.yes("archived")||row["retry_message"]!=row["message"]||row["delivery"]!="failed"||
         row.n("root")<=row.n("stopped")||row["item_revision"]!=row["rev"]||matches!(row.s("state"),"canceled"|"done"|"needs_you")||
-        newer(db,cid,row.n("message"))?{continue;}
+        db.has("SELECT 1 FROM executions WHERE message=?", [row.n("message")])?||newer(db,cid,row.n("message"))?{continue;}
         let p=json!({"chat":cid,"id":row["message"]});
         rooms::change(db,"message.retry",&p,fx)?;
     }

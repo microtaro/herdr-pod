@@ -5,7 +5,10 @@ pub fn hc(args: &[&str]) -> Result<V> {
         .args(args)
         .arg("--json")
         .output()
-        .context("hc がありません")?;
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => anyhow!("hc がありません"),
+            _ => anyhow!("hc を起動できませんでした　{error}"),
+        })?;
     if !out.status.success() {
         let error = String::from_utf8_lossy(&out.stderr);
         if let Ok(r) = serde_json::from_str::<V>(&error)
@@ -161,6 +164,25 @@ fn wake(db: &Store, id: &str, fx: &mut Effects, queued_only: bool) -> Result<()>
         let legacy=t["labels"]["bots_reload"]!="1"
             && u32::try_from(t.n("pid")).ok().and_then(replaced).is_some()
             && db.exec("UPDATE chats SET token=NULL,address=NULL,pid=NULL WHERE id=?1 AND token=?2 AND NOT EXISTS(SELECT 1 FROM messages WHERE chat=?1 AND delivery='running')",params![id,c["token"]])?==1;
+        // A second post can arrive while hc has allocated a terminal but
+        // the listener has not bound its wake socket yet.
+        if !legacy && t["labels"]["bots_reload"] == "1" {
+            if wakeup::notify(c.s("token")) {
+                return Ok(());
+            }
+            for _ in 0..10 {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                if wakeup::notify(c.s("token"))
+                    || (queued_only
+                        && !db.has(
+                            "SELECT 1 FROM messages WHERE chat=? AND delivery='queued'",
+                            [id],
+                        )?)
+                {
+                    return Ok(());
+                }
+            }
+        }
         if !wakeup::notify(c.s("token")) {
             let sent = hc(&["send", c.s("address"), "bots-wake"]);
             if !legacy {
@@ -250,10 +272,16 @@ fn wake(db: &Store, id: &str, fx: &mut Effects, queued_only: bool) -> Result<()>
         cut(&String::from_utf8_lossy(&output.stderr), 500)
     );
     let response: V = serde_json::from_slice(&output.stdout)?;
-    db.exec(
-        "UPDATE chats SET address=? WHERE id=? AND token=?",
-        params![response.field("address", 100)?, id, token],
-    )?;
+    let address = response.field("address", 100)?;
+    db.tx(true,||{
+        if db.exec("UPDATE chats SET address=? WHERE id=? AND token=?",params![address,id,token])?==1 && c["kind"]=="worker" {
+            db.exec("UPDATE dispatches SET start_facts=json_set(start_facts,'$.terminal',?)
+                WHERE worker=? AND start_facts IS NOT NULL AND json_extract(start_facts,'$.terminal') IS NULL
+                AND id=(SELECT max(id) FROM dispatches WHERE worker=? AND start_facts IS NOT NULL)",
+                params![address,id,id])?;
+        }
+        Ok(())
+    })?;
     db.signal_room(c["room"].as_str())
 }
 pub fn stop(db: &Store, c: &V) -> Result<()> {
@@ -388,6 +416,9 @@ pub fn recover_pending(db: &Store, stalled: Vec<V>) -> Result<V> {
     let mut lost = 0;
     let mut disconnected = 0;
     let mut errors = vec![];
+    if let Err(e) = db.journal() {
+        errors.push(e.to_string());
+    }
     for c in stalled {
         let id = c.s("id");
         let _lock = lock(db, id)?;
@@ -430,6 +461,7 @@ pub fn recover_pending(db: &Store, stalled: Vec<V>) -> Result<V> {
             db.exec("UPDATE messages SET delivery='queued' WHERE id=?", [row.n("id")])?;
             fx.wake.push(row.s("chat").into());
         }
+        workers::rest::due(db,None,now(),&mut fx)?;
         mail::requests::reconcile(db,&mut fx)
     })?;
     let count = fx.wake.len();

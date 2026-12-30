@@ -6,8 +6,7 @@ fn own(db: &Store, seat: &V, mid: i64, kind: &str, subject: &str) -> Result<()> 
     let lines = context::history(db, seat, mid)?;
     let sequence = db
         .one(
-            "SELECT coalesce(max(sequence),0)+1 AS n FROM messages WHERE chat IN
-         (SELECT id FROM chats WHERE room=?)",
+            "SELECT coalesce(max(sequence),0)+1 AS n FROM room_order WHERE room=?",
             [seat.s("room")],
         )?
         .n("n");
@@ -25,7 +24,8 @@ fn own(db: &Store, seat: &V, mid: i64, kind: &str, subject: &str) -> Result<()> 
 
 pub(crate) fn item(db: &Store, chat: &str, mid: i64, p: &V) -> Result<()> {
     let seat = db.chat(chat)?;
-    if seat["room"].is_null() {
+    let item_mail = matches!(p.s("purpose"), "item" | "reassign");
+    if !item_mail && seat["room"].is_null() {
         return Ok(());
     }
     let row = db.one("SELECT id,title FROM items WHERE id=?", [p.n("item")])?;
@@ -37,6 +37,15 @@ pub(crate) fn item(db: &Store, chat: &str, mid: i64, p: &V) -> Result<()> {
     let change = p["change"].as_str().unwrap_or("updated it");
     let who = p["actorName"].as_str().unwrap_or("Your owner");
     let subject = format!("{who} {change} (item {} \"{title}\")", row.n("id"));
+    if item_mail {
+        db.exec(
+            "UPDATE messages SET mail_subject=?, mail_type='status' WHERE chat=? AND id=?",
+            params![subject, chat, mid],
+        )?;
+    }
+    if seat["room"].is_null() {
+        return Ok(());
+    }
     own(db, &seat, mid, "fromItems", &subject)
 }
 
@@ -50,6 +59,7 @@ pub(crate) fn peer(db: &Store, source: &V, seat: &V, mid: i64, op: &V) -> Result
     }
     if db.has("SELECT 1 FROM room_lines WHERE id=?", [mid])? {
         context::reserve(db, mid, &context::history(db, seat, mid)?)?;
+        quotes::reserve(db, mid, None)?;
     }
     Ok(())
 }
@@ -88,5 +98,6 @@ pub(crate) fn report(db: &Store, parent: &str, dispatch: i64, mid: i64) -> Resul
         "UPDATE messages SET root=?,operation=? WHERE id=? AND chat=?",
         params![row["id"], uid(), mid, parent],
     )?;
-    context::reserve(db, mid, &lines)
+    context::reserve(db, mid, &lines)?;
+    quotes::reserve(db, mid, None)
 }

@@ -17,6 +17,7 @@ import {
   snoozeRange,
   snoozeTime,
   timeSlots,
+  workerActivity,
   workerNote,
   workerSummary,
 } from "../../mods/bots/work-view.js";
@@ -320,6 +321,16 @@ test("worker summary counts open work, then completed work with failures", () =>
   assert.equal(chip("running", "reported"), "Worker 1");
   assert.equal(chip("running", "failed"), "Worker 1");
   assert.equal(chip("failed", "reported"), "完了 1 · 失敗 1");
+});
+
+test("a worker awaiting its receipt or missing a report stays open", () => {
+  const uncertain = { id: 1, state: "waiting", start_issue: "unconfirmed" };
+  const idle = { id: 2, state: "running", idle: 1 };
+  assert.equal(workerSummary([uncertain, idle]), "受領不明 1 · 待機中 1");
+  assert.equal(workerActivity({ ...uncertain, state: "running" }), "受領不明");
+  assert.equal(workerActivity({ state: "running", deadline: 70, ready: null }), "起動中");
+  assert.equal(workerActivity({ state: "reported", idle: true }), "");
+  assert.equal(workerActivity({ state: "waiting" }), "");
 });
 
 test("pending permission is attributed to the visible worker and silence stays out of the report", () => {

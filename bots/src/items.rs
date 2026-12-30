@@ -3,7 +3,9 @@
 use super::*;
 pub(super) mod answers;
 pub(super) mod assign;
+pub(super) mod journal;
 pub(super) mod marks;
+pub(super) mod notice;
 mod read;
 use std::collections::HashSet;
 
@@ -533,7 +535,7 @@ pub(crate) fn status_note(db: &Store, source: &V, dest: &V, item: &V, body: &str
         recipient.s("name"),
         body
     );
-    comment(db, &V::Null, id, source.s("id"), &note)?;
+    comment(db, &V::Null, id, "bot-status", &note)?;
     bump(db, id)?;
     Ok(
         json!({"recorded":{"item":id,"bot":sender["name"]},"messages":[],"recipients":0,
@@ -792,6 +794,7 @@ fn post(db: &Store, row: &V, p: &V, owner: bool, by: &str, fx: &mut Effects) -> 
     if owner {
         work::end_snooze(db, id, by)?;
     }
+    let mut notice_events = vec![eid];
     let still_open=db.rows("SELECT event_id FROM questions WHERE item=? AND answer IS NULL AND canceled=0 ORDER BY id DESC LIMIT 1",[id])?.pop().unwrap_or_default();
     if owner && row["state"] == "needs_you" && !(p.yes("plain") && !qs.is_empty()) {
         db.exec(
@@ -799,6 +802,7 @@ fn post(db: &Store, row: &V, p: &V, owner: bool, by: &str, fx: &mut Effects) -> 
             params![still_open["event_id"], id],
         )?;
         let moved = work::event(db, id, by, "state", "working")?;
+        notice_events.push(moved);
         let mut detail = json!({"from":"needs_you","to":"working"});
         if answer {
             detail["cause"] = json!("answer");
@@ -851,6 +855,7 @@ fn post(db: &Store, row: &V, p: &V, owner: bool, by: &str, fx: &mut Effects) -> 
                 "actorName":if owner {"Your owner"} else if db.has("SELECT 1 FROM chats a JOIN chats b ON a.bot=b.bot WHERE a.id=? AND b.id=?",params![cid,by])? {"Your other chat"} else {"Another agent"},
                 "change":change}),
         )?;
+        notice::record(db, mid, &notice_events)?;
         if send {
             fx.wake.push(cid.into());
         } else {
@@ -902,7 +907,8 @@ pub fn write(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
                 args["state"] = json!("planned");
             }
             id = work::change(db, "item.add", &args, None, fx)?.n("item");
-            db.exec("UPDATE items SET made_by=?,state=CASE WHEN ? THEN 'working' ELSE state END WHERE id=?",params![p["caller"],working,id])?;
+            // The maker is a separate party only for a handoff to another bot.
+            db.exec("UPDATE items SET made_by=CASE WHEN bot<>(SELECT bot FROM chats WHERE id=?1) THEN ?1 END,state=CASE WHEN ?2 THEN 'working' ELSE state END WHERE id=?3",params![p["caller"],working,id])?;
             let mut made =
                 json!({"title":p["title"],"status":if working{"working"}else{"planned"}});
             for (k, v) in [("description", "description"), ("goal", "doneMeans")] {

@@ -123,6 +123,8 @@ pub fn statuses(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
     } else {
         ""
     };
+    // One notice per write and receiving chat, in first-event order.
+    let mut notices: Vec<(String, Vec<i64>, Vec<i64>)> = Vec::new();
     for entry in entries {
         let id = entry.n("item");
         let row = item(db, id)?;
@@ -150,6 +152,7 @@ pub fn statuses(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
                 params![now(), id],
             )?;
         }
+        let mut notice_events = eid.into_iter().collect::<Vec<_>>();
         if comment || moved {
             end_snooze(db, id, "owner")?;
         }
@@ -181,25 +184,40 @@ pub fn statuses(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
             if let Some(run) = row["run"].as_i64() {
                 advance(db, run, fx)?;
             }
+            notice_events.push(status_id);
             eid = Some(status_id);
         }
         if woke && !row.s("chat").is_empty() {
-            let c = db.chat(row.s("chat"))?;
-            let ready = db.ready(&c).is_ok();
-            let m = db.add(
-                row.s("chat"),
-                "owner",
-                &format!("仕事 #{id}　{state}\n{reason}\n{}", p.s("comment")),
-                ready,
-                &json!({"item":id,"purpose":"item"}),
-            )?;
-            if ready {
-                fx.wake.push(row.s("chat").to_owned());
+            let chat = row.s("chat");
+            if let Some((_, ids, events)) = notices.iter_mut().find(|(key, _, _)| key == chat) {
+                ids.push(id);
+                events.extend(notice_events);
             } else {
-                db.exec("UPDATE messages SET delivery='held' WHERE id=?", [m])?;
+                notices.push((chat.into(), vec![id], notice_events));
             }
         }
         out.push(json!({"uid":id.to_string(),"eventId":eid.map(|e|format!("e{e}")),"woke":woke}));
+    }
+    for (chat, items, events) in notices {
+        let ready = db.ready(&db.chat(&chat)?).is_ok();
+        let ids = items
+            .iter()
+            .map(|id| format!("#{id}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let m = db.add(
+            &chat,
+            "owner",
+            &format!("仕事 {ids}　{state}\n{reason}\n{}", p.s("comment")),
+            ready,
+            &json!({"item":items[0],"purpose":"item"}),
+        )?;
+        items::notice::record(db, m, &events)?;
+        if ready {
+            fx.wake.push(chat);
+        } else {
+            db.exec("UPDATE messages SET delivery='held' WHERE id=?", [m])?;
+        }
     }
     Ok(json!({"count":entries.len(),"items":out}))
 }
@@ -333,8 +351,21 @@ pub fn brief(db: &Store, p: &V) -> Result<V> {
             params![fetched, d["id"]],
         )?;
     }
+    let preamble = if worker.is_none() {
+        message.s("body").to_string()
+    } else if let Some(input) = db
+        .rows(
+            "SELECT prefix FROM worker_inputs WHERE dispatch=?",
+            [d.n("id")],
+        )?
+        .pop()
+    {
+        format!("{}{}", input.s("prefix"), message.s("body"))
+    } else {
+        runs::worker_brief(&d, message.s("body"), workers::max_depth(db)?)
+    };
     Ok(
-        json!({"dispatchId":d["id"],"taskId":d["item"],"run":d["run"],"message":message["id"],"fetchedAt":fetched,"parent":d["parent"],"worker":d["worker"],"preamble":if worker.is_some(){runs::worker_brief(&d,message.s("body"),workers::max_depth(db)?)}else{message.s("body").to_string()}}),
+        json!({"dispatchId":d["id"],"taskId":d["item"],"run":d["run"],"message":message["id"],"fetchedAt":fetched,"parent":d["parent"],"worker":d["worker"],"preamble":preamble}),
     )
 }
 
@@ -763,8 +794,32 @@ fn worker(db: &Store, op: &str, p: &V, actor: Option<&V>, fx: &mut Effects) -> R
     } else {
         json!({})
     };
+    if req.is_object() {
+        // Approval selects an existing proposal. Never merge in a second destination.
+        for key in [
+            "repo",
+            "worktree",
+            "name",
+            "baseBranch",
+            "reuse",
+            "setup",
+            "agent",
+            "model",
+            "effort",
+        ] {
+            ensure!(
+                p[key].is_null(),
+                "承認時に起動条件は変更できません。提案を作り直してください"
+            );
+        }
+        projects::check_proposal(db, &bot, &parent, &inherited)?;
+    }
     let placement = p["worktree"].as_str().or(inherited["worktree"].as_str());
-    let project = if placement == Some("current") {
+    let local_default = placement.is_none()
+        && bot.s("project").is_empty()
+        && workspace.is_none()
+        && p["repo"].is_null();
+    let project = if placement == Some("current") || local_default {
         parent.s("cwd")
     } else {
         workspace.as_ref().map(|w| w.s("folder")).unwrap_or(
@@ -803,14 +858,23 @@ fn worker(db: &Store, op: &str, p: &V, actor: Option<&V>, fx: &mut Effects) -> R
         );
         // Nested proposals are confirmed by the owner just like any proposal
         // that originated outside the bot's own home or project.
-        let auto = !nested
+        let mut requested = p.clone();
+        if local_default {
+            requested["worktree"] = json!("current");
+        }
+        let saved = projects::proposal(db, &bot, &parent, project, &requested)?;
+        let auto = saved["outside"] != true
+            && !nested
             && workspace.is_none()
             && bot.yes("delegate")
             && (c["cwd"] == bot["home"] || c["cwd"] == bot["project"])
             && matches!(c.s("author"), "owner" | "copy" | "automation");
         db.exec("INSERT INTO requests(item,chat,title,body,project,created,auto,origin,agent,model) VALUES(?,?,?,?,?,?,?,?,?,?)", params![id, c["id"], title, body, project, now(), auto, c["origin"], agent, model])?;
         let rid = db.last();
-        db.exec("UPDATE requests SET placement_args=? WHERE id=?",params![json!({"worktree":p["worktree"],"name":p["name"],"baseBranch":p["baseBranch"],"effort":p["effort"],"displayName":p["displayName"],"comment":p["comment"],"timeoutMs":p["timeoutMs"]}),rid])?;
+        db.exec(
+            "UPDATE requests SET placement_args=? WHERE id=?",
+            params![saved, rid],
+        )?;
         event(db, id, c.s("id"), "request", title)?;
         db.add(
             c.s("id"),
@@ -843,9 +907,7 @@ fn worker(db: &Store, op: &str, p: &V, actor: Option<&V>, fx: &mut Effects) -> R
             .as_object()
             .context("Worker の提案を確認してください")?
         {
-            if options[k].is_null() {
-                options[k] = v.clone();
-            }
+            options[k] = v.clone();
         }
     }
     let mut input = json!({"item":id,"agent":agent,"model":model,"title":title,"body":body,"origin":req["origin"],"project":project});
@@ -854,7 +916,9 @@ fn worker(db: &Store, op: &str, p: &V, actor: Option<&V>, fx: &mut Effects) -> R
             [parent.s("id")])?.pop() {
         input["origin"]=turn["id"].clone();
     }
-    if input["project"] == "" && options["worktree"].is_null() {
+    if local_default
+        || input["project"] == "" && options["worktree"].is_null() && options["repo"].is_null()
+    {
         options["worktree"] = json!("current");
     }
     input["options"] = options;
@@ -1201,7 +1265,7 @@ pub fn report(
     let id = c.n("item");
     let cid = c.s("id");
     let current = db.one(
-        "SELECT parent,id,item FROM dispatches WHERE worker=? AND item=? ORDER BY id DESC LIMIT 1",
+        "SELECT parent,id,item,ready,state,explicit_message FROM dispatches WHERE worker=? AND item=? ORDER BY id DESC LIMIT 1",
         params![cid, id],
     )?;
     let receiver = mail::delivery::receiver(db, &current)?;
@@ -1214,7 +1278,26 @@ pub fn report(
     )? {
         return Ok(());
     }
-    let summary = cut(result, 9000);
+    let issue = if failed
+        && current["ready"].is_null()
+        && m["purpose"] == "worker"
+        && current["state"] == "running"
+    {
+        db.rows(
+            "SELECT dispatch_failure FROM timings WHERE message=?",
+            [m.n("id")],
+        )?
+        .pop()
+        .and_then(|v| v["dispatch_failure"].as_str().map(str::to_owned))
+    } else {
+        None
+    };
+    let unknown = issue.as_deref() == Some("unconfirmed");
+    let summary = if unknown {
+        format!("{}\n{}", workers::UNCONFIRMED, cut(result, 8600))
+    } else {
+        cut(result, 9000)
+    };
     let pending = !failed && db.has(
         "SELECT 1 FROM questions WHERE origin=?1 AND answer IS NULL AND canceled=0
          UNION ALL SELECT 1 FROM requests WHERE chat=?1 AND state='open'
@@ -1224,8 +1307,21 @@ pub fn report(
          UNION ALL SELECT 1 FROM messages WHERE chat=?1 AND role IN ('answer','failure') AND id>?2 AND delivery IN ('queued','held')",
         params![cid,m["id"]],
     )?;
-    let quota = failed && (limit::is_limit(result) || db.chat(cid)?["retry_message"] == m["id"]);
-    let state = if quota {
+    // Only an explicit completion can settle a successful dispatch.
+    // A quiet end grants an opportunity to continue on the same worker.
+    if !failed && !pending && m["role"] != "outgoing" {
+        return workers::rest::watch(db, &current, m);
+    }
+    db.exec(
+        "DELETE FROM worker_rest WHERE dispatch=?",
+        [current.n("id")],
+    )?;
+    let quota = failed
+        && !unknown
+        && (limit::is_limit(result) || db.chat(cid)?["retry_message"] == m["id"]);
+    let state = if unknown {
+        "waiting"
+    } else if quota {
         "quota"
     } else if failed {
         "failed"
@@ -1235,10 +1331,10 @@ pub fn report(
         "reported"
     };
     db.exec(
-        "UPDATE dispatches SET state=?,ended=?,summary=?,settled=settled+1,acknowledged=0,release_at=CASE WHEN kept=0 THEN ? END WHERE id=?",
-        params![state, if pending { None } else { Some(now()) }, summary, if pending || !workers::auto_release(db)? { None } else { Some(now() + dock::GRACE_MS) }, current["id"]],
+        "UPDATE dispatches SET state=?,start_issue=?,ended=?,summary=?,settled=settled+1,acknowledged=0,release_at=CASE WHEN kept=0 THEN ? END WHERE id=?",
+        params![state, issue, if pending || unknown { None } else { Some(now()) }, summary, if pending || issue.is_some() || !workers::auto_release(db)? { None } else { Some(now() + dock::GRACE_MS) }, current["id"]],
     )?;
-    if !pending && !quota {
+    if !pending && !quota && !unknown {
         mail::delivery::hand_back(
             db,
             cid,

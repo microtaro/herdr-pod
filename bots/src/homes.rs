@@ -106,45 +106,131 @@ pub fn check(b: &V) -> Result<()> {
     }
     Ok(())
 }
+const SETUP_LINE: &str = " の役割、話し方、してはいけないことをここに記入します。";
+
+pub(super) fn starter(name: &str) -> String {
+    format!("# {name}\n\n{name}{SETUP_LINE}\n")
+}
+
+pub(super) fn starter_line(line: &str) -> bool {
+    !line.contains(['\n', '\r'])
+        && (line.strip_suffix(SETUP_LINE).is_some_and(|n| !n.is_empty())
+            || line
+                .strip_prefix("Describe ")
+                .and_then(|s| {
+                    s.strip_suffix(
+                        " here: what it is for, how it talks, and what it must never do.",
+                    )
+                })
+                .is_some_and(|n| !n.is_empty()))
+}
+
 pub fn roster_description(file: &Path) -> Option<String> {
     if file.is_symlink() || !file.is_file() || file.metadata().ok()?.len() > 64 * 1024 {
         return None;
     }
-    let body = fs::read_to_string(file).ok()?;
-    let mut parts = vec![];
-    for line in body.lines().chain(std::iter::once("")) {
-        let s = line.trim();
-        if s.is_empty() {
-            if parts.first().is_some_and(|p: &&str| !p.starts_with('#')) {
-                break;
+    description(&fs::read_to_string(file).ok()?)
+        .as_deref()
+        .map(short_specialty)
+}
+
+pub(super) fn description(body: &str) -> Option<String> {
+    // A heading breaks a paragraph even without a blank line, except in a code block.
+    let mut paragraph = String::new();
+    let mut fence = None;
+    for raw in body.lines().chain(std::iter::once("")) {
+        let line = raw.trim_start_matches(' ');
+        let mut heading = false;
+        if raw.len() - line.len() <= 3 {
+            if let Some(marker @ ('~' | '`')) = line.chars().next() {
+                let tail = line.trim_start_matches(marker);
+                let count = line.len() - tail.len();
+                if let Some((started, len)) = fence {
+                    if marker == started
+                        && count >= len
+                        && tail
+                            .trim_start_matches(['~', '`'])
+                            .trim_matches(' ')
+                            .is_empty()
+                    {
+                        fence = None;
+                    }
+                } else if count >= 3 && (marker != '`' || !tail.contains(marker)) {
+                    fence = Some((marker, count));
+                }
+            } else if fence.is_none() {
+                let rest = line.trim_start_matches('#');
+                heading =
+                    (1..=6).contains(&(line.len() - rest.len())) && rest.starts_with([' ', '\t']);
             }
-            parts.clear();
+        }
+        let s = raw.trim();
+        if heading || s.is_empty() {
+            if !paragraph.is_empty() && !paragraph.starts_with('#') && !starter_line(&paragraph) {
+                return Some(paragraph);
+            }
+            paragraph.clear();
         } else {
-            parts.push(s)
+            if !paragraph.is_empty() {
+                paragraph.push(' ');
+            }
+            paragraph.push_str(s);
         }
     }
-    let p = parts.join(" ");
-    if p.is_empty()
-        || (p.starts_with("Describe ")
-            && p.ends_with(" here: what it is for, how it talks, and what it must never do."))
-    {
-        return None;
-    }
+    None
+}
+
+fn short_specialty(p: &str) -> String {
     let p = p.replace(char::is_control, " ");
     if p.chars().count() <= 120 {
-        return Some(p);
+        return p;
     }
     let mut first = p.chars().take(119).collect::<String>();
     if let Some(at) = first.rfind(' ')
-        && first[..at].chars().count() > 60
+        && first[..at].encode_utf16().count() > 60
     {
         first.truncate(at)
     }
-    Some(format!("{}…", first.trim_end()))
+    format!("{}…", first.trim_end())
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn specialty_of(text: &str) -> Option<String> {
+        description(text).as_deref().map(short_specialty)
+    }
+    #[test]
+    fn specialty() {
+        let seed = starter("変更前");
+        assert_eq!(specialty_of(&seed), None);
+        assert_eq!(
+            specialty_of(&(seed + "\n概要です。\n次の文\n## 制限\n省略")),
+            Some("概要です。 次の文".into())
+        );
+        assert_eq!(
+            specialty_of(
+                "# New\r\n\r\nDescribe Old here: what it is for, how it talks, and what it must never do.\r\n\r\nJob"
+            ),
+            Some("Job".into())
+        );
+        assert_eq!(
+            specialty_of(" # New\n## Role\nLine\tone\n# Section"),
+            Some("Line one".into())
+        );
+        assert_eq!(
+            specialty_of("~~~md\n## In code\n~~~\n## End"),
+            Some("~~~md ## In code ~~~".into())
+        );
+        assert_eq!(
+            specialty_of(&"🌱".repeat(121)),
+            Some("🌱".repeat(119) + "…")
+        );
+        assert_eq!(
+            specialty_of(&("🌱".repeat(31) + " " + &"a".repeat(100))),
+            Some("🌱".repeat(31) + "…")
+        );
+        assert_eq!(specialty_of("# Blank\n\n## Empty\n"), None);
+    }
     #[test]
     fn portable() {
         for (name, want) in [

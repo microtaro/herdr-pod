@@ -49,9 +49,10 @@ pub fn configure(db: &Store, p: &V) -> Result<V> {
         let choice = value.as_str().context("権限を選び直してください")?;
         ensure!(
             choice == b.s("permission")
+                || (b["permission"] == "full-access" && provider::permits(c.s("agent"), choice))
                 || (choice == "read" && agents::readable(c.s("agent")))
                 || (choice == "ask"
-                    && b.s("permission") == "standard"
+                    && b.s("permission") != "read"
                     && matches!(c.s("agent"), "codex" | "claude")),
             "ボットの権限の範囲内で選んでください"
         );
@@ -84,6 +85,10 @@ pub fn configure(db: &Store, p: &V) -> Result<V> {
             "推論量を確認してください"
         );
         let setting = provider::settings(&c, &b, &V::Null);
+        ensure!(
+            provider::permits(agent, setting.s("permission")),
+            "指定の権限を引き継げません"
+        );
         ensure!(
             setting["permission"] != "read" || agents::readable(agent),
             "この Agent は読み取り専用で起動できません"
@@ -315,7 +320,8 @@ pub fn input(db: &Store, op: &str, p: &mut V) -> Result<()> {
     }
     if let Some(token) = p["botToken"].as_str() {
         let row = db.one(
-            "SELECT bot FROM chats WHERE token=? AND closed=0",
+            "SELECT c.bot FROM chats c JOIN bots b ON b.id=c.bot
+              WHERE c.token=? AND c.closed=0 AND b.archived=0 AND c.kind!='worker'",
             [text(token, 128)?],
         )?;
         ensure!(
@@ -328,18 +334,26 @@ pub fn input(db: &Store, op: &str, p: &mut V) -> Result<()> {
 }
 // Never interrupt a running turn. A queued request, its callbacks and unread
 // reports for this coordinator are all moved before the former home stops.
+// A queued follow-up cannot steer a turn in the replacement chat. Keep
+// connector receipts, operations on the old conversation and in-flight
+// submissions on the original home.
+const CARRY: &str="m.delivery IN ('queued','held') AND m.steer<>2 AND m.source IS NULL AND (
+    (m.role='owner' AND m.item IS NULL AND m.purpose IN ('','owner') AND substr(ltrim(m.body),1,1)<>'/')
+    OR (m.role='automation' AND m.purpose NOT IN ('tidy','look') AND
+        EXISTS(SELECT 1 FROM executions e WHERE e.chat=m.chat AND e.message=m.id)))";
 pub fn replaceable(db: &Store, id: &str) -> Result<()> {
     ensure!(
         !db.has(
-            "SELECT 1 FROM messages m WHERE m.chat=?1 AND (
+            &format!("SELECT 1 FROM messages m WHERE m.chat=?1 AND (
         delivery='running' OR (delivery IN ('queued','held') AND NOT (
+          ({CARRY}) OR
           (delivery='queued' AND role='peer' AND source IS NOT NULL AND purpose IN ('question','handoff') AND outcome='')
           OR (role IN ('answer','failure','notice') AND consumed=0 AND EXISTS (
               SELECT 1 FROM request_children l JOIN messages q ON q.id=l.parent
               WHERE l.child=m.reply_to AND q.chat=?1 AND q.outcome='' AND q.source IS NOT NULL))
           OR (delivery='queued' AND role IN ('report','failure') AND consumed=0 AND mail_type IS NULL
               AND EXISTS (SELECT 1 FROM runs r WHERE r.chat=?1 AND r.id=coalesce(m.mail_run,(SELECT run FROM items WHERE id=m.item))))
-        )))",
+        )))"),
             [id]
         )?,
         "作業中のホームは切り替えられません"
@@ -359,6 +373,19 @@ pub fn hand_over(db: &Store, old: &str, next: &str, fx: &mut Effects) -> Result<
     )?;
     let mut read = Vec::new();
     let mut wake = false;
+    let pending=db.rows(&format!("SELECT m.id,m.delivery FROM messages m WHERE m.chat=? AND ({CARRY}) ORDER BY coalesce(m.queue_pos,m.id),m.id"),[old])?;
+    for entry in pending {
+        let id = entry.n("id");
+        db.exec(
+            "UPDATE executions SET chat=? WHERE message=? AND chat=?",
+            params![next, id, old],
+        )?;
+        db.exec(
+            "UPDATE messages SET chat=?,steer=0 WHERE id=? AND chat=?",
+            params![next, id, old],
+        )?;
+        wake |= entry["delivery"] == "queued";
+    }
     for m in &requests {
         db.exec("UPDATE messages SET source=?1 WHERE source=?2 AND outcome='' AND id IN (SELECT child FROM request_children WHERE parent=?3)",
             params![next,old,m["id"]])?;
@@ -453,35 +480,53 @@ pub fn reset(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
     manifest(&db.bot(old.s("bot"))?)?;
     Ok(json!({"chat":cid,"sessionId":cid,"previous":old["id"]}))
 }
+/// A page-open retry is automatic and allowed just once. An owner may
+/// explicitly retry a silent attempt that ended, even after that one retry.
+pub(crate) fn retry_kickoff(db: &Store, cid: &str, asked: bool, fx: &mut Effects) -> Result<bool> {
+    let Some(mid)=db.rows("SELECT id FROM messages WHERE chat=?1 AND role='setup'
+         AND EXISTS(SELECT 1 FROM chats c JOIN bots b ON b.id=c.bot WHERE c.id=?1 AND c.kind='home' AND b.first_run=1)
+         AND (purpose='greeting' OR (?2 AND purpose='greeting-retry')) AND delivery IN ('failed','sent')
+         AND NOT EXISTS(SELECT 1 FROM messages q LEFT JOIN timings t ON t.message=q.id
+             WHERE q.chat=?1 AND (q.role='agent' OR q.delivery IN ('running','held','queued')
+               OR (q.role='owner' AND NOT (?2 AND q.delivery='failed' AND coalesce(t.dispatch_failure,'') IN ('refused','transport')))
+               OR (NOT ?2 AND q.purpose='greeting-retry')))
+         ORDER BY id DESC LIMIT 1",params![cid,asked])?.pop() else{return Ok(false)};
+    let c = db.chat(cid)?;
+    db.ready(&c)?;
+    let changed=db.exec("UPDATE messages SET purpose='greeting-retry',delivery='queued',finished=NULL,error='',manual_stop=0
+           WHERE id=? AND delivery IN ('failed','sent')",[mid.n("id")])?==1;
+    if changed {
+        fx.wake.push(cid.to_owned());
+    }
+    Ok(changed)
+}
 pub fn home(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
     let mut c = db.one(
         "SELECT id AS chat,bot,title,kind FROM chats WHERE bot=? AND kind='home'",
         [p.s("bot")],
     )?;
     c["sessionId"] = c["chat"].clone();
-    if db.has("SELECT 1 FROM messages WHERE chat=?1 AND purpose='greeting' AND delivery='failed' AND NOT EXISTS(SELECT 1 FROM messages WHERE chat=?1 AND (role IN ('agent','owner') OR purpose='greeting-retry'))",[c.s("chat")])?&&!db.bot(c.s("bot"))?.yes("paused"){
-        local::change(db,"local.kickoff",p,fx)?;
-        c["retried"]=json!(true);
+    if !db.bot(c.s("bot"))?.yes("paused") && retry_kickoff(db, c.s("chat"), false, fx)? {
+        c["retried"] = json!(true);
     }
     Ok(c)
 }
 pub fn asks(db: &Store, bot: &str) -> Result<V> {
     let b = db.bot(bot)?;
-    let mut asks=db.rows("SELECT a.chat AS chatId,a.created AS at,substr(a.description,1,200) AS question,a.questions AS details,CASE a.state WHEN 'open' THEN 'pending' WHEN 'allowed' THEN 'answered' ELSE 'cancelled:'||a.state END AS state FROM approvals a JOIN chats c ON c.id=a.chat WHERE c.bot=? AND a.questions IS NOT NULL AND a.questions<>'[]' ORDER BY a.created DESC LIMIT 20",[bot])?;
-    for a in &mut asks {
-        if let Ok(data) = serde_json::from_str::<V>(a.s("details"))
-            && let Some(rows) = data.as_array()
-        {
-            let title = rows
-                .iter()
-                .filter_map(|q| q["question"].as_str().or(q["header"].as_str()))
-                .collect::<Vec<_>>()
-                .join(" / ");
-            if !title.is_empty() {
-                a["question"] = json!(cut(&title, 200));
-            }
-        }
-        a.as_object_mut().unwrap().remove("details");
+    // A form occupies one approval row, even for a multi-question Codex prompt.
+    // The list shows its first question. Never return the answer contents.
+    let mut asks=db.rows("SELECT a.chat AS chatId,a.created AS at,
+        CASE WHEN json_valid(a.questions) THEN coalesce(json_extract(a.questions,'$[0].question'),'') ELSE '' END AS question,
+        CASE WHEN a.state='open' THEN 'pending' WHEN a.state!='allowed' THEN 'cancelled:'||a.state
+             WHEN a.handed_off=1 THEN 'answered-delivered' WHEN a.handed_off=0 THEN 'answered-not-delivered'
+             ELSE 'answered' END AS state
+        FROM approvals a JOIN chats c ON c.id=a.chat JOIN messages m ON m.id=a.message AND m.chat=a.chat
+        WHERE c.bot=? AND c.kind IN ('home','chat','group')
+        AND coalesce(m.purpose,'') NOT IN ('look','tidy')
+        AND a.questions IS NOT NULL AND a.questions<>'[]' AND a.questions<>'null'
+        ORDER BY a.created DESC,a.rowid DESC LIMIT 20",[bot])?;
+    for ask in &mut asks {
+        ask["question"] = json!(group::pages::head(ask.s("question"), 200));
     }
     let questions=db.rows("SELECT q.* FROM questions q JOIN items i ON i.id=q.item WHERE q.answer IS NULL AND q.canceled=0 AND i.bot=? ORDER BY q.id",[bot])?;
     Ok(json!({"bot":b["name"],"asks":asks,"questions":questions}))
@@ -763,16 +808,18 @@ pub fn claim_open(db: &Store, p: &V) -> Result<V> {
 // BotWorkRecord.list follows the run back to the conversation that started
 // it. A worker's follow-ups do not become additional work entries.
 pub fn work(db: &Store, bot: &str) -> Result<V> {
-    let workspaces=db.rows("SELECT w.*,c.title,c.closed,c.agent,coalesce(w.space,w.chat) AS id,c.title AS name FROM workspaces w JOIN chats c ON c.id=w.chat WHERE c.bot=? ORDER BY w.created DESC",[bot])?;
+    let mut workspaces=db.rows("SELECT w.*,c.title,c.closed,c.agent,coalesce(w.space,w.chat) AS id,c.title AS name FROM workspaces w JOIN chats c ON c.id=w.chat WHERE c.bot=? ORDER BY w.created DESC",[bot])?;
+    workspaces.retain(|w| !workers::gone(db, w.s("folder")));
     let mut items=db.rows("WITH RECURSIVE origins(worker,source) AS (
    SELECT id,parent FROM chats WHERE bot=?1 AND kind='worker'
    UNION SELECT a.worker,c.parent FROM origins a JOIN chats c ON c.id=a.source WHERE c.kind='worker'
- ) SELECT CAST(d.id AS TEXT) AS id,CAST(d.id AS TEXT) AS dispatchId,c.title,c.agent,c.cwd AS workspace,d.created AS startedAt,d.state,d.progress_note,
+ ) SELECT CAST(d.id AS TEXT) AS id,CAST(d.id AS TEXT) AS dispatchId,c.title,c.agent,c.cwd AS workspace,d.repository,d.parent_workspace AS parentWorkspace,d.pull_request,d.created AS startedAt,d.state,d.progress_note,
    h.title AS origin_title,h.id AS chatId FROM dispatches d
    JOIN chats c ON c.id=d.worker JOIN origins a ON a.worker=d.worker
    JOIN chats h ON h.id=a.source AND h.kind!='worker'
    WHERE h.bot=?1 AND d.created>coalesce((SELECT created FROM messages WHERE id=h.work_since),0)
    ORDER BY d.created DESC,d.id DESC",[bot])?;
+    items.retain(|row| !workers::gone(db, row.s("workspace")));
     for r in &mut items {
         r["source"] = json!({"source":"app","title":r["origin_title"]});
         r["workspace"] = json!(
@@ -781,7 +828,12 @@ pub fn work(db: &Store, bot: &str) -> Result<V> {
                 .and_then(|s| s.to_str())
         );
         r["server"] = V::Null;
-        r["pr"] = V::Null;
+        r["pr"] = if db.features()?.github {
+            serde_json::from_str(r.s("pull_request")).unwrap_or(V::Null)
+        } else {
+            V::Null
+        };
+        r.as_object_mut().unwrap().remove("pull_request");
         if r["agent"] == "agy" {
             r["agent"] = json!("antigravity");
         }

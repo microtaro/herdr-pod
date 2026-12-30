@@ -1,3 +1,4 @@
+import { prepareProject, projectChoices } from "./projects.js";
 import { Popup } from "gpui-base";
 import { changeControl } from "./setting-changes.js";
 import { div } from "gpui-kit";
@@ -25,6 +26,7 @@ import {
 } from "./ui.js";
 
 export function page(v, key = "") {
+  if (key === "repositories" || key === "task") prepareProject(v);
   v.editorPage = key;
   v.popup = "";
   v.openModels = null;
@@ -127,7 +129,8 @@ export function templateList(v) {
     v.keptSkills = null;
     v.partKind = "";
     v.inputs.name.set_value(x.name);
-    v.inputs.role.set_value([x.line, x.watches, x.does, x.reports].filter(Boolean).join("\n"));
+    const draftRole = [x.line, x.watches, x.does, x.reports].filter(Boolean).join("\n");
+    v.inputs.role.set_value(draftRole);
     v.template = v.browsing = x.id;
     v.face = x.face;
     v.portrait = v.emoji = "";
@@ -135,6 +138,7 @@ export function templateList(v) {
     page(v);
     v.request(cx, "template.parts", { id: x.id }, (parts) => {
       if (v.mode !== "new" || v.template !== x.id) return;
+      if (parts.role && v.inputs.role.value() === draftRole) v.inputs.role.set_value(parts.role);
       v.templateParts = parts;
       v.keptSkills = parts.skills.slice();
     });
@@ -439,7 +443,7 @@ function projectPicker(v) {
     .id("available-spaces")
     .max_h(Math.max(72, Math.min(235, v.height - 260)))
     .overflow_y_scrollbar();
-  const choices = spaces().filter((s) => v.matchesSpace(s) && s.folder);
+  const choices = projectChoices(v);
   const picked = i.project.value();
   if (picked && !choices.some((s) => s.folder === picked))
     choices.unshift({
@@ -547,6 +551,7 @@ function projectPath(v) {
 export function projectButton(v) {
   const folder = v.inputs.project.value();
   const label =
+    v.data.projects?.find((p) => p.root === folder)?.name ||
     spaces().find((s) => v.matchesSpace(s) && s.folder === folder)?.name ||
     folder.split(/[\\/]/).filter(Boolean).pop() ||
     folder;

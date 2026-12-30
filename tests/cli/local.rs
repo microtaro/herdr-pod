@@ -17,6 +17,7 @@ cases!(local:
     facts_crlf_conflicts_and_undo,
     owner_tasks_without_bots,
     paging_and_automation_replay,
+    rerun_occurrence,
     mail_targeting_and_consumption,
     mail_receipts_and_filters,
     profile_versions_and_template_selection,
@@ -91,7 +92,7 @@ fn recorded_status_and_sleeping_caller(t: &Lab) {
     let db = t.db();
     assert_eq!(
         db.query_row(
-            "SELECT count(*) FROM events WHERE item=? AND kind='comment'",
+            "SELECT count(*) FROM events WHERE item=? AND kind='comment' AND actor='bot-status'",
             [num(&id)],
             |r| r.get::<_, i64>(0)
         )
@@ -139,10 +140,10 @@ fn generated_mutation_receipts(t: &Lab) {
         [text(key)],
     )
     .unwrap();
-    db.execute_batch("INSERT INTO mutations VALUES ('provided','test','',0,0,'{}',0),
-        ('in-flight','test','',0,0,NULL,1);
+    db.execute_batch("INSERT INTO mutations VALUES ('provided','test','',0,0,'{}',0,0),
+        ('in-flight','test','',0,0,NULL,1,0);
         WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i < 9999)
-        INSERT INTO mutations SELECT 'old-'||i,'test','',0,strftime('%s','now')*1000,'{}',1 FROM ids;").unwrap();
+        INSERT INTO mutations SELECT 'old-'||i,'test','',0,strftime('%s','now')*1000,'{}',1,0 FROM ids;").unwrap();
     t.call(
         "orchestration.runCreate",
         json!({"chat":c,"title":"次の計画"}),
@@ -228,10 +229,10 @@ fn reset_scopes_and_stale_preview(t: &Lab) {
         json!([])
     );
     t.clean(op, json!({"all":true}));
-    assert_eq!(
-        t.call("orchestration.runList", json!({}))["runs"],
-        json!([])
-    );
+    let after = t.call("orchestration.runList", json!({}));
+    assert_eq!(rows(&after["runs"]).len(), 1);
+    assert_eq!(after["runs"][0]["id"], "run_legacy_local");
+    assert_eq!(after["runs"][0]["legacy"], 1);
     assert_eq!(
         t.call("bots.items.show", json!({"item":regular}))["item"]["title"],
         "通常"
@@ -444,6 +445,87 @@ fn owner_tasks_without_bots(t: &Lab) {
     t.check_db();
 }
 
+fn rerun_occurrence(t: &Lab) {
+    let [a, _] = pair(t);
+    let c = &a["chat"];
+    let job=t.call("automation.create",json!({"chat":c,"title":"以前","days":"daily","at":"09:00","prompt":"昨日","timezone":"Asia/Tokyo"}))["job"].take();
+    let start = t.call("automation.runNow", json!({"job":job}));
+    let first = &start["run"];
+    let source = first["id"].as_str().unwrap();
+    let retry = json!({"automationId":job.to_string(),"runId":source});
+    t.reject("automation.rerun", retry.clone());
+    // This offline fixture has no consumer. A queued job can be withdrawn by
+    // Pod, but there is no started run for automation.cancelRun to cancel.
+    let cancel = |id: &V| {
+        let key = json!({"automationId":job.to_string(),"runId":id});
+        t.reject("automation.cancelRun", key.clone());
+        t.call(
+            "job.cancel",
+            json!({"job":job,"execution":text(id).parse::<i64>().unwrap()}),
+        );
+        t.call("automation.cancelRun", key)
+    };
+    let canceled = cancel(&first["id"]);
+    assert_eq!(canceled["run"]["usage"]["status"], "unavailable");
+    assert_eq!(
+        canceled["run"]["usage"]["provider"],
+        t.profile(&a["bot"])["agent"]
+    );
+    assert_eq!(
+        canceled["run"]["usage"]["unavailableReason"],
+        "run_not_finished"
+    );
+    assert!(canceled["run"]["usage"]["totalTokens"].is_null());
+    t.call("automation.update",json!({"job":job,"chat":c,"title":"今","days":"daily","at":"09:00","prompt":"今日","timezone":"UTC"}));
+    let next = t.call("automation.rerun", retry.clone())["run"].take();
+    assert_eq!(next["title"], "今 run 2", "{next}");
+    assert_eq!(next["scheduledTimezone"], "Asia/Tokyo");
+    assert_eq!(next["scheduledFor"], first["scheduledFor"]);
+    assert_eq!(next["trigger"], "manual");
+    let msg = || {
+        t.db()
+            .query_row(
+                "SELECT body FROM messages WHERE role='automation' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+    };
+    let body = msg();
+    assert!(
+        body.starts_with("今日\n\n[Pod")
+            && body.contains("Asia/Tokyo")
+            && body.contains("対象時刻"),
+        "{body}"
+    );
+    assert_eq!(
+        t.call("automation.rerun", retry.clone())["run"]["id"],
+        next["id"]
+    );
+    cancel(&next["id"]);
+    t.call("automation.update",json!({"job":job,"chat":c,"title":"次","days":"daily","at":"09:00","prompt":"/task run","timezone":"UTC"}));
+    let third = t.call(
+        "automation.rerun",
+        json!({"automationId":job.to_string(),"runId":next["id"]}),
+    )["run"]
+        .take();
+    assert_eq!(third["runNumber"], 3);
+    assert_eq!(third["scheduledTimezone"], "Asia/Tokyo");
+    assert_eq!(third["scheduledFor"], first["scheduledFor"]);
+    assert_eq!(
+        third["rerun"],
+        json!({"sourceRunId":next["id"],"originalRunId":source})
+    );
+    assert_eq!(msg(), "/task run");
+    assert_eq!(
+        t.call("automation.rerun", retry.clone())["run"]["id"],
+        third["id"]
+    );
+    cancel(&third["id"]);
+    t.call("automation.delete", json!({"id":job.to_string()}));
+    t.reject("automation.rerun", retry);
+    t.check_db();
+}
 fn paging_and_automation_replay(t: &Lab) {
     let [a, _] = pair(t);
     let c = &a["chat"];
@@ -456,10 +538,11 @@ fn paging_and_automation_replay(t: &Lab) {
         .take();
     let args = json!({"job":job});
     t.call("automation.runNow", args.clone());
-    t.call(
+    t.reject(
         "automation.cancelRun",
         json!({"automationId":job.to_string(),"runId":"1","expectedOwner":{"selector":{"kind":"self"}}}),
     );
+    t.call("job.cancel", json!({"job":job,"execution":1}));
     t.call(
         "automation.update",
         json!({
@@ -472,7 +555,7 @@ fn paging_and_automation_replay(t: &Lab) {
     );
     assert_eq!(
         t.call("automation.show", args.clone())["executions"][0]["prompt"],
-        "古い依頼"
+        "別の依頼"
     );
     let db = t.db();
     db.execute(
@@ -485,11 +568,37 @@ fn paging_and_automation_replay(t: &Lab) {
     for e in rows(&runs["executions"]) {
         assert_eq!(
             serde_json::from_str::<V>(text(&e["spec"])).unwrap()["title"],
-            "朝"
+            if e["id"] == 1 { "朝" } else { "新" }
         );
     }
     let again = json!({"execution":2,"chat":c});
-    t.call("bots.sendRunAgain", again.clone());
+    // A failed row alone does not establish that delivery never started.
+    t.reject("bots.sendRunAgain", again.clone());
+    let msg = &runs["executions"][0]["message"];
+    db.execute(
+        "INSERT OR REPLACE INTO timings(message,dispatch_failure) VALUES(?,'unconfirmed')",
+        [num(msg)],
+    )
+    .unwrap();
+    t.reject("bots.sendRunAgain", again.clone());
+    db.execute(
+        "UPDATE timings SET dispatch_failure='transport' WHERE message=?",
+        [num(msg)],
+    )
+    .unwrap();
+    t.reject("message.retry", json!({"id":msg,"chat":c}));
+    t.reject(
+        "bots.sendRunAgain",
+        json!({"execution":2,"chat":c,"botId":"other"}),
+    );
+    // Even if the destination refuses, the claim survives a new CLI invocation.
+    db.execute("UPDATE chats SET closed=1 WHERE id=?", [text(c)])
+        .unwrap();
+    t.reject("bots.sendRunAgain", again.clone());
+    db.execute("UPDATE chats SET closed=0 WHERE id=?", [text(c)])
+        .unwrap();
+    let claimed = t.call("automation.runs", args.clone());
+    assert_eq!(claimed["executions"][0]["runCard"]["resent"], 1);
     t.reject("bots.sendRunAgain", again);
     db.execute("WITH RECURSIVE nums(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM nums WHERE x<250)
         INSERT INTO messages(chat,role,body,created,delivery) SELECT ?,'owner','単語'||x,1,'saved' FROM nums",[text(c)]).unwrap();
@@ -553,6 +662,13 @@ fn mail_targeting_and_consumption(t: &Lab) {
     assert_eq!(history["messages"][0]["id"], message.to_string());
     assert_eq!(history["messages"][0]["sequence"], message);
     assert_eq!(history["messages"][0]["run_id"], "run_unbound");
+    let unbound = t.call("orchestration.runShow", json!({"id":"run_unbound"}));
+    assert_eq!(unbound["run"]["consumer_generation"], 0);
+    assert_eq!(
+        t.call("orchestration.runList", json!({}))["runs"][0],
+        unbound["run"]
+    );
+    t.reject("orchestration.runUse", json!({"from":b,"id":"run_unbound"}));
     assert_eq!(
         history["messages"][0]["delivery_contract"],
         "current_delivery"
@@ -721,18 +837,16 @@ fn look_and_start(t: &Lab) {
         [num(&mid)],
     )
     .unwrap();
-    let id = num(&t.call("bots.suggestions.start", json!({"id":2}))["item"]);
+    t.reject("bots.suggestions.start", json!({"id":2}));
+    let start = json!({"bot":bot,"id":2,"send":true});
+    let draft = t.call("bots.suggestions.start", start.clone());
+    assert_eq!(draft, json!({"ask":"確認1"}));
+    t.reject("bots.suggestions.start", start);
     assert_eq!(
-        db.query_row("SELECT state FROM items WHERE id=?", [id], |r| r
-            .get::<_, String>(0))
+        db.query_row("SELECT count(*) FROM items WHERE bot=?", [text(bot)], |r| r
+            .get::<_, i64>(0))
             .unwrap(),
-        "working"
-    );
-    assert!(
-        db.query_row("SELECT body FROM messages WHERE item=?", [id], |r| r
-            .get::<_, String>(0))
-            .unwrap()
-            .contains("確認1")
+        0
     );
     t.call("bots.tidyUp.now", json!({"bot":bot}));
     t.reject("bots.tidyUp.now", json!({"bot":bot}));
@@ -758,24 +872,64 @@ fn profile_source_session_and_viewer(t: &Lab) {
         b["chat"]
     );
     let choices = t.call("bots.agentChoices", json!({}));
-    assert_eq!(rows(&choices["agents"]).len(), 26);
-    assert_eq!(choices.get("defaultAgent"), Some(&V::Null));
-    assert_eq!(rows(&choices["unavailable"]).len(), 26);
+    assert_eq!(choices["agents"], json!([]));
+    assert!(choices.get("defaultAgent").is_none());
+    assert_eq!(choices["unavailable"].as_object().unwrap().len(), 28);
+    assert_eq!(choices["unavailable"]["antigravity"], "not-installed");
+    assert_eq!(choices["unavailable"]["codex"], "not-installed");
+    for name in [
+        json!(null),
+        json!(" "),
+        json!("f\nr"),
+        json!("🦀".repeat(33)),
+    ] {
+        t.reject("bots.agentChoices", json!({"proposedName":name}));
+    }
     assert_eq!(choices["newChatAgents"], json!([]));
     assert_eq!(
         rows(&t.call("bots.roster", json!({"callerSessionId":a["chat"]}))["roster"]).len(),
         2
     );
+    let roster = t.call("bots.roster", json!({"callerSessionId":a["chat"]}));
+    assert!(
+        rows(&roster["bots"])
+            .iter()
+            .filter(|r| r["id"] == *bot)
+            .any(|r| r["specialty"].is_null())
+    );
     let c = t.call("bots.session.start", json!({"bot":bot,"title":"つづき"}))["chat"].take();
     let adopt = "bots.chats.adoptContinuedHome";
-    t.call(
-        adopt,
-        json!({"botId":bot,"replacedSessionId":a["chat"],"nextSessionId":c}),
-    );
+    let swap = |next: &V| {
+        t.call(
+            adopt,
+            json!({"botId":bot,"replacedSessionId":a["chat"],"nextSessionId":next}),
+        )
+    };
+    assert_eq!(swap(&a["chat"]), json!({"adopted":false}));
+    assert_eq!(swap(&b["chat"]), json!({"adopted":false}));
+    assert_eq!(swap(&c), json!({"adopted":true}));
+    assert_eq!(swap(&c), json!({"adopted":false}));
     assert_eq!(t.call("bots.chat.open", json!({"bot":bot}))["chat"], c);
     assert_eq!(t.call("bots.chats.open", json!({"chat":c}))["kind"], "home");
     t.reject(adopt, json!({"chat":c,"next":b["chat"]}));
     let tree = t.call("bots.chatTree", json!({"viewerChat":c}));
+    assert_eq!(find(&tree["chats"], "id", &c)["tab"], true);
+    t.reject("chat.tab", json!({"chat":c,"visible":false}));
+    let side = &a["chat"];
+    let tab = || {
+        let tree = t.call("bots.chatTree", json!({"botId":bot}));
+        let row = find(&tree["chats"], "id", side);
+        assert_eq!(row["closed"], false);
+        row["tab"].clone()
+    };
+    assert_eq!(tab(), true);
+    t.call("chat.tab", json!({"chat":side,"visible":false}));
+    assert_eq!(tab(), false);
+    assert_eq!(
+        t.call("bots.chats.open", json!({"chat":side}))["focused"],
+        false
+    );
+    assert_eq!(tab(), true);
     assert!(rows(&tree["chats"]).iter().all(|chat| chat["bot"] == *bot));
     assert_eq!(
         rows(&t.call("bots.chats.own", json!({"bot":bot}))["rows"]).len(),
@@ -951,7 +1105,7 @@ fn coordinator_capacity_and_pause(t: &Lab) {
         t.call("orchestration.gateList", json!({"run":run.to_string()}))["gates"][0]["localId"],
         gate
     );
-    t.call("orchestration.run", args.clone());
+    t.call("orchestration.coordinatorStart", args.clone());
     assert_eq!(
         t.call("orchestration.sessionActiveRuns", json!({"chat":c}))["runs"][0]["id"],
         run
@@ -971,7 +1125,7 @@ fn coordinator_capacity_and_pause(t: &Lab) {
         t.call("orchestration.dispatchShow", json!({"id":d["id"]}))["item"],
         x
     );
-    t.call("orchestration.runStop", args.clone());
+    t.call("orchestration.coordinatorStop", args.clone());
     t.db()
         .execute(
             "update messages set delivery='sent' where item=?",
@@ -981,9 +1135,12 @@ fn coordinator_capacity_and_pause(t: &Lab) {
     t.call("bots.items.done", json!({"item":x,"reason":"確認済み"}));
     let next_state = || t.call("bots.items.show", json!({"item":y}))["item"]["state"].take();
     assert_eq!(next_state(), "planned");
-    t.call("orchestration.run", args.clone());
+    t.call("orchestration.coordinatorStart", args.clone());
     assert_eq!(next_state(), "working");
-    t.call("orchestration.runStop", json!({"run":run,"cancel":true}));
+    t.call(
+        "orchestration.coordinatorStop",
+        json!({"run":run,"cancel":true}),
+    );
     assert_eq!(show()["run"]["state"], "canceled");
     assert_eq!(active(c), json!([]));
     t.check_db();
@@ -1053,6 +1210,7 @@ fn items_and_scope(t: &Lab) {
 }
 
 fn session_kickoff_and_group_settings(t: &Lab) {
+    assert_eq!(t.call("bots.templates.suggest", json!({}))["ok"], false);
     let [a, b] = pair(t);
     let new = t.create_bot(json!({"greet":true,"name":"始める"}));
     let db = t.db();
@@ -1061,9 +1219,44 @@ fn session_kickoff_and_group_settings(t: &Lab) {
         [text(&new["chat"])],
     )
     .unwrap();
+    let own = json!({"botId":new["bot"],"chat":"new","takeOver":{"workspace":{"id":new["bot"],"name":"本人の作業場所"},"agents":["Codex"]}});
+    let receipt = t.call("bots.takeOver", own.clone());
+    assert_eq!(receipt["chat"], receipt["sessionId"]);
+    let stored: (String, i64) = db
+        .query_row(
+            "SELECT agents,has_goal FROM takeover_notes WHERE message=?",
+            [receipt["handoff"].as_i64().unwrap()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(stored, (json!(["Codex"]).to_string(), 0));
+    let mut other = own;
+    other["folder"] = json!(t.home);
+    t.reject("bots.takeOver", other);
     let kickoff = json!({"bot":new["bot"]});
-    t.call("bots.kickoff.retry", kickoff.clone());
-    t.reject("bots.kickoff.retry", kickoff);
+    assert_eq!(
+        t.call("bots.kickoff.retry", kickoff.clone())["retried"],
+        true
+    );
+    assert_eq!(
+        t.call("bots.kickoff.retry", kickoff.clone())["retried"],
+        false
+    );
+    db.execute(
+        "UPDATE messages SET delivery='sent' WHERE chat=?",
+        [text(&new["chat"])],
+    )
+    .unwrap();
+    let open = t.call("bots.chat.open", kickoff.clone());
+    assert!(open["retried"].is_null());
+    assert_eq!(
+        t.call("bots.kickoff.retry", kickoff.clone())["retried"],
+        true
+    );
+    assert_eq!(
+        t.call("bots.kickoff.retry", json!({"botId":a["bot"]}))["retried"],
+        false
+    );
     let other = t.call("chat.new", json!({"bot":a["bot"],"title":"別件"}))["chat"].take();
     t.call("bots.chats.close", json!({"chat":other}));
     assert!(
@@ -1152,7 +1345,16 @@ fn package_and_avatar(t: &Lab) {
     let upload = t.call("bots.avatar.upload", json!({"home":t.root,"path":image}));
     let file = dir.join("portraits").join(text(&upload["portrait"]));
     assert_eq!(fs::read(image).unwrap(), fs::read(file).unwrap());
-    assert_eq!(t.call("bots.avatar.read", json!({"bot":bot}))["face"], "A1");
+    let face = t.call("bots.avatar.read", json!({"bot":bot}));
+    assert!(
+        "A1 B1 D1 E1 F1 G1 H1 H2 I1 J1 K2 L2 M1 N1 O1 P3 Q1 R3 T1"
+            .split_whitespace()
+            .any(|id| face["face"] == id)
+    );
+    assert_eq!(
+        t.call("bots.avatar.read", json!({"bot":bot}))["face"],
+        face["face"]
+    );
     let p = t.call("bots.share.prepare", json!({"bot":bot}));
     assert_eq!(
         t.call("bots.share.review", json!({"bot":bot}))["check"],
@@ -1227,6 +1429,10 @@ fn selected_package_no_implicit_skills_or_live_jobs(t: &Lab) {
     }));
     let imported = t.profile(&new["bot"]);
     let h = path(&imported["home"]);
+    let notes: V =
+        serde_json::from_slice(&fs::read(h.join("import/shared-setup.json")).unwrap()).unwrap();
+    assert_eq!(notes["schedulesOff"], json!(["週報"]));
+    assert!(notes["sharedBy"].is_null());
     assert_eq!(fs::read_to_string(h.join(skill)).unwrap(), "# 週報");
     assert_eq!(
         fs::read_to_string(h.join("memory/east.md")).unwrap(),
@@ -1258,7 +1464,7 @@ fn abandon_context_never_stops_neighbor(t: &Lab) {
             json!({"chat":c,"title":title,"run":run}),
         );
     }
-    t.call("orchestration.run", json!({"run":run}));
+    t.call("orchestration.coordinatorStart", json!({"run":run}));
     let d = &t.call("orchestration.runShow", json!({"run":run}))["dispatches"][0];
     let key = json!({"id":d["id"],"settled":d["settled"]});
     assert_eq!(
@@ -1903,7 +2109,7 @@ fn item_edits_and_questions(t: &Lab) {
     assert!(q.is_string());
     assert_eq!(asked["questions"][0]["recommended"], 1);
     assert_eq!(asked["questions"][0]["multi"], 1);
-    assert_eq!(asked["item"]["description"], "");
+    assert_eq!(asked["item"]["description"], V::Null);
     t.reject(
         "bots.items.set",
         json!({"item":id,"status":"waiting","note":"返信待ち"}),
@@ -1932,9 +2138,10 @@ fn item_edits_and_questions(t: &Lab) {
     t.reject("bots.items.set", json!({"item":id,"title":"閉じたまま"}));
     t.call(
         "bots.items.set",
-        json!({"item":id,"title":"再開","status":"planned"}),
+        json!({"item":id,"title":"再開","status":"planned","doneMeans":""}),
     );
     assert_eq!(show()["item"]["title"], "再開");
+    assert_eq!(show()["item"]["doneMeans"], V::Null);
     t.check_db();
 }
 fn item_filters_and_cursors(t: &Lab) {
@@ -2290,7 +2497,11 @@ fn profile_versions_and_template_selection(t: &Lab) {
     let before = picture();
     let skill = t.root.join("project").join(".claude/skills/review");
     fs::create_dir_all(&skill).unwrap();
-    fs::write(skill.join("SKILL.md"), "ルール").unwrap();
+    fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: review\ndescription: 確認する\n---\nルール",
+    )
+    .unwrap();
     t.call("bots.update",json!({"botId":bot,"updates":{"setupEdit":{"agent":"claude","model":"local-b","effort":"medium"},"skillProjects":[t.root.join("project")],"notifications":{"taskComplete":true,"needsPermission":true,"couldNotFinish":true},"itemsStale":"never","sidebarOrder":1,"lookAround":{"on":true,"every":"mornings"},"tidyUp":{"at":"02:30","on":true,"every":"week"}}}));
     let profile = t.profile(bot);
     assert_eq!(profile["skills"], json!(["review"]));
@@ -2314,12 +2525,22 @@ fn profile_versions_and_template_selection(t: &Lab) {
     assert_eq!(l["bots"][0]["tidyUp"]["at"], "02:30");
     let p = json!({"botId":bot,"agent":"claude"});
     let empty = t.call("bots.session.start", p.clone());
-    assert_eq!(t.call("bots.session.start", p)["sessionId"], empty["chat"]);
+    assert_eq!(
+        t.call("bots.session.start", p.clone())["sessionId"],
+        empty["chat"]
+    );
+    t.call("chat.tab", json!({"chat":empty["chat"],"visible":false}));
+    assert_ne!(t.call("bots.session.start", p)["sessionId"], empty["chat"]);
     let export = t.call(
         "bots.share.prepare",
         json!({"botId":bot,"eventSuggestions":[],"tools":[],"outsideSkills":[]}),
     );
-    let saved = t.call("share.export", json!({"bot":bot,"check":export["check"]}));
+    let package = json!({"bot":bot,"candidateId":export["candidateId"],"include":export["include"],"check":export["check"],"purpose":export["manifest"]["purpose"],"setupNote":export["manifest"]["setupNote"],"outsideSkills":[]});
+    t.reject(
+        "share.export",
+        merge(package.clone(), json!({"purpose":"未確認の変更"})),
+    );
+    let saved = t.call("share.export", package);
     let review = t.call("bots.share.review", json!({"shareId":saved["shareId"]}));
     let agreed = t.call(
         "bots.share.review",
@@ -2413,6 +2634,29 @@ fn bounded_package_drafts(t: &Lab) {
     let bot = &a["bot"];
     let profile = t.profile(bot);
     let home = path(&profile["home"]);
+    let seed = t.call("bots.share.prepare", json!({"botId":bot,"localOnly":true}));
+    assert_eq!(seed["candidate"]["bot"]["purpose"], "");
+    let description = "🌱".repeat(101);
+    fs::write(
+        home.join("SOUL.md"),
+        format!("# 新担当\n## 担当\n{description}\n## 詳細\n非表示"),
+    )
+    .unwrap();
+    let roster = t.call("bots.roster", json!({"callerSessionId":a["chat"]}));
+    assert_eq!(
+        rows(&roster["bots"])
+            .iter()
+            .find(|r| r["id"] == *bot)
+            .unwrap()["specialty"],
+        description
+    );
+    let draft = t.call("bots.share.prepare", json!({"botId":bot,"localOnly":true}));
+    assert_eq!(draft["candidate"]["bot"]["purpose"], "🌱".repeat(100));
+    let blank = t.call(
+        "bots.share.prepare",
+        json!({"botId":bot,"purpose":"","localOnly":true}),
+    );
+    assert_eq!(blank["candidate"]["bot"]["purpose"], "");
     let skill = home.join("skills/first");
     fs::create_dir(&skill).unwrap();
     let md = skill.join("SKILL.md");

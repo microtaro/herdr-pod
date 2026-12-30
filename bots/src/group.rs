@@ -1,9 +1,11 @@
 //! Each post, mention or mailbox line has a sequence. A delivery has its own
-//! operation id, and late replies are ordered by (original sequence, reply id).
+//! operation id. A late turn can change place without changing that id.
 use super::*;
 pub(super) mod context;
 pub(super) mod inbox;
 pub(super) mod pages;
+mod placement;
+pub(super) mod quotes;
 pub fn profile(db: &Store, id: &str) -> Result<V> {
     let mut r = db.one("SELECT * FROM rooms WHERE id=? AND archived=0", [id])?;
     r["replyMode"] = match r.s("mode") {
@@ -168,7 +170,10 @@ pub fn posted(db: &Store, mid: i64) -> Result<V> {
         let p=Path::new(path);
         json!({"path":path,"name":p.file_name().and_then(|s|s.to_str()).unwrap_or(path),"bytes":p.symlink_metadata().map(|m|m.len()).unwrap_or_default()})
     }).collect::<Vec<_>>());
-    let line = db.one("SELECT * FROM room_lines WHERE id=?", [mid])?;
+    let line = db.one("SELECT l.*,t.serves FROM room_lines l LEFT JOIN room_turns t ON t.message=l.id WHERE l.id=?", [mid])?;
+    if let Some(quote) = line["serves"].as_str() {
+        row["serves"] = serde_json::from_str(quote)?;
+    }
     row["author"] = line_author(&line);
     let own = line["mail_kind"].as_str();
     let mailbox = own.is_some() || line["role"] != "owner" && line["purpose"] != "mention";
@@ -179,7 +184,9 @@ pub fn posted(db: &Store, mid: i64) -> Result<V> {
             row["rootRequestId"] = line["request_id"].clone();
             row["rootSequence"] = line["root_sequence"].clone();
         }
-        if own == Some("fromItems") || matches!(line.s("role"), "report" | "failure") {
+        if matches!(own, Some("fromItems" | "fromChat"))
+            || matches!(line.s("role"), "report" | "failure")
+        {
             row["mailFollowUp"] = json!(true);
         }
         let speaker = json!({"id":line["speaker_id"],"name":line["speaker_name"]});
@@ -209,7 +216,7 @@ pub fn posted(db: &Store, mid: i64) -> Result<V> {
             map.remove(k);
         }
     }
-    let mut turns=db.rows("SELECT m.id,m.operation AS operationId,m.at_turn AS profile,c.id AS sessionId,c.closed AS revoked,m.delivery AS status,m.manual_stop,m.error,t.started,t.finished,
+    let mut turns=db.rows("SELECT m.id,m.operation AS operationId,m.at_turn AS profile,rt.context IS NOT NULL AS has_reservation,c.id AS sessionId,c.closed AS revoked,m.delivery AS status,m.manual_stop,m.error,t.started,t.finished,
         coalesce(rt.reply,(SELECT body FROM messages WHERE chat=m.chat AND reply_to=m.id AND role='agent' ORDER BY id DESC LIMIT 1)) AS reply,
         rt.continued_by AS continuedBy,rt.handed_off, (SELECT json_group_array(DISTINCT json_extract(p.at_turn,'$.id')) FROM messages p WHERE p.reply_to=m.id AND p.role IN ('peer','notice') AND p.purpose!='mention' AND p.at_turn IS NOT NULL) AS mailed,
         (SELECT body FROM messages a WHERE a.reply_to=m.id AND a.role='answer' LIMIT 1) AS answer,
@@ -219,6 +226,10 @@ pub fn posted(db: &Store, mid: i64) -> Result<V> {
         WHERE (m.id=?1 OR (m.root=?1 AND m.role='copy')) AND m.operation IS NOT NULL ORDER BY m.id",[mid])?;
     for turn in &mut turns {
         turn_identity(turn)?;
+        // Only rows that actually reserved a turn get placement, never a pending mention.
+        if turn.as_object_mut().unwrap().remove("has_reservation") == Some(json!(1)) {
+            turn["placed"] = json!(true);
+        }
         if mailbox {
             turn["mailbox"] = json!(true);
         }

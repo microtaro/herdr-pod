@@ -16,7 +16,7 @@ import {
   avatar,
   badge,
 } from "./ui.js";
-import { dateTime } from "./model.js";
+import { dateTime, sendAgainTarget } from "./model.js";
 
 function memory(v, pane, d) {
   const bot = v.bot.id,
@@ -403,7 +403,10 @@ function jobs(v, pane, d) {
   for (const x of d.executions) {
     const key = { job: x.job, execution: x.id };
     const ch = v.data.chats.find((c) => c.id === x.chat);
+    const job = v.data.jobs.find((j) => j.id === x.job);
+    const project = v.data.projectJobs?.find((p) => p.id === x.chat || p.id === job?.chat);
     const label =
+      { pending: "待機中", dispatching: "起動中", dispatched: "実行中" }[x.runStatus] ||
       { skipped_missed: "猶予時間を超過", skipped_precheck: "事前確認で保留" }[x.status] ||
       { sent: "完了", running: "実行中", queued: "待機中", canceled: "中止", failed: "失敗" }[x.delivery] ||
       x.delivery;
@@ -416,9 +419,9 @@ function jobs(v, pane, d) {
               "#" +
                 x.id +
                 "　" +
-                (v.data.jobs.find((j) => j.id === x.job)?.title || "削除した予定") +
+                (job?.title || "削除した予定") +
                 " · " +
-                ch?.title,
+                (ch?.title || (project ? "プロジェクト" : "会話なし")),
             ),
           )
           .child(small(dateTime(x.created))),
@@ -426,34 +429,32 @@ function jobs(v, pane, d) {
       .child(div().child(x.prompt));
     if (x.result) line.child(small("結果")).child(div().child(x.result));
     if (x.error) line.child(small(x.error, theme().blocked));
-    const actions = row()
-      .child(
+    const actions = row();
+    if (ch)
+      actions.child(
         button("chat-" + x.id, "会話へ", (cx) => {
           v.select(cx, x.chat);
           v.page = (x.result_id || x.message) + 1;
           v.reload(cx);
         }),
-      )
-      .child(fill());
-    if (["running", "queued"].includes(x.delivery))
+      );
+    actions.child(fill());
+    if (x.runStatus === "dispatched")
       actions.child(
         button(
           "cancel-" + x.id,
           "中止",
-          (cx) => v.confirmAction(cx, "automation.cancelRun", key, "この実行を中止しますか？"),
+          (cx) => v.confirmAction(cx, "automation.cancelRun", key, "実行の記録を中止しますか？ 会話での作業は続きます。"),
           "warn",
         ),
       );
-    else {
-      if (x.delivery === "failed" && !x.resent)
+    else if (!["queued", "running", "held"].includes(x.delivery)) {
+      const target = sendAgainTarget(x);
+      if (x.runCard?.resent) actions.child(small("再送済み"));
+      else if (target)
         actions.child(
           button("again-" + x.id, "同じ依頼を再送", (cx) =>
-            v.confirmAction(
-              cx,
-              "bots.sendRunAgain",
-              { ...key, chat: x.chat },
-              "操作の重複を防いで同じ依頼を再送しますか？",
-            ),
+            v.request(cx, "bots.sendRunAgain", target),
           ),
         );
       actions.child(
@@ -461,7 +462,7 @@ function jobs(v, pane, d) {
           "rerun-" + x.id,
           "新しく実行",
           (cx) =>
-            v.confirmAction(cx, "automation.rerun", key, "当時の依頼文を現在の会話で新たに実行しますか？"),
+            v.confirmAction(cx, "automation.rerun", key, "現在の予定の設定で新たに実行しますか？"),
           "raised",
         ),
       );

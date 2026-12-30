@@ -31,6 +31,79 @@ import { activityIndex, pinState, movePin, sections, renameFolderPin } from "../
 import { notifications, notificationChoices } from "../../mods/bots/notifications.js";
 import { status } from "../../mods/bots/model.js";
 
+test("a project schedule does not send the picker id as a chat or bind a bot", () => {
+  const b = { project: "C:\\Work\\Platform", agent: "codex", name: "Platform" };
+  const c = { id: "picker-row", projectTarget: b, kind: "project" };
+  const draft = draftFor(null, c, b);
+  Object.assign(draft, { title: "Daily", prompt: "Check status" });
+  for (const mode of ["existing", "new_per_run"]) {
+    draft.projectMode = mode;
+    const { params: p } = saveSchedule(draft, c, b);
+    assert.equal(p.chat, undefined);
+    assert.equal(p.bot, undefined);
+    assert.equal(p.agentId, "codex");
+    assert.equal(p.repo, b.project);
+    assert.equal(p.workspace, mode === "existing" ? b.project : undefined);
+  }
+  draft.permission = "ask";
+  draft.args = "--model x";
+  const created = saveSchedule(draft, c, b).params;
+  assert.equal(created.launchSetupPatch.choices.permissionMode, "ask");
+  assert.equal(created.launchSetupPatch.arguments.value, "--model x");
+  assert.equal(created.extraAgentArgs, undefined);
+  const job = { id: 7, title: "Daily", prompt: "Check", definition: JSON.stringify({
+    workspaceMode: "existing", launchPreferences: { permissionMode: "ask" }
+  }) };
+  const edit = draftFor(job, c, b);
+  assert.equal(edit.permission, "ask");
+  assert.equal(saveSchedule(edit, c, b).params.updates.launchSetupPatch, undefined);
+  edit.permission = "read";
+  assert.equal(saveSchedule(edit, c, b).params.updates.launchSetupPatch.choices.permissionMode, "read");
+});
+test("skill subscriptions refresh the list and failed project switches restore the saved target", async () => {
+  let active, root = "/platform";
+  const calls = [];
+  const cx = { spawn(fn) { active = fn({ notify() {} }); } };
+  const v = {
+    profile: { id: "Sora", revision: 1, project: root, skills: [], delegate: true },
+    inputs: { project: { value: () => root, set_value: (value) => (root = value) } },
+    mode: "edit", initialSchedule: {}, controlQueue: { pending: {} }, reload() {},
+    rpc: {
+      async call(method, params) {
+        calls.push(method);
+        if (method === "profile") return { skills: ["api", "platform"] };
+        if (params.updates.projectId) throw Error("conflict");
+        return { bot: "Sora", revision: 2 };
+      },
+    },
+  };
+  changeControl(v, cx, { skillProjects: ["/api", "/platform"] });
+  await active;
+  assert.deepEqual(calls, ["bot.controls", "profile"]);
+  assert.deepEqual(v.profile.skills, ["api", "platform"]);
+  assert.deepEqual(v.profile.skillProjects, ["/api", "/platform"]);
+  root = "/other";
+  v.delegate = false;
+  v.projectDraft = { root };
+  changeControl(v, cx, { projectId: root });
+  await active;
+  assert.match(v.error, /conflict/);
+  assert.equal(root, "/platform");
+  assert.equal(v.delegate, true);
+  assert.equal(v.projectDraft, null);
+});
+
+test("a stricter bot policy takes precedence over an old chat choice", () => {
+  for (const [bot, chat, expected] of [
+    ["read", "auto", "read"],
+    ["ask", "auto", "ask"],
+    ["full-access", "ask", "ask"],
+    ["full-access", "standard", "standard"],
+  ]) {
+    assert.equal(composerPermission({ permission_choice: chat }, { permission: bot }), expected);
+  }
+});
+
 test("memory saves a single line without committing another field or dropping later input", () => {
   assert.equal(memoryLines(""), 0);
   assert.equal(memoryLines("a\n\nb\n\n"), 3);
@@ -134,7 +207,7 @@ test("model discovery respects explicit unsupported effort and distinguishes a d
   assert.equal(id, "");
   assert.deepEqual(
     permissionChoices("codex").map((x) => x[0]),
-    ["standard", "ask", "read"],
+    ["standard", "ask", "auto", "full-access", "read"],
   );
   assert.deepEqual(
     permissionChoices("agy", false).map((x) => x[0]),

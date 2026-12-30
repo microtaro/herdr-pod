@@ -67,7 +67,35 @@ pub fn merge(mut target: V, src: &V) -> Result<V> {
     }
     Ok(target)
 }
-pub fn owner(db: &Store, op: &str, mut p: V) -> Result<V> {
+// The local CLI carries a credential for one hc generation outside the parameters.
+// The owner API, remote machine routes and ordinary chat addresses never supply it.
+pub(super) const SESSION_ENV: &str = "HERDR_POD_SESSION";
+pub(super) fn session_claim(c: &V) -> Option<String> {
+    let id = c.s("id");
+    let token = c.s("token");
+    if id.is_empty() || token.is_empty() || c.yes("closed") {
+        return None;
+    }
+    Some(format!(
+        "{}.{}",
+        id,
+        hash(&format!("pod-caller-v1\n{id}\n{token}"))
+    ))
+}
+
+pub(super) fn session_method(op: &str) -> Option<&'static str> {
+    match op {
+        "orchestration.check" => Some("terminal"),
+        "orchestration.ask" | "orchestration.callerShow" => Some("from"),
+        _ => None,
+    }
+}
+
+pub fn owner(db: &Store, op: &str, p: V) -> Result<V> {
+    local(db, op, p, None)
+}
+
+pub(super) fn local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Result<V> {
     if !matches!(
         op.split('.').next(),
         Some("automation" | "bots" | "orchestration")
@@ -76,6 +104,22 @@ pub fn owner(db: &Store, op: &str, mut p: V) -> Result<V> {
     }
     if p.is_null() {
         p = json!({});
+    }
+    if let Some(o) = p.as_object_mut() {
+        o.remove("_checkGeneration");
+    }
+    if let Some(field) = session_method(op)
+        && let Some(source) = claim
+    {
+        let (id, _) = source
+            .split_once('.')
+            .context("会話の呼び出し元を確認できません")?;
+        let declared = format!("orca_session_id:{id}");
+        ensure!(
+            p[field].is_null() || p[field] == declared,
+            "別の会話からは操作できません"
+        );
+        p[field] = json!(declared);
     }
     if op.starts_with("bots.items.")
         && let Some(item) = p["item"].as_str()
@@ -172,6 +216,7 @@ pub fn owner(db: &Store, op: &str, mut p: V) -> Result<V> {
         || matches!(
             op,
             "bots.items.show"
+                | "bots.items.chatOpenTarget"
                 | "bots.items.set"
                 | "bots.items.comment"
                 | "bots.items.link"
@@ -282,6 +327,12 @@ pub fn owner(db: &Store, op: &str, mut p: V) -> Result<V> {
         }
     }
     if op.starts_with("automation.") {
+        if op == "automation.update" && !p["id"].is_null() {
+            ensure!(
+                p["updates"].is_object(),
+                "予定の変更は updates に指定してください"
+            );
+        }
         copy(&mut p, "id", "job")?;
         copy(&mut p, "automationId", "job")?;
         copy(&mut p, "runId", "execution")?;
@@ -308,6 +359,7 @@ pub fn owner(db: &Store, op: &str, mut p: V) -> Result<V> {
     if matches!(
         op,
         "orchestration.workerChatTouch"
+            | "orchestration.workerTerminalUserInput"
             | "orchestration.workerAutoClose"
             | "orchestration.workerKeepOpen"
     ) && p["worker"].is_null()
@@ -330,6 +382,9 @@ pub fn owner(db: &Store, op: &str, mut p: V) -> Result<V> {
             params![wid],
         )?;
         p["dispatch"] = d["id"].clone();
+    }
+    if op == "orchestration.workerKeepOpen" {
+        ensure!(p["keep"].is_boolean(), "開いたままにするか指定してください");
     }
     if op.starts_with("orchestration.worker") && p["dispatch"].is_number() {
         let d = db.one(
@@ -523,6 +578,24 @@ pub fn owner(db: &Store, op: &str, mut p: V) -> Result<V> {
         "bots.takeOver" if !p["takeOver"].is_null() => {
             let w = p["takeOver"]["workspace"].clone();
             ensure!(
+                matches!(p.s("chat"), "home" | "new"),
+                "引き継ぎ先の会話を選んでください"
+            );
+            w.field("name", 400)?;
+            let agents = p["takeOver"]["agents"]
+                .as_array()
+                .context("担当の一覧を指定してください")?;
+            ensure!(
+                agents.len() <= 50
+                    && agents.iter().all(|name| name
+                        .as_str()
+                        .is_some_and(|s| !s.trim().is_empty() && s.len() <= 400)),
+                "担当の一覧を確認してください"
+            );
+            if !p["takeOver"]["goal"].is_null() {
+                p["takeOver"].field("goal", 16000)?;
+            }
+            ensure!(
                 w["computer"].is_null() && w["environment"].is_null(),
                 "このコンピューターのスペースを選んでください"
             );
@@ -531,8 +604,12 @@ pub fn owner(db: &Store, op: &str, mut p: V) -> Result<V> {
             p["space"] = w["id"].clone();
             p["title"] = w["name"].clone();
             p["body"] = p["takeOver"]["goal"].clone();
-            if p["folder"].is_null() {
-                let space = w.field("id", 128)?;
+            let space = w.field("id", 128)?;
+            if space == p.s("bot") && p["folder"].is_null() {
+                // folderWorkspaceId of this bot is its own home. It is
+                // already attached. Never resolve an arbitrary DB path here.
+                p["space"] = V::Null;
+            } else if p["folder"].is_null() {
                 let existing = db.rows("SELECT folder FROM workspaces WHERE space=?", [space])?;
                 if let Some(old) = existing.first() {
                     p["folder"] = old["folder"].clone();
@@ -554,15 +631,13 @@ pub fn owner(db: &Store, op: &str, mut p: V) -> Result<V> {
         }
         "bots.suggestions.start" | "bots.suggestions.dismiss" => {
             copy(&mut p, "suggestionId", "id")?;
-            if p["bot"].is_string() {
-                ensure!(
-                    db.has(
-                        "SELECT 1 FROM suggestions WHERE id=? AND bot=?",
-                        params![p["id"], p["bot"]]
-                    )?,
-                    "担当が異なる提案です"
-                );
-            }
+            ensure!(
+                db.has(
+                    "SELECT 1 FROM suggestions WHERE id=? AND bot=? AND kind='look'",
+                    params![p["id"], p["bot"]]
+                )?,
+                "担当が異なる提案です"
+            );
         }
         "bots.lookAround.set" => {
             if let Some(id) = p["callerSessionId"].as_str() {
@@ -581,7 +656,8 @@ pub fn owner(db: &Store, op: &str, mut p: V) -> Result<V> {
         }
         "bots.tidyUp.undo" => copy(&mut p, "rowId", "id")?,
         "bots.skillProjects.scan" => copy(&mut p, "repoIds", "projects")?,
-        "bots.suggest" if p["callerSessionId"].is_string() => {
+        "bots.suggest" => {
+            p.field("callerSessionId", 256)?;
             session(db, &mut p, "callerSessionId")?;
             let src=db.one("SELECT c.bot,m.id FROM chats c JOIN messages m ON c.id=m.chat WHERE c.id=? AND c.kind='home' AND m.delivery='running' AND m.purpose='look'",params![p["chat"]])?;
             ensure!(
@@ -617,7 +693,7 @@ pub fn owner(db: &Store, op: &str, mut p: V) -> Result<V> {
         }
         "orchestration.runShow" | "orchestration.runUse" => copy(&mut p, "id", "run")?,
         "orchestration.runCreate" => copy(&mut p, "objective", "title")?,
-        "orchestration.run" if p["spec"].is_string() => {
+        "orchestration.coordinatorStart" if p["spec"].is_string() => {
             ensure!(
                 p["run"].is_null(),
                 "起動先の計画とスペースを確認してください"
@@ -758,23 +834,29 @@ pub fn owner(db: &Store, op: &str, mut p: V) -> Result<V> {
     if op.starts_with("orchestration.") && p["chat"].is_null() {
         mail::address(db, &mut p, "from")?;
     }
-    // A sleeping agent must not take or reserve the mail that would wake
-    // its session. Owner inbox reads and ordinary hc terminal IDs are separate.
-    let caller = match op {
-        "orchestration.check" => p.s("terminal"),
-        "orchestration.ask" | "orchestration.callerShow" => p.s("from"),
-        _ => "",
-    };
-    if let Some(id) = caller.strip_prefix("orca_session_id:") {
+    // Sleeping chats cannot reserve the mail that will wake them. Returning
+    // from a turn is not a release: the live provider remains in its hc slot.
+    if let Some(field) = session_method(op)
+        && let Some(id) = p.s(field).strip_prefix("orca_session_id:")
+    {
+        let c = db.chat(id)?;
         ensure!(
-            p["chat"] == id
-                && db.has(
-                    "SELECT 1 FROM chats c JOIN messages m ON m.chat=c.id WHERE c.id=?
-             AND c.closed=0 AND c.token IS NOT NULL AND m.delivery='running'",
-                    [id]
-                )?,
+            p["chat"] == id && claim.is_some() && session_claim(&c).as_deref() == claim,
+            "会話番号だけではその会話として操作できません"
+        );
+        db.ready(&c)?;
+        ensure!(
+            c.n("pid") > 0 && runtime::terminal(&c)?,
             "このセッションは実行中ではありません。受信した連絡は次の起動時に確認できます"
         );
+        if op == "orchestration.ask" && p["resume"].is_null() {
+            ensure!(c["kind"]=="worker" && db.has(
+                "SELECT 1 FROM dispatches WHERE worker=? AND item=? AND id=(SELECT max(id) FROM dispatches WHERE worker=?1)",
+                params![id,c["item"]])?, "委任された Worker から質問してください");
+        }
+        if op == "orchestration.check" {
+            p["_checkGeneration"] = json!(hash(c.s("token")));
+        }
     }
     // A pane lives as long as the chat. The hc address can change on restart.
     let pane = match op {

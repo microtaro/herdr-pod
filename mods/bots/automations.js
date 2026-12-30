@@ -186,7 +186,7 @@ function suggestions(v, pane) {
                   ),
                 ),
               )
-              .child(
+              .when(proposal.kind === "tidy", (actions) => actions.child(
                 button(
                   "accept-" + proposal.id,
                   "採用",
@@ -195,13 +195,11 @@ function suggestions(v, pane) {
                       cx,
                       "suggestion.accept",
                       { id: proposal.id },
-                      proposal.kind === "tidy"
-                        ? "元の記憶を履歴に残し、新しい内容に更新しますか？"
-                        : "予定の仕事として登録しますか？",
+                      "元の記憶を履歴に残し、新しい内容に更新しますか？",
                     ),
                   "raised",
                 ),
-              ),
+              )),
           ),
       );
     }
@@ -259,7 +257,10 @@ const executionStatus = (x) =>
   x.delivery;
 
 function history(v, pane, q) {
+  if (v.focusJob)
+    pane.child(button("history-return", "‹ 予定に戻る", () => { v.autoPage = "list"; }));
   const entries = (v.data.executions || []).filter((x) => {
+    if (v.focusJob && v.focusJob !== x.job) return false;
     const j = v.data.jobs.find((j) => j.id === x.job);
     return [j?.title, x.prompt, executionStatus(x)].join(" ").toLowerCase().includes(q);
   });
@@ -275,6 +276,7 @@ function history(v, pane, q) {
       )
       .child(small(dateTime(x.created)))
       .child(div().child(x.prompt));
+    if (x.project_reply) block.child(div().child(x.project_reply));
     if (x.error) block.child(small(x.error, theme().blocked));
     if (chat) block.child(button("run-chat-" + x.id, "会話を開く", (cx) => v.select(cx, chat.id)));
     pane.child(block);
@@ -352,8 +354,9 @@ function jobs(v, pane, q) {
   const options = availableChats(v);
   const i = v.inputs;
   const jobs = v.data.jobs.filter((j) => {
-    const c = v.data.chats.find((c) => c.id === j.chat);
-    const b = v.data.bots.find((b) => b.id === c?.bot);
+    if (j.kind === "look" && v.data.lookPolicies?.some((p) => p.job === j.id)) return false;
+    const c = options.find((c) => c.id === j.chat) || v.data.chats.find((c) => c.id === j.chat);
+    const b = c?.projectTarget || v.data.bots.find((b) => b.id === c?.bot);
     return (
       (!q || [j.title, j.prompt, c?.title, b?.name].join(" ").toLowerCase().includes(q)) &&
       (v.jobStatus === "on" ? !!j.enabled : v.jobStatus === "off" ? !j.enabled : true)
@@ -367,7 +370,7 @@ function jobs(v, pane, q) {
         .pt(52)
         .items_center()
         .child(title("オートメーションはまだありません"))
-        .child(small("ボットが決まった時間やイベントに合わせて作業します。"))
+        .child(small("ボットまたはプロジェクトを選んで実行を予約できます。"))
         .child(button("first-job", "＋ 新規オートメーション", () => openSchedule(v), "raised")),
     );
   }
@@ -375,8 +378,8 @@ function jobs(v, pane, q) {
     pane.child(small("実行はオフです。Mods 設定で有効にできます。", theme().blocked));
   const selected = jobs.some((j) => j.id === v.focusJob);
   for (const j of jobs) {
-    const ch = v.data.chats.find((c) => c.id === j.chat);
-    const b = v.data.bots.find((b) => b.id === ch?.bot);
+    const ch = options.find((c) => c.id === j.chat) || v.data.chats.find((c) => c.id === j.chat);
+    const b = ch?.projectTarget || v.data.bots.find((b) => b.id === ch?.bot);
     if (!b) {
       pane.child(small(j.title + "　担当が見つかりません"));
       continue;
@@ -394,7 +397,7 @@ function jobs(v, pane, q) {
             j.enabled && j.next_run ? "次回 " + dateTime(j.next_run) : j.enabled ? "有効" : "オフ",
           ).truncate(),
         );
-      const desc = row(10).flex_1().child(avatar(b, 28)).child(label).child(when);
+      const desc = row(10).flex_1().child(ch.projectTarget ? icon("folder", 22) : avatar(b, 28)).child(label).child(when);
       pane
         .child(
           row(4)
@@ -442,7 +445,7 @@ function jobs(v, pane, q) {
       card()
         .child(
           row()
-            .child(avatar(b))
+            .child(ch.projectTarget ? icon("folder", 22) : avatar(b))
             .child(clip(b.name + " / " + j.title))
             .child(
               badge(
@@ -455,18 +458,26 @@ function jobs(v, pane, q) {
             ),
         )
         .child(div().child(j.prompt))
-        .child(button("history-" + j.id, "過去の実行をすべて見る", (cx) => v.openRecords(cx, "jobs", j.id)))
+        .child(
+          button("history-" + j.id, v.chat && !v.fleet.settings ? "過去の実行をすべて見る" : "実行履歴", (cx) => {
+            if (v.chat && !v.fleet.settings) v.openRecords(cx, "jobs", j.id);
+            else {
+              v.autoPage = "history";
+              v.inputs.jobSearch.set_value("");
+            }
+          }),
+        )
         .children(
           (v.data.executions || [])
             .filter((x) => x.job === j.id && ["sent", "failed", "canceled"].includes(x.delivery))
             .slice(0, 3)
             .map((x) =>
-              button("rerun-" + x.id, "実行 #" + x.id + " の依頼文で再実行", (cx) =>
+              button("rerun-" + x.id, "実行 #" + x.id + " を再実行", (cx) =>
                 v.confirmAction(
                   cx,
                   "job.rerun",
                   { job: j.id, execution: x.id },
-                  "次の依頼を同じ会話で再実行しますか？　" + x.prompt.slice(0, 180),
+                  "元の対象日時を使い、現在の予定の設定で再実行しますか？　" + j.prompt.slice(0, 180),
                 ),
               ),
             ),
@@ -556,7 +567,7 @@ function jobs(v, pane, q) {
               ),
             )
             .child(button("run-" + j.id, "今すぐ実行", (cx) => v.request(cx, "job.run", { job: j.id })))
-            .child(button("view-" + j.id, "会話へ", (cx) => v.select(cx, j.chat)))
+            .when(!ch.projectTarget,(el) => el.child(button("view-" + j.id, "会話へ", (cx) => v.select(cx, j.chat))))
             .child(
               button(
                 "remove-" + j.id,

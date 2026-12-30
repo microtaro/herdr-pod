@@ -1,6 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { GroupTranscripts, groupPeerLine, groupMessageId, unaskedGroupPost } from "../../mods/bots/model.js";
+import { GroupTranscripts, groupPeerLine, groupMessageId, sendAgainTarget, unaskedGroupPost } from "../../mods/bots/model.js";
+
+test("Send again is bound to a proven unspent attempt in this conversation", () => {
+  const card = { execution: 2, notStarted: 1, resent: 0 };
+  const row = { chat: "c", id: 100, delivery: "failed" };
+  assert.equal(sendAgainTarget(row), null);
+  assert.deepEqual(sendAgainTarget({ ...row, runCard: card }), { sessionId: "c", runId: "2" });
+  for (const change of [{ notStarted: 0 }, { resent: 1 }, { execution: null }])
+    assert.equal(sendAgainTarget({ ...row, runCard: { ...card, ...change } }), null);
+  assert.equal(sendAgainTarget({ ...row, runCard: card, delivery: "running" }), null);
+});
 
 test("a note belongs to the room, even though its history uses the first bot's chat", () => {
   const note = { role: "owner", purpose: "note", delivery: "saved", chat: "first-seat" };

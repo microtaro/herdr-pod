@@ -1,26 +1,81 @@
 //! Project the immutable execution record, including its settings at dispatch time.
 use super::*;
 
+#[test]
+fn refused_start() {
+    for (phase, known, retry) in [
+        ("", false, false),
+        ("transport", true, true),
+        ("refused", true, false),
+    ] {
+        let data = run(
+            &json!({"status":"failed","dispatch_failure":phase,"error":"provider_write_failed"}),
+            false,
+        );
+        assert_eq!(data.yes("notStarted"), known);
+        assert_eq!(data.yes("retryableStartFailure"), retry);
+        assert!(data.get("dispatch_failure").is_none());
+    }
+}
+pub(super) fn status(state: &str, accepted: bool) -> &str {
+    match state {
+        "queued" if accepted => "dispatched",
+        "queued" | "held" => "pending",
+        "running" if !accepted => "dispatching",
+        "running" => "dispatched",
+        "canceled" | "stopped" | "failed" => "dispatch_failed",
+        "sent" | "saved" => "completed",
+        original => original,
+    }
+}
 pub(super) fn run(row: &V, preview: bool) -> V {
     let spec: V = serde_json::from_str(row.s("spec")).unwrap_or_default();
     let def = definition(&spec).unwrap_or_default();
     let mut run = row.clone();
     let created = row.n("created");
-    let status = match row.s("status") {
-        "queued" | "held" => "pending",
-        "running" if row["started"].is_null() => "dispatching",
-        "running" => "dispatched",
-        "canceled" | "stopped" | "failed" => "dispatch_failed",
-        "sent" | "saved" => "completed",
-        original => original,
-    };
+    let status = status(row.s("status"), row["ack_at"].is_number());
     run["status"] = json!(status);
+    if status == "dispatch_failed"
+        && row["status"] != "canceled"
+        && matches!(row.s("dispatch_failure"), "transport" | "refused")
+    {
+        run["notStarted"] = json!(true);
+        if row["dispatch_failure"] == "transport" {
+            run["retryableStartFailure"] = json!(true);
+        }
+    }
     if row["status"] == "canceled" {
         run["error"] = json!("完了を確認する前に取り消しました");
+        run["errorCode"] = json!("runCancelled");
+        // A late chat reply still belongs to that chat. It cannot complete the
+        // cancelled run or be exposed as the result of its completion watch.
+        for key in ["outcome", "result", "result_id"] {
+            run[key] = V::Null;
+        }
+        run["delivery"] = json!("canceled");
+        if row["canceled_at"].is_number() {
+            run["finished"] = row["canceled_at"].clone();
+        }
     }
     run["id"] = json!(row.n("id").to_string());
     run["automationId"] = json!(row.n("job").to_string());
-    run["title"] = json!(spec["title"].as_str().unwrap_or(row.s("job_title")));
+    let title = spec["title"].as_str().unwrap_or(row.s("job_title"));
+    run["title"] = if let Some(n) = row["run_number"].as_i64() {
+        run["runNumber"] = json!(n);
+        json!(format!("{title} run {n}"))
+    } else {
+        json!(title)
+    };
+    run["runContext"] = def["runContext"].clone();
+    run["sourceContext"] = def["sourceContext"].clone();
+    run["workspaceDisplayName"] = def["workspaceDisplayName"].clone();
+    if let Some(zone) = row["scheduled_zone"].as_str() {
+        run["scheduledTimezone"] = json!(zone);
+    }
+    if let Some(source) = row["rerun_of"].as_i64() {
+        let root = row["rerun_root"].as_i64().unwrap_or(source);
+        run["rerun"] = json!({"sourceRunId":source.to_string(),"originalRunId":root.to_string()});
+    }
     run["trigger"] = json!(if row["slot"].is_null() {
         "manual"
     } else if spec["days"] == "event" {
@@ -31,7 +86,11 @@ pub(super) fn run(row: &V, preview: bool) -> V {
     run["scheduledFor"] = json!(row["scheduled_for"].as_i64().unwrap_or(created));
     run["createdAt"] = json!(created);
     run["startedAt"] = row["started"].clone();
-    run["dispatchedAt"] = row["started"].clone();
+    run["dispatchedAt"] = row["ack_at"].clone();
+    if row["ack_at"].is_number() {
+        run["launchedAt"] = row["ack_at"].clone();
+    }
+    run["usage"] = usage::report(row, status);
     run["workspaceId"] = if def["workspaceMode"] == "new_per_run" {
         row["workspace_path"].clone()
     } else {
@@ -44,16 +103,15 @@ pub(super) fn run(row: &V, preview: bool) -> V {
         "terminalPaneKey",
         "terminalPtyId",
         "terminalSessionId",
-        "usage",
         "outputSnapshot",
     ] {
         run[field] = V::Null;
     }
-    if let Some(value) = row["result"].as_str() {
+    if let Some(value) = run["result"].as_str() {
         let clipped = cut(value, if preview { 1000 } else { 16000 });
         run["outputSnapshot"] = json!({"format":"plain_text","content":clipped,"truncated":clipped!=value,"capturedAt":row["finished"].as_i64().unwrap_or(created)});
     }
-    if row.yes("waiting") {
+    if row.yes("waiting") && row["status"] != "canceled" {
         run["waiting"] =
             json!({"on":"permission","since":row["started"].as_i64().unwrap_or(created)});
     } else {
@@ -74,7 +132,20 @@ pub(super) fn run(row: &V, preview: bool) -> V {
         }
     }
     let obj = run.as_object_mut().unwrap();
-    for k in ["spec", "job_title", "workspace_path", "precheck"] {
+    for k in [
+        "run_number",
+        "rerun_root",
+        "scheduled_zone",
+        "dispatch_failure",
+        "usage_record",
+        "usage_agent",
+        "ack_at",
+        "canceled_at",
+        "spec",
+        "job_title",
+        "workspace_path",
+        "precheck",
+    ] {
         obj.remove(k);
     }
     if preview {

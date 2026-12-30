@@ -26,6 +26,11 @@ fn answer(turn: &mut V, budget: &mut usize) {
 
 fn present(post: &mut V, budget: &mut usize) {
     post.as_object_mut().unwrap().remove("mailFollowUp");
+    if post.get("serves").is_some() {
+        for key in ["rootRequestId", "rootSequence", "parentOperationIds"] {
+            post.as_object_mut().unwrap().remove(key);
+        }
+    }
     if let Some(asks) = post.get_mut("remoteAsks").and_then(V::as_array_mut) {
         for ask in asks {
             if let Some(text) = ask["reply"]["text"].as_str() {
@@ -55,11 +60,14 @@ fn present(post: &mut V, budget: &mut usize) {
 
 pub(super) fn messages(db: &Store, rid: &str, before: i64, result: &mut V) -> Result<()> {
     ensure!(before > 0, "投稿の位置を確認してください");
-    let ids=db.rows("SELECT m.id FROM messages m JOIN chats c ON c.id=m.chat WHERE c.room=? AND m.sequence<? ORDER BY m.sequence DESC LIMIT 41",params![rid,before])?;
+    let ids = db.rows(
+        "SELECT * FROM room_order WHERE room=? AND sequence<? ORDER BY sequence DESC LIMIT 41",
+        params![rid, before],
+    )?;
     let mut page = vec![];
     let (mut bytes, mut budget) = (0, 1_000_000);
     for m in ids.iter().take(40) {
-        let mut msg = posted(db, m.n("id"))?;
+        let mut msg = placement::page_row(db, m)?;
         present(&mut msg, &mut budget);
         bytes += serde_json::to_vec(&msg)?.len() + 1;
         if !page.is_empty() && bytes > PAGE_LIMIT {
@@ -78,14 +86,14 @@ pub(super) fn messages(db: &Store, rid: &str, before: i64, result: &mut V) -> Re
 
 pub(crate) fn complete(db: &Store, c: &V, m: &V) -> Result<()> {
     if m["role"] != "report" && m["role"] != "failure" && m["item"].is_null() {
-        return Ok(());
+        return placement::end(db, c.s("room"), m);
     }
     // Called before any mentions reserve new room lines in this same transaction.
     db.exec("INSERT INTO room_replies(message,room,anchor,completed)
-       SELECT l.id,?1,(SELECT max(x.sequence) FROM messages x JOIN chats s ON s.id=x.chat WHERE s.room=?1),?3
+       SELECT l.id,?1,(SELECT max(sequence) FROM room_order WHERE room=?1),?3
        FROM room_lines l WHERE l.id=?2 AND (l.role IN ('report','failure') OR l.mail_kind='fromItems')
        ON CONFLICT(message) DO NOTHING", params![c["room"],m["id"],now()])?;
-    Ok(())
+    placement::end(db, c.s("room"), m)
 }
 
 pub(super) fn replies(db: &Store, rid: &str, range: &V, result: &mut V) -> Result<()> {
@@ -164,7 +172,8 @@ pub(super) fn replies(db: &Store, rid: &str, range: &V, result: &mut V) -> Resul
 /// controls keep their local ids. Private peer prompts never supply room text.
 pub(crate) fn desktop(db: &Store, seat: &V, p: &V) -> Result<Vec<V>> {
     let rid = seat.s("room");
-    let before=match p["before"].as_i64().filter(|n|*n>0){
+    let before=match p["before"].as_i64().filter(|n|*n!=0){
+        Some(key) if key<0=>key.checked_neg().context("投稿の位置を確認してください")?,
         Some(id)=>db.one("SELECT coalesce(min(m.sequence),?3) AS n FROM messages m JOIN chats c ON c.id=m.chat WHERE c.room=?1 AND m.id>=?2",
             params![rid,id,i64::MAX])?.n("n"),
         None=>i64::MAX
@@ -180,10 +189,24 @@ pub(crate) fn desktop(db: &Store, seat: &V, p: &V) -> Result<Vec<V>> {
     let mut entries = std::collections::HashMap::new();
     let mut bodies = std::collections::HashMap::new();
     let mut turns = vec![];
+    let mut order = std::collections::HashMap::new();
+    let mut reply_order = std::collections::HashMap::new();
+    let mut served = std::collections::HashMap::new();
     for post in posts {
-        entries.insert(post.n("message"), post);
+        let is_reply = post["serves"].is_object() && post.s("id").starts_with("reply:");
+        if !is_reply {
+            entries.insert(post.n("message"), post);
+            order.insert(post.n("message"), post.n("sequence"));
+        }
         for turn in post["turns"].as_array().unwrap() {
+            if turn.yes("openerKeepsTurn") {
+                continue;
+            }
             turns.push(turn.n("id"));
+            reply_order.insert(turn.n("id"), post.n("sequence"));
+            if post["serves"].is_object() {
+                served.insert(turn.n("id"), post["serves"].clone());
+            }
             if let Some(text) = turn["reply"].as_str() {
                 bodies.insert(turn.n("id"), text.to_owned());
             }
@@ -192,7 +215,7 @@ pub(crate) fn desktop(db: &Store, seat: &V, p: &V) -> Result<Vec<V>> {
     // An older report can finish after the next page has started. Attach its
     // reply once at the post current at completion, never on both pages.
     for bound in db.rows(
-        "SELECT message,anchor FROM room_replies WHERE room=?1 AND
+        "SELECT message,anchor FROM room_replies r WHERE room=?1 AND NOT EXISTS(SELECT 1 FROM room_ends e WHERE e.message=r.message) AND
         (anchor BETWEEN ?2 AND ?3 OR message IN (SELECT value FROM json_each(?4)))",
         params![rid, start, end, turns],
     )? {
@@ -240,6 +263,9 @@ pub(crate) fn desktop(db: &Store, seat: &V, p: &V) -> Result<Vec<V>> {
                 });
             }
         } else if let Some(body) = bodies.remove(&m.n("reply_to")) {
+            if let Some(request) = served.get(&m.n("reply_to")) {
+                m["serves"] = request.clone()
+            }
             m["body"] = json!(body);
             m["expandable"] = json!(body.ends_with('…') || m.n("bodyBytes") > body.len() as i64);
         } else {
@@ -247,6 +273,15 @@ pub(crate) fn desktop(db: &Store, seat: &V, p: &V) -> Result<Vec<V>> {
         }
         out.push(m);
     }
+    out.sort_by_key(|row| {
+        let id = row.n("id");
+        let seq = order
+            .get(&id)
+            .or_else(|| reply_order.get(&row.n("reply_to")))
+            .copied()
+            .unwrap_or(end);
+        (seq, row["role"] == "agent", id)
+    });
     // A cross-host answer may arrive after its question left this page.
     // Read the public room line only, never the peer's prompt or envelope.
     let mut budget = REPLY_LIMIT;
@@ -276,7 +311,8 @@ pub(crate) fn desktop(db: &Store, seat: &V, p: &V) -> Result<Vec<V>> {
     if let Some(row) = out.first_mut() {
         row["roomPage"] = json!(true);
         if page.yes("hasEarlier") {
-            row["olderThan"] = first["message"].clone();
+            // A moved line may have a much older delivery id. Negative keys name a sequence.
+            row["olderThan"] = json!(-start);
         }
     }
     Ok(out)

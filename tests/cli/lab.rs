@@ -439,6 +439,7 @@ pub fn hour(offset: u64) -> String {
     format!("{:02}:{:02}", (secs / 3600 + offset) % 24, secs / 60 % 60)
 }
 
+#[track_caller]
 pub fn until<T>(mut f: impl FnMut() -> Option<T>) -> T {
     let start = Instant::now();
     loop {

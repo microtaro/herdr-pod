@@ -58,3 +58,21 @@ export function notifications(before, data) {
   }
   return calls;
 }
+
+// The action only carries the locally generated contact ID. Do not put
+// message content, a public key or a remote-supplied command in a toast.
+export function lanNotice(lan, seen) {
+  const m = lan?.latest;
+  if (!m || !lan.unread || !(m.seq > (seen || 0)) || !/^[a-f0-9]{32}$/.test(m.contact)) return null;
+  return {
+    title: "LAN の依頼　" + m.sender + " から",
+    body: (m.recipient ? m.recipient + " 宛て" : "あなた宛て") + "　·　未読 " + lan.unread + " 件を確認",
+    level: "info",
+    timeout: 12000,
+    action: { name: "bots.lanInbox-" + m.contact },
+  };
+}
+
+export function lanContact(command) {
+  return /^lanInbox-([a-f0-9]{32})$/.exec(command)?.[1];
+}

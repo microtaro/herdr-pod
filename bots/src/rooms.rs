@@ -93,7 +93,12 @@ fn post(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
             compact.is_some(),
         )
     };
-    let sequence=db.one("SELECT coalesce(max(sequence),0)+1 AS n FROM messages WHERE chat IN (SELECT id FROM chats WHERE room=?)",[rid])?.n("n");
+    let sequence = db
+        .one(
+            "SELECT coalesce(max(sequence),0)+1 AS n FROM room_order WHERE room=?",
+            [rid],
+        )?
+        .n("n");
     if room.yes("untitled") && compact.is_none() {
         let title = cut(
             body.lines()
@@ -126,7 +131,7 @@ fn post(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
                 "owner",
                 body,
                 true,
-                &json!({"nonce":p["nonce"],"group":true,"attachments":p["attachments"],"steer":p["steer"]}),
+                &json!({"nonce":p["nonce"],"group":true,"attachments":p["attachments"],"steer":p["steer"]!=false}),
             )?;
         } else {
             db.add(
@@ -134,7 +139,7 @@ fn post(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
                 "copy",
                 body,
                 true,
-                &json!({"root":id,"reply_to":id,"group":true,"attachments":p["attachments"],"steer":p["steer"]}),
+                &json!({"root":id,"reply_to":id,"group":true,"attachments":p["attachments"],"steer":p["steer"]!=false}),
             )?;
         }
         let member_message = db.last();
@@ -341,10 +346,70 @@ fn edit_room(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
     }
     Ok(result)
 }
+fn queue(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
+    let chat = p.field("chat", 128)?;
+    let m=db.one("SELECT m.* FROM messages m JOIN chats c ON c.id=m.chat WHERE m.id=? AND m.chat=? AND m.delivery='queued' AND m.role='owner' AND c.room IS NULL AND c.kind IN ('chat','home') AND m.purpose='' AND m.item IS NULL AND m.steer<>2",params![p["id"],chat])?;
+    ensure!(p["expected"] == m["body"], "送信待ちの内容が更新されました");
+    let id = m.n("id");
+    match p.s("action") {
+        "edit" => {
+            db.exec(
+                "UPDATE messages SET body=? WHERE id=?",
+                params![p.field("body", 32000)?, id],
+            )?;
+        }
+        "cancel" => {
+            db.exec("DELETE FROM messages WHERE id=?", [id])?;
+        }
+        "up" | "down" | "send" => {
+            let mut rows=db.rows("SELECT id,coalesce(queue_pos,id) AS pos FROM messages WHERE chat=? AND delivery='queued' AND role='owner' AND item IS NULL AND purpose='' AND steer<>2 ORDER BY pos,id",[chat])?;
+            let i = rows
+                .iter()
+                .position(|v| v.n("id") == id)
+                .context("メッセージが見つかりません")?;
+            let mut order: Vec<i64> = rows.iter().map(|v| v.n("id")).collect();
+            let target = match p.s("action") {
+                "up" => i.saturating_sub(1),
+                "down" => (i + 1).min(order.len() - 1),
+                _ => 0,
+            };
+            order.remove(i);
+            order.insert(target, id);
+            for (r, num) in rows.drain(..).zip(order) {
+                db.exec(
+                    "UPDATE messages SET queue_pos=? WHERE id=?",
+                    params![r["pos"], num],
+                )?;
+            }
+            if p["action"] == "send" {
+                db.exec("UPDATE messages SET steer=3 WHERE id=?", [id])?;
+                fx.wake.push(chat.to_string());
+            }
+        }
+        _ => bail!("送信待ちの操作を確認してください"),
+    }
+    Ok(json!({"id":id,"action":p["action"]}))
+}
 pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
     let id = p.s("chat");
     match op {
+        "chat.queue" => return queue(db, p, fx),
         "chat.configure" => return chats::configure(db, p),
+        "chat.tab" => {
+            let c = db.chat(id)?;
+            ensure!(
+                c["kind"] == "chat" && !c.yes("closed"),
+                "開いているサイドチャットを選んでください"
+            );
+            let visible = p["visible"]
+                .as_bool()
+                .context("タブの表示を指定してください")?;
+            db.exec(
+                "UPDATE chats SET tab_hidden=?1 WHERE id=?2 AND tab_hidden!=?1",
+                params![!visible, id],
+            )?;
+            return Ok(json!({"chat":id,"tab":visible}));
+        }
         "room.create" | "room.update" | "room.thread" => return edit_room(db, op, p, fx),
         "room.folder" => {
             let name = p.s("folder").trim();
@@ -367,7 +432,7 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
             );
             if op == "room.stop" {
                 db.exec("UPDATE rooms SET revision=revision+1 WHERE coalesce(main,id)=(SELECT coalesce(main,id) FROM rooms WHERE id=?)",[room])?;
-                db.exec("UPDATE chats SET stopped_through=(SELECT coalesce(max(m.sequence),0) FROM messages m JOIN chats c ON c.id=m.chat WHERE c.room=?1) WHERE room=?1 AND closed=0 AND (?2 IS NULL OR bot=?2)",params![room,p["bot"]])?;
+                db.exec("UPDATE chats SET stopped_through=(SELECT coalesce(max(sequence),0) FROM room_order WHERE room=?1) WHERE room=?1 AND closed=0 AND (?2 IS NULL OR bot=?2)",params![room,p["bot"]])?;
             }
             peer::stop(db, room, if op == "room.stop" { p.s("bot") } else { "" })?;
             if op == "room.stop" && p["bot"].is_string() {
@@ -426,18 +491,25 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
         }
         "chat.take" => {
             let bot = db.bot(p.s("bot"))?;
-            let path = Path::new(p.field("folder", 4096)?);
+            let own = p["takeOver"]["workspace"]["id"] == bot["id"]
+                && p["folder"].is_null()
+                && p["space"].is_null();
+            let path = if own {
+                Path::new(bot.s("home"))
+            } else {
+                Path::new(p.field("folder", 4096)?)
+            };
             ensure!(
                 path.is_absolute() && path.is_dir(),
                 "作業場所を確認してください"
             );
             let cwd = path.resolved()?;
             ensure!(
-                !cwd.starts_with(&db.root),
+                own || !cwd.starts_with(&db.root),
                 "Bots の保存先は引継ぎ対象にできません"
             );
             let message = if p.s("body").trim().is_empty() {
-                "この作業場所の引き継ぎを確認し、進行中の作業を短く報告してください。ファイルは変更しないでください。"
+                "この作業場所で何をすればよいか、本人に確認してください。指示があるまでコマンドの実行、変更、担当への連絡はしないでください。"
             } else {
                 p.field("body", 16000)?
             };
@@ -472,9 +544,25 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
                 message.to_owned()
             };
             let mid = db.add(&cid, "owner", &note, true, &json!({"purpose":"takeover"}))?;
-            workspace::take(db, &cid, &cwd, message, mid, p, fx)?;
+            if let Some(handoff) = p.get("takeOver").filter(|v| v.is_object()) {
+                let w = &handoff["workspace"];
+                let facts =
+                    json!({"id":w["id"],"name":w["name"],"project":w["project"],"folder":cwd});
+                db.exec(
+                    "INSERT INTO takeover_notes(message,workspace,agents,has_goal) VALUES(?,?,?,?)",
+                    params![
+                        mid,
+                        facts,
+                        handoff["agents"],
+                        !p.s("body").trim().is_empty()
+                    ],
+                )?;
+            }
+            if !own {
+                workspace::take(db, &cid, &cwd, message, mid, p, fx)?;
+            }
             fx.wake.push(cid.clone());
-            return Ok(json!({"chat":cid,"handoff":mid}));
+            return Ok(json!({"chat":cid,"sessionId":cid,"handoff":mid}));
         }
         "chat.forget" => {
             let c = db.chat(id)?;
@@ -491,11 +579,18 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
             db.exec("UPDATE chats SET seen=coalesce((SELECT max(id)-1 FROM messages WHERE chat=chats.id AND role IN ('agent','answer','peer','report','failure')),seen) WHERE id=? OR room=?", params![id, c["room"]])?;
         }
         "chat.new" => {
+            let cwd = if let Some(task) = p["task"].as_str() {
+                let t=db.one("SELECT path FROM task_folders WHERE id=? AND root=(SELECT project FROM bots WHERE id=?)",params![task,p["bot"]])?;
+                ensure!(Path::new(t.s("path")).is_dir(), "作業場所がありません");
+                t["path"].clone()
+            } else {
+                V::Null
+            };
             let cid = db.new_chat(
                 &db.bot(p.s("bot"))?,
-                p.s("title"),
+                p.field("title", 400)?,
                 "chat",
-                &json!({"agent":p["agent"],"model":p["model"],"effort":p["effort"]}),
+                &json!({"cwd":cwd,"agent":p["agent"],"model":p["model"],"effort":p["effort"]}),
             )?;
             return Ok(json!({"chat":cid}));
         }
@@ -505,8 +600,11 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
             let c = db.chat(id)?;
             db.ready(&c)?;
             ensure!(c["room"].is_null(), "部屋の宛先を指定してください");
-            let data = json!({"item":c["item"],"steer":p["steer"],"nonce":p["nonce"],"attachments":p["attachments"]});
+            let data = json!({"item":c["item"],"steer":p["steer"]!=false,"nonce":p["nonce"],"attachments":p["attachments"]});
             let mid = db.add(id, "owner", p.field("body", 32000)?, true, &data)?;
+            if matches!(c.s("kind"), "home" | "chat") {
+                context::stopped::register(db, id, mid)?;
+            }
             fx.wake.push(id.into());
             return Ok(json!({"message":mid}));
         }
@@ -569,8 +667,48 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
                 "変更できません"
             );
         }
+        "chat.delete" => {
+            let c = db.chat(id)?;
+            ensure!(
+                p.yes("confirm")
+                    && c["kind"] == "chat"
+                    && c["room"].is_null()
+                    && c["bot"] == p["bot"],
+                "個別のチャットを指定し、削除を確認してください"
+            );
+            ensure!(
+                !db.has(
+                    "SELECT 1 FROM messages WHERE chat=? AND delivery IN ('running','queued')",
+                    [id]
+                )?,
+                "作業中です"
+            );
+            ensure!(!db.has("SELECT 1 FROM schedules WHERE chat=?1 UNION ALL SELECT 1 FROM workspaces WHERE chat=?1 UNION ALL SELECT 1 FROM chats WHERE parent=?1 UNION ALL SELECT 1 FROM items WHERE chat=?1 UNION ALL SELECT 1 FROM messages WHERE source=?1 AND chat<>?1",[id])?,"この会話を使っている仕事や予定、引き継ぎがあります");
+            stop(db, &c, fx)?;
+            db.exec(
+                "DELETE FROM settings WHERE name IN ('chat.permission/'||?1,'chat.speed/'||?1)",
+                [id],
+            )?;
+            db.exec(
+                "DELETE FROM draft_memory WHERE message IN (SELECT id FROM messages WHERE chat=?)",
+                [id],
+            )?;
+            db.exec("DELETE FROM messages WHERE chat=?", [id])
+                .context("ほかの記録がこの履歴を参照しています")?;
+            db.exec("DELETE FROM chats WHERE id=?", [id])
+                .context("ほかの記録がこの会話を参照しています")?;
+            return Ok(
+                json!({"deleted":id,"chat":db.one("SELECT id FROM chats WHERE bot=? AND kind='home'",[c.s("bot")])?["id"]}),
+            );
+        }
         "chat.close" | "chat.reset" => {
             let c = db.chat(id)?;
+            if op == "chat.close" && !c.yes("closed") {
+                ensure!(
+                    !db.has("SELECT 1 FROM schedules WHERE chat=?", [id])?,
+                    "このチャットは予定の実行先です。先に予定の実行先を変更してください"
+                );
+            }
             let closing = op == "chat.close" && c["kind"] == "worker" && !c.yes("closed");
             ensure!(
                 closing
@@ -608,11 +746,17 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
                     );
                     stop_with_reason(db, &c, fx, closing)?;
                 }
-                db.exec("UPDATE chats SET closed=1-closed WHERE id=?", [id])?;
+                db.exec(
+                    "UPDATE chats SET closed=1-closed,tab_hidden=0 WHERE id=?",
+                    [id],
+                )?;
             }
         }
         "wake" => fx.wake.push(id.into()),
-        "stop" => stop(db, &db.chat(id)?, fx)?,
+        "stop" => {
+            context::stopped::withdraw(db, id)?;
+            stop(db, &db.chat(id)?, fx)?
+        }
         "message.retry" => {
             let c = db.chat(id)?;
             db.ready(&c)?;
@@ -641,6 +785,7 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
                 )?;
             }
             workers::retry_launch(db, &c, &m)?;
+            context::stopped::forget(db, m.n("id"))?;
             db.exec("DELETE FROM continuations WHERE chat=?", [id])?;
             ensure!(db.exec("UPDATE messages SET delivery='queued',manual_stop=0,error='',finished=NULL,outcome='' WHERE id=? AND chat=? AND delivery='failed'", params![p["id"], id])? == 1, "再送できません");
             fx.wake.push(id.into());
@@ -859,6 +1004,7 @@ pub fn finish(db: &Store, c: &V, m: &V, reply: &str, fx: &mut Effects) -> Result
             let target = dest.s("id");
             let id=db.add(target,"peer",&text,true,&json!({"group":true,"root":m["root"],"reply_to":m["id"],"source":c["id"],"item":m["item"],"depth":m.n("depth")+1,"purpose":"mention"}))?;
             group::context::reserve(db, id, &lines)?;
+            group::quotes::reserve(db, id, Some(reply))?;
             fx.wake.push(target.to_owned());
             handed.push(dest["bot"].clone());
         }

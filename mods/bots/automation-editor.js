@@ -19,6 +19,7 @@ import { agentName, permissionChoices } from "./launch-options.js";
 import { modelPicker } from "./model-picker.js";
 import { hostName } from "./host.js";
 import { toggle } from "./editor-parts.js";
+import { projectChoices } from "./projects.js";
 
 const fields = {
   job: "title",
@@ -37,16 +38,45 @@ function take(v) {
   for (const [key, prop] of Object.entries(fields)) d[prop] = v.inputs[key].value();
   return d;
 }
+export function projectTargets(v) {
+  const choices = projectChoices(v);
+  const rows = [];
+  const add = (id, root, name, agent) =>
+    rows.push({
+      id,
+      kind: "project",
+      agent,
+      model: "",
+      title: "プロジェクト",
+      projectTarget: { name, agent, permission: "standard", project: root, model: "" },
+    });
+  for (const r of v.data.projectJobs || [])
+    add(r.id, r.root, choices.find((s) => s.folder === r.root)?.name || r.root, r.agent);
+  for (const s of choices)
+    if (!rows.some((r) => r.projectTarget.project === s.folder))
+      add(
+        "project:" + s.folder,
+        s.folder,
+        s.name,
+        v.agentOptions?.find((a) => a.installed)?.agent || "codex",
+      );
+  return rows;
+}
+function targetBot(v, c) {
+  return c?.projectTarget || v.data.bots.find((b) => b.id === c?.bot);
+}
 export function availableChats(v) {
-  return v.data.chats.filter(
-    (c) =>
-      !c.closed &&
-      ["home", "chat", "group"].includes(c.kind) &&
-      v.data.bots.some((b) => b.id === c.bot && !b.archived),
-  );
+  return v.data.chats
+    .filter(
+      (c) =>
+        !c.closed &&
+        ["home", "chat", "group"].includes(c.kind) &&
+        v.data.bots.some((b) => b.id === c.bot && !b.archived),
+    )
+    .concat(projectTargets(v));
 }
 function selectTarget(v, chat, job) {
-  const b = v.data.bots.find((b) => b.id === chat?.bot);
+  const b = targetBot(v, chat);
   const d = draftFor(job, chat, b);
   if (!job && v.automation) {
     const prior = take(v);
@@ -103,7 +133,7 @@ export function commitSchedule(v, cx) {
   if (v.busy || !v.automation) return;
   const d = take(v);
   const c = availableChats(v).find((c) => c.id === d.chat);
-  const b = v.data.bots.find((b) => b.id === c?.bot);
+  const b = targetBot(v, c);
   let op, params;
   try {
     ({ op, params } = saveSchedule(d, c, b));
@@ -198,6 +228,7 @@ function scheduleFields(v, pane, d, c, b, options) {
           d,
           "agent",
           v.agentOptions.filter((a) => a.installed).map((a) => [a.agent, agentName(a.agent)]),
+          () => { d.permission = "standard"; },
         ),
       );
     else
@@ -207,12 +238,17 @@ function scheduleFields(v, pane, d, c, b, options) {
           .px(8)
           .rounded(7)
           .bg(theme().raised)
-          .child(avatar(b, 21))
+          .child(c.projectTarget ? icon("folder", 17) : avatar(b, 21))
           .child(
             clip([agentName(agent), d.model || (ownChat ? c.model : b.model)].filter(Boolean).join(" · ")),
           ),
       );
-    if (project)
+    if (c.projectTarget) {
+      const modes = permissionChoices(agent, v.agentOptions?.find((o) => o.agent === agent)?.readOnly !== false);
+      pane.child(small("権限")).child(choice(v, d, "permission", modes));
+      const selected = modes.find(([k]) => k === d.permission);
+      if (selected && d.permission !== "standard") pane.child(small(selected[2]));
+    } else if (project)
       pane.child(
         row()
           .child(small("権限"))
@@ -256,8 +292,16 @@ function scheduleFields(v, pane, d, c, b, options) {
         "target-chat",
         row()
           .flex_1()
-          .child(avatar(b, 20))
-          .child(clip(c.kind === "home" ? "ボット · " + b.name : b.name + "  ·  " + c.title))
+          .child(c.projectTarget ? icon("folder", 17) : avatar(b, 20))
+          .child(
+            clip(
+              c.projectTarget
+                ? "プロジェクト · " + b.name
+                : c.kind === "home"
+                  ? "ボット · " + b.name
+                  : b.name + "  ·  " + c.title,
+            ),
+          )
           .child(small("⌄")),
         () => {
           v.pickJobChat = !v.pickJobChat;
@@ -276,14 +320,20 @@ function scheduleFields(v, pane, d, c, b, options) {
       pane.child(field(i.jobTarget).flex_none());
       let found = false;
       for (const target of options) {
-        const actor = v.data.bots.find((b) => b.id === target.bot);
+        const actor = targetBot(v, target);
         if (query && ![actor.name, target.title, actor.project].some((s) => s?.toLowerCase().includes(query)))
           continue;
         found = true;
         list.child(
           button(
             "target-" + target.id,
-            clip(target.kind === "home" ? "ボット · " + actor.name : actor.name + "  ·  " + target.title),
+            clip(
+              target.projectTarget
+                ? "プロジェクト · " + actor.name
+                : target.kind === "home"
+                  ? "ボット · " + actor.name
+                  : actor.name + "  ·  " + target.title,
+            ),
             () => selectTarget(v, target, null),
             c.id === target.id ? "selected" : "quiet",
           ),
@@ -292,7 +342,7 @@ function scheduleFields(v, pane, d, c, b, options) {
       pane.child(found ? list : small("一致するボットやプロジェクトがありません。"));
     }
     if (!project) timing();
-    if (d.kind === "normal")
+    if (d.kind === "normal" && !c.projectTarget)
       pane.child(small("実行場所")).child(
         choice(
           v,
@@ -433,7 +483,7 @@ export function scheduleEditor(v) {
     i = v.inputs;
   const options = availableChats(v),
     target = options.find((c) => c.id === d.chat);
-  const bot = v.data.bots.find((b) => b.id === target?.bot);
+  const bot = targetBot(v, target);
   const narrow = v.width < 680;
   const frame = col(0)
     .flex_1()
@@ -466,7 +516,7 @@ export function scheduleEditor(v) {
     sheet.child(
       scroll("no-target")
         .p(18)
-        .child(small("実行するボットと会話が必要です。"))
+        .child(small("実行するボットまたはプロジェクトを追加してください。"))
         .child(button("auto-new-bot", "＋ 新規ボット", () => v.edit(null), "raised")),
     );
     return frame.child(sheet);

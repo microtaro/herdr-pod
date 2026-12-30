@@ -6,18 +6,31 @@ export function itemWalk(rows, item) {
   return list.includes(item) ? list.map((x) => x.id) : [item.id];
 }
 
+export function workerActivity(row) {
+  if ((row.state === "waiting" || row.state === "running") && row.start_issue === "unconfirmed") return "受領不明";
+  if (row.state === "running") {
+    if (row.idle) return "待機中";
+    if (row.deadline && !row.ready) return "起動中";
+  }
+  return "";
+}
+
 export function workerSummary(rows, pending = new Set()) {
   const open = rows.filter((d) => !d.ended && ["running", "waiting", "quota"].includes(d.state));
   const failed = open.length ? 0 : rows.filter((d) => d.state === "failed").length;
   const approval = open.filter((d) => pending.has(String(d.id))).length;
-  const waiting = open.filter((d) => d.state === "waiting").length;
+  const unknown = open.filter((d) => workerActivity(d) === "受領不明").length;
+  const idle = open.filter((d) => workerActivity(d) === "待機中").length;
+  const waiting = open.filter((d) => d.state === "waiting").length - unknown;
   const active = open.length;
   const done = rows.filter((d) => d.state === "reported").length;
   return (
     [
       ...(approval ? ["承認待ち " + approval] : []),
+      ...(unknown ? ["受領不明 " + unknown] : []),
+      ...(idle ? ["待機中 " + idle] : []),
       ...(waiting ? ["回答待ち " + waiting] : []),
-      ...(active ? (active === waiting ? [] : ["Worker " + active]) : done ? ["完了 " + done] : []),
+      ...(active ? (active === waiting + unknown + idle ? [] : ["Worker " + active]) : done ? ["完了 " + done] : []),
       ...(failed ? ["失敗 " + failed] : []),
     ].join(" · ") || "終了 " + rows.length
   );

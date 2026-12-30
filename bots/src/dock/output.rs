@@ -79,7 +79,7 @@ fn prefix(db: &Store, w: &str, d: &str, position: i64) -> Result<String> {
     h.update("]");
     Ok(short(h))
 }
-fn redact<'a>(
+pub(crate) fn redact<'a>(
     text: &'a str,
     warnings: &mut Vec<&'static str>,
     terminal: bool,
@@ -108,7 +108,8 @@ fn message(row: &V, clipped: &mut bool, warnings: &mut Vec<&'static str>) -> V {
         _ => "user",
     };
     let mut used = 0;
-    let text = redact(row.s("body"), warnings, false);
+    let input = format!("{}{}", row.s("prefix"), row.s("body"));
+    let text = redact(&input, warnings, false);
     let mut part = String::new();
     for ch in text.chars() {
         used += ch.len_utf16();
@@ -122,7 +123,11 @@ fn message(row: &V, clipped: &mut bool, warnings: &mut Vec<&'static str>) -> V {
         }
         part.push(ch);
     }
-    json!({"id":row.n("id").to_string(),"role":role,"timestamp":row["created"],"source":"transcript","blocks":[{"type":"text","text":part}]})
+    let mut out = json!({"id":row.n("id").to_string(),"role":role,"timestamp":row["created"],"source":"transcript","blocks":[{"type":"text","text":part}]});
+    if let Ok(sender) = serde_json::from_str::<V>(row.s("sender")) {
+        out["from"] = sender;
+    }
+    out
 }
 pub(super) fn read(db: &Store, params: &V, view: &mut V, row: &V) -> Result<()> {
     let w = row.s("id");
@@ -212,7 +217,7 @@ pub(super) fn read(db: &Store, params: &V, view: &mut V, row: &V) -> Result<()> 
             );
         }
         let mut slice = db.rows(
-            "SELECT id,role,body,created FROM messages WHERE chat=? ORDER BY id LIMIT ? OFFSET ?",
+            "SELECT m.id,m.role,m.body,m.created,i.sender,i.prefix FROM messages m LEFT JOIN worker_inputs i ON i.message=m.id WHERE m.chat=? ORDER BY m.id LIMIT ? OFFSET ?",
             params![w, limit, from],
         )?;
         let end = from + slice.len() as i64;
@@ -246,7 +251,16 @@ pub(super) fn read(db: &Store, params: &V, view: &mut V, row: &V) -> Result<()> 
             view["archived"] = json!(true);
         }
         for (source, entry) in slice.iter_mut().zip(&messages) {
-            source["body"] = entry["blocks"][0]["text"].clone();
+            // Mod rows keep the original task. Only the public structured
+            // transcript includes the dispatch preamble and sender attribution.
+            let obj = source.as_object_mut().unwrap();
+            obj.remove("prefix");
+            obj.remove("sender");
+            source["body"] = if entry["from"].is_object() {
+                message(source, &mut clipped, &mut warnings)["blocks"][0]["text"].clone()
+            } else {
+                entry["blocks"][0]["text"].clone()
+            };
         }
         view["items"] = json!(slice);
         slice.reverse();

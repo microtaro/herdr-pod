@@ -43,6 +43,43 @@ fn diff(prev: &str, next: &str) -> V {
     };
     json!({"added":only(&after,&before),"removed":only(&before,&after)})
 }
+pub fn counts(before: &str, after: &str) -> (usize, usize) {
+    let change = diff(before, after);
+    (
+        rows(&change, "added").count(),
+        rows(&change, "removed").count(),
+    )
+}
+mod sources;
+pub use sources::{origin, turn_source};
+pub fn tag_new(before: &str, after: &str, label: Option<&str>) -> String {
+    let Some(label) = label.filter(|s| !s.is_empty()) else {
+        return after.to_owned();
+    };
+    let mark = memory::single(label);
+    let old = memory::facts(before)
+        .iter()
+        .map(|f| key(f.s("text")))
+        .collect::<HashSet<_>>();
+    let mut parts = after
+        .split_inclusive('\n')
+        .map(String::from)
+        .collect::<Vec<_>>();
+    for fact in memory::facts(after) {
+        if old.contains(&key(fact.s("text"))) {
+            continue;
+        }
+        let line = &mut parts[fact.n("line") as usize];
+        let raw = line.trim_end_matches(['\n', '\r']);
+        let body = raw.rsplit_once(" · from: ").map_or(raw, |s| s.0);
+        *line = format!(
+            "{} · from: {mark}{}",
+            memory::single(body),
+            &line[raw.len()..]
+        );
+    }
+    parts.concat()
+}
 fn redact(change: &mut V) -> bool {
     let mut whole = true;
     for kind in ["added", "removed"] {
@@ -250,14 +287,131 @@ pub fn undo(db: &Store, b: &V, id: i64) -> Result<String> {
 
 // An agent may edit its MEMORY.md directly. Compare its output with the
 // latest authorized edits, not simply the file as it was at turn start.
+pub fn witness(db: &Store, message: i64, b: &V, edits: &provider::Edits) -> Result<()> {
+    let proof = edits.proof(&Path::new(b.s("home")).join("MEMORY.md"));
+    db.exec(
+        "INSERT OR REPLACE INTO turn_edits(message,proof) VALUES(?,?)",
+        params![message, proof.to_string()],
+    )?;
+    Ok(())
+}
+
+fn other_lines(s: &str) -> Vec<&str> {
+    let indices = memory::facts(s)
+        .iter()
+        .map(|f| f.n("line") as usize)
+        .collect::<HashSet<_>>();
+    s.lines()
+        .enumerate()
+        .filter_map(|(n, l)| {
+            let l = l.trim();
+            (!l.is_empty() && !indices.contains(&n)).then_some(l)
+        })
+        .collect()
+}
+
+// A single completed edit is enough when alone. With concurrent chats, only
+// a unique writer of every inserted fact can be identified. Never infer one
+// from arrival order, a heading, a deleted fact or a partial diff.
+fn writer_for(
+    chat: &str,
+    own: &V,
+    touched: bool,
+    peers: &[V],
+    before: &str,
+    after: &str,
+) -> String {
+    if peers.is_empty() {
+        return if touched {
+            chat.to_owned()
+        } else {
+            String::new()
+        };
+    }
+    if peers.len() > 8 || other_lines(before) != other_lines(after) {
+        return String::new();
+    }
+    let before_keys = memory::facts(before)
+        .into_iter()
+        .map(|f| hash(&key(f.s("text"))))
+        .collect::<HashSet<_>>();
+    let added = memory::facts(after)
+        .into_iter()
+        .map(|f| hash(&key(f.s("text"))))
+        .filter(|v| !before_keys.contains(v))
+        .collect::<HashSet<_>>();
+    if added.is_empty() {
+        return String::new();
+    }
+    let mut writers = HashSet::new();
+    let mut check = |cid: &str, proof: &V| {
+        if proof.yes("incomplete") || (proof.yes("rewrite") && !before_keys.is_empty()) {
+            return false;
+        }
+        if let Some(list) = proof["added"].as_array() {
+            let known = list.iter().filter_map(V::as_str).collect::<HashSet<_>>();
+            if added.iter().all(|k| known.contains(k.as_str())) {
+                writers.insert(cid.to_owned());
+            }
+        }
+        writers.len() <= 1
+    };
+    if !check(chat, own) {
+        return String::new();
+    }
+    for row in peers {
+        let Ok(proof) = serde_json::from_str::<V>(row.s("proof")) else {
+            return String::new();
+        };
+        if !proof.is_object() || !check(row.s("chat"), &proof) {
+            return String::new();
+        }
+    }
+    writers.into_iter().next().unwrap_or_default()
+}
+
+#[test]
+fn overlapping_proofs() {
+    let own = json!({"added":[hash("青"),hash("赤")]});
+    let peer = |proof: V| json!({"chat":"b","proof":proof.to_string()});
+    let decide =
+        |a: &V, peers: &[V]| writer_for("a", a, true, peers, "- 白\n", "- 白\n- 青\n- 赤\n");
+    let empty = json!({});
+    assert_eq!(decide(&own, &[peer(empty.clone())]), "a");
+    assert_eq!(decide(&empty, &[peer(own.clone())]), "b");
+    assert_eq!(decide(&own, &[peer(own.clone())]), "");
+    assert_eq!(decide(&own, &[peer(json!({"incomplete":true}))]), "");
+    assert_eq!(decide(&own, &[json!({})]), "");
+    assert_eq!(decide(&own, &vec![peer(empty.clone()); 8]), "a");
+    assert_eq!(decide(&own, &vec![peer(empty.clone()); 9]), "");
+    assert_eq!(
+        decide(&json!({"added":[hash("青")]}), &[peer(empty.clone())]),
+        ""
+    );
+    assert_eq!(
+        writer_for(
+            "a",
+            &own,
+            true,
+            &[peer(empty)],
+            "- 白\n",
+            "# 別\n- 白\n- 青\n"
+        ),
+        ""
+    );
+}
 pub struct Window {
+    opener: i64,
+    home: PathBuf,
     bot: String,
     chat: String,
-    initial: String,
+    started: i64,
+    source: Option<sources::Source>,
+    ask: String,
     revision: i64,
 }
 impl Window {
-    pub fn start(db: &Store, b: &V, c: &V) -> Result<Self> {
+    pub fn start(db: &Store, b: &V, c: &V, m: &V) -> Result<Self> {
         let bot = b.s("id");
         let revision = db
             .one(
@@ -265,33 +419,95 @@ impl Window {
                 [bot],
             )?
             .n("id");
-        let initial = notes(Path::new(b.s("home")), false)?.s("memory").to_owned();
+
+        // Forget evidence once no current turn could have overlapped it.
+        db.exec("DELETE FROM turn_edits WHERE message IN (
+            SELECT t.message FROM timings t JOIN messages m ON m.id=t.message JOIN chats c ON c.id=m.chat
+            WHERE c.bot=?1 AND t.finished IS NOT NULL AND t.finished < coalesce((
+              SELECT min(x.started) FROM timings x JOIN messages a ON a.id=x.message JOIN chats b ON b.id=a.chat
+              WHERE b.bot=?1 AND a.delivery='running'),?2))",params![bot,now()])?;
+        db.exec(
+            "INSERT OR REPLACE INTO turn_edits(message,proof) VALUES(?,'{}')",
+            [m.n("id")],
+        )?;
         Ok(Self {
+            opener: m.n("id"),
+            home: PathBuf::from(b.s("home")),
             bot: bot.to_owned(),
             chat: c.s("id").to_owned(),
-            initial,
+            started: now(),
+            source: origin(db, m)?,
+            ask: if context::owner(c, m) {
+                m.s("body").to_string()
+            } else {
+                String::new()
+            },
             revision,
         })
     }
-    pub fn settle(self, db: &Store) -> Result<()> {
+    pub fn settle(
+        self,
+        db: &Store,
+        initial: Option<&str>,
+        edits: &provider::Edits,
+    ) -> Result<Option<String>> {
+        self.try_settle(db, initial, edits, 3)
+    }
+    fn try_settle(
+        &self,
+        db: &Store,
+        initial: Option<&str>,
+        edits: &provider::Edits,
+        remaining: u8,
+    ) -> Result<Option<String>> {
+        let Some(initial) = initial else {
+            return Ok(None);
+        };
+        if !self.home.try_exists()? {
+            return Ok(None);
+        }
         let b = db.bot(&self.bot)?;
         let dir = Path::new(b.s("home"));
+        if dir != self.home {
+            return Ok(None);
+        }
         let file = dir.join("MEMORY.md");
         ensure!(!file.is_symlink(), "記憶の保存先を確認してください");
-        let current = notes(dir, false)?.s("memory").to_owned();
-        let changes=db.rows("SELECT id,changes,undoable,after_hash FROM revisions WHERE bot=? AND id>? AND file='MEMORY.md' ORDER BY id",params![self.bot,self.revision])?;
-        if changes.is_empty() && current == self.initial
+        if !file.exists() || !dir.is_dir() {
+            return Ok(None);
+        }
+        let Some(current) = context::read_memory(dir) else {
+            return Ok(None);
+        };
+        let changes=db.rows("SELECT id,changes,undoable,after_hash,author,body FROM revisions WHERE bot=? AND id>? AND file='MEMORY.md' ORDER BY id",params![self.bot,self.revision])?;
+        let mut prior = hash(initial);
+        let ours = changes.iter().all(|row| {
+            let valid = prior == hash(row.s("body"))
+                && serde_json::from_str::<V>(row.s("author"))
+                    .is_ok_and(|a| a["sessionId"] == self.chat);
+            prior = row.s("after_hash").to_owned();
+            valid
+        });
+        if changes.is_empty() && current == initial
             || changes
                 .last()
                 .is_some_and(|r| r["after_hash"] == hash(&current))
         {
-            return Ok(());
+            return Ok((!changes.is_empty() && ours).then_some(current));
         }
-        let mut expected = self.initial;
+        let peers = db.rows(
+            "SELECT m.chat,e.proof,m.id FROM messages m JOIN chats c ON c.id=m.chat JOIN timings t ON t.message=m.id
+             LEFT JOIN turn_edits e ON e.message=m.id
+             WHERE c.bot=? AND c.id<>? AND c.kind<>'worker' AND coalesce(m.purpose,'') NOT IN ('look','tidy')
+             AND (m.delivery='running' OR t.finished>=?) ORDER BY t.started DESC LIMIT 9",
+            params![self.bot, self.chat, self.started],
+        )?;
+        let peer_proof = edits.proof(&file);
+        let mut expected = initial.to_owned();
         let mut removed = HashSet::new();
         for r in changes {
             if !r.yes("undoable") {
-                return Ok(());
+                return Ok(None);
             }
             let delta: V = serde_json::from_str(r.s("changes"))?;
             for row in rows(&delta, "removed") {
@@ -332,7 +548,45 @@ impl Window {
         let clean = parts.concat();
         let delta = diff(&clean, &expected);
         let final_text = apply(&clean, &removed, &rows(&delta, "added").collect::<Vec<_>>());
+        let session = if ours {
+            writer_for(
+                &self.chat,
+                &peer_proof,
+                edits.contains(&file),
+                &peers,
+                &expected,
+                &final_text,
+            )
+        } else {
+            String::new()
+        };
+        let writer = session == self.chat;
+        let label = if writer {
+            turn_source(db, self.opener, self.source.clone())?
+        } else if let Some(peer) = peers.iter().find(|row| row["chat"] == session) {
+            let id = peer.n("id");
+            turn_source(
+                db,
+                id,
+                origin(db, &db.one("SELECT * FROM messages WHERE id=?", [id])?)?,
+            )?
+        } else {
+            V::Null
+        };
+        let final_text = if writer {
+            tidy::exclude(db, &b, &expected, &final_text, &self.ask)?
+        } else {
+            final_text
+        };
+        let known = writer && final_text == current;
+        let final_text = tag_new(&expected, &final_text, label.as_str());
         ensure!(final_text.len() <= 48000, "記憶が長すぎます");
+        if context::read_memory(dir).as_deref() != Some(&current) {
+            if remaining <= 1 {
+                return Ok(None);
+            }
+            return self.try_settle(db, Some(initial), edits, remaining - 1);
+        }
         if final_text != current {
             atomic(&file, &final_text)?
         }
@@ -343,9 +597,9 @@ impl Window {
                 db.last(),
                 &expected,
                 &final_text,
-                &json!({"kind":"chat","sessionId":self.chat,"source":null}),
+                &json!({"kind":"chat","sessionId":session,"source":label}),
             )?;
         }
-        Ok(())
+        Ok(known.then_some(final_text))
     }
 }

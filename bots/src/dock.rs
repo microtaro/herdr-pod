@@ -1,6 +1,7 @@
 //! The worker's terminal is temporary. Its chat, reports and worktree persist.
 use super::*;
 mod output;
+pub(crate) use output::redact;
 mod paging;
 
 pub const GRACE_MS: i64 = 120_000;
@@ -110,13 +111,16 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
             return auto_close(db, p);
         }
         "worker.release" => {
-            ensure!(
-                !d.yes("kept") && d["ended"].is_number(),
-                "端末の保持と作業状態を確認してください"
-            );
+            ensure!(d["ended"].is_number(), "実行中の Worker は解放できません");
             if c["address"].is_null() && c["token"].is_null() && !db.has("SELECT 1 FROM messages WHERE chat=? AND delivery IN ('queued','held','running')",[c.s("id")])?{
-                return Ok(json!({"released":true,"alreadyReleased":true}));
+                // Stopping a retained worker already closed its terminal. An
+                // explicit release may relinquish that hold, never a new process.
+                let released=d.yes("kept")&&matches!(d.s("state"),"stopped"|"canceled")&&
+                    db.exec("UPDATE dispatches SET kept=0,release_at=NULL WHERE id=? AND kept=1 AND ended IS NOT NULL",[id])?==1;
+                ensure!(!d.yes("kept")||released,"端末の保持を解除してください");
+                return Ok(json!({"released":true,"alreadyReleased":!released,"processAction":"none"}));
             }
+            ensure!(!d.yes("kept"), "端末の保持を解除してください");
             ensure!(clear(db, &c)?, "進行中の仕事や返信待ちがあります");
             db.exec("UPDATE dispatches SET release_at=NULL WHERE id=?", [id])?;
             let live = c["address"].is_string();
@@ -230,13 +234,29 @@ pub fn auto_close(db: &Store, p: &V) -> Result<V> {
     }
     Ok(json!({"autoClose":row,"worker":worker}))
 }
+// Capture the terminal outcome, not a mutable counter. The same report must
+// give identical keys in the dock, its detail and a later acknowledgment.
+pub(super) fn settlement(d: &V) -> Result<V> {
+    let Some(ended) = d["ended"].as_i64() else {
+        return Ok(V::Null);
+    };
+    let report: V = serde_json::from_str(d.s("report_data")).unwrap_or_default();
+    if let Some(mid) = report["messageId"].as_i64() {
+        return Ok(json!(format!("worker_report:{mid}")));
+    }
+    let state = worker_state(d);
+    if matches!(state, "failed" | "stopped" | "abandoned") {
+        return Ok(json!(format!("{state}:{}", response::iso(ended)?)));
+    }
+    Ok(V::Null)
+}
 pub fn snapshot(db: &Store, p: &V) -> Result<V> {
     let source = p.field("chat", 128)?;
     let revision = db
         .one("SELECT value FROM dock_revision WHERE id=1", [])?
         .n("value");
     let mut identities = vec![];
-    let mut rows=db.rows("SELECT d.*,c.title,c.agent,c.model,c.closed,c.address,t.title AS taskTitle,t.display_name AS displayName,(SELECT id FROM messages m WHERE m.chat=d.parent AND m.source=d.worker AND m.role='report' AND m.item=d.item AND m.created>=d.created ORDER BY id DESC LIMIT 1) AS resultId,d.created AS startedAt,coalesce(d.ended,d.progress_updated,d.created) AS changedAt,d.progress_note AS progressNote,d.release_at AS autoCloseAt FROM dispatches d JOIN chats c ON c.id=d.worker JOIN items t ON t.id=d.item WHERE d.parent=?1 AND (?2 OR (d.acknowledged=0 AND d.state<>'stopped' AND d.exit_reason IS NOT 'operator_close')) ORDER BY d.ended IS NULL DESC,changedAt DESC,d.id DESC",params![source,p.yes("all")])?;
+    let mut rows=db.rows("SELECT d.*,EXISTS(SELECT 1 FROM worker_rest w WHERE w.dispatch=d.id) AS idle,c.title,c.agent,c.model,c.closed,c.address,t.title AS taskTitle,t.display_name AS displayName,(SELECT id FROM messages m WHERE m.chat=d.parent AND m.source=d.worker AND m.role='report' AND m.item=d.item AND m.created>=d.created ORDER BY id DESC LIMIT 1) AS resultId,d.created AS startedAt,coalesce(d.ended,d.progress_updated,d.created) AS changedAt,d.progress_note AS progressNote,d.release_at AS autoCloseAt FROM dispatches d JOIN chats c ON c.id=d.worker JOIN items t ON t.id=d.item WHERE d.parent=?1 AND (?2 OR (d.acknowledged=0 AND d.state<>'stopped' AND d.exit_reason IS NOT 'operator_close')) ORDER BY d.ended IS NULL DESC,changedAt DESC,d.id DESC",params![source,p.yes("all")])?;
     let mut expiry = None;
     let enabled = workers::auto_release(db)?;
     for r in &mut rows {
@@ -252,7 +272,7 @@ pub fn snapshot(db: &Store, p: &V) -> Result<V> {
         {
             r["resultId"] = report["messageId"].clone();
         }
-        r["settlement"] = json!(r.n("settled").to_string());
+        r["settlement"] = settlement(r)?;
         if r["release_at"].is_number() {
             expiry = Some(expiry.unwrap_or(i64::MAX).min(r.n("release_at")));
         }
@@ -350,6 +370,8 @@ pub fn stop_tree(db: &Store, id: &str, fx: &mut Effects) -> Result<()> {
 
 pub(super) fn worker_state(d: &V) -> &str {
     match d.s("state") {
+        "waiting" | "running" if d["start_issue"] == "unconfirmed" => "start_unknown",
+        "running" if d["deadline"].is_number() && d["ready"].is_null() => "starting",
         "running" | "waiting" | "quota" if d["ended"].is_null() => "ready",
         "reported" | "done" => "succeeded",
         "quota" => "failed",
@@ -359,7 +381,10 @@ pub(super) fn worker_state(d: &V) -> &str {
 }
 fn dock_state(d: &V) -> &str {
     match d.s("state") {
+        "running" if d["start_issue"] == "unconfirmed" => "needs-you",
         "waiting" | "quota" => "needs-you",
+        "running" if d["deadline"].is_number() && d["ready"].is_null() => "starting",
+        "running" if d.yes("idle") => "idle",
         "running" if d["address"].is_null() => "starting",
         "reported" | "done" => "saving",
         "canceled" | "stopped" => "idle",
@@ -429,9 +454,15 @@ pub(super) fn report(db: &Store, p: &V, mut d: V) -> Result<V> {
         text.to_owned()
     };
     d["dispatchId"] = json!(d.n("id").to_string());
+    d["settlement"] = settlement(&d)?;
+    if d["settlement"].is_null()
+        && let Some(id) = msg
+    {
+        d["settlement"] = json!(format!("worker_report:{id}"));
+    }
     d["id"] = json!(
         msg.map(|id| id.to_string())
-            .unwrap_or_else(|| format!("settlement:{}", d.n("settled")))
+            .unwrap_or_else(|| format!("settlement:{}", d.s("settlement")))
     );
     d["name"] = item["name"].clone();
     d["title"] = item["title"].clone();
@@ -439,7 +470,6 @@ pub(super) fn report(db: &Store, p: &V, mut d: V) -> Result<V> {
     d["body"] = json!(body);
     d["at"] = d["ended"].clone();
     d["report"] = json!(msg.is_some() || outcome == "succeeded");
-    d["settlement"] = json!(d.n("settled").to_string());
     d["acknowledged"] = json!(d.yes("acknowledged"));
     d["ownerActionsAvailable"] = json!(true);
     if d["worktree"].is_string() {

@@ -2,7 +2,9 @@
 //! Only the owner's local automation.create/update path may set a precheck.
 use super::*;
 mod launch;
+pub(crate) mod notes;
 mod receipt;
+pub(crate) mod usage;
 const KEYS: &[&str] = &[
     "precheck",
     "agentId",
@@ -269,8 +271,31 @@ pub fn normalize(db: &Store, op: &str, p: &mut V) -> Result<()> {
         p["chat"] = c["id"].clone();
     }
     launch::target(db, &mut def, p)?;
-    let c = db.chat(p.s("chat"))?;
-    let planned = launch::choices(&def, &c, &db.bot(c.s("bot"))?)?;
+    let standalone = p["chat"].is_null() && def.yes("projectOnly");
+    let (c, b) = if standalone {
+        ensure!(
+            p["item"].is_null() && def["bot"].is_null() && p["callerSessionId"].is_null(),
+            "プロジェクトの実行先を確認してください"
+        );
+        let agent = launch::local(def["agentId"].as_str().unwrap_or("codex"));
+        (
+            json!({"agent":agent,"model":""}),
+            json!({"agent":agent,"model":"","permission":"standard"}),
+        )
+    } else {
+        let c = db.chat(p.s("chat"))?;
+        let b = db.bot(c.s("bot"))?;
+        (c, b)
+    };
+    if def.yes("projectOnly") {
+        ensure!(
+            p["callerSessionId"].is_null()
+                && def["bot"].is_null()
+                && (standalone || c.s("bot").starts_with("project:")),
+            "プロジェクト単独の予定は所有者が設定してください"
+        );
+    }
+    let planned = launch::choices(&def, &c, &b)?;
     ensure!(
         c["agent"] == planned["agent"]
             || def["bot"]["runsIn"] == "new"
@@ -286,6 +311,33 @@ pub fn normalize(db: &Store, op: &str, p: &mut V) -> Result<()> {
     }
     p["jobDefinition"] = def;
     Ok(())
+}
+// The scheduler and execution log use one local identity per project and agent.
+// It has no Home chat, login, roster entry, tools, maintenance or delegation.
+fn project_account(db: &Store, d: &V) -> Result<String> {
+    let root = d.field("projectId", 4096)?;
+    let agent = launch::local(d["agentId"].as_str().unwrap_or("codex"));
+    provider::validate(agent)?;
+    let key = hash(&json!([root, agent]).to_string());
+    let id = format!("project:{key}");
+    if let Some(c) = db
+        .rows("SELECT id FROM chats WHERE bot=? AND kind='chat'", [&id])?
+        .pop()
+    {
+        return Ok(c.s("id").to_owned());
+    }
+    let dir = db.root.join("automation-projects").join(&key[..24]);
+    fs::create_dir_all(dir.join("skills"))?;
+    fs::create_dir_all(dir.join("memory"))?;
+    ensure!(dir.resolved()? == dir, "予定の保存先を確認してください");
+    for file in ["SOUL.md", "MEMORY.md"] {
+        if !dir.join(file).exists() {
+            atomic(&dir.join(file), "")?;
+        }
+    }
+    let name = format!("Project {}", &key[..18]);
+    db.exec("INSERT INTO bots(id,name,home,face,color,folder,project,agent,model,delegate,created,auto_tidy,stale_days,host_mcp,permission) VALUES(?,?,?,'A1','','',?,?,'',0,?,0,NULL,0,'standard')",params![id,name,dir,root,agent,now()])?;
+    db.new_chat(&db.bot(&id)?, root, "chat", &json!({"cwd":root}))
 }
 pub fn save(db: &Store, p: &V) -> Result<V> {
     let key = p["creationKey"].as_str();
@@ -315,6 +367,11 @@ pub fn save(db: &Store, p: &V) -> Result<V> {
             )?;
         }
     }
+    let mut payload = p.clone();
+    if p["chat"].is_null() && p["jobDefinition"].yes("projectOnly") {
+        payload["chat"] = json!(project_account(db, &p["jobDefinition"])?);
+    }
+    let p = &payload;
     let id = schedule::save(db, p)?;
     if p.yes("reschedule") {
         db.exec(
@@ -432,7 +489,7 @@ pub fn query(db: &Store, op: &str, p: &V) -> Result<V> {
         let rows = if p["selector"]["kind"] == "orphan" {
             vec![]
         } else {
-            db.rows("SELECT s.* FROM schedules s JOIN chats c ON c.id=s.chat WHERE (?1 IS NULL OR s.chat=?1) AND (?2 IS NULL OR c.bot=?2) ORDER BY s.id DESC",params![p["chat"],p["bot"]])?
+            db.rows("SELECT s.* FROM schedules s JOIN chats c ON c.id=s.chat WHERE (?1 IS NULL OR s.chat=?1) AND (?2 IS NULL OR c.bot=?2) AND NOT EXISTS (SELECT 1 FROM look_policy p WHERE p.job=s.id) ORDER BY s.id DESC",params![p["chat"],p["bot"]])?
         };
         let jobs = rows
             .iter()
@@ -443,9 +500,14 @@ pub fn query(db: &Store, op: &str, p: &V) -> Result<V> {
             .filter(|j| j["deadline"].is_number() && !j.yes("enabled") && j["last_run"].is_string())
             .map(|j| j["id"].clone())
             .collect::<Vec<_>>();
+        let summaries = if jobs.is_empty() {
+            V::Null
+        } else {
+            usage::summaries(db)?
+        };
         let items = jobs
             .iter()
-            .map(|j| json!({"automationId":j["id"],"selector":j["owner"]["selector"],"usageSummary":null}))
+            .map(|j| json!({"automationId":j["id"],"selector":j["owner"]["selector"],"usageSummary":summaries[j.s("id")]}))
             .collect::<Vec<_>>();
         return Ok(
             json!({"jobs":rows,"automations":jobs,"items":items,"orphanCount":0,"firedWaits":fired}),
@@ -458,6 +520,7 @@ pub fn query(db: &Store, op: &str, p: &V) -> Result<V> {
     let before = p["before"].as_i64().unwrap_or(i64::MAX);
     let mut rows=db.rows("SELECT e.*,m.delivery,m.error,m.finished,m.item,m.purpose,m.outcome,
     (SELECT started FROM timings WHERE message=m.id) AS started,
+    (SELECT dispatch_failure FROM timings WHERE message=m.id) AS dispatch_failure,
     (SELECT title FROM schedules WHERE id=e.job) AS job_title,
     (SELECT cwd FROM chats WHERE id=e.chat) AS workspace_path,EXISTS(SELECT 1 FROM resends WHERE execution=e.id) AS resent,(SELECT max(id) FROM messages WHERE reply_to=e.message AND role='agent') AS result_id,(SELECT body FROM messages WHERE reply_to=e.message AND role='agent' ORDER BY id DESC LIMIT 1) AS result,EXISTS(SELECT 1 FROM approvals a WHERE a.message=e.message AND a.state='open') AS waiting FROM executions e JOIN messages m ON m.id=e.message WHERE (?1 IS NULL OR e.job=?1) AND e.id<?2 AND (?3 IS NULL OR e.id=?3) AND (?4 IS NULL OR e.chat=?4) ORDER BY e.id DESC LIMIT ?5",params![p["job"],before,p["execution"],p["chat"],limit+1])?;
     let more = rows.len() > limit as usize;
@@ -477,7 +540,28 @@ pub fn query(db: &Store, op: &str, p: &V) -> Result<V> {
         if p.yes("preview") && p["execution"].is_null() && p.yes("omitOutput") {
             row["result"] = V::Null;
         }
-        runs.push(receipt::run(row, p.yes("preview")));
+        let receipt = receipt::run(row, p.yes("preview"));
+        row["runStatus"] = receipt["status"].clone();
+        if row["status"] == "canceled" {
+            for key in [
+                "result",
+                "result_id",
+                "error",
+                "outcome",
+                "finished",
+                "delivery",
+                "waiting",
+            ] {
+                row[key] = receipt[key].clone();
+            }
+        }
+        runs.push(receipt);
+        for key in ["usage_agent", "usage_record", "canceled_at", "ack_at"] {
+            row.as_object_mut().unwrap().remove(key);
+        }
+        if row["delivery"] == "failed" {
+            row["runCard"] = json!(schedule::run_card(db, row.s("chat"), row.n("message"))?);
+        }
         if p.yes("preview") {
             row.as_object_mut().unwrap().remove("spec");
             for k in ["prompt", "result", "error"] {
@@ -528,10 +612,28 @@ pub fn destination(db: &Store, j: &V, c: &V) -> Result<String> {
         PathBuf::from(c.s("cwd"))
     };
     let launch = launch::choices(&def, c, &b)?;
-    if def.yes("reuseSession") && let Some(prev)=db.rows(
-      "SELECT c.id FROM executions e JOIN chats c ON c.id=e.chat WHERE e.job=? AND c.bot=? AND c.kind='auto' AND c.closed=0 AND c.cwd=? AND c.agent=? AND c.model=? AND coalesce(c.agent_effort,'')=? ORDER BY e.id DESC LIMIT 1",
-      params![j["id"],b["id"],cwd.to_string_lossy(),launch["agent"],launch["model"],launch["effort"]])?.first(){
-         return Ok(prev.s("id").to_owned());
+    let permission = launch["permission"].as_str().unwrap_or("standard");
+    if def.yes("reuseSession")
+        && let Some(prev) = db
+            .rows(
+                "SELECT c.id FROM executions e JOIN chats c ON c.id=e.chat
+             LEFT JOIN settings s ON s.name='chat.permission/'||c.id
+             WHERE e.job=? AND c.bot=? AND c.kind='auto' AND c.closed=0 AND c.cwd=?
+             AND c.agent=? AND c.model=? AND coalesce(c.agent_effort,'')=?
+             AND coalesce(s.value,'standard')=? ORDER BY e.id DESC LIMIT 1",
+                params![
+                    j["id"],
+                    b["id"],
+                    cwd.to_string_lossy(),
+                    launch["agent"],
+                    launch["model"],
+                    launch["effort"],
+                    permission
+                ],
+            )?
+            .first()
+    {
+        return Ok(prev.s("id").to_owned());
     }
     let id = db.new_chat(
         &b,
@@ -539,6 +641,16 @@ pub fn destination(db: &Store, j: &V, c: &V) -> Result<String> {
         "auto",
         &json!({"cwd":cwd,"agent":launch["agent"],"model":launch["model"]}),
     )?;
+    if def.yes("projectOnly") && permission != "standard" {
+        ensure!(
+            b.s("id").starts_with("project:"),
+            "予定の実行先が変わりました"
+        );
+        db.exec(
+            "INSERT INTO settings(name,value) VALUES(?,?)",
+            params![format!("chat.permission/{id}"), permission],
+        )?;
+    }
     if worktree {
         setup::plan(
             db,
@@ -560,7 +672,10 @@ pub fn destination(db: &Store, j: &V, c: &V) -> Result<String> {
 }
 pub fn results(db: &Store, c: &V, m: &V, body: &str, fx: &mut Effects) -> Result<()> {
     let Some(row) = db
-        .rows("SELECT spec FROM executions WHERE message=?", [m.n("id")])?
+        .rows(
+            "SELECT id,job,spec FROM executions WHERE message=? AND status IS NULL",
+            [m.n("id")],
+        )?
         .pop()
     else {
         return Ok(());
@@ -570,7 +685,15 @@ pub fn results(db: &Store, c: &V, m: &V, body: &str, fx: &mut Effects) -> Result
     if !def["bot"].is_object() || def["bot"]["resultsTo"] == "none" || silence::silent(body) {
         return Ok(());
     }
-    let dest = if def["bot"]["resultsTo"] == "owner" {
+    if def["bot"]["resultsTo"] == "chat" {
+        if def["bot"]["runsIn"] == "chat" {
+            return Ok(());
+        }
+        if def["bot"]["runsIn"] == "new" && !def["bot"].yes("letBotReact") {
+            return notes::leave(db, c, &row, &spec, body, false);
+        }
+    }
+    let dest = if matches!(def["bot"].s("resultsTo"), "chat" | "owner") {
         db.one(
             "SELECT id FROM chats WHERE bot=? AND kind='home'",
             [c.s("bot")],
@@ -598,6 +721,42 @@ pub fn results(db: &Store, c: &V, m: &V, body: &str, fx: &mut Effects) -> Result
     Ok(())
 }
 
+// A bot can admit a send behind its existing turn. At that point the chat owns
+// the send even though the provider has not processed it. Prechecks run first.
+pub fn queued_in_chat(db: &Store, j: &V, chat: &str, mid: i64) -> Result<()> {
+    let def = definition(j)?;
+    if def["bot"].is_object()
+        && def["precheck"].is_null()
+        && db.has(
+            "SELECT 1 FROM messages WHERE chat=? AND delivery='running'",
+            [chat],
+        )?
+    {
+        admitted(db, mid)?;
+    }
+    Ok(())
+}
+fn admitted(db: &Store, mid: i64) -> Result<()> {
+    db.exec("UPDATE executions SET ack_at=? WHERE message=? AND status IS NULL AND ack_at IS NULL AND EXISTS(SELECT 1 FROM messages WHERE id=?2 AND delivery IN ('queued','running'))",params![now(),mid])?;
+    Ok(())
+}
+pub fn cancel_watch(db: &Store, mid: i64) -> Result<()> {
+    let row=db.one("SELECT coalesce(e.status,m.delivery) AS state,e.ack_at FROM executions e JOIN messages m ON m.id=e.message WHERE e.message=?",[mid])?;
+    match receipt::status(row.s("state"), row["ack_at"].is_number()) {
+        "dispatched" => {
+            ensure!(db.exec("UPDATE executions SET status='canceled',canceled_at=? WHERE message=? AND status IS NULL AND ack_at IS NOT NULL",params![now(),mid])?==1,"実行状態が変わりました");
+        }
+        "completed"
+        | "dispatch_failed"
+        | "skipped_precheck"
+        | "skipped_missed"
+        | "skipped_unavailable"
+        | "skipped_needs_interactive_auth" => {}
+        _ => bail!("起動中です。実行先が依頼を受け付けてから取り消してください。"),
+    }
+    Ok(())
+}
+
 // The predicate runs in the selected workspace, without holding the store lock.
 // Drain both streams even after the recorded preview reaches its limit.
 pub fn precheck(db: &Store, c: &V, m: &V) -> Result<bool> {
@@ -611,6 +770,9 @@ pub fn precheck(db: &Store, c: &V, m: &V) -> Result<bool> {
     let spec: V = serde_json::from_str(row.s("spec")).unwrap_or_default();
     let def = definition(&spec)?;
     let Some(command) = def["precheck"]["command"].as_str() else {
+        if def["bot"].is_object() {
+            admitted(db, id)?;
+        }
         return Ok(true);
     };
     let limit = Duration::from_secs(def["precheck"].n("timeoutSeconds").clamp(1, 600) as u64);
@@ -625,6 +787,9 @@ pub fn precheck(db: &Store, c: &V, m: &V) -> Result<bool> {
         db.exec("UPDATE executions SET precheck=?,status=? WHERE message=?",params![result,if skip{Some("skipped_precheck")}else{None},id])?;
         Ok(())
     })?;
+    if proceed && def["bot"].is_object() {
+        admitted(db, id)?;
+    }
     db.signal()?;
     Ok(proceed)
 }

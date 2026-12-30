@@ -260,6 +260,7 @@ fn peer_hosts_identical_waits_share_once_per_revision() -> Result<()> {
     let (out, rx) = std::sync::mpsc::sync_channel(2);
     let mut job = Job {
         id: 1,
+        local_caller: None,
         method: "machine.call".into(),
         params: json!({}),
         out,

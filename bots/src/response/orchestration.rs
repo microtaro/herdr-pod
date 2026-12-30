@@ -26,10 +26,18 @@ fn run(row: &mut V) -> Result<()> {
     if !row.is_object() {
         return Ok(());
     }
+    if matches!(row.s("id"), "run_legacy_local" | "run_unbound") {
+        let legacy = row["id"] == "run_legacy_local";
+        let at = time(&row["created"])?;
+        *row = json!({"id":row["id"],"objective":if legacy{"Legacy orchestration state (inspect only)"}else{"Mail from terminals in no Run"},
+          "coordinator_handle":null,"consumer_generation":0,"legacy":if legacy{1}else{0},"created_at":at,"updated_at":at});
+        return Ok(());
+    }
     row["localId"] = row["id"].clone();
     row["id"] = id(&row["id"]);
     row["objective"] = row["title"].clone();
-    row["coordinator_handle"] = row["chat"].clone();
+    // Pod runs are bound to a chat. A chat ID is not a terminal handle.
+    row["coordinator_handle"] = V::Null;
     row["consumer_generation"] = row["generation"].clone();
     row["legacy"] = json!(0);
     row["created_at"] = time(&row["created"])?;
@@ -150,7 +158,7 @@ pub(super) fn present(db: &Store, op: &str, p: &V, out: &mut V) -> Result<()> {
         "orchestration.runUse" | "orchestration.runCurrent" | "orchestration.runShow" => {
             run(&mut out["run"])?
         }
-        "orchestration.run" | "orchestration.runStop" => {
+        "orchestration.coordinatorStart" | "orchestration.coordinatorStop" => {
             if out["runId"].is_null() {
                 out["runId"] = out["run"].clone();
             }
@@ -223,11 +231,8 @@ pub(super) fn present(db: &Store, op: &str, p: &V, out: &mut V) -> Result<()> {
             fleet::list(db, out)?;
         }
         "orchestration.workerStart" => {
-            let chat = db.chat(out.s("chat"))?;
             let d = dispatch(db, &json!({"id":out["dispatchId"]}))?;
-            let requested = json!({"agent":p["agent"],"model":p["model"],"effort":p["effort"]});
-            let effective = json!({"agent":if chat["agent"]=="agy"{json!("antigravity")}else{chat["agent"].clone()},"model":chat["model"],"effort":chat["agent_effort"]});
-            out["launch"] = json!({"requested":requested,"effective":effective});
+            out["keepOpenByDefault"] = json!(out.yes("keepOpen"));
             out["runId"] = id(&d["run"]);
             if out["run"].is_object() {
                 out["run"]["id"] = out["runId"].clone();
@@ -236,29 +241,30 @@ pub(super) fn present(db: &Store, op: &str, p: &V, out: &mut V) -> Result<()> {
                 out[key] = out[field].clone();
                 out[field] = id(&out[key]);
             }
-            let mut effects = vec![];
-            if out["run"]["created"] == true {
-                effects.push(json!({"kind":"run","id":out["runId"]}));
-            }
-            if d["branch"].is_string() {
-                effects.push(json!({"kind":"worktree","path":d["worktree"],"branch":d["branch"]}));
-            }
-            if out["terminal"].is_string() {
-                effects.push(json!({"kind":"terminal","handle":out["terminal"]}));
-            }
-            out["effects"] = json!(effects);
+            out["effects"] = json!(start_effects(&d, out["state"] == "ready"));
             out["stage"] = json!(match out.s("state") {
-                "ready" => "ready",
+                "ready" if d["ended"].is_number() => "settled",
+                "ready" => "input_accepted",
                 "starting" => "agent_starting",
+                _ if out["failedStage"].is_string() => out.s("failedStage"),
                 _ => "settled",
             });
-            out["residualResources"] = if out["state"] == "failed" {
+            out["residualResources"] = if matches!(out.s("state"), "failed" | "outcome_unknown") {
                 residual(&d)
             } else {
                 json!([])
             };
-            if out["state"] == "ready" {
+            if out["stage"] == "settled"
+                && matches!(dock::worker_state(&d), "succeeded" | "failed")
+                && d.n("explicit_message") > 0
+            {
+                out["state"] = json!("ready");
+                out["workerOutcome"] = json!(dock::worker_state(&d));
+            } else if out["state"] == "ready" {
                 out["next"] = json!("完了時に委任元の会話へ報告が届きます。");
+            } else if out["state"] == "outcome_unknown" {
+                out["next"] =
+                    json!("受領が不明です。再送せず、Worker の状態と実行結果を確認してください。");
             } else if out["state"] == "starting" {
                 out["next"] = json!("起動後に仕事を引き渡します。Worker の状態を確認できます。");
             }
@@ -284,11 +290,20 @@ fn dispatch(db: &Store, p: &V) -> Result<V> {
       params![p["id"],p["worker"]])
 }
 fn residual(d: &V) -> V {
-    if d["branch"].is_string() && d["worktree"].is_string() {
-        json!([{"kind":"worktree","path":d["worktree"],"branch":d["branch"]}])
-    } else {
-        json!([])
+    // The durable stage retains resources created by this attempt, including
+    // its original terminal after delivery. Never take ownership of a reused pane.
+    let effects = start_effects(d, false);
+    if effects.is_empty() && !d.s("branch").is_empty() && d["worktree"].is_string() {
+        return json!([{"kind":"worktree","path":d["worktree"],"branch":d["branch"]}]);
     }
+    V::Array(
+        effects
+            .into_iter()
+            .filter(|e| {
+                e.s("action").starts_with("created") || e["action"] == "reused_agent_terminal"
+            })
+            .collect(),
+    )
 }
 fn archive(db: &Store, d: &V) -> Result<V> {
     if d["worker"].is_string()
@@ -297,7 +312,7 @@ fn archive(db: &Store, d: &V) -> Result<V> {
             params![d["worker"]],
         )?
     {
-        return Ok(json!({"source":"transcript","status":"saved"}));
+        return Ok(json!({"source":"transcript","status":"captured"}));
     }
     Ok(V::Null)
 }
@@ -340,7 +355,14 @@ fn lifecycle(db: &Store, op: &str, p: &V, out: &mut V) -> Result<()> {
             out["lastError"] = out["errors"][0].clone();
         }
     } else {
-        out["archive"] = archive(db, &d)?;
+        out["archive"] = if d["ended"].is_null() {
+            V::Null
+        } else {
+            archive(db, &d)?
+        };
+        if op.ends_with("Retain") {
+            out["reason"] = json!("user_requested");
+        }
         out["state"] = json!(if op.ends_with("Retain") {
             "retained"
         } else if out.yes("alreadyReleased") {
@@ -353,6 +375,35 @@ fn lifecycle(db: &Store, op: &str, p: &V, out: &mut V) -> Result<()> {
     }
     Ok(())
 }
+// Reconstruct only confirmed effects. The live chat's address can change
+// after an hc restart. Never substitute a new terminal for the launch handle.
+fn start_effects(d: &V, accepted: bool) -> Vec<V> {
+    let Some(facts) = serde_json::from_str::<V>(d.s("start_facts")).ok() else {
+        return vec![];
+    };
+    let mut effects = vec![];
+    if d["worktree"].is_string() {
+        let mut worktree = json!({"kind":"worktree","id":d["worktree"],"path":d["worktree"],"action":if d.s("branch").is_empty(){"reused"}else{"created"}});
+        if !d.s("branch").is_empty() {
+            worktree["branch"] = d["branch"].clone();
+        }
+        effects.push(worktree);
+    }
+    if let Some(setup) = facts["setup"].as_str() {
+        effects.push(json!({"kind":"setup","action":setup,"state":setup}));
+    }
+    if let Some(handle) = facts["terminal"].as_str() {
+        effects.push(json!({"kind":"terminal","role":"agent","action":if facts.yes("reused"){"reused"}else{"created"},"id":handle,"handle":handle,"sessionId":d["worker"],"surface":"background"}));
+        // Late observation makes a worker ready without inventing a
+        // dispatch_input receipt in the already returned launch effects.
+        if accepted && facts.n("unknown") == 0 {
+            effects.push(
+                json!({"kind":"dispatch_input","role":"agent","id":handle,"state":"accepted"}),
+            );
+        }
+    }
+    effects
+}
 fn show(db: &Store, p: &V, out: &mut V) -> Result<()> {
     let d = dispatch(db, p)?;
     let context = d["worker"].is_null();
@@ -364,7 +415,9 @@ fn show(db: &Store, p: &V, out: &mut V) -> Result<()> {
         dock::worker_state(&d)
     };
     let failed = matches!(d.s("state"), "failed" | "abandoned" | "quota");
-    let failure = if failed {
+    let failure = if state == "start_unknown" && d["state"] == "running" {
+        json!(workers::UNCONFIRMED)
+    } else if failed || state == "start_unknown" {
         d["summary"].clone()
     } else {
         V::Null
@@ -398,7 +451,7 @@ fn show(db: &Store, p: &V, out: &mut V) -> Result<()> {
     out["dispatch"] = json!({"id":id(&d["id"]),"runId":run_id(&d),"taskId":id(&d["item"]),"task_id":id(&d["item"]),
         "contractVersion":1,"assigneeHandle":assignee,"assigneePaneKey":d["address"],"processIncarnation":null,
         "capabilityRevokedAt":completed,"retryOfDispatchId":id(&d["retry_of"]),"creatorDispatchId":id(&d["creator"]),"followUpOf":null,
-        "hostScope":null,"status":status,"failureCount":d.n("failure_count"),"lastFailure":failure,"terminationReason":fleet::termination(&d),
+        "hostScope":{"kind":"local","hostId":"local"},"status":status,"failureCount":d.n("failure_count"),"lastFailure":failure,"terminationReason":fleet::termination(&d),
         "depth":d["depth"],"dispatchedAt":created,"completedAt":completed,"createdAt":created,
         "lastHeartbeatAt":time(&d["last_heartbeat"])?,"progressNote":d["progress_note"],"progressUpdatedAt":time(&d["progress_updated"])?});
     let mut worker = if context {
@@ -409,16 +462,30 @@ fn show(db: &Store, p: &V, out: &mut V) -> Result<()> {
     let setup = out["setup"]["state"].as_str().unwrap_or("not_applicable");
     let stage = if context {
         "context_only"
+    } else if state == "start_unknown" {
+        "dispatch_input"
+    } else if state == "starting" {
+        "agent_starting"
     } else if completed.is_string() {
         "settled"
+    } else if d["ready"].is_number() {
+        "input_accepted"
     } else if exact {
         "ready"
     } else {
         "starting"
     };
+    let facts = serde_json::from_str::<V>(d.s("start_facts")).unwrap_or_default();
+    let options = if context {
+        json!({})
+    } else if facts["options"].is_object() {
+        facts["options"].clone()
+    } else {
+        json!({"name":d["title"],"agent":d["agent"],"model":d["model"]})
+    };
     let mut fields = json!({"dispatchId":id(&d["id"]),"runtimeEpoch":null,"state":state,"stage":stage,"worktreeId":d["worktree"],
-        "agentTerminalHandle":assignee,"setupState":setup,"effects":[],"residualResources":residual(&d),
-        "startOptions":if context{json!({})}else{json!({"name":d["title"],"agent":d["agent"],"model":d["model"]})},
+        "agentTerminalHandle":assignee,"setupState":setup,"effects":start_effects(&d,d["ready"].is_number()),"residualResources":residual(&d),
+        "startOptions":options,
         "lastError":failure,"createdAt":created,"updatedAt":time(&json!(d.n("ended").max(d.n("progress_updated")).max(d.n("created"))))?});
     worker
         .as_object_mut()
@@ -444,6 +511,11 @@ fn show(db: &Store, p: &V, out: &mut V) -> Result<()> {
 
 fn message(m: &V) -> Result<V> {
     let addr = |key: &str| format!("orca_session_id:{}", m.s(key));
+    let sender = if matches!(m.s("purpose"), "item" | "reassign") {
+        "orca:items".to_owned()
+    } else {
+        addr("source")
+    };
     let kind = if m["mail_type"].is_string() {
         m.s("mail_type")
     } else if m["purpose"] == "question" {
@@ -460,7 +532,7 @@ fn message(m: &V) -> Result<V> {
     } else {
         id(&m["mail_run"])
     };
-    let mut view = json!({"id":id(&m["id"]),"localId":m["id"],"run_id":run,"from_handle":addr("source"),"to_handle":addr("chat"),
+    let mut view = json!({"id":id(&m["id"]),"localId":m["id"],"run_id":run,"from_handle":sender,"to_handle":addr("chat"),
         "sequence":m["id"],"delivery_contract":"current_delivery","sender_pane_key":null,
         "whole_offer_operation_id":null,"pointer_enter_pending":0,"pointer_pty_id":null,"pointer_process_incarnation":null,
         "subject":m.s("mail_subject"),"body":m["mail_body"].as_str().unwrap_or(m.s("body")),

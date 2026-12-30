@@ -13,6 +13,7 @@ cases!(hc:
     answered_worker_after_restart,
     legacy_worker_question,
     worker_in_existing_conversation,
+    standalone_project_automation,
     scheduled_workspace_choices,
     preserve_agent_memory,
     distinct_recent_item_actions,
@@ -23,6 +24,9 @@ cases!(hc:
     worker_delivery_modes,
     dispatch_question_links,
     worker_asks_creator,
+    completed_worker_asks_parent,
+    same_worker_followup,
+    owner_turn_choices,
     agent_takes_mail,
     trusted_workspace_setup,
     gated_plan_and_explicit_recipient,
@@ -32,6 +36,7 @@ cases!(hc:
     group,
     room_mentions_and_recovery,
     group_steer,
+    claude_group_steer,
     compact_and_mention_audience,
     provider_compaction_dialects,
     reload_at_turn_boundary,
@@ -43,9 +48,13 @@ cases!(hc:
     home_switch,
     abandon_worker_without_deleting_the_workspace,
     worker_question_and_artifact,
+    cancel_chat_watch,
+    quiet_run_delivery,
+    usage_is_per_session,
     retry_once_and_automation,
     automation_destinations_and_prechecks,
     timer_singleton,
+    stopped_history,
     queue_stop_and_retry,
     multiple_recipients,
     worker_does_not_erase_owner_decision,
@@ -54,7 +63,7 @@ cases!(hc:
     recover_abrupt_exit,
     peer_independent_receipts,
     reuse_reset_and_takeover,
-    rerun_keeps_original_and_cancellation_is_local,
+    rerun_keeps_occurrence_and_cancellation_is_local,
     owner_kickoff_and_failed_automation,
     owner_suggestion_to_task_and_tidy,
     owner_session_dispatch_and_gate,
@@ -79,6 +88,11 @@ cases!(hc:
     plan_base_drift,
     worker_lifecycle_gate,
     worker_lifecycle_receipts,
+    worker_rejected_before_ready,
+    worker_unconfirmed_start,
+    worker_late_start,
+    worker_waits_requested_budget,
+    worker_no_report,
     all_cli_sessions,
     retry_limits,
     recover_core,
@@ -131,12 +145,37 @@ impl Lab {
     fn terminal(&self, c: &V) -> V {
         serde_json::from_str(&self.run("hc", &["get", text(&c["address"])])).unwrap()
     }
+    #[track_caller]
     fn wait_for(&self, cid: &V, table: &str, matches: impl Fn(&V) -> bool) -> V {
+        let start = std::time::Instant::now();
+        let mut described = false;
         until(|| {
-            rows(&self.chat(cid)[table])
-                .iter()
-                .find(|x| matches(x))
-                .cloned()
+            let snapshot = self.chat(cid);
+            if !described && start.elapsed().as_secs() >= 8 {
+                described = true;
+                for k in ["chats", "messages", "dispatches"] {
+                    if let Some(rows) = snapshot[k].as_array() {
+                        for e in rows.iter().rev().take(4) {
+                            eprintln!(
+                                "{k}: {}",
+                                json!([
+                                    e["kind"],
+                                    e["role"],
+                                    e["running"],
+                                    e["delivery"],
+                                    e["state"],
+                                    e["error"],
+                                    e["summary"],
+                                    e["body"]
+                                        .as_str()
+                                        .map(|s| s.chars().take(90).collect::<String>())
+                                ])
+                            );
+                        }
+                    }
+                }
+            }
+            rows(&snapshot[table]).iter().find(|x| matches(x)).cloned()
         })
     }
     #[track_caller]
@@ -359,10 +398,34 @@ fn owner_worker_commands(t: &Lab) {
     assert_eq!(brief["taskId"], item.to_string());
     assert!(text(&brief["fetchedAt"]).ends_with('Z'));
     assert_eq!(read(&wid), brief);
-    t.call(
+    let before = t
+        .db()
+        .query_row(
+            "SELECT release_at FROM dispatches WHERE worker=?",
+            [text(&wid)],
+            |r| r.get::<_, Option<i64>>(0),
+        )
+        .unwrap();
+    for op in [
         "orchestration.workerChatTouch",
-        json!({"sessionId":wid,"paneKey":wid,"terminal":wid}),
-    );
+        "orchestration.workerTerminalUserInput",
+    ] {
+        let seen = t.call(
+            op,
+            json!({"sessionId":wid,"paneKey":wid,"terminal":wid,"wake":true}),
+        );
+        assert_eq!(seen, json!({"changed":0}));
+        let after = t
+            .db()
+            .query_row(
+                "SELECT release_at FROM dispatches WHERE worker=?",
+                [text(&wid)],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .unwrap();
+        assert_eq!(after, before);
+    }
+    t.reject("orchestration.workerKeepOpen", json!({"sessionId":wid}));
     let ack = json!({"dispatchId":dispatch,"settlement":k["settled"].to_string()});
     t.reject("orchestration.workerDockAcknowledge",json!({"party":party,"settlements":[ack,{"dispatchId":dispatch,"settlement":"-1"}],"acknowledged":true}));
     assert_eq!(key(&dock(), &wid), k);
@@ -392,7 +455,8 @@ fn owner_worker_commands(t: &Lab) {
         json!({"sessionId":wid,"paneKey":wid,"terminal":wid}),
     );
     assert_eq!(close["worker"], true);
-    t.call("orchestration.workerRetain", json!({"dispatch":dispatch}));
+    let retain = t.call("orchestration.workerRetain", json!({"dispatch":dispatch}));
+    assert_eq!(retain["mutation"]["replayed"], false);
     assert_eq!(
         t.call("orchestration.workerAutoClose", k.clone())["autoClose"]["keepOpen"],
         1
@@ -401,7 +465,22 @@ fn owner_worker_commands(t: &Lab) {
         "orchestration.workerKeepOpen",
         json!({"sessionId":wid,"paneKey":wid,"terminal":wid,"keep":false}),
     );
-    t.call("orchestration.workerRelease", json!({"dispatch":dispatch}));
+    let op = "orchestration.workerRelease";
+    let release = t.call(op, json!({"dispatch":dispatch}));
+    assert_eq!(release["mutation"]["replayed"], false);
+    let key = &release["mutation"]["requestId"];
+    let mut expected = release.clone();
+    expected["mutation"]["replayed"] = json!(true);
+    let retry = json!({"dispatch":dispatch,"retryRequest":key});
+    assert_eq!(t.call(op, retry.clone()), expected);
+    let db = t.db();
+    // After a restart a pending Release can be completed idempotently.
+    db.execute(
+        "UPDATE mutations SET receipt=NULL,presented=0 WHERE request_id=?",
+        [text(key)],
+    )
+    .unwrap();
+    assert_eq!(t.call(op, retry)["mutation"]["requestId"], *key);
     assert!(show()["worker"]["address"].is_null());
     t.call(
         "orchestration.workerChatTouch",
@@ -666,7 +745,13 @@ fn group(t: &Lab) {
 }
 
 fn group_steer(t: &Lab) {
-    let bot = t.call("bot.save", json!({"name":"追記試験","agent":"codex"}))["bot"].take();
+    check_steer(t, "codex")
+}
+fn claude_group_steer(t: &Lab) {
+    check_steer(t, "claude")
+}
+fn check_steer(t: &Lab, agent: &str) {
+    let bot = t.call("bot.save", json!({"name":"追記試験","agent":agent}))["bot"].take();
     let peer = t.call("bot.save", json!({"name":"別席"}))["bot"].take();
     let room = t.call("room.create", json!({"name":"追記","members":[bot,peer]}))["room"].take();
     let post = |body: &str, steer: bool| {
@@ -765,8 +850,14 @@ fn room_mentions_and_recovery(t: &Lab) {
             }
         );
         if i > 0 {
-            assert_eq!(line["rootRequestId"], "one-post");
-            assert_eq!(line["rootSequence"], 1);
+            assert!(line.get("rootRequestId").is_none() && line.get("rootSequence").is_none());
+            assert_eq!(line["serves"]["id"], "one-post");
+            let speaker = &lines[i - 1]["turns"][0];
+            assert_eq!(
+                line["serves"]["from"],
+                json!({"id":speaker["botId"],"name":speaker["botName"],"operationId":speaker["operationId"]})
+            );
+            assert!((1..=500).contains(&text(&line["serves"]["text"]).encode_utf16().count()));
             assert_eq!(line["mentioned"], true);
             assert_eq!(line["requester"]["id"], bots[(i - 1) % 2]);
             assert_eq!(line["author"]["id"], bots[(i - 1) % 2]);
@@ -1043,8 +1134,17 @@ fn retry_once_and_automation(t: &Lab) {
     assert_eq!(rows(&s["messages"]).len(), 2);
     t.send(&cid, "定期化");
     let (s, _) = t.reply(&cid, "定期化");
-    let job = find(&s["jobs"], "chat", &cid);
+    // A new Codex bot also has its own look-around schedule. It must
+    // not silently enable this separate automation proposed by a turn.
+    let job = find(&s["jobs"], "title", &json!("定期実行"));
+    assert_eq!(job["chat"], cid);
+    assert_eq!(job["kind"], "normal");
     assert_eq!(job["enabled"], 0);
+    assert!(
+        rows(&s["jobs"])
+            .iter()
+            .any(|j| j["kind"] == "look" && j["chat"] == cid && j["enabled"] == 1)
+    );
     t.call("automation.runNow", json!({"job":job["id"]}));
     t.reply(&cid, "日次報告");
     t.call("job.remove", json!({"job":job["id"]}));
@@ -1077,6 +1177,32 @@ fn deliveries(s: &V, table: &str) -> Vec<String> {
         .iter()
         .map(|m| text(&m["delivery"]).to_owned())
         .collect()
+}
+
+fn stopped_history(t: &Lab) {
+    let b =
+        t.create_bot(json!({"takingOver":true,"name":"中断履歴","agent":"codex","project":t.repo}));
+    let c = &b["chat"];
+    let marker = path(&t.profile(&b["bot"])["home"]).join(".hold-thread");
+    fs::write(&marker, "").unwrap();
+    let other = t.repo.join(".hold-thread");
+    fs::write(&other, "").unwrap();
+    t.send(c, "指示を撤回した本文");
+    until(|| {
+        [&marker, &other]
+            .iter()
+            .any(|p| p.with_extension("waiting").exists())
+            .then_some(())
+    });
+    t.send(c, "送信待ちの指示");
+    t.call("stop", json!({"chat":c}));
+    for p in [marker, other] {
+        let _ = fs::remove_file(p);
+    }
+    t.send(c, "停止履歴を確認");
+    t.reply(c, "未送信の本文を一度だけ確認");
+    t.send(c, "停止履歴の再確認");
+    t.reply(c, "未送信の再掲なし");
 }
 
 fn queue_stop_and_retry(t: &Lab) {
@@ -1173,6 +1299,18 @@ fn user_input_protocols(t: &Lab) {
             json!({"id":request["id"],"allow":true,"answers":["乙","軽いから"]}),
         );
         t.reply(&cid, "対話成功");
+        let token: String = t
+            .db()
+            .query_row("SELECT token FROM chats WHERE id=?", [text(&cid)], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let result = t.call("bots.asks", json!({"botToken":token}));
+        let history = rows(&result["asks"]);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0]["question"], "どちら？");
+        assert_eq!(history[0]["state"], "answered-delivered");
+        assert!(!result.to_string().contains("軽いから"));
     }
 }
 
@@ -1262,7 +1400,120 @@ fn reuse_reset_and_takeover(t: &Lab) {
     assert!(c["session"].is_null());
 }
 
-fn rerun_keeps_original_and_cancellation_is_local(t: &Lab) {
+fn quiet_run_delivery(t: &Lab) {
+    let b = t.create_bot(json!({"takingOver":true,"name":"日次","agent":"codex","project":t.repo}));
+    let c = &b["chat"];
+    let j=t.call("automation.create",json!({"name":"定期点検","creationKey":"quiet","agentId":"codex","callerSessionId":c,"prompt":"定期点検の検査結果","bot":{"botId":b["bot"],"runsIn":"new","resultsTo":"chat"},"rrule":"15 8 * * 1-5","enabled":false,"dtstart":1}))["job"].take();
+    let start = t.call("automation.runNow", json!({"id":j}));
+    t.reply(&start["chat"], "新規 定期点検の検査結果");
+    let get = || {
+        t.wait_for(c, "messages", |m| {
+            m["automationResult"]["runId"] == start["runId"]
+        })
+    };
+    let before = get();
+    assert_eq!(before["automationResult"]["outcome"], "finished");
+    assert!(before["automationResult"]["readWith"].is_null());
+    assert!(
+        !rows(&t.chat(c)["messages"])
+            .iter()
+            .any(|m| m["role"] == "agent")
+    );
+    t.send(c, "起動時に一度だけ拒否");
+    t.wait_for(c, "messages", |m| {
+        m["role"] == "owner" && m["delivery"] == "failed"
+    });
+    assert!(get()["automationResult"]["readWith"].is_null());
+    t.send(c, "結果を検査する一回目");
+    let (data, _) = t.reply(c, "予定を確認した");
+    let carrier = find(&data["messages"], "body", &json!("結果を検査する一回目"));
+    assert_eq!(get()["automationResult"]["readWith"], carrier["id"]);
+    t.send(c, "結果を検査する二回目");
+    t.reply(c, "二度読んでいない");
+    assert_eq!(get()["automationResult"]["readWith"], carrier["id"]);
+    let new = t.call("automation.runNow", json!({"id":j}));
+    t.reply(&new["chat"], "新規 定期点検の検査結果");
+    let note = || {
+        t.wait_for(c, "messages", |m| {
+            m["automationResult"]["runId"] == new["runId"]
+        })
+    };
+    assert_eq!(note()["automationResult"]["cleared"], false);
+    t.call("chat.reset", json!({"chat":c}));
+    assert_eq!(note()["automationResult"]["cleared"], true);
+    t.send(c, "クリアした後の発言");
+    t.reply(c, "クリア前の結果なし");
+}
+fn cancel_chat_watch(t: &Lab) {
+    let bot =
+        t.create_bot(json!({"takingOver":true,"name":"受付係","agent":"codex","project":t.repo}));
+    let gate = t.root.join("release-automation");
+    let prompt = format!("処理を続ける\n{}\n自動実行の受領を保留", gate.display());
+    let job=t.call("automation.create",json!({"creationKey":"admit","agentId":"codex","callerSessionId":bot["chat"],"name":"受領","prompt":prompt,"bot":{"botId":bot["bot"],"runsIn":"new","resultsTo":"owner"},"rrule":"15 8 * * 1-5","enabled":false,"dtstart":1}))["job"].take();
+    let started = t.call("automation.runNow", json!({"id":job}));
+    let chat = &started["chat"];
+    let key = json!({"automationId":job.to_string(),"runId":started["runId"]});
+    let show = || t.call("automation.runs", key.clone())["run"].take();
+    until(|| gate.with_extension("waiting").exists().then_some(()));
+    let active = show();
+    assert_eq!(active["status"], "dispatched", "{active}");
+    assert!(active["dispatchedAt"].is_number());
+    let ended = t.call("automation.cancelRun", key.clone())["run"].take();
+    assert_eq!(ended["errorCode"], "runCancelled");
+    assert_eq!(ended["dispatchedAt"], active["dispatchedAt"]);
+    assert_eq!(ended["usage"]["unavailableReason"], "run_not_finished");
+    fs::write(gate, "").unwrap();
+    t.reply(chat, "自動実行の受領を保留");
+    assert_eq!(show(), ended);
+    assert_eq!(t.call("automation.cancelRun", key)["run"], ended);
+    assert!(
+        !rows(&t.chat(&bot["chat"])["messages"])
+            .iter()
+            .any(|m| m["purpose"] == "automation-result")
+    );
+    t.call("stop", json!({"chat":chat}));
+}
+
+fn usage_is_per_session(t: &Lab) {
+    for (agent, total) in [("codex", 120), ("claude", 42)] {
+        let bot = t.call("bot.save", json!({"name":agent,"agent":agent}));
+        let cid = &bot["chat"];
+        let job=t.call("job.add",json!({"chat":cid,"title":"使用量","prompt":"使用量の確認","days":"daily","at":"09:02"}));
+        let list = || t.call("automation.runs", json!({"job":job["job"]}));
+        t.call("job.run", job.clone());
+        t.reply(cid, "新規 使用量の確認");
+        let first = list()["runs"][0].clone();
+        assert_eq!(first["status"], "completed");
+        assert!(first["dispatchedAt"].is_number());
+        let usage = &first["usage"];
+        assert_eq!(usage["provider"], agent);
+        assert_eq!(usage["status"], "known", "{first}");
+        assert_eq!(usage["totalTokens"], total);
+        assert_eq!(usage["hasUnpricedModels"], true);
+        assert!(usage["estimatedCostUsd"].is_null());
+        t.call("job.run", job.clone());
+        t.reply(cid, "再開 使用量の確認");
+        let both = list();
+        assert_eq!(&both["runs"][1]["usage"], usage);
+        assert_eq!(
+            both["runs"][0]["usage"]["unavailableReason"], "no_matching_session",
+            "{both}"
+        );
+        let all = t.call("automation.list", json!({}));
+        let summary = &find(
+            &all["items"],
+            "automationId",
+            &job["job"].to_string().into(),
+        )["usageSummary"];
+        assert_eq!(summary["knownRuns"], 1);
+        assert_eq!(summary["unavailableRuns"], 1);
+        assert_eq!(summary["lastRunStatus"], "completed");
+        assert_eq!(summary["totalTokens"], total);
+        t.call("stop", json!({"chat":cid}));
+    }
+}
+
+fn rerun_keeps_occurrence_and_cancellation_is_local(t: &Lab) {
     let cid = t.bot("再実行試験");
     let mut spec = json!({"chat":cid,"title":"確認","prompt":"初版","days":"daily","at":"03:00"});
     let job = t.call("job.add", spec.clone());
@@ -1270,18 +1521,21 @@ fn rerun_keeps_original_and_cancellation_is_local(t: &Lab) {
     let (s, _) = t.reply(&cid, "新規 初版");
     let original = &s["executions"][0];
     spec["prompt"] = json!("端末終了の検証");
-    t.call("job.edit", merge(spec, job.clone()));
+    t.call("job.edit", merge(spec.clone(), job.clone()));
     t.call("job.run", job.clone());
     let active = t.chat(&cid)["executions"][0].take();
     t.call(
         "job.cancel",
         merge(job.clone(), json!({"execution":active["id"]})),
     );
-    t.call(
+    spec["prompt"] = json!("更新後の依頼");
+    t.call("job.edit", merge(spec, job.clone()));
+    let replay=t.call(
         "automation.rerun",
         json!({"automationId":job["job"].to_string(),"runId":original["id"].to_string(),"expectedOwner":{"selector":{"kind":"self"}}}),
     );
-    let (s, _) = t.reply(&cid, "再開 初版");
+    assert_eq!(replay["run"]["scheduledFor"], original["created"]);
+    let (s, _) = t.reply(&cid, "再開 更新後の依頼");
     assert_eq!(deliveries(&s, "executions"), ["sent", "canceled", "sent"]);
 }
 
@@ -1291,7 +1545,7 @@ fn owner_kickoff_and_failed_automation(t: &Lab) {
         m["delivery"] == "failed" && text(&m["error"]).contains("試験用の失敗")
     });
     t.call("bots.kickoff.retry", json!({"botId":b["bot"]}));
-    t.reply(&b["chat"], "最初に自分の役割");
+    t.reply(&b["chat"], "最初の質問で終わる");
     let cid =
         t.create_bot(json!({"takingOver":true,"name":"自動の再送","agent":"codex"}))["chat"].take();
     let job = t.call(
@@ -1302,12 +1556,33 @@ fn owner_kickoff_and_failed_automation(t: &Lab) {
     let failed = t.wait_for(&cid, "executions", |e| {
         e["chat"] == cid && e["delivery"] == "failed"
     });
-    t.call(
+    let bot = t.chat(&cid)["chats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == cid)
+        .unwrap()["bot"]
+        .clone();
+    assert_eq!(failed["runCard"]["notStarted"], 0);
+    t.reject(
         "bots.sendRunAgain",
-        json!({"sessionId":cid,"runId":failed["id"].to_string(),"botId":t.chat(&cid)["chats"].as_array().unwrap().iter().find(|c|c["id"]==cid).unwrap()["bot"]}),
+        json!({"sessionId":cid,"runId":failed["id"].to_string(),"botId":bot}),
     );
-    let (s, _) = t.reply(&cid, "一度失敗");
-    assert_eq!(deliveries(&s, "executions"), ["sent"]);
+    let prompt = "起動時に一度だけ拒否";
+    let second = t.call(
+        "automation.create",
+        json!({"chat":cid,"title":"起動の拒否","prompt":prompt,"days":"daily","at":"04:00"}),
+    );
+    t.call("automation.runNow", json!({"job":second["job"]}));
+    let card = t.wait_for(&cid, "executions", |e| {
+        e["job"] == second["job"] && e["delivery"] == "failed"
+    });
+    assert_eq!(card["runCard"]["notStarted"], 1);
+    let send = json!({"sessionId":cid,"runId":card["id"].to_string(),"botId":bot});
+    assert_eq!(t.call("bots.sendRunAgain", send.clone())["sessionId"], cid);
+    t.reject("bots.sendRunAgain", send);
+    let (s, _) = t.reply(&cid, prompt);
+    assert_eq!(deliveries(&s, "executions"), ["sent", "failed"]);
 }
 
 fn owner_suggestion_to_task_and_tidy(t: &Lab) {
@@ -1318,16 +1593,19 @@ fn owner_suggestion_to_task_and_tidy(t: &Lab) {
     let proposal = t.wait_for(cid, "suggestions", |s| {
         s["bot"] == b["bot"] && s["kind"] == "look"
     });
-    let task = t.call(
+    let draft = t.call(
         "bots.suggestions.start",
         json!({"botId":b["bot"],"suggestionId":proposal["id"].to_string(),"send":true}),
     );
-    let (s, _) = t.reply(cid, "整理済み");
+    assert_eq!(draft, json!({"ask":"整理済み"}));
+    let s = t.chat(cid);
     assert!(
-        rows(&s["messages"])
+        !rows(&s["messages"])
             .iter()
-            .any(|m| m["item"] == task["item"] && m["delivery"] == "sent")
+            .any(|m| m["role"] == "owner" && m["body"] == draft["ask"])
     );
+    t.send(cid, text(&draft["ask"]));
+    t.reply(cid, "整理済み");
     t.call("bots.tidyUp.now", args.clone());
     let note = t.wait_for(cid, "suggestions", |s| {
         s["bot"] == b["bot"] && s["kind"] == "tidy"
@@ -1370,7 +1648,7 @@ fn owner_session_dispatch_and_gate(t: &Lab) {
         "orchestration.gateCreate",
         json!({"run":run,"body":"進めるか"}),
     );
-    t.call("orchestration.run", json!({"run":run}));
+    t.call("orchestration.coordinatorStart", json!({"run":run}));
     assert_eq!(
         t.call("orchestration.runShow", json!({"run":run}))["dispatches"],
         json!([])
@@ -1387,17 +1665,26 @@ fn scheduler_state(t: &Lab, id: &V) -> String {
 }
 fn spec_run(t: &Lab) {
     let b = t.create_bot(json!({"takingOver":true,"name":"計画作成"}));
-    t.reject("orchestration.runStop", json!({}));
+    t.reject("orchestration.coordinatorStop", json!({}));
     let run = t.call(
         "orchestration.runCreate",
         json!({"from":b["chat"],"objective":"帳票の確認"}),
     )["run"]["localId"]
         .take();
     let input = json!({"from":b["chat"],"spec":"開始","maxConcurrent":1,"pollIntervalMs":100});
-    let empty = t.call("orchestration.run", input.clone());
+    t.reject("orchestration.run", input.clone());
+    t.reject("orchestration.runStop", json!({}));
+    let scheduled: i64 = t
+        .db()
+        .query_row("SELECT count(*) FROM coordinator_runs", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(scheduled, 0);
+    let empty = t.call("orchestration.coordinatorStart", input.clone());
     assert_eq!(empty["status"], "running");
     assert_eq!(scheduler_state(t, &empty["runId"]), "failed");
-    t.reject("orchestration.runStop", json!({}));
+    t.reject("orchestration.coordinatorStop", json!({}));
     let task = t.call(
         "orchestration.taskCreate",
         json!({"callerTerminalHandle":b["chat"],"spec":"帳票の確認"}),
@@ -1412,17 +1699,18 @@ fn spec_run(t: &Lab) {
         "orchestration.gateCreate",
         json!({"run":run,"task":next,"body":"次へ進むか"}),
     );
-    let r = t.call("orchestration.run", input.clone());
+    let r = t.call("orchestration.coordinatorStart", input.clone());
     assert_ne!(r["runId"], run.to_string());
     assert_ne!(r["runId"], empty["runId"]);
     assert_eq!(r["run"], run);
     assert_eq!(scheduler_state(t, &r["runId"]), "running");
-    t.reject("orchestration.run", input);
+    t.reject("orchestration.coordinatorStart", input);
     t.reply(&b["chat"], "帳票の確認");
-    let stopped = t.call("orchestration.runStop", json!({}));
+    t.reject("orchestration.runStop", json!({}));
+    let stopped = t.call("orchestration.coordinatorStop", json!({}));
     assert_eq!(stopped["runId"], r["runId"]);
     assert_eq!(scheduler_state(t, &r["runId"]), "failed");
-    t.reject("orchestration.runStop", json!({}));
+    t.reject("orchestration.coordinatorStop", json!({}));
     let report = t.call("orchestration.runShow", json!({"id":r["run"].to_string()}));
     assert_eq!(report["run"]["state"], "paused");
     assert_eq!(report["run"]["status"], "failed");
@@ -1431,7 +1719,7 @@ fn spec_run(t: &Lab) {
     assert_eq!(rows(&report["dispatches"]).len(), 1);
     assert_ne!(report["dispatches"][0]["worker"], b["chat"]);
     t.call("run.resume", json!({"run":run}));
-    let next = t.call("orchestration.runStop", json!({}));
+    let next = t.call("orchestration.coordinatorStop", json!({}));
     assert_ne!(next["runId"], r["runId"]);
     assert_eq!(scheduler_state(t, &next["runId"]), "failed");
     assert_eq!(scheduler_state(t, &r["runId"]), "failed");
@@ -1446,6 +1734,7 @@ fn plan(t: &Lab) -> (V, V) {
         .take();
     (c, run)
 }
+#[track_caller]
 fn wait_plan(t: &Lab, run: &V) -> V {
     until(|| {
         let v = t.call("orchestration.runShow", json!({"run":run}));
@@ -1466,7 +1755,7 @@ fn parallel_plan(t: &Lab) {
     )["item"]
         .take();
     let receipt = t.call(
-        "orchestration.run",
+        "orchestration.coordinatorStart",
         json!({"from":c,"spec":"開始","worktree":t.repo,"maxConcurrent":2,"pollIntervalMs":60}),
     );
     let report = wait_plan(t, &run);
@@ -1487,7 +1776,7 @@ fn parallel_plan(t: &Lab) {
             .iter()
             .all(|r| r["status"] == "completed")
     );
-    t.reject("orchestration.runStop", json!({}));
+    t.reject("orchestration.coordinatorStop", json!({}));
 }
 fn two_plans(t: &Lab) -> (V, V, V) {
     let (c, first) = plan(t);
@@ -1505,7 +1794,7 @@ fn two_plans(t: &Lab) -> (V, V, V) {
 fn shared_coordinator(t: &Lab) {
     let (c, first, second) = two_plans(t);
     let start = t.call(
-        "orchestration.run",
+        "orchestration.coordinatorStart",
         json!({"from":c,"spec":"まとめて処理","maxConcurrent":1,"pollIntervalMs":60}),
     );
     let first = wait_plan(t, &first);
@@ -1516,15 +1805,15 @@ fn shared_coordinator(t: &Lab) {
         assert_eq!(plan["tasks"][0]["status"], "completed");
     }
     assert!(num(&first["dispatches"][0]["ended"]) <= num(&second["dispatches"][0]["created"]));
-    t.reject("orchestration.runStop", json!({}));
+    t.reject("orchestration.coordinatorStop", json!({}));
 }
 
 fn scoped_coordinator(t: &Lab) {
     let (c, first, second) = two_plans(t);
     let start =
         |id: &V| json!({"from":c,"expectedRun":id,"spec":"選択した計画","pollIntervalMs":60});
-    t.reject("orchestration.run", start(&first));
-    let scheduled = t.call("orchestration.run", start(&second));
+    t.reject("orchestration.coordinatorStart", start(&first));
+    let scheduled = t.call("orchestration.coordinatorStart", start(&second));
     assert_eq!(scheduled["run"], second);
     wait_plan(t, &second);
     assert_eq!(scheduler_state(t, &scheduled["runId"]), "completed");
@@ -1543,7 +1832,7 @@ fn joining_coordinator(t: &Lab) {
         json!({"run":first,"body":"保留"}),
     );
     let start = t.call(
-        "orchestration.run",
+        "orchestration.coordinatorStart",
         json!({"spec":"追加を待つ","pollIntervalMs":60}),
     );
     let other = t.call(
@@ -1563,7 +1852,7 @@ fn joining_coordinator(t: &Lab) {
     for id in [&first, &other] {
         assert_eq!(show(id)["run"]["status"], "running");
     }
-    let stopped = t.call("orchestration.runStop", json!({}));
+    let stopped = t.call("orchestration.coordinatorStop", json!({}));
     assert_eq!(start["runId"], stopped["runId"]);
     assert_eq!(scheduler_state(t, &start["runId"]), "failed");
     for id in [&first, &other] {
@@ -1597,7 +1886,7 @@ fn idle_plan_terminals(t: &Lab) {
         t.call("orchestration.taskCreate", json!({"run":run,"spec":spec}));
     }
     t.call(
-        "orchestration.run",
+        "orchestration.coordinatorStart",
         json!({"from":c,"spec":"開始","maxConcurrent":2,"pollIntervalMs":100}),
     );
     let report = wait_plan(t, &run);
@@ -1618,7 +1907,7 @@ fn plan_process_exit(t: &Lab) {
     )["item"]
         .take();
     t.call(
-        "orchestration.run",
+        "orchestration.coordinatorStart",
         json!({"from":c,"spec":"開始","pollIntervalMs":100}),
     );
     let mut ids = vec![];
@@ -1674,7 +1963,7 @@ fn worker_operator_close(t: &Lab) {
         json!({"run":run,"spec":"端末終了の検証"}),
     );
     t.call(
-        "orchestration.run",
+        "orchestration.coordinatorStart",
         json!({"from":c,"spec":"開始","pollIntervalMs":100}),
     );
     let w = t.wait_for(&c, "chats", |w| {
@@ -1722,7 +2011,7 @@ fn worker_operator_close(t: &Lab) {
         );
     }
     t.call(
-        "orchestration.run",
+        "orchestration.coordinatorStart",
         json!({"from":c,"spec":"所有者が再開","pollIntervalMs":100}),
     );
     let next = t.wait_for(&c, "chats", |r| {
@@ -1752,10 +2041,10 @@ fn live_plan_handover(t: &Lab) {
     let marker = t.root.join("release-reply");
     t.call(
         "orchestration.taskCreate",
-        json!({"run":run,"spec":format!("外から報告の検証\n{}",marker.display())}),
+        json!({"run":run,"spec":format!("ホーム移行後に完了報告\n{}",marker.display())}),
     );
     t.call(
-        "orchestration.run",
+        "orchestration.coordinatorStart",
         json!({"from":c,"spec":"開始","pollIntervalMs":100}),
     );
     let w = t.wait_for(&c, "chats", |w| {
@@ -1813,7 +2102,7 @@ fn plan_base_drift(t: &Lab) {
         json!({"run":run,"spec":"先に調べる\nallow-stale-base: true"}),
     );
     t.call(
-        "orchestration.run",
+        "orchestration.coordinatorStart",
         json!({"from":c,"spec":"開始","worktree":t.repo,"pollIntervalMs":100}),
     );
     let report = until(|| {
@@ -1849,7 +2138,7 @@ fn plan_base_drift(t: &Lab) {
     )["item"]
         .take();
     t.call(
-        "orchestration.run",
+        "orchestration.coordinatorStart",
         json!({"from":c,"spec":"開始","worktree":t.repo,"pollIntervalMs":100}),
     );
     until(|| {
@@ -2318,16 +2607,31 @@ fn placed_worker_retry_and_dock(t: &Lab) {
     ] {
         t.reject(op, bad);
     }
-    assert_eq!(
-        t.call("orchestration.runList", json!({}))["runs"],
-        json!([])
-    );
+    let after = t.call("orchestration.runList", json!({}));
+    assert_eq!(rows(&after["runs"]).len(), 1);
+    assert_eq!(after["runs"][0]["id"], "run_legacy_local");
+    assert_eq!(after["runs"][0]["legacy"], 1);
     let first=t.call(op,json!({"from":c,"spec":"場所の確認","worktree":"new-child","name":"verify-a","baseBranch":"frozen","displayName":"点検","agent":"codex","effort":"medium","model":"sample","setup":"skip","timeoutMs":10000}));
     let wid = &first["chat"];
     let did = &first["localDispatchId"];
     let (_, worker) = t.reply(wid, "場所の確認");
     assert_eq!(first["state"], "ready");
     assert_eq!(worker["title"], "点検");
+    let read = t.call(
+        "orchestration.workerShow",
+        json!({"dispatch":first["dispatchId"]}),
+    );
+    let opts = &read["worker"]["startOptions"];
+    assert_eq!(opts["worktree"], "new-child");
+    assert_eq!(opts["name"], "verify-a");
+    assert_eq!(opts["baseBranch"], "frozen");
+    assert_eq!(opts["timeoutMs"], 10000);
+    assert_eq!(opts["setup"], "skip");
+    assert_eq!(opts["setupSource"], "explicit_request");
+    assert_eq!(opts["launch"]["requested"]["model"], "sample");
+    assert_eq!(opts["launch"]["effective"]["effort"], "medium");
+    assert_eq!(opts["runtime"]["model"], "observed-test-model");
+    assert_eq!(read["worker"]["effects"][3]["state"], "accepted");
     assert_eq!(
         t.run("git", &["-C", text(&worker["cwd"]), "rev-parse", "HEAD"]),
         start
@@ -2525,6 +2829,28 @@ fn automation_destinations_and_prechecks(t: &Lab) {
     );
 }
 
+fn completed_worker_asks_parent(t: &Lab) {
+    let parent = t.parent("完了後の受け手");
+    let start = t.call(
+        "orchestration.workerStart",
+        json!({"from":parent,"spec":"完了後の質問","worktree":"current"}),
+    );
+    let child = &start["chat"];
+    t.reply(child, "完了後に質問を送信");
+    let id = &start["dispatchId"];
+    let show = t.call("orchestration.workerShow", json!({"dispatch":id}));
+    assert_eq!(show["state"], "reported");
+    let db = t.db();
+    let count:i64=db.query_row("SELECT count(*) FROM messages WHERE chat=? AND source=? AND purpose='question' AND mail_body=? AND mail_dispatch=?",
+        [text(&parent),text(child),"完了後の相談",text(id)],|r|r.get(0)).unwrap();
+    assert_eq!(count, 1);
+    // Without the CLI's own local identity an explicit address grants no right to take mail.
+    t.reject(
+        "orchestration.check",
+        json!({"terminal":format!("orca_session_id:{}", text(child)),"peek":true}),
+    );
+}
+
 fn worker_asks_creator(t: &Lab) {
     let parent = t.parent("質問の受け手");
     let start = t.call(
@@ -2547,6 +2873,66 @@ fn worker_asks_creator(t: &Lab) {
         "reported"
     );
 }
+fn same_worker_followup(t: &Lab) {
+    let cid = t.parent("追記照合");
+    t.send(&cid, "Workerを提案");
+    let (s, _) = t.reply(&cid, "Workerを提案");
+    let r = find(&s["requests"], "chat", &cid);
+    let worker = t.call("worker.start", json!({"item":r["item"],"request":r["id"]}));
+    let w = &worker["chat"];
+    let (_, before) = t.reply(w, "リポジトリ");
+    t.reply(&cid, "リポジトリ");
+    t.send(&cid, "前の担当への追記");
+    let (_, after) = t.reply(w, "同じ仕事を追加確認");
+    assert_eq!(after["session"], before["session"]);
+    t.reply(&cid, "同じ仕事を追加確認");
+    t.send(&cid, "以後の質問方法を変更");
+    t.reply(&cid, "設定を保存しました");
+    t.send(&cid, "本人作業に変更後の案内");
+    let (s, _) = t.reply(&cid, "担当の終了を考慮");
+    assert_eq!(
+        rows(&s["chats"])
+            .iter()
+            .filter(|r| r["parent"] == cid)
+            .count(),
+        1
+    );
+}
+
+fn owner_turn_choices(t: &Lab) {
+    let c = t.bot("質問確認係");
+    let choices = t.call("bots.agentChoices", json!({}));
+    assert_eq!(choices["defaultAgent"], "claude");
+    assert_eq!(choices["agents"][0], "claude");
+    assert_eq!(choices["newChatAgents"][2], json!({"agent":"antigravity"}));
+    assert!(choices["unavailable"].get("codex").is_none());
+    let offer = t.call("bots.agentChoices", json!({"proposedName":" 質問確認係 "}));
+    assert_eq!(
+        offer,
+        json!({"agents":[],"offer":{"nameTaken":true,"botsEnabled":true,"accountReady":false}})
+    );
+    t.send(&c, "以後の質問方法を変更");
+    t.reply(&c, "設定を保存しました");
+    let address = format!("orca_session_id:{}", text(&c));
+    let live = t.call("orchestration.partyOpen", json!({"address":address}));
+    assert_eq!(live["location"]["kind"], "chat");
+    assert_eq!(live["location"]["sessionId"], c);
+    assert!(live["terminal"].is_string());
+    assert_eq!(
+        t.call(
+            "orchestration.partyLocation",
+            json!({"address":live["terminal"]})
+        )["location"]["kind"],
+        "terminal"
+    );
+    t.send(&c, "質問方法の適用確認");
+    t.reply(&c, "次回に適用済み");
+    t.send(&c, "質問方法を既定に戻す");
+    t.reply(&c, "既定に戻しました");
+    t.send(&c, "既定の質問方法を確認");
+    t.reply(&c, "既定の方法に戻りました");
+}
+
 fn agent_takes_mail(t: &Lab) {
     let parent = t.bot("返信係");
     let sender = t.bot("照会係");
@@ -2835,7 +3221,7 @@ fn worker_lifecycle_gate(t: &Lab) {
     )["item"]
         .take();
     t.call(
-        "orchestration.run",
+        "orchestration.coordinatorStart",
         json!({"from":c,"spec":"開始","pollIntervalMs":100}),
     );
     let show = || t.call("orchestration.runShow", json!({"run":run}));
@@ -2880,6 +3266,220 @@ fn worker_lifecycle_gate(t: &Lab) {
             .iter()
             .filter(|m| m["role"] == "report")
             .count(),
+        1
+    );
+}
+fn worker_rejected_before_ready(t: &Lab) {
+    let c = t.parent("受付の照合");
+    let w = t.call(
+        "orchestration.workerStart",
+        json!({"from":c,"spec":"試験用の起動受付拒否","worktree":"current","agent":"codex"}),
+    );
+    assert_ne!(w["state"], "ready", "{w}");
+    assert!(w["launch"]["effective"]["model"].is_null());
+    assert_eq!(w["keepOpenByDefault"], false);
+    t.wait_for(&w["chat"], "messages", |m| {
+        m["delivery"] == "failed" && text(&m["error"]).contains("probe start refused")
+    });
+    let ready: Option<i64> = t
+        .db()
+        .query_row(
+            "SELECT ready FROM dispatches WHERE worker=?",
+            [text(&w["chat"])],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(ready.is_none());
+}
+fn worker_no_report(t: &Lab) {
+    let c = t.parent("完了の確認");
+    let w = t.call(
+        "orchestration.workerStart",
+        json!({"from":c,"spec":"完了手続を省略","worktree":"current","agent":"codex"}),
+    );
+    let d = &w["dispatchId"];
+    let start = std::time::Instant::now();
+    t.reply(&w["chat"], "終わりました");
+    let r = t.wait_for(&c, "messages", |m| {
+        m["source"] == w["chat"] && m["purpose"] == "worker_stopped"
+    });
+    assert!(start.elapsed() >= std::time::Duration::from_millis(1100));
+    assert!(text(&r["body"]).contains("終わりました"));
+    let shown = t.call("orchestration.workerShow", json!({"dispatch":d}));
+    assert_eq!(shown["worker"]["state"], "ready", "{shown}");
+    assert_eq!(shown["worker"]["stage"], "input_accepted");
+    assert_eq!(shown["worker"]["effects"], w["effects"]);
+    assert!(shown["worker"]["report"].is_null());
+    let count = |kind: &str| {
+        t.db()
+            .query_row(
+                "SELECT count(*) FROM messages WHERE chat=? AND source=? AND mail_type=?",
+                [text(&c), text(&w["chat"]), kind],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    t.call("runtime.recovery", json!({}));
+    assert_eq!(count("escalation"), 1);
+    assert_eq!(count("worker_done"), 0);
+    t.send(&w["chat"], "再開して報告");
+    t.wait_for(&c, "messages", |m| {
+        m["source"] == w["chat"] && m["role"] == "report"
+    });
+    assert_eq!(count("worker_done"), 1);
+    assert_eq!(count("escalation"), 1);
+}
+fn worker_waits_requested_budget(t: &Lab) {
+    let c = t.parent("受領確認の遅延");
+    let w=t.call("orchestration.workerStart",json!({"from":c,"spec":"試験用の遅れた受付","worktree":"current","agent":"codex","timeoutMs":5200}));
+    assert_eq!(w["state"], "ready", "{w}");
+    assert_eq!(w["effects"][3]["state"], "accepted");
+    t.reply(&w["chat"], "終わりました");
+}
+fn worker_late_start(t: &Lab) {
+    let c = t.parent("受領確認の遅延");
+    let w = t.call(
+        "orchestration.workerStart",
+        json!({"from":c,"spec":"試験用の遅れた受付","worktree":"current","agent":"codex","timeoutMs":1500}),
+    );
+    assert_eq!(w["state"], "outcome_unknown", "{w}");
+    let d = &w["dispatchId"];
+    let show = || t.call("orchestration.workerShow", json!({"dispatch":d}));
+    let pending = show();
+    assert_eq!(pending["worker"]["state"], "start_unknown", "{pending}");
+    assert_eq!(pending["dispatch"]["status"], "pending");
+    assert_eq!(pending["worker"]["effects"], w["effects"]);
+    assert_eq!(pending["dispatch"]["hostScope"]["kind"], "local");
+    assert_eq!(w["mode"]["mode"], "structured");
+    assert_eq!(w["mode"]["reason"], "chat_lineage");
+    assert_eq!(w["residualResources"], json!([w["effects"][2]]));
+    assert_eq!(w["residualResources"][0]["surface"], "background");
+    let read = t.call("orchestration.workerRead", json!({"dispatch":d}));
+    let task = &read["transcript"]["messages"][0];
+    let source = &task["from"];
+    assert_eq!(source["senders"][0]["party"]["orcaSessionId"], c);
+    assert_eq!(source["senders"][0]["name"], "受領確認の遅延");
+    assert_eq!(source["orchestration"]["dispatchId"], *d);
+    let brief = t.call("orchestration.brief", json!({"dispatch":d}));
+    assert_eq!(task["blocks"][0]["text"], brief["preamble"]);
+    assert!(
+        pending["worker"]["effects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["kind"] != "dispatch_input")
+    );
+    t.reply(&w["chat"], "終わりました");
+    let res = show();
+    assert_eq!(res["worker"]["state"], "ready", "{res}");
+    assert_eq!(res["dispatch"]["status"], "dispatched");
+    assert_eq!(res["worker"]["stage"], "input_accepted");
+    assert!(res["worker"]["lastError"].is_null());
+    assert_eq!(res["worker"]["effects"][0]["action"], "reused");
+    assert_eq!(res["worker"]["effects"][1]["state"], "not_applicable");
+    assert_eq!(res["worker"]["effects"][2]["action"], "created");
+    assert_eq!(res["worker"]["effects"], w["effects"]);
+    let saved_options = &res["worker"]["startOptions"];
+    assert_eq!(saved_options["timeoutMs"], 1500);
+    assert_eq!(saved_options["setupSource"], "existing_worktree");
+    assert_eq!(saved_options["worktree"], "current");
+    assert_eq!(saved_options["mode"], w["mode"]);
+    assert_eq!(saved_options["launch"], w["launch"]);
+    assert_eq!(
+        saved_options["runtime"],
+        json!({"source":"admitted","model":"observed-test-model"})
+    );
+    assert!(pending["worker"]["startOptions"]["runtime"].is_null());
+    assert_eq!(w["residualResources"], res["worker"]["residualResources"]);
+    let saved = t.call("orchestration.workerRetain", json!({"dispatch":d}));
+    assert_eq!(saved["reason"], "user_requested");
+    assert!(saved["archive"].is_null());
+    t.reject("orchestration.workerRelease", json!({"dispatch":d}));
+    t.call("orchestration.workerStop", json!({"dispatch":d}));
+    let done = t.call("orchestration.workerRelease", json!({"dispatch":d}));
+    assert_eq!(done["state"], "released", "{done}");
+    assert_eq!(done["archive"]["status"], "captured");
+    assert_eq!(
+        t.call("orchestration.workerRelease", json!({"dispatch":d}))["state"],
+        "already_released"
+    );
+    assert_eq!(
+        t.db()
+            .query_row(
+                "SELECT count(*) FROM messages WHERE chat=? AND purpose='worker'",
+                [text(&w["chat"])],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        1
+    );
+}
+fn worker_unconfirmed_start(t: &Lab) {
+    let c = t.parent("受領前の切断");
+    let w = t.call(
+        "orchestration.workerStart",
+        json!({"from":c,"spec":"試験用の受付前切断","worktree":"current","agent":"codex"}),
+    );
+    let d = &w["dispatchId"];
+    assert_eq!(w["state"], "outcome_unknown", "{w}");
+    assert_eq!(w["stage"], "dispatch_input");
+    assert_eq!(w["failedStage"], "dispatch_input");
+    assert!(text(&w["lastError"]).contains("二重実行"));
+    let saved = t.call("orchestration.workerShow", json!({"dispatch":d}));
+    assert_eq!(saved["worker"]["state"], "start_unknown", "{saved}");
+    assert!(saved["worker"]["endedAt"].is_null());
+    t.reject(
+        "orchestration.workerStart",
+        json!({"from":c,"task":w["taskId"],"retryOf":d,"agent":"codex"}),
+    );
+    let stop = t.call("orchestration.workerAbandon", json!({"dispatch":d}));
+    assert_eq!(stop["alreadySettled"], false);
+    assert_eq!(stop["mutation"]["replayed"], false);
+    assert_eq!(stop["residualResources"], w["residualResources"]);
+    let result = || {
+        t.call(
+            "orchestration.workerDockResult",
+            json!({"party":c,"dispatch":d}),
+        )
+    };
+    let stamp = result()["settlement"].clone();
+    assert!(text(&stamp).starts_with("abandoned:"));
+    for (sent, ack, expected) in [
+        (json!("stopped:old"), true, false),
+        (stamp.clone(), true, true),
+        (stamp.clone(), false, false),
+    ] {
+        t.call("orchestration.workerDockAcknowledge",json!({"party":c,"settlements":[{"dispatchId":d,"settlement":sent}],"acknowledged":ack}));
+        assert_eq!(result()["acknowledged"], expected);
+    }
+    let key = &w["mutation"]["requestId"];
+    assert_eq!(w["mutation"]["replayed"], false);
+    let request = json!({"from":c,"spec":"試験用の受付前切断","worktree":"current","agent":"codex","retryRequest":key});
+    let op = "orchestration.workerStart";
+    let mut expected = w.clone();
+    expected["mutation"]["replayed"] = json!(true);
+    // The dispatch has been abandoned since its original launch.
+    assert_eq!(t.call(op, request.clone()), expected);
+    assert_eq!(
+        t.call("orchestration.requestShow", json!({"request":key}))["receipt"],
+        w
+    );
+    t.reject(op, merge(request.clone(), json!({"spec":"別の仕事"})));
+    t.reject(
+        op,
+        merge(request.clone(), json!({"retryRequest":"missing"})),
+    );
+    let db = t.db();
+    db.execute(
+        "UPDATE mutations SET receipt=NULL,presented=0 WHERE request_id=?",
+        [text(key)],
+    )
+    .unwrap();
+    t.reject(op, request);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM dispatches", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
         1
     );
 }
@@ -2957,6 +3557,35 @@ fn worker_lifecycle_receipts(t: &Lab) {
             json!({"taskId":task,"dispatchId":d,"outcome":"succeeded"}),
         ),
     );
+}
+
+fn standalone_project_automation(t: &Lab) {
+    let id=t.call("automation.create",json!({"name":"Project","prompt":"report project status","workspace":t.repo,"agentId":"codex","workspaceMode":"existing","launchSetupPatch":{"choices":{"permissionMode":"ask"}},"rrule":"FREQ=DAILY;BYHOUR=9","dtstart":1,"enabled":false,"destination":{"selector":{"kind":"self"}}}))["job"].take();
+    let chat = t.call("automation.runNow", json!({"id":id.to_string()}))["chat"].take();
+    let result = t.wait_for(&chat, "executions", |e| {
+        e["delivery"] == "sent" && e["job"] == id
+    });
+    assert_eq!(t.snapshot()["bots"], json!([]));
+    assert!(
+        text(&result["project_reply"]).contains("report project status"),
+        "{result}"
+    );
+    let cwd: String = t
+        .db()
+        .query_row("SELECT cwd FROM chats WHERE id=?", [text(&chat)], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(json!(cwd), json!(t.repo));
+    let mode: String = t
+        .db()
+        .query_row(
+            "SELECT value FROM settings WHERE name='chat.permission/'||?",
+            [text(&chat)],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(mode, "ask");
 }
 
 fn scheduled_workspace_choices(t: &Lab) {

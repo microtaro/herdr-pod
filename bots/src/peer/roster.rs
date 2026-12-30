@@ -85,7 +85,12 @@ pub fn edit(db: &Store, id: &str, local: &[String], p: &V, parent: Option<&str>)
             "同じ名前のボットがいます。名前を変更してください"
         );
     }
-    let after=db.one("SELECT ifnull(max(sequence),0) AS n FROM messages WHERE chat IN (SELECT id FROM chats WHERE room=?)",[id])?.n("n");
+    let after = db
+        .one(
+            "SELECT ifnull(max(sequence),0) AS n FROM room_order WHERE room=?",
+            [id],
+        )?
+        .n("n");
     for m in &mut roster {
         ensure!(
             names.insert(mentions::fold(m.s("name"))),
