@@ -1,7 +1,10 @@
 //! List models only when a picker opens, on the host that would run the agent.
 //! No chat, prompt, tool request or settings change is needed for discovery.
 use super::*;
-use std::{io::Read, sync::mpsc};
+use std::{
+    io::Read,
+    sync::{Mutex, mpsc},
+};
 
 const LIMIT: u64 = 8 * 1024 * 1024;
 const MAX_ROWS: usize = 1024;
@@ -10,9 +13,244 @@ const TIMEOUT: Duration = Duration::from_secs(12);
 #[derive(Default)]
 struct Models(Vec<V>);
 
+struct RecentList {
+    directory: PathBuf,
+    agent: &'static str,
+    at: Instant,
+    models: Vec<V>,
+}
+impl RecentList {
+    fn matches(&self, directory: &Path, agent: &str) -> bool {
+        self.directory == directory
+            && self.agent == agent
+            && self.at.elapsed() < Duration::from_secs(300)
+    }
+    fn model(&self, id: &str) -> Option<&V> {
+        self.models.iter().find(|m| {
+            if id.is_empty() {
+                m.yes("isDefault")
+            } else {
+                m["id"] == id
+            }
+        })
+    }
+}
+static RECENT: Mutex<Vec<RecentList>> = Mutex::new(Vec::new());
+
+pub(super) fn remember(directory: &Path, agent: &'static str, models: &[V]) {
+    if let Ok(mut lists) = RECENT.lock() {
+        lists.retain(|l| {
+            l.at.elapsed() < Duration::from_secs(300)
+                && (l.directory != directory || l.agent != agent)
+        });
+        if lists.len() >= 32 {
+            lists.remove(0);
+        }
+        if !models.is_empty() {
+            lists.push(RecentList {
+                directory: directory.to_owned(),
+                agent,
+                at: Instant::now(),
+                models: models.to_vec(),
+            });
+        }
+    }
+}
+
+pub(super) fn require_current(
+    directory: &Path, agent: &str, model: &str, effort: &str, tier: &V,
+) -> Result<()> {
+    let lists = RECENT.lock().map_err(|_| anyhow!("モデル一覧を確認できません"))?;
+    let list = lists.iter().find(|l| l.matches(directory, agent))
+        .context("実行先のモデル一覧を取得してからもう一度選んでください")?;
+    validate_choice(list, model, true, effort, tier)?;
+    if !effort.is_empty() && !(agent == "codex" && effort == "none") {
+        ensure!(list.model(model).is_some_and(|row| row["efforts"].is_array()),
+            "このモデルで指定できる推論量を確認できません");
+    }
+    Ok(())
+}
+
+pub(super) fn require_catalog_choice(
+    directory: &Path,
+    agent: &str,
+    model: &str,
+    changed_model: bool,
+    effort: &str,
+    tier: &V,
+) -> Result<()> {
+    let Ok(lists) = RECENT.lock() else {
+        return Ok(());
+    };
+    let Some(list) = lists.iter().find(|l| l.matches(directory, agent)) else {
+        return Ok(());
+    };
+    validate_choice(list, model, changed_model, effort, tier)
+}
+
+fn validate_choice(list: &RecentList, model: &str, changed_model: bool, effort: &str, tier: &V) -> Result<()> {
+    let agent = list.agent;
+    let row = list.model(model);
+    if changed_model && !model.is_empty() && row.is_none() {
+        if let Some(match_label) = list
+            .models
+            .iter()
+            .find(|m| m.s("label").eq_ignore_ascii_case(model))
+        {
+            bail!("モデル ID {} を使ってください", match_label.s("id"));
+        }
+        bail!("この実行先の一覧にないモデルです");
+    }
+    if !effort.is_empty()
+        && !(agent == "codex" && effort == "none")
+        && let Some(levels) = row.and_then(|m| m["efforts"].as_array())
+    {
+        ensure!(
+            levels.iter().any(|level| level == effort),
+            "このモデルで指定できる推論量を選んでください"
+        );
+    }
+    if let Some(tier) = tier.as_str()
+        && let Some(row) = row
+    {
+        ensure!(
+            codex_tier(&list.models, row, tier, "") == tier,
+            "このモデルで使える速度設定を選んでください"
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn keep_effort(directory: &Path, agent: &str, model: &str, effort: &str) -> bool {
+    if agent == "agy" {
+        return effort.is_empty();
+    }
+    if agent == "codex" && effort == "none" {
+        return true;
+    }
+    RECENT.lock().ok().is_none_or(|lists| {
+        lists
+            .iter()
+            .find(|l| l.matches(directory, agent))
+            .and_then(|l| l.model(model))
+            .and_then(|row| row["efforts"].as_array())
+            .is_none_or(|levels| levels.iter().any(|level| level == effort))
+    })
+}
+
+pub(super) fn fast_tier(directory: &Path, model: &str) -> String {
+    let recent = RECENT.lock().ok().and_then(|lists| {
+        lists
+            .iter()
+            .find(|list| list.matches(directory, "codex"))
+            .and_then(|list| list.model(model))
+            .and_then(|row| row["fastTier"].as_str())
+            .map(str::to_owned)
+    });
+    recent.unwrap_or_else(|| "fast".to_owned())
+}
+
+pub(super) fn default_launch(directory: &Path, agent: &str) -> Option<(String, Option<String>)> {
+    let lists = RECENT.lock().ok()?;
+    let list = lists.iter().find(|l| l.matches(directory, agent))?;
+    let row = list.model("")?;
+    Some((
+        row.s("id").to_owned(),
+        row["declaredDefaultEffort"].as_str().map(str::to_owned),
+    ))
+}
+
+pub(crate) fn valid_model(model: &str) -> bool {
+    model.len() <= 160
+        && model == model.trim()
+        && !model.starts_with('-')
+        && !model.eq_ignore_ascii_case("default")
+        && !model.chars().any(char::is_control)
+}
+
 pub(crate) fn valid_effort(agent: &str, effort: &str) -> bool {
     matches!(effort, "" | "low" | "medium" | "high" | "xhigh" | "max")
-        || (agent == "codex" && matches!(effort, "minimal" | "ultra" | "persistent"))
+        || (agent == "codex" && option_id(effort))
+}
+
+fn option_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && !value.starts_with('-')
+        && !value.eq_ignore_ascii_case("default")
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+}
+
+fn effort_rank(level: &str) -> Option<u8> {
+    match level.to_ascii_lowercase().as_str() {
+        "none" | "off" => Some(0),
+        "minimal" => Some(1),
+        "low" => Some(2),
+        "medium" => Some(3),
+        "high" => Some(4),
+        "xhigh" => Some(5),
+        "max" => Some(6),
+        "ultra" => Some(7),
+        _ => None,
+    }
+}
+
+pub(super) fn codex_effort<'a>(row: &'a V, effort: &'a str) -> Option<&'a str> {
+    if effort.is_empty() {
+        return None;
+    }
+    let Some(levels) = row["efforts"]
+        .as_array()
+        .filter(|levels| !levels.is_empty())
+    else {
+        return Some(effort);
+    };
+    if effort == "none" || levels.iter().any(|level| level == effort) {
+        return Some(effort);
+    }
+    if !matches!(effort, "ultra" | "persistent") {
+        // Unknown levels may be supported by a newer CLI.
+        let Some(ceiling) = effort_rank(effort) else {
+            return Some(effort);
+        };
+        if let Some((level, _)) = levels
+            .iter()
+            .filter_map(|level| Some((level.as_str()?, effort_rank(level.as_str()?)?)))
+            .filter(|(_, rank)| *rank <= ceiling)
+            .max_by_key(|(_, rank)| *rank)
+        {
+            return Some(level);
+        }
+    }
+    row["defaultEffort"]
+        .as_str()
+        .filter(|default| levels.iter().any(|level| level == *default))
+}
+
+pub(super) fn codex_tier<'a>(rows: &[V], row: &V, tier: &'a str, reported: &str) -> &'a str {
+    if tier == "default"
+        || row["serviceTiers"]
+            .as_array()
+            .is_none_or(|tiers| tiers.iter().any(|id| id == tier))
+        || (tier == reported
+            && !rows
+                .iter()
+                .filter_map(|r| r["serviceTiers"].as_array())
+                .flatten()
+                .any(|id| id == tier))
+    {
+        tier
+    } else {
+        "default"
+    }
+}
+
+pub(super) fn codex_rows(entries: &V) -> Vec<V> {
+    let mut models = Models::default();
+    models.codex(entries);
+    models.0
 }
 
 impl Models {
@@ -24,16 +262,20 @@ impl Models {
         };
         if agent == "codex" {
             let tiers = row.get("serviceTiers").or_else(|| row.get("service_tiers"));
-            let advertised = tiers.and_then(V::as_array).and_then(|rows| {
+            let advertised = tiers.and_then(V::as_array).map(|rows| {
                 rows.iter()
-                    .map(|r| r.s("id"))
-                    .find(|id| matches!(*id, "priority" | "fast"))
+                    .filter_map(|r| r.as_str().or_else(|| r["id"].as_str()))
+                    .filter(|id| *id == "default" || option_id(id))
+                    .collect::<Vec<_>>()
             });
             let legacy = row
                 .get("additionalSpeedTiers")
                 .or_else(|| row.get("additional_speed_tiers"));
-            if let Some(tier) = advertised {
-                model["fastTier"] = json!(tier);
+            if let Some(tiers) = advertised {
+                if let Some(tier) = tiers.iter().find(|&&id| matches!(id, "priority" | "fast")) {
+                    model["fastTier"] = json!(tier);
+                }
+                model["serviceTiers"] = json!(tiers);
             } else if tiers.is_none()
                 && legacy
                     .and_then(V::as_array)
@@ -79,17 +321,16 @@ impl Models {
                 .is_some_and(|xs| xs.iter().any(|v| v == *s))
         }) {
             model["defaultEffort"] = json!(level);
+            model["declaredDefaultEffort"] = json!(level);
         }
-        if row.yes("isDefault") {
+        if row.yes("isDefault") || row.yes("is_default") {
             model["isDefault"] = json!(true);
         }
     }
     fn add(&mut self, id: &str, label: &str) {
         let id = id.trim();
         if id.is_empty()
-            || id.len() > 160
-            || id.starts_with('-')
-            || id.chars().any(char::is_control)
+            || !valid_model(id)
             || self.0.len() >= MAX_ROWS
             || self.0.iter().any(|m| m["id"] == id)
         {
@@ -129,7 +370,10 @@ impl Models {
         }
     }
     fn agy(&mut self, line: &str) {
-        if let Some((id, name)) = line.split_once('\t') {
+        if let Some((id, name)) = line.split_once('\t')
+            && !name.trim().is_empty()
+            && !name.contains('\t')
+        {
             self.add(id, name);
         }
     }
@@ -184,6 +428,7 @@ fn read_listing(agent: &str, mut input: impl Write, out: impl Read) -> Result<Mo
     let mut seq = 1;
     let mut config = V::Null;
     let mut cursor = String::new();
+    let mut complete = !matches!(agent, "codex" | "claude" | "pi");
     match agent {
         "codex" => send(
             &mut input,
@@ -240,10 +485,14 @@ fn read_listing(agent: &str, mut input: impl Write, out: impl Read) -> Result<Mo
                     let result = &msg["result"];
                     models.codex(&result["data"]);
                     let next = result.s("nextCursor");
-                    if next.is_empty() || next == cursor || seq >= 12 || models.0.len() >= MAX_ROWS
-                    {
+                    if next.is_empty() {
+                        complete = true;
                         break;
                     }
+                    ensure!(
+                        next != cursor && seq < 12 && models.0.len() < MAX_ROWS,
+                        "Codex のモデル一覧は途中までしか取得できませんでした"
+                    );
                     cursor = next.to_owned();
                     params["cursor"] = json!(next);
                 }
@@ -258,6 +507,7 @@ fn read_listing(agent: &str, mut input: impl Write, out: impl Read) -> Result<Mo
                     && msg["response"]["request_id"] == "pod-list" =>
             {
                 models.claude(&msg["response"]["response"]["models"]);
+                complete = msg["response"]["response"]["models"].is_array();
                 break;
             }
             "pi" if msg["command"] == "get_available_models" => {
@@ -269,11 +519,13 @@ fn read_listing(agent: &str, mut input: impl Write, out: impl Read) -> Result<Mo
                         );
                     }
                 }
+                complete = msg["data"]["models"].is_array();
                 break;
             }
             _ => {}
         }
     }
+    ensure!(complete, "モデル一覧は途中までしか取得できませんでした");
     if agent == "codex" {
         apply_defaults(&mut models, agent, &config);
     }
@@ -360,23 +612,44 @@ fn cache(agent: &str) -> Result<Models> {
     Ok(models)
 }
 
-pub fn list(db: &Store, agent: &str) -> Result<V> {
+pub(super) fn cached_codex_rows() -> Vec<V> {
+    cache("codex").unwrap_or_default().0
+}
+
+pub fn list(db: &Store, p: &V) -> Result<V> {
+    let name = p.field("agent", 80)?;
     let agent = *agents::ALL
         .iter()
-        .find(|a| **a == agent)
+        .find(|a| **a == name)
         .context("Agent を確認してください")?;
+    let directory = if let Some(id) = p["chat"].as_str() {
+        let chat = db.chat(id)?;
+        if let Some(bot) = p.get("bot") {
+            ensure!(
+                chat["bot"] == *bot,
+                "モデルを調べる会話を選び直してください"
+            );
+        }
+        PathBuf::from(chat.s("cwd"))
+    } else if let Some(id) = p["bot"].as_str() {
+        PathBuf::from(db.bot(id)?.s("home"))
+    } else {
+        db.root.clone()
+    };
     let Some(exe) = platform::program(agents::launch(agent).0) else {
         return Ok(json!({"source":"missing","models":[]}));
     };
-    let mut listed = probe(&db.root, agent, &exe).unwrap_or_default();
+    let mut listed = probe(&directory, agent, &exe).unwrap_or_default();
     if agent == "claude"
         && let Some(config) = claude_defaults()
     {
         apply_defaults(&mut listed, agent, &config);
     }
     if !listed.0.is_empty() {
+        remember(&directory, agent, &listed.0);
         return Ok(json!({"source":"cli","models":listed.0}));
     }
+    remember(&directory, agent, &[]);
     let cached = cache(agent).unwrap_or_default();
     let source = if cached.0.is_empty() {
         "unavailable"
@@ -389,6 +662,34 @@ pub fn list(db: &Store, agent: &str) -> Result<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_dispatch_leaves_unknown_effort_and_reconciles_known_capabilities() {
+        let rows = codex_rows(&json!([
+            {"model":"normal","supportedReasoningEfforts":["medium","high"],"defaultReasoningEffort":"medium",
+             "serviceTiers":[{"id":"priority"}]},
+            {"model":"without-default","supportedReasoningEfforts":["high"],"serviceTiers":[]},
+            {"model":"legacy"}
+        ]));
+        assert_eq!(codex_effort(&rows[0], ""), None);
+        assert_eq!(codex_effort(&rows[0], "none"), Some("none"));
+        assert_eq!(codex_effort(&rows[0], "high"), Some("high"));
+        assert_eq!(codex_effort(&rows[0], "xhigh"), Some("high"));
+        assert_eq!(codex_effort(&rows[0], "low"), Some("medium"));
+        assert_eq!(codex_effort(&rows[0], "ultra"), Some("medium"));
+        assert_eq!(codex_effort(&rows[0], "persistent"), Some("medium"));
+        assert_eq!(codex_effort(&rows[0], "new-level"), Some("new-level"));
+        assert_eq!(codex_effort(&rows[1], "low"), None);
+        assert_eq!(codex_effort(&rows[2], "low"), Some("low"));
+        assert_eq!(codex_effort(&json!({"efforts":[]}), "low"), Some("low"));
+        assert_eq!(codex_tier(&rows, &rows[0], "priority", ""), "priority");
+        assert_eq!(
+            codex_tier(&rows, &rows[1], "priority", "priority"),
+            "default"
+        );
+        assert_eq!(codex_tier(&rows, &rows[1], "fast", "fast"), "fast");
+        assert_eq!(codex_tier(&rows, &rows[2], "fast", ""), "fast");
+    }
 
     #[test]
     fn effort_choices_follow_the_model_and_ignore_hidden_or_duplicate_entries() {

@@ -1,9 +1,29 @@
 use super::*;
 pub(super) mod changes;
+pub(crate) mod composer;
+pub(crate) mod chat_goal;
+pub(crate) mod offers;
 const CHAT_ROWS:&str="SELECT c.*, (SELECT placement FROM dispatches WHERE worker=c.id ORDER BY id DESC LIMIT 1) AS workerPlacement, (SELECT due FROM continuations WHERE chat=c.id) AS resume_at, (SELECT MAX(id) FROM messages WHERE chat=c.id) AS latest,
  (SELECT value FROM settings WHERE name='chat.permission/'||c.id) AS permission_choice,
+ (SELECT value FROM settings WHERE name='chat.target/'||c.id) AS staged_target,
  (SELECT value FROM settings WHERE name='chat.speed/'||c.id) AS service_tier,
+ CASE WHEN c.kind='home' AND EXISTS(SELECT 1 FROM settings WHERE name IN ('chat.switch/'||c.id,'chat.blockedSwitch/'||c.id))
+      THEN (SELECT agent FROM bots WHERE id=c.bot) END AS pending_agent,
+ (SELECT json_extract(value,'$.permission') FROM settings
+    WHERE name IN ('chat.switch/'||c.id,'chat.blockedSwitch/'||c.id) AND json_valid(value)) AS switch_permission,
  (SELECT created FROM messages WHERE chat=c.id ORDER BY id DESC LIMIT 1) AS latest_at,
+ CASE WHEN c.room IS NULL
+      THEN EXISTS(SELECT 1 FROM dispatches d WHERE d.parent=c.id AND d.state IN ('running','waiting')
+         AND d.worker IS NOT NULL AND NOT EXISTS(SELECT 1 FROM worker_rest w WHERE w.dispatch=d.id)) END AS sidebarWorkerLive,
+ CASE WHEN c.room IS NULL
+      THEN EXISTS(SELECT 1 FROM dispatches d WHERE d.parent=c.id AND d.state IN ('running','waiting')) END AS sidebarWorkerPending,
+ CASE WHEN c.room IS NULL AND c.kind='chat'
+      THEN (SELECT MAX(finished) FROM messages m WHERE m.chat=c.id AND m.delivery IN ('sent','failed')) END AS sidebarTurnEnded,
+ CASE WHEN c.room IS NULL AND c.kind='chat' THEN
+     (SELECT CASE WHEN COUNT(*)=0 THEN -1 WHEN COUNT(d.ended)<COUNT(*) THEN 0 ELSE MAX(d.ended) END
+      FROM dispatches d WHERE d.parent=c.id AND d.state NOT IN ('running','waiting')) END AS sidebarWorkerEnded,
+ (SELECT delivery='failed' AND manual_stop=0 AND (lower(error) LIKE '%login%' OR lower(error) LIKE '%sign in%' OR error LIKE '%ログイン%' OR error LIKE '%サインイン%')
+      FROM messages WHERE chat=c.id AND delivery!='saved' ORDER BY id DESC LIMIT 1) AS loginRequired,
  (SELECT CASE WHEN manual_stop=1 AND delivery='failed' THEN 'stopped' ELSE delivery END FROM messages WHERE chat=c.id AND delivery!='saved' ORDER BY id DESC LIMIT 1) AS last_delivery,
  (SELECT CASE WHEN m.delivery IN ('sent','failed') AND m.manual_stop=0 AND m.purpose NOT IN ('look','tidy','checkback','remote','question')
              AND (m.delivery='failed' OR (
@@ -12,15 +32,25 @@ const CHAT_ROWS:&str="SELECT c.*, (SELECT placement FROM dispatches WHERE worker
              AND (m.delivery='failed' OR coalesce(m.error,'')='')
              THEN m.id || ':' || CASE WHEN m.role='automation' THEN 'automation' ELSE c.kind END END
    FROM messages m WHERE m.chat=c.id AND m.delivery!='saved' ORDER BY m.id DESC LIMIT 1) AS result_key,
- (SELECT COUNT(*) FROM messages WHERE chat=c.id AND id>c.seen AND role IN ('agent','peer','report','answer','failure')) + (SELECT count(*) FROM peer_questions q JOIN messages pm ON pm.id=q.post WHERE q.unread=1 AND pm.chat=c.id) AS unread,
+ (SELECT COUNT(*) FROM chat_messages WHERE chat=c.id AND id>c.seen AND role IN ('agent','peer','report','answer','failure')) + (SELECT count(*) FROM peer_questions q JOIN messages pm ON pm.id=q.post JOIN chats sender ON sender.id=pm.chat
+    WHERE q.unread=1 AND ((c.room IS NULL AND sender.id=c.id) OR
+        (sender.room=c.room AND c.id=(SELECT id FROM chats visible WHERE visible.room=c.room
+            AND visible.closed=0 ORDER BY visible.seat,visible.rowid LIMIT 1)))) AS unread,
  (SELECT COUNT(*) FROM messages WHERE chat=c.id AND delivery='running') AS running,
- (SELECT COUNT(*) FROM messages WHERE chat=c.id AND delivery='queued') AS queued FROM chats c";
-const PENDING_ROWS: &str = "SELECT id,chat,source,root,item,body,purpose,created,delivery FROM messages WHERE role='peer' AND outcome='' AND delivery IN ('running','queued','sent','saved') ORDER BY id DESC LIMIT 100";
+ (SELECT COUNT(*) FROM messages WHERE chat=c.id AND delivery='queued') AS queued,
+ CASE WHEN c.kind='group' THEN (SELECT id FROM messages m WHERE m.chat=c.id AND m.operation IS NOT NULL
+    AND m.delivery IN ('queued','running') AND m.manual_stop=0 AND m.root>c.stopped ORDER BY m.delivery,m.id LIMIT 1) END AS resumeMessage FROM chats c";
+const PENDING_ROWS: &str = "SELECT id,chat,source,root,item,body,purpose,created,delivery FROM chat_messages WHERE role='peer' AND outcome='' AND delivery IN ('running','queued','sent','saved') ORDER BY id DESC LIMIT 100";
 use sha2::{Digest, Sha256};
 pub struct Store {
     pub conn: Connection,
+    pub(super) database: Option<(u64, u64)>,
     // Only directories newly reserved by this write transaction are disposable.
     reserved: std::cell::RefCell<Vec<PathBuf>>,
+    // Newly created group images are provisional until their post commits.
+    pub(super) group_files: std::cell::RefCell<Vec<PathBuf>>,
+    // Link mutations outside SQLite must be reversed on any later failure.
+    pub(super) skill_edits: std::cell::RefCell<Vec<(PathBuf, PathBuf, bool)>>,
     // The actual Run binding is filled in after insertion, before commit.
     pending_mail: std::cell::Cell<Option<i64>>,
     pub root: PathBuf,
@@ -31,7 +61,11 @@ pub struct Store {
 pub struct Effects {
     pub wake: Vec<String>,
     pub stop: Vec<V>,
+    pub closing: Vec<V>,
+    pub close_locks: Vec<std::fs::File>,
     pub launch: Vec<i64>,
+    pub mail_interrupt: Option<(i64,i64)>,
+    pub link_dispatch: Option<i64>,
 }
 #[test]
 fn lan_address_migration() -> Result<()> {
@@ -168,11 +202,41 @@ impl Store {
         include_str!("../v62.sql"),
         include_str!("../v63.sql"),
         include_str!("../v64.sql"),
+        include_str!("../v65.sql"),
+        include_str!("../v66.sql"),
+        include_str!("../v67.sql"),
+        include_str!("../v68.sql"),
+        include_str!("../v69.sql"),
+        include_str!("../v70.sql"),
+        include_str!("../v71.sql"),
+        include_str!("../v72.sql"),
+        include_str!("../v73.sql"),
     ];
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_checked(path, None)
+    }
+    pub(super) fn open_owned(path: &Path, writes: &runtime::GroupWrites) -> Result<Self> {
+        Self::open_checked(path, Some(writes))
+    }
+    fn open_checked(path: &Path, writes: Option<&runtime::GroupWrites>) -> Result<Self> {
+        ensure!(writes.is_none_or(runtime::GroupWrites::owns_database), "保存先が閉じられました");
         fs::create_dir_all(path.join("updates"))?;
         let root = path.resolved()?;
-        let conn = Connection::open(root.join("bots.sqlite"))?;
+        let path = root.join("bots.sqlite");
+        if path.is_symlink() {
+            ensure!(fs::metadata(&path).is_ok_and(|entry| entry.is_file()),
+                "保存先のリンク先がありません。元のデータベースを復元してください");
+        }
+        let before = platform::file_identity(&path).ok();
+        let conn = if let Some(writes) = writes {
+            ensure!(writes.matches(before), "保存先が変更されました");
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?
+        } else {
+            Connection::open(&path)?
+        };
+        let database = platform::file_identity(&path).ok();
+        ensure!(before.is_none() || before == database, "保存先が変更されました");
+        ensure!(writes.is_none_or(|w| w.matches(database)), "保存先が変更されました");
         conn.busy_timeout(Duration::from_secs(8))?;
         conn.execute_batch("PRAGMA foreign_keys=ON;PRAGMA synchronous=NORMAL;")?;
         let scripts = Self::MIGRATIONS;
@@ -209,19 +273,46 @@ impl Store {
             );
             conn.execute_batch("COMMIT; PRAGMA foreign_keys=ON;")?;
         }
-        Ok(Self {
+        let db = Self {
             conn,
+            database,
             root,
             group_delivery: None,
             mail_wake: None,
             reserved: Default::default(),
+            group_files: Default::default(),
+            skill_edits: Default::default(),
             pending_mail: Default::default(),
-        })
+        };
+        projects::upgrade_ids(&db)?;
+        // Assign identities to legacy folders and to indirect creations
+        // (bot, group, import). Never derive identity from a reusable name.
+        if db.has("SELECT 1 FROM folders f WHERE NOT EXISTS
+            (SELECT 1 FROM settings WHERE name='folder.id/'||f.name)",[])? {
+            db.exec("INSERT OR IGNORE INTO settings(name,value)
+                SELECT 'folder.id/'||name,lower(hex(randomblob(16))) FROM folders",[])?;
+        }
+        db.conn.execute_batch("CREATE TEMP TRIGGER folder_identity AFTER INSERT ON main.folders
+            BEGIN INSERT OR REPLACE INTO settings(name,value) VALUES('folder.id/'||NEW.name,lower(hex(randomblob(16)))); END;")?;
+        Ok(db)
     }
 
     pub fn tx<T>(&self, write: bool, f: impl FnOnce() -> Result<T>) -> Result<T> {
         self.conn
             .execute_batch(if write { "BEGIN IMMEDIATE" } else { "BEGIN" })?;
+        self.finish_transaction(f)
+    }
+    // A provider result or an in-memory session may be consumed exactly once.
+    // Wait for the SQLite writer slot before entering such a transaction.
+    pub(super) fn delivery_tx<T>(&self, writes: Option<&runtime::GroupWrites>, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let Some(writes) = writes else { return self.tx(true, f) };
+        writes.begin_turn(self)?;
+        self.finish_transaction(|| {
+            ensure!(writes.owns_database(), "保存先が閉じられました");
+            f()
+        })
+    }
+    fn finish_transaction<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         let value = f();
         let mail = self.pending_mail.take();
         let result = value.and_then(|v| {
@@ -232,9 +323,34 @@ impl Store {
             Ok(v)
         });
         let reserved = self.reserved.take();
+        let links = self.skill_edits.take();
+        let group_files = self.group_files.take();
         if let Err(e) = result {
             if !self.conn.is_autocommit() {
+                // Keep the writer lock until the private files are removed. Never
+                // remove a pre-existing image or a path replaced during the write.
+                for path in group_files {
+                    if let Err(error) = files::verify_group(self, &path)
+                        .and_then(|_| Ok(fs::remove_file(&path)?)) {
+                        eprintln!("投稿を取り消した画像の削除に失敗しました。{error:#}");
+                    }
+                }
                 self.conn.execute_batch("ROLLBACK")?;
+            }
+            let mut failures = Vec::new();
+            for (dst, source, added) in links.into_iter().rev() {
+                let restored = (|| -> Result<()> {
+                    ensure!(dst.parent().is_some_and(|dir| dir.is_dir() && !dir.is_symlink()),
+                        "スキルの保存先が変わりました");
+                    if added {
+                        ensure!(platform::link_target(&dst)? == source,"登録中のリンクが変更されました");
+                        platform::unlink_dir(&dst)?;
+                    } else {
+                        platform::symlink(&source, &dst)?;
+                    }
+                    Ok(())
+                })();
+                if let Err(error)=restored { failures.push(format!("{} {error:#}",dst.display())); }
             }
             for home in reserved {
                 if let Err(cleanup) = self.discard_reservation(&home) {
@@ -244,9 +360,27 @@ impl Store {
                     )));
                 }
             }
+            if !failures.is_empty() {
+                return Err(e.context(format!("スキルを復元できませんでした。{}", failures.join("、"))));
+            }
             return Err(e);
         }
         result
+    }
+    pub(crate) fn context_reader(root: PathBuf, budget: Duration) -> Result<Self> {
+        let conn = Connection::open_with_flags(root.join("bots.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(budget)?;
+        Ok(Self {
+            conn, root, database: None, group_delivery: None, mail_wake: None,
+            reserved: Default::default(), group_files: Default::default(), skill_edits: Default::default(), pending_mail: Default::default(),
+        })
+    }
+    pub(super) fn reserve_group_home(&self, name: &str) -> Result<PathBuf> {
+        let home = homes::reserve(self, name, true)?;
+        if !self.conn.is_autocommit() {
+            self.reserved.borrow_mut().push(home.clone());
+        }
+        Ok(home)
     }
     fn discard_reservation(&self, home: &Path) -> Result<()> {
         ensure!(
@@ -306,24 +440,33 @@ impl Store {
         self.conn.last_insert_rowid()
     }
     pub fn bot(&self, k: &str) -> Result<V> {
-        let b = self.one("SELECT *, (SELECT value FROM settings WHERE name='bot.speed/'||bots.id) AS service_tier FROM bots WHERE id=?", [k])?;
+        let b = self.one("SELECT *, (SELECT value FROM settings WHERE name='bot.speed/'||bots.id) AS service_tier,
+            (SELECT value FROM settings WHERE name='bot.project/'||bots.id) AS project_id FROM bots WHERE id=?", [k])?;
         homes::check(&b)?;
         Ok(b)
     }
     pub fn chat(&self, k: &str) -> Result<V> {
-        self.one("SELECT c.*, (SELECT value FROM settings WHERE name='chat.permission/'||c.id) AS permission_choice, (SELECT value FROM settings WHERE name='chat.speed/'||c.id) AS service_tier FROM chats c WHERE c.id=?", [k])
+        self.one("SELECT c.*, (SELECT value FROM settings WHERE name='chat.permission/'||c.id) AS permission_choice,
+          (SELECT value FROM settings WHERE name='chat.speed/'||c.id) AS service_tier,
+          (SELECT json_extract(value,'$.permission') FROM settings WHERE name IN ('chat.switch/'||c.id,'chat.blockedSwitch/'||c.id) AND json_valid(value)) AS switch_permission
+          FROM chats c WHERE c.id=?", [k])
     }
     pub fn ready(&self, c: &V) -> Result<()> {
+        if c["kind"]=="worker" {
+            ensure!(!dock::closing::pending(self,c.s("id"))?,"停止または解放を再確認してください");
+        }
         ensure!(self.features()?.bots, "この実行先の Bots はオフです");
         let b = self.bot(c.s("bot"))?;
         ensure!(
-            !b.yes("paused") && !b.yes("archived") && !c.yes("closed"),
+            (!b.yes("paused") || c["kind"]=="worker") && !b.yes("archived") && !c.yes("closed"),
             "この会話は停止中です"
         );
         Ok(())
     }
     pub fn new_chat(&self, b: &V, title: &str, kind: &str, p: &V) -> Result<String> {
-        let id = uid();
+        let id = if kind == "group" {
+            format!("bot-group-member-{}", Uuid::new_v4())
+        } else { uid() };
         let a = p["agent"]
             .as_str()
             .filter(|a| !a.is_empty())
@@ -337,19 +480,30 @@ impl Store {
             p["model"]
                 .as_str()
                 .unwrap_or(if a == b.s("agent") { b.s("model") } else { "" });
-        ensure!(
-            model.len() <= 160 && !model.starts_with('-'),
-            "モデル名を確認してください"
-        );
+        ensure!(p["model"].is_null() || p["model"].is_string() && models::valid_model(model), "モデル名を確認してください");
         let effort = p["effort"].as_str();
         ensure!(
-            effort.is_none_or(|e| models::valid_effort(a, e)),
+            p["effort"].is_null() || effort.is_some_and(|e| models::valid_effort(a, e) && (a != "agy" || e.is_empty())),
             "推論量を確認してください"
         );
+        let cwd = p["cwd"].as_str().unwrap_or(b.s("home"));
+        if kind == "chat" && (p["model"].is_string() || effort.is_some()) {
+            models::require_catalog_choice(
+                Path::new(cwd), a, model, p["model"].is_string(), effort.unwrap_or(""), &V::Null,
+            )?;
+        }
         self.exec(
             "INSERT INTO chats(id,bot,title,kind,parent,room,item,cwd,agent,model,agent_effort,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-            params![id, b["id"], text(title, 400)?, kind, p["parent"], p["room"], p["item"], p["cwd"].as_str().unwrap_or(b.s("home")), a, model, effort, now()],
+            params![id, b["id"], text(title, 400)?, kind, p["parent"], p["room"], p["item"], cwd, a, model, effort, now()],
         )?;
+        if kind == "chat" {
+            projects::remember_chat(self,b,&id,cwd)?;
+        }
+        if kind == "chat" && p.yes("inheritLaunch") && a == b["agent"] && model == b["model"]
+            && let Some(tier) = b.get("service_tier").filter(|v| v.is_string())
+        {
+            chats::set_tier(self, &format!("chat.speed/{id}"), a, tier)?;
+        }
         Ok(id)
     }
     pub fn add(&self, c: &str, role: &str, body: &str, send: bool, p: &V) -> Result<i64> {
@@ -367,10 +521,13 @@ impl Store {
             V::String(s) => s.clone(),
             _ => "[]".into(),
         };
+        if send && !p.yes("group") && self.has("SELECT 1 FROM chats WHERE id=? AND kind IN ('chat','home') AND room IS NULL",[c])? {
+            queue::capacity(self,c,role=="owner" && p["source"].is_null() && p.s("purpose").is_empty(),0,body,&serde_json::from_str(&attachments)?)?;
+        }
         self.exec(
             "INSERT INTO messages(chat,role,body,created,delivery,item,question,source,reply_to,nonce,depth,root,purpose,attachments,steer)
  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            params![c, role, if body.is_empty() && attachments!="[]"{body}else{text(body, if send && p["group"]!=true { 48000 } else { 400000 })?}, now(), if send { "queued" } else { "saved" }, p["item"], p["question"], p["source"], p["reply_to"], p["nonce"], p.n("depth"), root, p.s("purpose"), attachments, p.yes("steer")],
+            params![c, role, if body.is_empty() && attachments!="[]"{body}else{text(body, if !send || p.yes("group") { 400000 } else if p.yes("batch") { 256 * 1024 } else { 48000 })?}, now(), if send { "queued" } else { "saved" }, p["item"], p["question"], p["source"], p["reply_to"], p["nonce"], p.n("depth"), root, p.s("purpose"), attachments, p.yes("steer")],
         )?;
         let id = self.last();
         if root.is_none() {
@@ -400,14 +557,22 @@ impl Store {
         self.exec("INSERT OR IGNORE INTO mailbox_runs SELECT 'run_unbound',created FROM unbound_mail WHERE id>=? ORDER BY id LIMIT 1",[first])?;
         Ok(())
     }
-    fn transcript(&self, c: &V, p: &V) -> Result<V> {
+    fn transcript(&self, c: &V, p: &V, out: &mut V) -> Result<()> {
         let id = c.s("id");
         let room_page = p.yes("roomPage") && c["room"].is_string();
+        if room_page && (c.yes("closed") || !rooms::active_group_room(self, c.s("room"))?) {
+            out["messages"] = json!([]);
+            return Ok(());
+        }
         let mut ms = if room_page {
-            group::pages::desktop(self, c, p)?
+            let (rows, next) = group::pages::desktop(self, c, p)?;
+            if !next.is_null() { out["roomReplyNext"] = next; }
+            rows
         } else {
             self.rows(
-                "SELECT m.* FROM messages m JOIN chats c ON m.chat=c.id
+                "SELECT m.*, CASE WHEN m.delivery='failed' THEN
+                    (SELECT dispatch_failure FROM timings WHERE message=m.id) END AS dispatchFailure
+                 FROM chat_messages m JOIN chats c ON m.chat=c.id
  WHERE (c.id=? OR c.room=?) AND m.role!='copy' AND m.id<? ORDER BY m.id DESC LIMIT ?",
                 params![
                     id,
@@ -440,7 +605,7 @@ impl Store {
             if m["role"] == "tool" && m["purpose"] == "automation-result" {
                 jobs::notes::display(self, c, m)?;
             }
-            if m["role"] == "automation" && m["delivery"] == "failed" {
+            if m["role"] == "automation" {
                 m["runCard"] = json!(schedule::run_card(self, m.s("chat"), m.n("id"))?);
             }
             if let Some(s) = m["at_turn"].as_str() {
@@ -448,9 +613,26 @@ impl Store {
             }
             if let Some(s) = m["card"].as_str() {
                 m["card"] = serde_json::from_str(s)?;
+                if m["role"] == "system" && m["purpose"] == "tool-added" && m["chat"] == c["id"]
+                    && m["card"]["toolAdded"]["bot"] == c["bot"] && let Ok(b) = self.bot(c.s("bot"))
+                    && let Ok(own) = mcp::parse_owned(self, b.s("tools")) {
+                    let card = &mut m["card"]["toolAdded"];
+                    let server = own.get(card.s("name"));
+                    card["installed"] = json!(server.is_some());
+                    card["codexLogin"] = json!(server.is_some_and(|s| mcp::codex_login::supported(s,b.s("agent"))));
+                    card["revision"] = b["revision"].clone();
+                }
+                if m["card"]["botRequest"].is_object() { mail::cards::read(self,m)?; }
                 if m["card"]["botOffer"].is_object() {
-                    let row=self.rows("SELECT o.choice,c.id AS chat FROM bot_offer_choices o LEFT JOIN chats c ON c.bot=o.target AND c.kind='home' WHERE o.source=? AND o.offer=?",params![c["bot"],m["card"]["botOffer"]["offerId"]])?.pop();
-                    m["card"]["botOffer"]["answer"] = json!(row);
+                    let row=self.rows("SELECT o.choice,o.target,c.id AS chat FROM bot_offer_choices o LEFT JOIN chats c ON c.bot=o.target AND c.kind='home' WHERE o.source=? AND o.offer=?",params![c["bot"],m["card"]["botOffer"]["offerId"]])?.pop();
+                    if row.as_ref().is_some_and(|r|r["choice"]=="reserved") {
+                        m["card"]["botOffer"]["remote"]=offers::source(self,&m["card"]["botOffer"])?;
+                    }
+                    if row.as_ref().is_some_and(|r|r["choice"]=="dismissed"){
+                        m["card"]["botOffer"]["dismissed"]=json!(true);
+                    }else{
+                        m["card"]["botOffer"]["answer"] = json!(row);
+                    }
                 }
             }
             if m["role"] == "owner" && !c["room"].is_null() {
@@ -474,6 +656,7 @@ impl Store {
         }
         if !positions.is_empty() {
             let page = json!(positions.keys().collect::<Vec<_>>());
+            memorylog::receipts::annotate(self,c,p,&mut ms,&page)?;
             for event in self.rows(
                 "SELECT a.message,a.chat,a.answered_at AS at,a.answered_by AS actor,a.state,
                      a.for_session AS session,
@@ -493,16 +676,52 @@ impl Store {
                 m["decisions"].as_array_mut().unwrap().push(event);
             }
         }
-        Ok(V::Array(ms))
+        if let Some(room)=c["room"].as_str() && !c.yes("closed") && !p.yes("shareViewer") && p["viewerChat"].is_null() {
+            out["groupQuestions"]=json!(group::questions::waiting(self,room)?);
+        }
+        out["messages"] = V::Array(ms);
+        Ok(())
     }
     fn snapshot(&self, p: &V) -> Result<V> {
         let changes = changes::Changes::read(&self.root.join("updates"));
         let revision = changes.revision();
+        if p.yes("roomEarlier") || p["roomReplyPage"].is_object() {
+            let seat = self.chat(p.field("chat", 128)?)?;
+            let room = p.field("room", 128)?;
+            ensure!((p["roomReplyPage"].is_object() || p["before"].as_i64().is_some_and(|n| n < 0))
+                && seat["room"] == room && !seat.yes("closed") && rooms::active_group_room(self, room)?,
+                "現在のグループ会話を選択してください");
+            let mut rooms = json!(self.rows("SELECT * FROM rooms WHERE id=?", [room])?);
+            peer::roster::annotate(self, &mut rooms)?;
+            let mut out = json!({"root":self.root,"environmentId":servers::identity(self)?,"revision":revision,
+                "rooms":rooms,"chats":self.rows("SELECT id,room,closed FROM chats WHERE room=? AND closed=0", [room])?,
+                "before": p["before"]});
+            self.transcript(&seat, &json!({"before":p["before"],"roomPage":true,"roomReplyPage":p["roomReplyPage"]}), &mut out)?;
+            return Ok(out);
+        }
         if let Some(rooms) = p["since"].as_str().and_then(|r| changes.rooms_after(r)) {
             return self.room_delta(p, &revision, &rooms);
         }
-        let mut out = json!({"unseenSuggestions":self.one("SELECT count(*) AS n FROM visible_suggestions WHERE seen=0",[])?.n("n"),"revision":revision,"root":self.root,"timer":schedule::state(self)});
+        let mut out = json!({"unseenSuggestions":self.one("SELECT count(*) AS n FROM active_suggestions WHERE seen=0",[])?.n("n"),"revision":revision,"root":self.root,"timer":schedule::state(self)});
         out["workerSettings"] = workers::preferences(self)?;
+        out["resumeWorkOnRestart"]=json!(restart::enabled(self)?);
+        if !p.yes("rail") && offers::owner(p).is_ok() {
+            out["restart"]=restart::snapshot(self)?;
+        }
+        out["workerHostNow"] = json!(now());
+        out["jobsReadAt"] = out["workerHostNow"].clone();
+        out["createProtocol"] = json!(1);
+        out["offerProtocol"] = json!(1);
+        out["offerRuntime"] = rpc::offer_runtime();
+        out["offerRoot"] = json!(hash(&self.root.to_string_lossy()));
+        out["offerBindings"] = proposals::bindings(self)?;
+        out["switchProtocol"] = json!(1);
+        out["wslHost"] = json!(servers::wsl());
+        out["groupUploads"]=json!(true);
+        out["groupCompact"]=json!(true);
+        out["chatDeleteSupported"] = json!(true);
+        out["itemCapabilities"] = json!(["bots.item-waiting.v1","items.wait-ended.v1","bots.item-reassign.v1","comment-id","skip"]);
+        out["scheduleChatSupported"] = json!(true);
         out["github"] = github::summary(self)?;
         out["features"] = self.features()?.json();
         out["lan"] = lan::summary(self)?;
@@ -512,7 +731,7 @@ impl Store {
         for (k, sql) in [
             (
                 "bots",
-                "SELECT id,name,home,face,outfit,color,folder,project,agent,model,paused,muted,archived,created,revision,delegate,effort,permission,idle,follow,position,portrait,emoji,avatar_revision,auto_tidy,stale_days,(SELECT value FROM settings WHERE name='bot.speed/'||bots.id) AS service_tier,CASE WHEN json_valid(preferences) THEN json_extract(preferences,'$.notifications') END AS notification_prefs FROM bots WHERE id NOT LIKE 'project:%' ORDER BY position,created,rowid",
+                "SELECT id,name,home,face,outfit,color,folder,project,CASE WHEN json_valid(preferences) THEN json_array_length(preferences,'$.projectSecretGrants') END AS projectGrantCount,agent,model,paused,muted,archived,created,revision,delegate,effort,permission,idle,follow,position,portrait,emoji,avatar_revision,auto_tidy,stale_days,(SELECT CAST(value AS INTEGER) FROM settings WHERE name='sidebar.rank/bot/'||bots.id) AS sidebarRank,(SELECT value FROM settings WHERE name='bot.speed/'||bots.id) AS service_tier,CASE WHEN json_valid(preferences) THEN json_extract(preferences,'$.notifications') END AS notification_prefs FROM bots WHERE id NOT LIKE 'project:%' ORDER BY position,created,rowid",
             ),
             (
                 "chats",
@@ -526,21 +745,34 @@ impl Store {
             ),
             (
                 "rooms",
-                "SELECT * FROM rooms WHERE archived=0 ORDER BY position,created,rowid",
+                "SELECT rooms.*,rowid AS threadOrder,(SELECT CAST(value AS INTEGER) FROM settings WHERE name='sidebar.rank/room/'||rooms.id) AS sidebarRank FROM rooms WHERE archived=0 ORDER BY position,created,rowid",
             ),
             (
                 "items",
-                "SELECT * FROM item_activity_rows ORDER BY updated DESC,id DESC",
+                "SELECT a.*,m.id AS question_move,CASE WHEN m.id IS NOT NULL THEN
+                    m.actor='owner' OR NOT (m.kind='ask' OR (m.kind='state' AND m.body='needs_you'))
+                  END AS superseded FROM item_activity_rows a
+                  LEFT JOIN events m ON m.id=CASE WHEN a.state='needs_you' THEN (
+                    SELECT max(e.id) FROM events e WHERE e.item=a.id AND e.kind IN ('state','ask','answer'))
+                  END WHERE a.retired_bot IS NULL ORDER BY updated DESC,id DESC",
             ),
             (
                 "questions",
-                "SELECT q.*,json_extract(e.detail,'$.ask.context') AS context FROM questions q LEFT JOIN events e ON e.id=q.event_id WHERE q.answer IS NULL AND q.canceled=0 ORDER BY q.id",
+                "SELECT q.*,(SELECT count(*) FROM questions original WHERE original.item=q.item AND original.event_id=q.event_id) AS groupSize,
+                  json_extract(e.detail,'$.ask.context') AS context FROM questions q LEFT JOIN events e ON e.id=q.event_id WHERE q.answer IS NULL AND q.canceled=0 ORDER BY q.id",
             ),
             (
                 "requests",
                 "SELECT * FROM requests WHERE state='open' ORDER BY id",
             ),
-            ("jobs", "SELECT * FROM schedules ORDER BY id"),
+            ("jobs", "SELECT s.*,c.bot AS ownerBot,e.id AS latestId,coalesce(e.status,m.delivery) AS latestStatus,
+                coalesce(m.finished,e.ack_at,e.created) AS latestAt,
+                EXISTS(SELECT 1 FROM executions a JOIN messages b ON b.id=a.message
+                    JOIN chats origin ON origin.id=a.chat
+                    WHERE a.job=s.id AND origin.bot=c.bot AND a.status IS NULL AND b.delivery IN ('queued','held','running')) AS running
+                FROM schedules s JOIN chats c ON c.id=s.chat
+                LEFT JOIN executions e ON e.id=(SELECT max(x.id) FROM executions x JOIN chats src ON src.id=x.chat WHERE x.job=s.id AND src.bot=c.bot)
+                LEFT JOIN messages m ON m.id=e.message ORDER BY s.id"),
             (
                 "projectJobs",
                 "SELECT c.id,c.bot,b.agent,b.project AS root FROM chats c JOIN bots b ON b.id=c.bot WHERE c.bot LIKE 'project:%' AND c.kind='chat'",
@@ -549,7 +781,7 @@ impl Store {
                 "streams",
                 "SELECT s.* FROM streams s JOIN messages m ON m.id=s.message WHERE m.delivery='running'",
             ),
-            ("approvals", "SELECT * FROM approvals WHERE state='open'"),
+            ("approvals", "SELECT a.*, c.kind='worker' AS isWorker FROM approvals a JOIN chats c ON c.id=a.chat WHERE a.state='open' ORDER BY a.created DESC,a.id DESC"),
             (
                 "runs",
                 "SELECT r.*, EXISTS(SELECT 1 FROM settings s WHERE s.name='run/'||r.chat AND CAST(s.value AS INTEGER)=r.id) AS selected FROM runs r ORDER BY id DESC",
@@ -558,15 +790,17 @@ impl Store {
             ("deps", "SELECT * FROM deps"),
             (
                 "dispatches",
-                "SELECT id,item,worker,parent,origin,created,ended,state,start_issue,ready,deadline,EXISTS(SELECT 1 FROM worker_rest w WHERE w.dispatch=dispatches.id) AS idle,exit_reason,progress_note,branch,parent_workspace,repository,worktree,placement,pull_request,substr(summary,1,120) AS summary,settled,acknowledged,kept,release_at FROM dispatches ORDER BY id DESC LIMIT 200",
+                "SELECT id,item,worker,parent,origin,created,ended,state,start_issue,ready,deadline,EXISTS(SELECT 1 FROM worker_rest w WHERE w.dispatch=dispatches.id) AS idle,exit_reason,progress_note,progress_updated,branch,parent_workspace,repository,worktree,placement,pull_request,substr(summary,1,120) AS summary,settled,acknowledged,kept,release_at,CASE WHEN json_valid(report_data) THEN json_extract(report_data,'$.messageId') END AS acceptedReport,CASE WHEN json_valid(start_facts) THEN json_extract(start_facts,'$.keepReason') END AS keepReason FROM dispatches WHERE id IN (SELECT id FROM dispatches ORDER BY id DESC LIMIT 200)
+                 OR id=(SELECT max(id) FROM dispatches WHERE worker=?1)
+                 OR (parent=?1 AND ended IS NULL AND worker IS NOT NULL) ORDER BY id DESC",
             ),
             (
                 "suggestions",
-                "SELECT * FROM visible_suggestions ORDER BY id DESC",
+                "SELECT * FROM active_suggestions ORDER BY id DESC",
             ),
             (
                 "lookPolicies",
-                "SELECT l.*,s.enabled FROM look_policy l LEFT JOIN schedules s ON s.id=l.job",
+                "SELECT l.*,s.enabled,EXISTS(SELECT 1 FROM current_looks r WHERE r.bot=l.bot AND r.delivery IN ('queued','held','running')) AS activeLook FROM look_policy l LEFT JOIN schedules s ON s.id=l.job",
             ),
             (
                 "executions",
@@ -587,9 +821,32 @@ impl Store {
                         | "pending"
                 ) {
                 json!([])
+            } else if k=="dispatches" {
+                V::Array(self.rows(sql,params![p["chat"]])?)
             } else {
                 V::Array(self.rows(sql, [])?)
             }
+        }
+        if !p.yes("rail") {
+            let selected=out["chats"].as_array().and_then(|rows|rows.iter().find(|c|c["id"]==p["chat"])).map(|c|c["bot"].clone());
+            for row in out["lookPolicies"].as_array_mut().into_iter().flatten(){
+                row["policy"]=json!(look::policy(row).to_string());
+                if selected.as_ref()==Some(&row["bot"]) || row.yes("activeLook"){row["state"]=look::state(self,row,now())?;}
+            }
+        }
+        let waits=out["jobs"].as_array_mut().unwrap();
+        for j in waits.iter_mut().filter(|j|j.s("definition").contains("\"on\"")){
+            if let Ok(d)=serde_json::from_str::<V>(j.s("definition")) && d["bot"]["botId"]==j["ownerBot"]
+                && let Some(w)=jobs::filters::warning(self,&d,j.s("ownerBot"))?{ j["wontFire"]=w; }
+        }
+        if waits.iter().any(|j|j["deadline"].is_number()){
+            let claimed=schedule::claimed_waits(self)?;
+            for j in waits.iter_mut().filter(|j|j["deadline"].is_number()){
+                j["claimed"]=json!(claimed.contains(&j.n("id")));
+            }
+        }
+        for approval in out["approvals"].as_array_mut().into_iter().flatten() {
+            if approval.yes("isWorker") { queries::approvals::sanitize(approval); }
         }
         if !p.yes("rail") {
             let github = self.features()?.github;
@@ -599,7 +856,12 @@ impl Store {
                         json!(schedule::run_card(self, row.s("chat"), row.n("message"))?);
                 }
             }
+            if let Some(source) = p["chat"].as_str() {
+                out["workerElsewhere"] = dock::elsewhere(self,source,now(),&mut None)?;
+            }
             for row in out["dispatches"].as_array_mut().unwrap() {
+                row["settlement"] = dock::settlement(row)?;
+                row["changedAt"] = row["ended"].as_i64().or(row["progress_updated"].as_i64()).or(row["ready"].as_i64()).map_or_else(||row["created"].clone(),|n|json!(n));
                 if !github {
                     row["pull_request"] = V::Null
                 }
@@ -625,10 +887,11 @@ impl Store {
             );
         }
         out["folderStyles"] = json!(self.rows(
-            "SELECT name,icon,color FROM folders ORDER BY position,rowid",
+            "SELECT f.name,f.icon,f.color,(SELECT value FROM settings WHERE name='folder.id/'||f.name) AS folderId FROM folders f ORDER BY f.position,f.rowid",
             []
         )?);
         out["sidebarLoose"] = json!(sidebar::loose(self)?);
+        out["sidebarMembers"] = sidebar::member_orders(self)?;
         out["folders"] = V::Array(
             out["folderStyles"]
                 .as_array()
@@ -645,10 +908,27 @@ impl Store {
                 .any(|c| c["id"] == id)
         {
             let c = self.chat(id)?;
+            if matches!(c.s("kind"), "home" | "chat") && c["room"].is_null() {
+                let allowed=!context::github_chat(self,id)?;
+                if !c.yes("closed") && !p.yes("shareViewer") && p["viewerChat"].is_null(){
+                    out["queue"]=queue::snapshot(self,&c)?;
+                }
+                if allowed {
+                    out["composerGoal"] = chat_goal::read(self, &c).unwrap_or_default();
+                }
+                out["forkAvailability"] = json!({
+                    "chat":id,
+                    "workingDirectory":Path::new(c.s("cwd")).is_dir(),
+                    "allowed":allowed,
+                });
+            }
             if p["book"].is_object() {
                 out["book"] = queries::book(self, &c, &p["book"])?;
             }
-            out["messages"] = self.transcript(&c, p)?;
+            if c["kind"]=="worker" {
+                out["workerTurn"] = workers::running_turn(self,&c)?;
+            }
+            self.transcript(&c, p, &mut out)?;
             if p.yes("persona")
                 && matches!(c.s("kind"), "home" | "chat")
                 && out["messages"].as_array().is_some_and(Vec::is_empty)
@@ -668,14 +948,34 @@ impl Store {
             []
         )?);
         out["environmentId"] = json!(servers::identity(self)?);
+        out["groupBindingProtocol"] = json!(1);
         out["peerWorkers"] = json!(peer::worker_rows(self)?);
+        out["sidebarPeerEnds"] = json!(self.rows(
+            "SELECT i.chat,MAX(q.finished) AS at FROM peer_questions q
+            JOIN items i ON i.id=q.item JOIN chats c ON c.id=i.chat
+            WHERE q.finished IS NOT NULL AND c.room IS NULL AND c.kind='chat' AND c.closed=0
+            GROUP BY i.chat",
+            [],
+        )?);
         if p.yes("editor") {
             out["choices"] = queries::agents(self)?;
         }
+        if let Some(rows)=out["items"].as_array_mut() {
+            let active=items::pr::active(self,None)?;
+            for row in rows.iter_mut().filter(|row|active.contains(&row.n("id"))) {row["open_work"]=json!(1);}
+        }
         if let Some(id) = p["item"].as_i64() {
-            out["events"] =
-                V::Array(self.rows("SELECT * FROM events WHERE item=? ORDER BY id", [id])?);
-            out["links"] = V::Array(self.rows("SELECT * FROM links WHERE item=?", [id])?);
+            if let Some(n) = p["itemHistoryLimit"].as_i64() {
+                let limit = n.clamp(1, 10000);
+                let mut rows = self.rows("SELECT * FROM events WHERE item=? ORDER BY id DESC LIMIT ?", params![id, limit + 1])?;
+                out["earlierItemEvents"] = json!(rows.len() > limit as usize);
+                rows.truncate(limit as usize);
+                rows.reverse();
+                out["events"] = V::Array(rows);
+            } else {
+                out["events"] = V::Array(self.rows("SELECT * FROM events WHERE item=? ORDER BY id", [id])?);
+            }
+            out["links"] = V::Array(self.rows("SELECT * FROM item_link_activity WHERE item=? ORDER BY id", [id])?);
         }
         if p["activity"].is_object() {
             out["activity"] = queries::activity(self, &p["activity"])?;
@@ -683,7 +983,68 @@ impl Store {
         Ok(out)
     }
     pub fn call(&self, op: &str, p: &V) -> Result<V> {
+        if restart::method(op){return restart::call(self,op,p);}
+        if prompts::method(op){return prompts::call(self,op,p);}
+        if offers::restricted(op){return offers::call(self,op,p);}
+        if op=="offer.create"{return proposals::publish(self,p,None);}
+        if op == rooms::write_answers::LOOKUP {
+            return rooms::write_answers::answer(self, p);
+        }
+        // Untracked bots.create enters call again as bot.save via local::route.
+        // Join the attempt only once, at the actual write operation.
+        let tracked=rooms::write_answers::tracks(op,p);
+        let flight=if (op=="bot.save" || op=="bots.create" && tracked) && !p["fromOffer"].is_null(){
+            Some(offers::flight(self,p)?)
+        }else{None};
+        if tracked {
+            return rooms::write_answers::create(self, op, p, |receipt| {
+                let operation = if matches!(op, "bot.save" | "bots.create") { "bot.save" } else { "room.create" };
+                let write=||self.call_impl(operation,p,Some(receipt));
+                if let Some(shared)=flight {
+                    shared.run(write,|result|receipt.finish(self,result))
+                }else{write()}
+            });
+        }
+        if let Some(shared)=flight{
+            return shared.run(||self.call_impl(op,p,None),|_|Ok(()));
+        }
+        self.call_impl(op, p, None)
+    }
+    fn call_impl(&self, op: &str, p: &V, receipt: Option<&rooms::write_answers::Receipt<'_>>) -> Result<V> {
+        if op.starts_with("bots.items.") || op.starts_with("item.") || op=="local.items" {
+            rooms::verify_origin(self,p)?;
+            if !matches!(op,"item.file"|"bots.items.chatOpenTarget"|"bots.items.list"|"bots.items.show"|"bots.items.owner.list"|"bots.items.owner.show") {
+                ensure!(!self.conn.is_readonly(rusqlite::MAIN_DB)? && self.one("PRAGMA query_only",[])?.n("query_only")==0,
+                    "items_read_only: 仕事の保存先は読み取り専用です");
+            }
+            ensure!(self.features()?.bots,"この実行先の Bots はオフです");
+        }
+        if op.starts_with("bots.chat") || matches!(op, "bots.session.start" | "local.session"
+            | "local.adopt" | "local.reset" | "chat.tab" | "chat.delete" | "chat.rename"
+            | "chat.close" | "chat.reopen" | "chat.batch-close" | "chat.batch-seen") {
+            rooms::verify_origin(self, p)?;
+            ensure!(self.features()?.bots, "この実行先の Bots はオフです");
+        }
+        if op.starts_with("project.") || op == "bots.list" { rooms::verify_origin(self,p)?; }
+        if look::owner_action(op){
+            offers::owner(p)?;
+            rooms::verify_origin(self,p)?;
+            ensure!(self.features()?.bots,"この実行先の Bots はオフです");
+        }
+        if local::notes_request(op) {
+            rooms::verify_origin(self,p)?;
+            ensure!(self.features()?.bots, "この実行先の Bots はオフです");
+            if let Some(id) = p["callerSessionId"].as_str() {
+                let chat = self.chat(arguments::chat(self,id)?.as_str().unwrap_or(""))?;
+                ensure!(chat["bot"]==p["bot"] && !chat.yes("closed") && chat["kind"]!="worker", "本人の会話を確認してください");
+                ensure!(!self.has("SELECT 1 FROM messages WHERE chat=? AND delivery='running' AND purpose IN ('look','tidy')",[chat.s("id")])?,"確認中は読み取り専用です");
+            }
+        }
+        if op == "note.read" { return memory_files::document(self,p); }
         match op {
+            "project.list" if p["kind"]=="standalone" => return self.tx(false, ||projects::standalone(self,op,p)),
+            "project.create" if p["kind"]!="standalone" => return projects::admission::create(self,p),
+            "project.inspect" => return projects::admission::inspect(self,p),
             "project.list" => return self.tx(false, || projects::list(self)),
             "lan.status" => return self.tx(false, || lan::status(self)),
             "lan.available" => return lan::available(p),
@@ -694,21 +1055,32 @@ impl Store {
         if op.starts_with("servers.") || matches!(op, "peer.identity" | "peer.roster") {
             return servers::call(self, op, p);
         }
+        if matches!(op,"room.upload"|"room.releaseImages"){
+            return self.tx(true,||files::group_upload::receive(self,op,p));
+        }
         if op == "peer.status" {
             return peer::status(self, p);
         }
         let prepared;
         let p = if matches!(op, "room.create" | "room.update") && !p["remoteBots"].is_null() {
-            prepared = peer::roster::prepare(self, p)?;
+            rooms::group_input(self, op, p)?;
+            prepared = peer::roster::prepare_for(self, p, op == "room.update")?;
             &prepared
         } else {
             p
         };
+        if matches!(op,"tick"|"timer.set") {rooms::verify_origin(self,p)?;}
         if op == "tick" {
             github::background(self);
         }
         if let Some(name) = op.strip_prefix("bots.github.") {
+            if name == "send" {
+                rooms::verify_origin(self, p)?;
+            }
             return github::call(self, name, p);
+        }
+        if matches!(op, "bots.import.sources"|"bots.skillProjects.scan"|"home.browse"|"skills"|"bots.work.forget"|"local.forget"|"bots.work.list"|"local.home"|"bots.chat.open"|"import.selection") {
+            rooms::verify_origin(self,p)?;
         }
         if let Some(result) = local::route(self, op, p) {
             return result;
@@ -737,10 +1109,15 @@ impl Store {
             "workspace.setup" => return self.tx(true, || setup::settings(self, p)),
             "focus.claim" => return chats::claim_open(self, p),
             "tools.check" | "tools.cancel" => return mcp::check(self, p, op == "tools.cancel"),
-            "portrait" => return files::portrait(p),
-            "models.list" => return models::list(self, p.field("agent", 80)?),
+            "portrait" => {
+                rooms::verify_origin(self, p)?;
+                return files::portrait(p);
+            }
+            "models.list" => return models::list(self, p),
             "skills" => return files::skills(self, p, None),
             "home.browse" => return files::browse(self, p),
+            "item.refreshPrs" => return items::pr::refresh(self,p),
+            "item.file" => return self.tx(false, ||items::open_file(self,p)),
             "memory.draft" => return memory::draft(self, p),
             "template.parts" => {
                 let packages: V = serde_json::from_str(include_str!("../templates/packages.json"))?;
@@ -754,14 +1131,33 @@ impl Store {
             }
             "doctor" => return runtime::doctor(self),
             "recover" => return runtime::recover(self),
-            "snapshot" => return self.tx(false, || self.snapshot(p)),
+            "snapshot" => return self.tx(false, || {
+                rooms::verify_origin(self, p)?;
+                let hit = queries::verify_search_hit(self, p)?;
+                let mut snapshot = self.snapshot(p)?;
+                if let Some(id) = hit {
+                    snapshot["verifiedSearchHit"] = json!(id);
+                }
+                Ok(snapshot)
+            }),
+            "chat.index" | "chat.earlier" | "chat.rewindCheck" | "chat.completions" | "chat.prepareAttachment" =>
+                return self.tx(false, || composer::read(self, op, p)),
+            "chat.replyTarget" => return self.tx(false, || rooms::reply_target(self, p)),
+            "chat.sideStatus" => return self.tx(false, || rooms::side_status(self, p)),
             "bots.connectors.inventory" => return self.tx(false, || connectors::inventory(self)),
             "bots.connectors.list" => return self.tx(false, || connectors::list(self, p)),
             "timer.set" => return schedule::set_timer(self, p.yes("enabled")),
             "profile" => {
-                let mut profile = self.profile(self.bot(p.s("bot"))?)?;
+                rooms::verify_origin(self, p)?;
+                let bot = self.bot(p.s("bot"))?;
+                let mut profile = if p.yes("toolSummary") {
+                    self.profile_fields(self.read_profile(bot, true)?)?
+                } else {
+                    self.profile(bot)?
+                };
                 if p.yes("editor") {
                     profile["choices"] = queries::agents(self)?;
+                    profile["projects"] = projects::list(self)?;
                     profile["folders"] = V::Array(
                         self.rows("SELECT name FROM folders ORDER BY position,rowid", [])?
                             .into_iter()
@@ -770,38 +1166,46 @@ impl Store {
                     );
                 }
                 profile["sharedNames"] = json!(
-                    mcp::shared(self, &profile)?
+                    mcp::shared(self, &profile).unwrap_or_else(|_|json!({}))
                         .as_object()
                         .unwrap()
                         .keys()
                         .collect::<Vec<_>>()
                 );
+                if p.yes("requesterRoutes") && self.features()?.github {
+                    profile["requesterRoutes"]=json!(github::requester_routes(self,p.s("bot"))?);
+                }
                 if p.yes("toolSummary") {
-                    profile["toolState"] = mcp::info(self, p, "bots.tools.list")?;
-                    profile["maintenance"] = tidy::view(self, p.s("bot"))?;
-                    let topics = files::browse(self, &json!({"bot":p["bot"],"parts":["memory"]}))
-                        .unwrap_or_default();
-                    profile["topicFiles"] = json!(
-                        topics["entries"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter(|e| !e.yes("directory") && e.s("name").ends_with(".md"))
-                            .map(|e| e.s("name"))
-                            .collect::<Vec<_>>()
-                    );
+                    match mcp::info(self, p, "bots.tools.list") {
+                        Ok(tools) => profile["toolState"] = tools,
+                        Err(e) => profile["toolError"] = json!(e.to_string()),
+                    }
+                    profile["maintenance"] = tidy::public_view(self, p.s("bot"))?;
+                    memory_files::topics(self, &mut profile, false);
                     profile.as_object_mut().unwrap().remove("tools");
                 }
                 return Ok(profile);
             }
             "history" => {
-                return self.one(
+                let mut row = self.one(
                     "SELECT * FROM revisions WHERE id=? AND bot=?",
                     params![p["id"], p["bot"]],
-                );
+                )?;
+                if row["file"]=="MEMORY.md" { memorylog::protect(&mut row)?; }
+                return Ok(row);
             }
-            "import.sources" => return local::sources(self),
+            "import.selection" => {
+                ensure!(self.features()?.bots, "この実行先の Bots はオフです");
+                let mut source = json!({"app":"export","path":p["path"],"files":p["files"]});
+                profile_cli::import_selection(&mut source)?;
+                return Ok(source);
+            }
+            "import.sources" => {
+                rooms::verify_origin(self, p)?;
+                return local::sources(self);
+            }
             "import.preview" => {
+                rooms::verify_origin(self, p)?;
                 let mut data = package::source(Path::new(p.s("folder")), p.yes("shared"))?;
                 if p.yes("review") {
                     package::review(self, p, &mut data)?;
@@ -817,12 +1221,13 @@ impl Store {
         if let Some(res) = local::read(self, op, p) {
             return res;
         }
+        let _resend=if op=="local.again"{Some(runtime::lock(self,&format!("automation-resend-{}",p.n("execution")))?)}else{None};
         if op == "local.again" {
             schedule::claim_again(self, p)?;
         }
         if op == "message.retry" {
             ensure!(
-                !self.has("SELECT 1 FROM executions WHERE message=?", params![p["id"]])?,
+                !self.has("SELECT 1 FROM messages WHERE id=?1 AND role='automation' UNION ALL SELECT 1 FROM executions WHERE message=?1 UNION ALL SELECT 1 FROM restart_attempts WHERE message=?1", params![p["id"]])?,
                 "実行カードから再送してください"
             );
         }
@@ -833,18 +1238,61 @@ impl Store {
             .transpose()?;
         let mut fx = Effects::default();
         let before = self.conn.total_changes();
-        let mut result = self.tx(true, || {
-            let mut out = self.change(op, p, &mut fx)?;
+        let mut pending_task = None;
+        let mut adopted = false;
+        let transaction = self.tx(true, || {
+            let mut out = if let Some(saved)=dock::closing::restore(self,op,p,&mut fx)? {
+                saved
+            } else if op == "project.task" {
+                rooms::verify_origin(self,p)?;
+                projects::task(self, p, &mut pending_task)?
+            } else {
+                self.change(op, p, &mut fx)?
+            };
+            adopted = op == "local.adopt" && out["adopted"] == true;
             if self.conn.total_changes() != before {
                 mail::requests::reconcile(self, &mut fx)?;
             }
             // Record the committed mutation together with the change, before any worker is woken.
-            if op != "local.check" || !mail::waiting(p, &out) {
+            if !fx.closing.is_empty() {
+                dock::closing::save(self,op,p,&fx,&out)?;
+            } else if op != "local.check" || !mail::waiting(p, &out) {
                 mail::commit(self, p, &mut out)?;
             }
+            if let Some(receipt) = receipt {
+                receipt.accept(self, &out)?;
+            }
             Ok(out)
-        })?;
+        });
+        if adopted && transaction.is_err() {
+            // The new Agent may already be in bot.json. Re-read the committed
+            // owner under the writer lock before repairing the generated files.
+            if let Err(error) = self.tx(true, || {
+                let old = self.chat(p.s("chat"))?;
+                manifest(&self.bot(old.s("bot"))?)
+            }) {
+                eprintln!("ホーム設定を復旧できませんでした: {error}");
+            }
+        }
+        let mut result = transaction?;
+        if op=="local.mail" {
+            mail::after_send(self,p,&mut result,&mut fx);
+        }
+        let closing=!fx.closing.is_empty();
+        if closing {
+            dock::closing::complete(self,op,p,&mut result,&mut fx,runtime::hc)?;
+        }
+        if let Some(task) = pending_task {
+            task.commit();
+        }
         drop(switch);
+        if op=="wake" && p["room"].is_string(){runtime::resume_room(self,p,&mut fx)?;}
+        let close_effects = match op {
+            "room.delete"=>Some(runtime::flush(self,std::mem::take(&mut fx))),
+            "room.stop"=>Some(runtime::flush_stop(self,std::mem::take(&mut fx),&mut result)),
+            _=>None,
+        };
+        let mut publication_errors = vec![];
         if self.conn.total_changes() != before {
             let changed_room = match op {
                 "room.post" => p["room"].as_str().map(str::to_owned),
@@ -854,8 +1302,15 @@ impl Store {
                     .and_then(|c| c["room"].as_str().map(str::to_owned)),
                 _ => None,
             };
-            self.signal_room(changed_room.as_deref())?;
-            self.journal()?;
+            let publication = self.signal_room(changed_room.as_deref()).and_then(|_| self.journal());
+            if let Err(error) = publication {
+                if !closing && !matches!(op, "bot.save" | "bot.controls" | "room.create" | "room.update" | "room.thread" | "local.rename" | "room.post" | "room.delete" | "room.stop" | "local.reset" | "local.adopt" | "local.home" | "chat.queue" | "stop" | "chat.sendChecked" | "chat.sendReferenced")
+                    && !(op == "chat.fork" && p["question"].is_string())
+                {
+                    return Err(error);
+                }
+                publication_errors.push(format!("保存済みですが、更新を通知できませんでした。{error:#}"));
+            }
         }
         // The post and all its turns are durable by now. The desktop runtime
         // can deliver after acceptance, even if the posting view closes.
@@ -864,11 +1319,19 @@ impl Store {
         {
             fx.wake.retain(|id| !delivery.enqueue(id));
         }
-        let mut errors = if op == "room.post" {
-            runtime::flush_room(self, fx)
-        } else {
-            runtime::flush(self, fx)
-        };
+        let mut errors = close_effects.unwrap_or_else(|| {
+            if op == "room.post" { runtime::flush_room(self, fx) } else { runtime::flush(self, fx) }
+        });
+        if closing {
+            publication_errors.append(&mut errors);
+        }
+        if !publication_errors.is_empty() {
+            if closing || matches!(op, "room.delete" | "bot.save" | "bot.controls") {
+                result["warnings"] = json!(publication_errors);
+            } else {
+                errors.append(&mut publication_errors);
+            }
+        }
         if (matches!(op, "local.run" | "run.resume" | "run.start")
             || (op == "mods.setEnabled" && p["feature"] == "bots" && p.yes("enabled")))
             && let Err(e) = coordinator::ensure_running(self)
@@ -877,12 +1340,16 @@ impl Store {
         }
         if (op == "local.worker" || op == "worker.start")
             && result["dispatchId"].is_i64()
-            && errors.is_empty()
+            && (errors.is_empty() || workers::launch_unknown(self,result.s("chat"))?)
         {
             workers::readiness(self, &mut result)?;
         }
+        if op == "local.open" && errors.is_empty() {
+            result = mail::location(self,p)?;
+        }
         if op == "chat.take" && !p.s("space").is_empty() {
-            workspace::settle(self, &result, errors.is_empty())?;
+            workspace::settle(self, &result, errors.is_empty())
+                .context("引き継ぎの確定または復元に失敗しました。担当を確認してください")?;
             if !errors.is_empty()
                 && result["handoff"].is_number()
                 && !self.has(
@@ -890,7 +1357,16 @@ impl Store {
                     [result.n("handoff")],
                 )?
             {
-                bail!("引き継ぎを取り消しました　{}", errors.join(" / "));
+                let current=self.rows("SELECT chat,created FROM workspaces WHERE space=? OR folder=?",
+                    params![p["space"], p["folder"]])?.pop();
+                let status=match current {
+                    Some(w) if w["chat"]==p["from"] && w["created"]==p["fromStamp"] =>
+                        "引き継ぎを取り消し、元の担当に戻しました",
+                    Some(_) => "担当が再度変わったため復元しませんでした",
+                    None if !p.s("from").is_empty() => "引き継ぎを取り消しましたが元の担当に戻せませんでした",
+                    None => "引き継ぎを取り消しました",
+                };
+                bail!("{status}　{}", errors.join(" / "));
             }
         }
         if self.group_delivery.is_none()
@@ -901,23 +1377,36 @@ impl Store {
             errors.push(e.to_string());
         }
         if !errors.is_empty() {
-            result["errors"] = json!(errors)
+            if op=="local.look" && self.has("SELECT 1 FROM current_looks WHERE message=? AND sent IS NULL AND delivery='failed'",params![result["message"]])? {
+                result["started"]=json!(false);
+            }
+            result["errors"] = json!(errors);
+        }
+        if let Some(receipt) = receipt
+            && let Err(error) = receipt.finish(self, &result)
+        {
+            eprintln!("グループの作成結果を受付記録に確定できませんでした。{error:#}");
         }
         Ok(result)
     }
+    #[cfg(test)]
+    pub(super) fn test_approval(&self,p:&V)->Result<V>{
+        // Exercise the write transaction without dispatching a provider wake.
+        self.tx(true,||self.change("approval.answer",p,&mut Effects::default()))
+    }
     fn change(&self, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
+        if matches!(op, "project.task" | "worker.start" | "local.worker" | "local.reset" | "bot.save" | "bot.controls" | "local.avatar" | "local.kickoff" | "bot.toggle" | "skill.link"
+            | "mods.workDefaults" | "mods.follow" | "mods.setEnabled") {
+            rooms::verify_origin(self, p)?;
+        }
         match op {
             _ if op.starts_with("lan.") => return lan::change(self, op, p, fx),
             _ if op.starts_with("peer.") => return peer::change(self, op, p, fx),
             "offer.answer" => return catalog::answer(self, p, fx),
-            "offer.create" => {
-                let chat = arguments::chat(self, p.field("callerSessionId", 300)?)?;
-                let c = self.chat(chat.as_str().context("会話を確認してください")?)?;
-                self.ready(&c)?;
-                ensure!(!self.has("SELECT 1 FROM messages WHERE chat=? AND delivery='running' AND purpose IN ('look','tidy')",[c.s("id")])?,"見回り中です");
-                return catalog::propose(self, &c, p);
-            }
-            "project.task" => return projects::task(self, p),
+            "project.create" | "project.remove" if p["kind"]=="standalone" => return projects::standalone(self,op,p),
+            "project.register" => return projects::admission::register(self,p),
+            "project.environment" => return projects::environment::operate(self,p),
+            "project.mcp" => return mcp::project_servers(self,p),
             "project.save" | "project.remove" => return projects::change(self, op, p),
             "mods.follow" => {
                 let queue = p["queue"].as_bool().context("送信方法を選んでください")?;
@@ -949,8 +1438,18 @@ impl Store {
                         && values.keys().all(|key| matches!(
                             key.as_str(),
                             "agent"
+                                | "name"
+                                | "addMembers"
+                                | "removeMembers"
+                                | "removeMember"
+                                | "face"
+                                | "emoji"
+                                | "color"
+                                | "outfit"
+                                | "portrait"
                                 | "launch"
                                 | "projectId"
+                                | "projectSecretGrants"
                                 | "skillProjects"
                                 | "permission"
                                 | "muted"
@@ -967,12 +1466,16 @@ impl Store {
                         project.is_string() || project.is_null(),
                         "プロジェクトを確認してください"
                     );
-                    values.insert("projectSecretGrants".to_owned(), json!([]));
+                    ensure!(values.get("projectSecretGrants").is_none(),
+                        "担当先を変更してから秘密情報の許可を設定してください");
+                }
+                if let Some(name) = values.get("name") {
+                    ensure!(name.as_str().is_some_and(|s| !s.trim().is_empty()), "名前を入力してください");
                 }
                 let permission = values.remove("permission");
                 if let Some(level) = &permission {
                     ensure!(
-                        matches!(
+                        level.is_null() || matches!(
                             level.as_str(),
                             Some(
                                 "standard"
@@ -995,25 +1498,51 @@ impl Store {
                     );
                 }
                 let mut edit =
-                    catalog::input(self, "bots.update", json!({"bot":id,"updates":updates}))?;
+                    catalog::input(self, "bots.update", {
+                        let mut args = p.clone();
+                        args["updates"] = updates;
+                        args
+                    })?;
                 ensure!(
                     edit["revision"] == p["revision"],
                     "ほかの画面で設定が更新されました。開き直してください"
                 );
                 if let Some(level) = permission {
-                    edit["permission"] = level;
+                    edit["permission"] = if level.is_null() { json!("standard") } else { level };
                 }
-                if let Some(tier) = p["updates"]["launch"]["options"].get("serviceTier") {
-                    edit["serviceTier"] = tier.clone();
+                let mut row = self.bot(id)?;
+                if p["updates"].get("permission").is_some() || !catalog::same_launch_edit(&edit, &row) {
+                    let info = self.save_bot(&edit)?;
+                    catalog::apply(self, &edit, &info, fx)?;
+                    row = self.bot(id)?;
                 }
-                let info = self.save_bot(&edit)?;
-                catalog::apply(self, &edit, &info, fx)?;
-                let row = self.bot(id)?;
                 return Ok(
-                    json!({"bot":id,"revision":row["revision"],"project":row["project"],"delegate":row.yes("delegate")}),
+                    json!({"bot":id,"revision":row["revision"],"project":row["project"],"delegate":row.yes("delegate"),
+                        "agent":row["agent"],"model":row["model"],"effort":row["effort"],
+                        "permission":row["permission"],"serviceTier":row["service_tier"],
+                        "projectSecretGrants":serde_json::from_str::<V>(row.s("preferences")).unwrap_or_default()["projectSecretGrants"],
+                        "name":row["name"],"avatarRevision":row["avatar_revision"],
+                        "members":serde_json::from_str::<V>(row.s("preferences")).unwrap_or_default()["members"]}),
                 );
             }
             "bot.save" => {
+                let created;
+                let p = if p["bot"].is_null() {
+                    ensure!(self.features()?.bots, "この実行先の Bots はオフです");
+                    if p.yes("profileCreate") {
+                        ensure!(!p.s("name").trim().is_empty(), "名前を入力してください");
+                        let mut args = p.clone();
+                        if args.s("importFolder").is_empty() {
+                            args.as_object_mut().unwrap().remove("importFolder");
+                        }
+                        created = catalog::input(self, "bots.create", args)?;
+                        &created
+                    } else {
+                        p
+                    }
+                } else {
+                    p
+                };
                 catalog::validate_choices(p)?;
                 if let Some(existing) = catalog::claimed(self, p)? {
                     return Ok(existing);
@@ -1044,6 +1573,9 @@ impl Store {
                     )?;
                     let mut merged = p.clone();
                     merged["newPreferences"] = options["newPreferences"].clone();
+                    if p.s("project").trim()!=self.bot(p.s("bot"))?.s("project") {
+                        merged["newPreferences"]["projectSecretGrants"]=json!([]);
+                    }
                     merged["changedFields"] = changes.clone();
                     edit = merged;
                     &edit
@@ -1059,6 +1591,12 @@ impl Store {
                 } else {
                     p
                 };
+                if let Some(id) = p["bot"].as_str().filter(|_| p["changedFields"].is_object())
+                    && catalog::same_launch_edit(p, &self.bot(id)?)
+                {
+                    let home = self.one("SELECT id FROM chats WHERE kind='home' AND bot=?", [id])?;
+                    return Ok(json!({"bot":id,"chat":home["id"]}));
+                }
                 let info = self.save_bot(p)?;
                 catalog::apply(self, p, &info, fx)?;
                 if p["bot"].is_null()
@@ -1090,10 +1628,15 @@ impl Store {
                 }
                 if p.yes("greet") && !p["bot"].is_string() {
                     let cid = info.s("chat");
+                    let kickoff = catalog::kickoff(p);
+                    self.exec(
+                        "INSERT OR REPLACE INTO settings(name,value) VALUES(?,?)",
+                        params![format!("bot.kickoff/{cid}"), hash(&json!([cid, kickoff]).to_string())],
+                    )?;
                     self.add(
                         cid,
                         "setup",
-                        &catalog::kickoff(p),
+                        &kickoff,
                         true,
                         &json!({"purpose":"greeting"}),
                     )?;
@@ -1124,10 +1667,8 @@ impl Store {
                         [b],
                     )?);
                 }
-                if k == "paused" && !bot.yes(k) {
-                    for c in self.rows("SELECT DISTINCT c.id FROM chats c JOIN messages m ON c.id=m.chat WHERE c.bot=? AND m.delivery='queued' AND c.closed=0", [b])? {
-                        fx.wake.push(c.s("id").into());
-                    }
+                if k == "paused" {
+                    mail::requests::pause_changed(self,b,bot.yes(k),fx)?;
                 }
             }
             "bot.folder" => {
@@ -1147,11 +1688,94 @@ impl Store {
             "limit.schedule" | "limit.cancel" => return limit::schedule(self, op, p),
             "folder.save" => return sidebar::folder(self, p),
             "sidebar.apply" => return sidebar::apply(self, p, fx),
+            "sidebar.saveView" => return sidebar::save_view(self,p),
             "approval.answer" => {
-                let row = self.one(
-                    "SELECT * FROM approvals WHERE id=? AND state='open'",
-                    [p.s("id")],
-                )?;
+                rooms::verify_origin(self,p)?;
+                if !p.yes("_coordinatorAgent") {offers::owner(p)?;}
+                let mut row = self.one("SELECT * FROM approvals WHERE id=?", [p.s("id")]).context("promptGone")?;
+                if let Some(receipt)=prompts::validate(self,p,&row)?{return Ok(receipt);}
+                ensure!(p.get("expectedChat").is_none_or(|chat| *chat==row["chat"]) &&
+                    p.get("expectedMessage").is_none_or(|id| *id==row["message"]) &&
+                    p.get("expectedCreated").is_none_or(|created| *created==row["created"]),
+                    "確認先が変わりました。もう一度回答してください");
+                if let Some(scope)=p.get("groupApproval") {
+                    ensure!(p["expectedEnvironment"].is_string() && p["expectedRoot"].is_string()
+                        && scope["chat"]==row["chat"] && scope["message"]==row["message"]
+                        && scope["created"]==row["created"] && row["questions"].is_null()
+                        && rooms::active_group_room(self,scope.s("room"))?
+                        && self.has("SELECT 1 FROM chats c JOIN messages m ON m.chat=c.id JOIN rooms r ON c.room=r.id
+                            WHERE c.closed=0 AND c.id=? AND c.room=? AND r.revision=? AND m.id=? AND m.delivery='running'",
+                            params![row["chat"],scope["room"],scope["revision"],row["message"]])?,
+                        "承認の対象が変わりました。もう一度確認してください");
+                }
+                if self.has("SELECT 1 FROM chats WHERE id=? AND kind='worker'",[row.s("chat")])? {
+                    queries::approvals::sanitize(&mut row);
+                    ensure!(now() < row.n("expiresAt") && (p["expectedMessage"].is_null() || p["expectedMessage"]==row["message"])
+                        && (p["expectedChat"].is_null() || p["expectedChat"]==row["chat"])
+                        && (p["expectedCreated"].is_null() || p["expectedCreated"]==row["created"]),
+                        "approval_refused: 承認要求が変更または終了しました");
+                    ensure!(!p.yes("allow") || !row.yes("personOnly"),
+                        "承認の詳細を安全に表示できません。拒否して依頼を見直してください");
+                    ensure!(self.has("SELECT 1 FROM dispatches d JOIN chats c ON d.worker=c.id
+                        JOIN messages m ON m.chat=c.id WHERE d.worker=?1 AND d.item=c.item AND d.parent=c.parent
+                        AND c.closed=0 AND d.ended IS NULL AND d.state='running' AND d.created<=?2
+                        AND json_extract(d.start_facts,'$.closing') IS NULL
+                        AND m.id=?3 AND m.delivery='running' AND (?4 IS NULL OR d.id=?4)
+                        AND (?5 IS NULL OR d.parent=?5)",params![row["chat"],row["created"],row["message"],p["dispatch"],p["expectedParent"]])?,
+                        "dispatch_inactive: Worker の委任が終了しています");
+                }
+                // A legacy caller has no groupAnswer. Classify the question
+                // by its stored seat so that omitting the scope cannot turn
+                // an expired group question into an ordinary approval.
+                let scope = &p["groupAnswer"];
+                let seat = if row["questions"].is_string() {
+                    self.one("SELECT kind,room FROM chats WHERE id=?", [row.s("chat")])?
+                } else {
+                    V::Null
+                };
+                let group_answer = if seat["kind"] == "group" {
+                    rooms::verify_origin(self, p)?;
+                    let room = seat.field("room", 128)?;
+                    if !scope.is_null() {
+                        ensure!(p["expectedRoot"].is_string() && p["expectedEnvironment"].is_string()
+                            && scope["room"] == room && scope["chat"] == row["chat"]
+                            && scope["message"].is_i64() && scope["message"] == row["message"],
+                            "対象の質問はすでに終了しました");
+                    }
+                    ensure!(now().saturating_sub(row.n("created")) < 600_000
+                        && rooms::active_group_room(self, room)?, "対象の質問はすでに終了しました");
+                    // Scheduled jobs have executions. A waiting-item checkback
+                    // instead belongs to the same seat's current wait period.
+                    let current = self.one("SELECT coalesce(nullif(m.operation,''),'execution:'||e.id,
+                            CASE WHEN i.id IS NOT NULL THEN 'checkback:'||m.id END) AS operationId
+                        FROM messages m JOIN chats c ON c.id=m.chat JOIN bots b ON b.id=c.bot
+                        LEFT JOIN executions e ON m.role='automation' AND m.root=m.id
+                          AND e.message=m.id AND e.chat=m.chat AND e.status IS NULL
+                        LEFT JOIN items i ON m.role='automation' AND m.purpose='checkback'
+                          AND m.root=m.id AND m.source IS NULL AND m.reply_to IS NULL
+                          AND i.id=m.item AND i.chat=m.chat AND i.bot=c.bot AND i.personal=0
+                          AND i.state='waiting' AND i.checked>0 AND i.checked<=m.created
+                          AND NOT EXISTS(SELECT 1 FROM executions x WHERE x.message=m.id)
+                        WHERE m.id=? AND m.chat=? AND c.room=? AND c.closed=0 AND b.archived=0
+                        AND m.delivery='running' AND coalesce(m.error,'')=''
+                        AND (nullif(m.operation,'') IS NOT NULL OR e.id IS NOT NULL OR i.id IS NOT NULL)",
+                        params![row["message"], row["chat"], room])?;
+                    json!({"chat":row["chat"],"message":row["message"],"operationId":current["operationId"]})
+                } else {
+                    ensure!(scope.is_null(), "対象の質問はすでに終了しました");
+                    V::Null
+                };
+                if p.yes("_coordinatorAgent") {
+                    ensure!(row["questions"].is_null() && !row.yes("personOnly") && !p.yes("forSession")
+                        && p["dispatch"].is_number() && p["chat"].is_string()
+                        && (!p.yes("allow") || workers::preferences(self)?.yes(workers::APPROVALS))
+                        && self.has("SELECT 1 FROM dispatches d JOIN chats c ON c.id=d.worker
+                            JOIN chats parent ON parent.id=d.parent WHERE d.id=? AND d.worker=? AND d.parent=?
+                            AND c.kind='worker' AND parent.bot=c.bot AND parent.closed=0 AND parent.kind IN ('home','chat')
+                            AND d.state='running' AND d.ended IS NULL",params![p["dispatch"],row["chat"],p["chat"]])?,
+                        "approval_refused: この操作は本人の確認が必要です");
+                    p.field("reason",4000)?;
+                }
                 if p["chat"].is_string() && p["dispatch"].is_number() {
                     ensure!(
                         self.has(
@@ -1182,18 +1806,12 @@ impl Store {
                         "別の Worker の要求です"
                     );
                 }
+                if !p["feedback"].is_null(){
+                    self.exec("UPDATE approvals SET response=? WHERE id=?",params![p["feedback"],p["id"]])?;
+                }
                 if !row["questions"].is_null() && p.yes("allow") {
                     let q: V = serde_json::from_str(row.s("questions"))?;
-                    let answers = p["answers"]
-                        .as_array()
-                        .context("全ての質問に回答してください")?;
-                    ensure!(
-                        q.as_array().is_some_and(|rows| rows.len() == answers.len())
-                            && answers
-                                .iter()
-                                .all(|a| a.as_str().is_some_and(|v| text(v, 6000).is_ok())),
-                        "全ての質問に回答してください"
-                    );
+                    let answers = prompts::answers(&q,p)?;
                     self.exec(
                         "UPDATE approvals SET response=? WHERE id=?",
                         params![answers, p["id"]],
@@ -1205,7 +1823,7 @@ impl Store {
                         params![
                             if p.yes("allow") { "allowed" } else { "denied" },
                             p.yes("forSession"),
-                            if p["chat"].is_string() && p["dispatch"].is_number(){"coordinator"}else{"person"},
+                            if p.yes("_coordinatorAgent") {"coordinator"} else {"person"},
                             p["id"]
                         ]
                     )? > 0,
@@ -1242,17 +1860,18 @@ impl Store {
                         &json!({"purpose":"status","source":p["chat"]}),
                     )?;
                     self.exec(
-                        "UPDATE messages SET mail_subject=? WHERE id=?",
+                        "UPDATE messages SET mail_subject=?,mail_type='status',mail_dispatch=? WHERE id=?",
                         params![
                             format!(
                                 "{}: {}",
                                 if p.yes("allow") { "Allowed" } else { "Denied" },
                                 row.s("description")
                             ),
-                            msg
+                            dispatch["id"],msg
                         ],
                     )?;
                     fx.wake.push(row.s("chat").into());
+                    self.exec("INSERT INTO approval_reasons(approval,message) VALUES(?,?)",params![row["id"],msg])?;
                     reason_id = Some(msg.to_string());
                 }
                 let (decision, option) = if p.yes("forSession") {
@@ -1262,9 +1881,16 @@ impl Store {
                 } else {
                     ("deny", "Deny")
                 };
-                return Ok(
-                    json!({"approvalId":row["id"],"dispatchId":dispatch["id"].as_i64().map(|i|i.to_string()).unwrap_or_else(||row.s("chat").to_string()),"decision":decision,"option":option,"reasonMessageId":reason_id}),
-                );
+                let mut result = json!({"approvalId":row["id"],"dispatchId":dispatch["id"].as_i64().map(|i|i.to_string()).unwrap_or_else(||row.s("chat").to_string()),"decision":decision,"option":option,"reasonMessageId":reason_id});
+                if !group_answer.is_null() {
+                    result["groupAnswer"] = group_answer;
+                }
+                if p.get("expectedRevision").is_some() {
+                    result["itemId"]=row["id"].clone();
+                    result["revision"]=json!(2);
+                }
+                prompts::save(self,p,&result)?;
+                return Ok(result);
             }
             "tick" => schedule::tick(self, fx)?,
             "connector.link" | "connector.remove" | "connector.emit" => {
@@ -1285,14 +1911,31 @@ impl Store {
         }
         Ok(json!({}))
     }
-    pub fn runtime_profile(&self, mut b: V) -> Result<V> {
+    pub fn runtime_profile(&self, b: V) -> Result<V> {
+        self.read_profile(b, false)
+    }
+    fn read_profile(&self, mut b: V, settings: bool) -> Result<V> {
         let dir = PathBuf::from(b.s("home"));
-        b.as_object_mut()
-            .unwrap()
-            .extend(notes(&dir, false)?.as_object().unwrap().clone());
+        if settings {
+            // Keep the healthy document usable if the other one is unreadable.
+            // No hash is returned on failure, so it cannot be overwritten.
+            for (key, name) in [("role", "SOUL.md"), ("memory", "MEMORY.md")] {
+                match memory_files::read(&dir.join(name)) {
+                    Ok(value) => {
+                        let body = value.unwrap_or_default();
+                        b[format!("{key}Hash")] = json!(hash(&body));
+                        b[key] = json!(body);
+                    }
+                    Err(e) => b["noteErrors"][key] = json!(e.to_string()),
+                }
+            }
+        } else {
+            b.as_object_mut()
+                .unwrap()
+                .extend(notes(&dir, false)?.as_object().unwrap().clone());
+        }
         let mut skills = vec![];
-        for file in fs::read_dir(dir.join("skills"))? {
-            let f = file?;
+        for f in fs::read_dir(dir.join("skills")).into_iter().flatten().flatten() {
             if f.path().join("SKILL.md").is_file() {
                 skills.push(f.file_name().to_string_lossy().into_owned())
             }
@@ -1302,9 +1945,13 @@ impl Store {
         Ok(b)
     }
     pub fn profile(&self, b: V) -> Result<V> {
-        let mut b = self.runtime_profile(b)?;
+        self.profile_fields(self.runtime_profile(b)?)
+    }
+    fn profile_fields(&self, mut b: V) -> Result<V> {
         let prefs: V = serde_json::from_str(b.s("preferences")).unwrap_or_default();
         b["skillProjects"] = prefs["skillProjects"].clone();
+        b["projectSecretGrants"] = prefs["projectSecretGrants"].clone();
+        b["members"] = prefs["members"].as_array().map_or_else(|| json!([]), |m| json!(m));
         for k in ["codeWork", "questions"] {
             b[k] = prefs[k].clone();
         }
@@ -1324,21 +1971,28 @@ impl Store {
         Ok(b)
     }
     pub fn update_note(&self, b: &V, file: &str, s: &str) -> Result<()> {
+        homes::check(b)?;
+        let version = match file {
+            "SOUL.md" => "roleHash",
+            "MEMORY.md" => "memoryHash",
+            _ => bail!("ボットの文書を選択してください"),
+        };
         let path = Path::new(b.s("home")).join(file);
-        ensure!(
-            !path.is_symlink() && s.len() <= if file == "MEMORY.md" { 48000 } else { 32000 },
-            "記憶または役割の長さと保存先を確認してください"
-        );
-        let prev = fs::read_to_string(&path)?;
+        let original = memory_files::read(&path)?;
+        let prev = original.as_deref().unwrap_or_default();
+        ensure!(b[version].is_null() || b[version] == hash(prev), memory_files::Changed);
+        let max = if file == "MEMORY.md" { 48000 } else { 32000 };
+        ensure!(s.len() <= max.max(prev.len()), "記憶または役割の長さを確認してください");
         if s != prev {
+            let snapshot = if file == "MEMORY.md" { memorylog::snapshot(prev) } else { prev };
             self.exec(
                 "INSERT INTO revisions(bot,file,body,created,after_hash) VALUES(?,?,?,?,?)",
-                params![b["id"], file, prev, now(), hash(s)],
+                params![b["id"], file, snapshot, now(), hash(s)],
             )?;
             if file == "MEMORY.md" {
-                memorylog::record(self, self.last(), &prev, s, &json!({"kind":"owner"}))?;
+                memorylog::record(self, self.last(), prev, s, &json!({"kind":"owner"}))?;
             }
-            atomic(&path, s)?;
+            memory_files::replace(&path, original.as_deref(), s)?;
         }
         Ok(())
     }
@@ -1352,8 +2006,21 @@ impl Store {
             }
             &fresh
         } else {
-            p.field("name", 150)?.trim()
+            p.field("name", 256)?.trim()
         };
+        let current_name = p["bot"].as_str().map(|id| self.bot(id)).transpose()?;
+        if current_name.as_ref().is_none_or(|b| b["name"] != name) {
+            // Native clients before the profile editor used a 150-byte field.
+            let legacy = !p.yes("profileCreate") && p["changedFields"].is_null();
+            ensure!(if legacy { name.len() <= 150 } else { name.encode_utf16().count() <= 64 },
+                "名前は64文字以内で入力してください");
+            let folded = name.to_lowercase();
+            ensure!(
+                !self.rows("SELECT id,name FROM bots", [])?.iter().any(|other|
+                    other["id"] != p["bot"] && other.s("name").trim().to_lowercase() == folded),
+                "bot_name_taken この名前はすでに使われています"
+            );
+        }
         ensure!(
             !name.contains(char::is_control),
             "名前に制御文字は使えません"
@@ -1388,6 +2055,7 @@ impl Store {
             )?;
         }
         let mut project = p.s("project").trim().to_owned();
+        ensure!(!project.is_empty() || p.get("expectedProject").is_none(), "プロジェクトを選び直してください");
         if !project.is_empty() {
             let path = Path::new(&project);
             ensure!(
@@ -1395,15 +2063,21 @@ impl Store {
                 "実行環境にあるプロジェクトを指定してください"
             );
             project = path.resolved()?.to_string_lossy().into_owned();
+            if let Some(expected)=p.get("expectedProject") {
+                ensure!(expected.is_string() && &projects::get(self,&project)?["id"]==expected,
+                    "選択したプロジェクトが変わりました");
+            }
+        }
+        if let Some(revision) = p.get("grantProjectRevision") {
+            let spec = projects::get(self, &project)?;
+            let grants = &p["newPreferences"]["projectSecretGrants"];
+            ensure!(revision == &spec["revision"] && projects::environment::grants(&spec, grants)? == *grants,
+                "秘密情報の設定が変わりました。登録を読み直してください");
         }
         let model = p.s("model");
-        ensure!(
-            !model.starts_with('-') && model.len() <= 160,
-            "モデル名を確認してください"
-        );
         let (role, memory) = (p.s("role"), p.s("memory"));
         ensure!(
-            role.len() <= 32000 && memory.len() <= 48000,
+            p["bot"].is_string() || (role.len() <= 32000 && memory.len() <= 48000),
             "役割または記憶が長すぎます"
         );
         let e = p.s("effort");
@@ -1428,15 +2102,25 @@ impl Store {
             .as_str()
             .or_else(|| saved.as_str())
             .unwrap_or("{}");
-        let config: V =
-            serde_json::from_str(tools).context("MCP 設定の JSON を確認してください")?;
-        ensure!(
-            config
-                .as_object()
-                .is_some_and(|t| t.values().all(V::is_object))
-                && tools.len() <= 8192,
-            "MCP の設定が不正です"
-        );
+        ensure!(tools.len() <= 4 * 1024 * 1024, "MCP の設定が大きすぎます");
+        let config = mcp::parse_owned(self,tools)?;
+        if p["tools"].is_string() {
+            let mut scope = if let Some(id) = p["bot"].as_str() {self.bot(id)?} else {json!({})};
+            let previous = if scope["tools"].is_string() {
+                mcp::parse_owned(self,scope.s("tools"))?
+            } else {json!({})};
+            scope["agent"]=json!(a);
+            mcp::check_owner_names(self,&scope,&config,&previous)?;
+            for (name,server) in config.as_object().unwrap() {
+                ensure!(server["headers"].as_object().is_none_or(|h|h.is_empty()) &&
+                    (server["credential"].is_null() || previous[name]==*server),
+                    "ヘッダーはボットのツール設定で保存してください");
+            }
+            for (name,server) in previous.as_object().unwrap() {
+                ensure!(server["credential"].is_null() || config[name]==*server,
+                    "資格情報付きの接続はツール設定で変更してください");
+            }
+        }
         if let Some(key) = p["template"].as_str().filter(|v| !v.is_empty()) {
             let catalog: V = serde_json::from_str(include_str!("../templates/packages.json"))?;
             ensure!(catalog.get(key).is_some(), "テンプレートが見つかりません");
@@ -1444,12 +2128,39 @@ impl Store {
         let mut delegate = p.yes("delegate") && !project.is_empty();
         let bid = if let Some(id) = p["bot"].as_str() {
             let old = self.profile(self.bot(id)?)?;
+            let model_changed = old["agent"] != a || old["model"] != model;
+            let effort_changed = old["agent"] != a || old["effort"] != e;
+            ensure!(!model_changed || models::valid_model(model), "モデル名を確認してください");
+            ensure!(a != "agy" || e.is_empty() || !effort_changed && !model_changed, "推論量を確認してください");
+            let tier = p.get("serviceTier").filter(|tier| *tier != &old["service_tier"]).unwrap_or(&V::Null);
+            if old["agent"] != a && !p["expectedEnvironment"].is_null() {
+                ensure!(platform::program(agents::launch(a).0).is_some(),"切替先の Agent が見つかりません");
+                for row in self.rows("SELECT id FROM chats WHERE bot=? AND kind='home' AND closed=0",[id])? {
+                    let chat = self.chat(row.s("id"))?;
+                    let mode = provider::settings(&chat, &old, &V::Null);
+                    ensure!(provider::permits_switch(chat.s("agent"),a,mode.s("permission")),
+                        "ホームの権限を引き継げないため、Agent を切り替えられません");
+                }
+            }
+            let edit = &p["changedFields"]["setupEdit"];
+            let switched = old["agent"] != a;
+            let strict = !p["expectedEnvironment"].is_null() &&
+                (switched && (!model.is_empty() || !e.is_empty() || !tier.is_null())
+                 || model_changed && edit["model"].is_string()
+                 || (effort_changed || model_changed) && edit["effort"].is_string());
+            if strict {
+                models::require_current(Path::new(old.s("home")), a, model,
+                    if switched || edit["effort"].is_string() { e } else { "" }, tier)?;
+            } else {
+                models::require_catalog_choice(Path::new(old.s("home")), a, model, model_changed,
+                    if effort_changed { e } else { "" }, tier)?;
+            }
             catalog::check_picture(&old, p)?;
-            if ["face", "outfit", "color", "portrait", "emoji"]
+            if catalog::picture_choice(&p["changedFields"]) || ["face", "outfit", "color", "portrait", "emoji"]
                 .iter()
                 .any(|k| !p[*k].is_null() && p[*k] != old[*k])
             {
-                self.exec("UPDATE bots SET avatar_revision=avatar_revision+1,avatar_png=CASE WHEN portrait=coalesce(?,portrait) THEN avatar_png END WHERE id=?",params![p["portrait"],id])?;
+                self.exec("UPDATE bots SET avatar_revision=avatar_revision+1,avatar_png=CASE WHEN portrait=coalesce(?,portrait) THEN avatar_png END,preferences=json_remove(coalesce(preferences,'{}'),'$.generatedOverMascot') WHERE id=?",params![p["portrait"],id])?;
             }
             ensure!(
                 ["revision", "memoryHash", "roleHash"]
@@ -1457,6 +2168,9 @@ impl Store {
                     .all(|k| old[*k] == p[*k]),
                 "設定または記憶が更新されています。開き直してください"
             );
+            if old.s("project") != project {
+                self.exec("UPDATE bots SET preferences=json_set(coalesce(preferences,'{}'),'$.projectSecretGrants',json('[]')),tool_epoch=tool_epoch+1 WHERE id=?", [id])?;
+            }
             if old.s("project") != project && !old.s("project").is_empty() {
                 ensure!(
                     !files::skills(self, &json!({"bot":id}), None)?["skills"]
@@ -1468,31 +2182,24 @@ impl Store {
                 );
                 delegate = false;
             }
-            if old.s("agent") != a || old.s("model") != model {
-                ensure!(!self.has("SELECT 1 FROM messages m JOIN chats c ON c.id=m.chat WHERE c.kind='home' AND c.bot=? AND m.delivery IN ('queued','running')", [id])?, "ホームの作業中です");
-                self.exec(
-                    "UPDATE chats SET retry_at=NULL,retry_message=NULL WHERE bot=? AND kind='home'",
-                    [id],
-                )?;
-                self.exec(
-                    "UPDATE chats SET agent=?,model=?,session=NULL WHERE bot=? AND kind='home'",
-                    params![a, model, id],
-                )?;
-            }
             chats::sync_launch(self, &old, a, model, e, p.get("serviceTier"))?;
             if (old.s("agent") != a || old.s("model") != model) && p.get("serviceTier").is_none() {
-                chats::set_tier(self, &format!("bot.speed/{id}"), a, model, &V::Null)?;
+                chats::set_tier(self, &format!("bot.speed/{id}"), a, &V::Null)?;
             }
             // A change on the bot page replaces the Home and group choices.
             // An unrelated profile edit must leave that choice intact.
-            if old.s("permission") != perm || old.s("agent") != a || p.yes("syncHomePermission") {
+            if old.s("permission") != perm || p.yes("syncHomePermission") {
                 self.exec("DELETE FROM settings WHERE name IN (SELECT 'chat.permission/'||id FROM chats WHERE bot=? AND kind IN ('home','group'))",[id])?;
             }
             self.exec("UPDATE bots SET name=?,face=?,color=?,folder=?,project=?,agent=?,model=?,delegate=?,revision=revision+1 WHERE id=?", params![name, face, color, folder, project, a, model, delegate, id])?;
+            if old.s("agent")!=a { jobs::follow_agent(self,id,a); look::on_switch(self,id,a)?; }
             self.update_note(&old, "SOUL.md", role)?;
             self.update_note(&old, "MEMORY.md", memory)?;
             id.to_owned()
         } else {
+            ensure!(models::valid_model(model), "モデル名を確認してください");
+            ensure!(a != "agy" || e.is_empty(), "推論量を確認してください");
+            models::require_catalog_choice(&self.root, a, model, true, e, &p["serviceTier"])?;
             let id = uid();
             let home = homes::reserve(self, p["templateFolder"].as_str().unwrap_or(name), false)?;
             if !self.conn.is_autocommit() {
@@ -1503,22 +2210,25 @@ impl Store {
             fs::create_dir(home.join("skills"))?;
             for d in [".agents", ".claude"] {
                 fs::create_dir(home.join(d))?;
-                platform::symlink(Path::new("..").join("skills"), home.join(d).join("skills"))?;
+                if cfg!(windows) && a=="agy" && d==".agents" {
+                    fs::create_dir(home.join(d).join("skills"))?;
+                    #[cfg(windows)]
+                    files::managed_skills::remember_folder(&self.conn,&home,&id)?;
+                } else {
+                    platform::symlink(Path::new("..").join("skills"), home.join(d).join("skills"))?;
+                    #[cfg(windows)]
+                    if d==".agents" { files::managed_skills::remember_link(&self.conn,&home,&id)?; }
+                }
             }
             // A new blank home starts with directions. Never seed an existing file on edit.
             let starter = homes::starter(name);
-            atomic(
-                &home.join("SOUL.md"),
-                if role.is_empty() { &starter } else { role },
-            )?;
-            atomic(
-                &home.join("MEMORY.md"),
-                if memory.is_empty() {
-                    memory::SEED
-                } else {
-                    memory
-                },
-            )?;
+            for (file, body) in [
+                ("SOUL.md", if role.is_empty() { starter.as_str() } else { role }),
+                ("MEMORY.md", if memory.is_empty() { memory::SEED } else { memory }),
+            ] {
+                fs::OpenOptions::new().create_new(true).write(true)
+                    .open(home.join(file))?.write_all(body.as_bytes())?;
+            }
             let cid = self.new_chat(&self.bot(&id)?, "ホームチャット", "home", &V::Null)?;
             if let Some(key) = p["template"].as_str().filter(|s| !s.is_empty()) {
                 let catalog: V = serde_json::from_str(include_str!("../templates/packages.json"))?;
@@ -1558,7 +2268,12 @@ impl Store {
             )?;
         }
         if let Some(tier) = p.get("serviceTier") {
-            chats::set_tier(self, &format!("bot.speed/{bid}"), a, model, tier)?;
+            chats::set_tier(self, &format!("bot.speed/{bid}"), a, tier)?;
+        }
+        self.exec("DELETE FROM settings WHERE name='bot.project/'||?", [&bid])?;
+        if !project.is_empty() {
+            self.exec("INSERT INTO settings(name,value) SELECT 'bot.project/'||?,json_extract(data,'$.id')
+                FROM pod_projects WHERE root=?",params![bid,project])?;
         }
         let bot = self.bot(&bid)?;
         manifest(&bot)?;
@@ -1581,14 +2296,19 @@ pub fn notes(path: &Path, preview: bool) -> Result<V> {
     for (k, name, n) in [("role", "SOUL.md", 32000), ("memory", "MEMORY.md", 48000)] {
         let src = path.join(name);
         ensure!(!src.is_symlink(), "リンクは読み込めません");
+        if !preview && !src.try_exists()? {
+            out[format!("{k}Hash")] = json!(hash(""));
+            out[k] = json!("");
+            continue;
+        }
         if preview && !src.exists() {
             continue;
         }
         ensure!(
-            src.is_file() && src.metadata()?.len() <= n,
+            src.is_file() && (!preview || src.metadata()?.len() <= n),
             "{name} がないか大きすぎます"
         );
-        let s = fs::read_to_string(src)?;
+        let s = memory_files::read(&src)?.context("文書を読み直してください")?;
         if !preview {
             out[format!("{k}Hash")] = json!(hash(&s));
         }
@@ -1604,16 +2324,21 @@ pub fn manifest(b: &V) -> Result<()> {
     let home = Path::new(b.s("home"));
     homes::check(b)?;
     let public = catalog::home_metadata(b);
-    atomic(
-        &home.join("bot.json"),
-        &format!("{}\n", serde_json::to_string_pretty(&public)?),
-    )?;
-    atomic(
-        &home.join("AGENTS.md"),
-        &format!(
-            "# {}\nボット専用のホームです。SOUL.md は役割、MEMORY.md は長期記憶、memory/ は詳細です。秘密情報や一時的な作業状態は保存しないでください。仕事の記録を更新してください。人の指示を優先します。このファイルと CLAUDE.md、bot.json は自動生成されます。\n",
-            b.s("name")
-        ),
-    )?;
-    atomic(&home.join("CLAUDE.md"), "@AGENTS.md\n")
+    let guides = format!(
+        "# {}\nボット専用のホームです。SOUL.md は役割、MEMORY.md は長期記憶、memory/ は詳細です。秘密情報や一時的な作業状態は保存しないでください。仕事の記録を更新してください。人の指示を優先します。このファイルと CLAUDE.md、bot.json は自動生成されます。\n",
+        b.s("name")
+    );
+    let record = format!("{}\n", serde_json::to_string_pretty(&public)?);
+    let generated = [("AGENTS.md", guides.as_str()), ("CLAUDE.md", "@AGENTS.md\n"), ("bot.json", record.as_str())];
+    for (name, _) in generated {
+        ensure!(!home.join(name).is_symlink(), "ホームの生成ファイルがリンクです");
+    }
+    homes::seed(home, b.s("name"))?;
+    for (name, text) in generated {
+        let path = home.join(name);
+        if !fs::read_to_string(&path).is_ok_and(|saved| saved == text) {
+            atomic(&path, text)?;
+        }
+    }
+    Ok(())
 }

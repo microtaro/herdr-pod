@@ -6,7 +6,7 @@ fn own(db: &Store, seat: &V, mid: i64, kind: &str, subject: &str) -> Result<()> 
     let lines = context::history(db, seat, mid)?;
     let sequence = db
         .one(
-            "SELECT coalesce(max(sequence),0)+1 AS n FROM room_order WHERE room=?",
+            "SELECT last+1 AS n FROM room_last_sequence WHERE room=?",
             [seat.s("room")],
         )?
         .n("n");
@@ -100,4 +100,49 @@ pub(crate) fn report(db: &Store, parent: &str, dispatch: i64, mid: i64) -> Resul
     )?;
     context::reserve(db, mid, &lines)?;
     quotes::reserve(db, mid, None)
+}
+
+// A private request may wait behind another turn. Check both seats against the
+// same public root again at dequeue and at the provider boundary.
+pub(crate) fn active(db: &Store, seat: &V, m: &V) -> Result<bool> {
+    if seat["room"].is_null() || !m["operation"].is_string() {
+        return Ok(true);
+    }
+    let room = seat.s("room");
+    let recipient = db.chat(seat.s("id"))?;
+    if recipient["room"] != room
+        || !rooms::active_group_room(db, room)?
+        || !rooms::active(db, &recipient, m.n("root"))?
+    {
+        return Ok(false);
+    }
+    if !matches!(m.s("role"), "peer" | "notice" | "answer")
+        || m["root"] == m["id"]
+        || m["source"].is_null()
+    {
+        return Ok(true);
+    }
+    db.has(
+        "SELECT 1 FROM chats src JOIN messages post ON post.id=?1 AND post.sequence IS NOT NULL
+        JOIN chats root ON root.id=post.chat AND root.room=src.room
+        WHERE src.id=?2 AND src.room=?3 AND src.closed=0 AND src.stopped<?1",
+        params![m["root"], m["source"], room],
+    )
+}
+
+pub(crate) fn instruction(db: &Store, seat: &V, m: &V) -> Result<Option<V>> {
+    if !matches!(m.s("role"), "peer" | "notice" | "answer")
+        || m["root"] == m["id"]
+        || !m["operation"].is_string()
+    {
+        return Ok(None);
+    }
+    Ok(db
+        .rows(
+            "SELECT p.id,p.body,p.attachments,p.sequence,c.id AS seat FROM messages p
+        JOIN chats root ON p.chat=root.id JOIN chats c ON c.room=root.room AND c.closed=0
+        WHERE p.id=? AND p.sequence IS NOT NULL AND p.role='owner' AND c.id=? AND c.room=?",
+            params![m["root"], seat["id"], seat["room"]],
+        )?
+        .pop())
 }

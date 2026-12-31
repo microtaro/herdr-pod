@@ -39,16 +39,22 @@ pub(in crate::rpc) fn accept(
             self.0.fetch_sub(1, Ordering::Relaxed);
         }
     }
-    server.active.fetch_add(1, Ordering::Relaxed);
+    let writes = &server.group_delivery.flights.writes;
+    {
+        let _clients = server.clients.lock().unwrap();
+        ensure!(writes.owns_database(), "保存先が閉じられました");
+        server.active.fetch_add(1, Ordering::Relaxed);
+    }
     let _lease = Lease(&server.active);
     let root = server.routes.lock().unwrap().root.clone();
-    let db = Store::open(&root)?;
+    let db = Store::open_owned(&root, writes)?;
     input
         .get_ref()
         .set_read_timeout(Some(Duration::from_secs(25)))?;
     writeln!(stream, "ready")?;
     loop {
         let line = read_line(&mut input, LIMIT)?;
+        ensure!(writes.owns_database(), "保存先が閉じられました");
         if line == "ping" {
             writeln!(stream, "pong")?;
             continue;
@@ -106,6 +112,12 @@ impl Channel {
     }
 
     fn send(&mut self, request: &V) -> Result<V> {
+        let timeout=match request.s("method"){
+            "agentSession.restartLaunchSettled"=>330,
+            "agentSession.restartContinue"|"agentSession.continueInterrupted"=>900,
+            _=>120
+        };
+        self.0.get_ref().set_read_timeout(Some(Duration::from_secs(timeout)))?;
         let line = request.to_string();
         ensure!(line.len() < LIMIT, "依頼が8 MiBを超えました");
         writeln!(self.0.get_mut(), "{line}")?;
@@ -276,7 +288,7 @@ pub(super) fn try_call(p: &V) -> Option<Result<V>> {
     };
     let mut body = match channel.send(&p["request"]) {
         Ok(v) => v,
-        Err(e) => return Some(Err(e)),
+        Err(e) => return Some(group_reply(&p["request"], Err(e))),
     };
     if let Ok(mut r) = route.lock()
         && r.core == core
@@ -287,9 +299,9 @@ pub(super) fn try_call(p: &V) -> Option<Result<V>> {
     Some(if let Some(message) = body["error"].as_str() {
         Err(anyhow!("{}", cut(message, 1200)))
     } else {
-        body.get_mut("result")
+        group_reply(&p["request"], body.get_mut("result")
             .map(V::take)
-            .context("別ホストからの応答が不正です")
+            .context("別ホストからの応答が不正です"))
     })
 }
 

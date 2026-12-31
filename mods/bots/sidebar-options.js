@@ -2,8 +2,11 @@ import { Popup } from "gpui-base";
 import { div } from "gpui-kit";
 import { shared, setShared } from "herdr";
 import { col, row, clip, line, icon, small, button, theme, scroll } from "./ui.js";
+import { nonce } from "./model.js";
+import { sidebarHostChoices } from "./sidebar-list.js";
+import { normalizedHostScope, visibleHostScope } from "./sidebar-order.js";
 
-const sorts = { manual: "手動", smart: "Agent のアクティビティ", recent: "最近", name: "名前" };
+export const sorts = { manual: "手動", smart: "Agent のアクティビティ", recent: "最近", name: "名前" };
 const workers = [
   ["projectBadge", "プロジェクトバッジ", false],
   ["projectName", "プロジェクト名", false],
@@ -18,6 +21,9 @@ const filters = [
   ["hidePopped", "別ウィンドウのボットを非表示", "open"],
 ];
 
+const viewKey = "bots.sidebarView";
+const hostsKey = "bots.sidebarVisibleHosts";
+
 export function initOptions(v) {
   const read = (key, fallback) => {
     const state = localStorage.getItem(v.key(key));
@@ -27,34 +33,118 @@ export function initOptions(v) {
   for (const [key, , fallback] of workers) v[key] = read(key, fallback);
   const saved = localStorage.getItem(v.key("sort"));
   v.sort = Object.hasOwn(sorts, saved) ? saved : "manual";
+  v.initialSidebarView = Object.fromEntries(
+    ["sort", ...filters.map(([key]) => key), ...workers.map(([key]) => key)].map((key) => [key, v[key]]),
+  );
 }
+
+export function sidebarView(v) {
+  const base = v.fleet.panels[0].initialSidebarView || {};
+  const saved = shared(viewKey);
+  const flags = Object.fromEntries([...filters, ...workers].map(([key]) => [
+    key, typeof saved?.[key] === "boolean" ? saved[key] : base[key],
+  ]));
+  return {
+    ...flags,
+    sort: Object.hasOwn(sorts, saved?.sort) ? saved.sort : base.sort || "manual",
+    sortChange: typeof saved?.sortChange === "string" ? saved.sortChange : undefined,
+  };
+}
+
+export function adoptSidebarView(v, cx) {
+  if (shared(viewKey) || v.fleet.adoptingSidebarView) return;
+  v.fleet.adoptingSidebarView = true;
+  cx.spawn(async (c) => {
+    try {
+      await c.sleep(0);
+      if (!shared(viewKey)) setShared(viewKey, sidebarView(v));
+    } finally {
+      v.fleet.adoptingSidebarView = false;
+    }
+  });
+}
+
+function writeView(v, patch) {
+  const current = sidebarView(v);
+  if (Object.entries(patch).every(([key, value]) => current[key] === value)) return;
+  const list = v.fleet.sidebarList;
+  if (patch.sort !== undefined) {
+    patch.sortChange = nonce();
+    if (list) list.undo = null;
+  }
+  const selected={...current,...patch};
+  setShared(viewKey, selected);
+  const host=v.fleet.panels.find(p=>p.host.primary);
+  if (!host?.ready || host.closed || host.offline || !host.data.environmentId || !host.data.root) return;
+  const rpc=host.rpc, session=rpc.session, expectedEnvironment=host.data.environmentId, expectedRoot=host.data.root;
+  const view={sortBy:selected.sort,hidePausedBots:selected.hidePaused,hideSleepingBots:selected.hideSleeping,
+    hidePoppedOutBots:selected.hidePopped,hideSleepingWorkers:selected.hideSleepingWorkers,
+    workerDisplay:Object.fromEntries(workers.map(([key])=>[key,selected[key]]))};
+  // Mirror changes only on this desktop's primary Pod, in selection order.
+  host.sidebarSaving=(host.sidebarSaving || Promise.resolve()).then(()=>{
+    if (host.closed || host.offline || host.rpc!==rpc || rpc.session!==session ||
+        host.data.environmentId!==expectedEnvironment || host.data.root!==expectedRoot) return;
+    return rpc.call("sidebar.saveView",{expectedRoot,expectedEnvironment,view});
+  }).catch(()=>{ if (!host.closed) host.error="ボット一覧の表示設定を保存できません。"; });
+}
+
 export function setSort(v, key) {
-  v.sort = key;
-  localStorage.setItem(v.key("sort"), key);
+  if (Object.hasOwn(sorts, key)) writeView(v, { sort: key });
 }
 
 function set(v, key, on) {
-  v[key] = on;
-  localStorage.setItem(v.key(key), on ? "yes" : "no");
-}
-export function hiddenHosts(v) {
-  const keys = shared("bots.hiddenHosts");
-  const hidden = new Set(Array.isArray(keys) ? keys : []);
-  return new Set(v.fleet.panels.filter((p) => p !== v && hidden.has(p.host.key)).map((p) => p.host.key));
+  writeView(v, { [key]: on });
 }
 
-// Only a pop-out owns these chat ids. Use a per-instance key so replacing
-// a floating view cannot unregister the replacement during cleanup.
-export function windowChats(v, opening) {
-  if (!v.tabs || !v.windowKey) return;
-  const key = v.key("floating");
-  const windows = { ...shared(key) };
-  if (opening) windows[v.windowKey] = v.tabs.map((t) => t.chat);
-  else delete windows[v.windowKey];
-  setShared(key, windows);
+export function listedHosts(v) {
+  return sidebarHostChoices(v.fleet.panels);
 }
-export function popped(v) {
-  return new Set(v.hidePopped ? Object.values(shared(v.key("floating")) || {}).flat() : []);
+
+function configuredScope(v) {
+  return visibleHostScope(
+    v.fleet.panels.map((p) => p.host.key), shared(hostsKey), shared("bots.hiddenHosts"),
+  );
+}
+
+export function hiddenHosts(v) {
+  const scope = configuredScope(v);
+  return scope.size ? new Set(v.fleet.panels.filter((p) => !scope.has(p.host.key)).map((p) => p.host.key)) : new Set();
+}
+
+function setScope(v, selected) {
+  const listed = listedHosts(v);
+  setShared(hostsKey, {
+    visible: selected.size && listed.some((p) => !selected.has(p.host.key)) ? [...selected] : null,
+  });
+}
+
+export function pruneHostScope(v, cx) {
+  if (v.fleet.fixed || !v.fleet.panels[0]?.ready) return;
+  const saved = shared(hostsKey);
+  if (saved && !Array.isArray(saved.visible)) return;
+  const scope = configuredScope(v);
+  if (saved && scope.size === saved.visible.length) return;
+  const current = JSON.stringify(saved ?? null);
+  if (v.fleet.pruningHostScope === current) return;
+  v.fleet.pruningHostScope = current;
+  cx.spawn(async (c) => {
+    try {
+      await c.sleep(0);
+      if (JSON.stringify(shared(hostsKey) ?? null) !== current) return;
+      const hosts = v.fleet.panels.map((p) => p.host.key);
+      setShared(hostsKey, normalizedHostScope(hosts, shared(hostsKey), shared("bots.hiddenHosts")));
+    } finally {
+      v.fleet.pruningHostScope = null;
+    }
+  });
+}
+
+export function popped(v, cx) {
+  if (!v.hidePopped && !v.hideSleeping) {
+    if (!(Date.now() < v.sidebarRevealOwnerUntil)) v.sidebarProbeSignature = null;
+    return new Set();
+  }
+  return new Set(v.liveSidebarWindowChats(cx));
 }
 
 function close(v) {
@@ -87,6 +177,7 @@ function switchMark(on) {
 
 function tools(v, finished) {
   const menu = menuCard().w(267);
+  const list = v.fleet.sidebarList;
   const add = (key, label, fn) =>
     menu.child(
       button(key, clip(label), (c) => {
@@ -94,11 +185,11 @@ function tools(v, finished) {
         fn(c);
       }).py(5),
     );
-  add("select-rows", v.multi ? "選択を終了" : "複数選択", () => {
-    v.multi = !v.multi;
-    v.selectedRows = [];
-    v.selectionAnchor = null;
-    v.plainRow = false;
+  add("select-rows", list.multi ? "選択を終了" : "複数選択", () => {
+    list.multi = !list.multi;
+    list.selected = [];
+    list.anchorRow = null;
+    list.selectionChange = (list.selectionChange || 0) + 1;
   });
   if (v.cid)
     add("records", "記憶・連絡・履歴", (c) => (v.rail ? v.openPanel("records") : v.openRecords(c, "memory")));
@@ -180,24 +271,34 @@ function submenu(v, hidden) {
   } else if (v.submenu === "workers") {
     for (const [key, label] of workers) choice(key, label, v[key], () => set(v, key, !v[key]));
   } else if (v.submenu === "hosts") {
-    choice("all", "すべてのホスト", !hidden.size, () => setShared("bots.hiddenHosts", []));
+    const panels = listedHosts(v);
+    const current = configuredScope(v);
+    choice("all", "すべてのホスト", !hidden.size, () => {
+      setScope(v, hidden.size || !panels.length ? new Set() : new Set([panels[0].host.key]));
+    });
     result.child(line().my(3));
-    for (const p of v.fleet.panels) {
+    for (const p of panels) {
       const key = p.host.key;
-      choice(key, p.host.name, !hidden.has(key), (cx) => {
-        if (hidden.has(key)) hidden.delete(key);
-        else {
-          if (p === v) {
-            const next = v.fleet.panels.find(
-              (other) => other !== v && other.ready && !other.offline && !hidden.has(other.host.key),
-            );
-            if (!next) return;
-            close(v);
-            v.fleet.activate(next, cx);
-          }
-          hidden.add(key);
+      choice(key, p.host.name, !hidden.has(key), () => {
+        const selected = new Set(current);
+        if (!hidden.size) {
+          setScope(v, new Set([key]));
+        } else if (!selected.has(key)) {
+          selected.add(key);
+          setScope(v, selected);
+        } else if (panels.some((p) => p.host.key !== key && selected.has(p.host.key))) {
+          selected.delete(key);
+          setScope(v, selected);
         }
-        setShared("bots.hiddenHosts", [...hidden]);
+      });
+    }
+  } else if (v.submenu === "target") {
+    for (const p of v.fleet.panels) {
+      const suffix = p.offline ? " · 切断" : !p.ready ? " · 接続中" : "";
+      choice(p.host.key, p.host.name + suffix, p.active, (cx) => {
+        if (!p.ready || p.offline) return;
+        close(v);
+        v.fleet.activate(p, cx);
       });
     }
   } else return tools(v, () => close(v));
@@ -243,10 +344,9 @@ export function optionButton(v, headButton, settings) {
         }),
     );
   };
-  if (v.fleet.panels.length > 1) {
+  if (listedHosts(v).length > 1 || hidden.size)
     pick("hosts", "表示するホスト", hidden.size ? "一部" : "すべて");
-    panel.child(line().my(3));
-  }
+  if (v.fleet.panels.length > 1) pick("target", "実行先を切り替え", v.host.name);
   pick("sort", "並べ替え", sorts[v.sort]);
   pick("workers", "ワーカーの表示設定");
   panel.child(line().my(3)).child(small("フィルター").px(9).py(3).font_semibold());
@@ -261,8 +361,8 @@ export function optionButton(v, headButton, settings) {
   if (active)
     panel.child(
       button("clear-filters", "フィルターをクリア", () => {
-        for (const [key] of filters) set(v, key, false);
-        setShared("bots.hiddenHosts", []);
+        writeView(v, Object.fromEntries(filters.map(([key]) => [key, false])));
+        setScope(v, new Set());
         close(v);
       }),
     );

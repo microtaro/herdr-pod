@@ -100,8 +100,23 @@ pub fn observe(v: &V) -> Option<i64> {
     }
     None
 }
+fn retry_guard(db: &Store, c: &V, m: &V) -> Result<String> {
+    let b = db.bot(c.s("bot"))?;
+    Ok(store::hash(&json!([
+        c["bot"],c["id"],c["session"],c["launch"],c["stopped"],c["retry_at"],c["switch_permission"],
+        m["id"],m["finished"],m["body"],m["attachments"],provider::settings(c,&b,m)
+    ]).to_string()))
+}
 pub fn schedule(db: &Store, op: &str, p: &V) -> Result<V> {
+    rooms::verify_origin(db, p)?;
     let c = db.chat(p.s("chat"))?;
+    if p["expectedChat"].is_object() || p["botId"].is_string() {
+        ensure!(p["expectedRoot"].is_string() && p["expectedEnvironment"].is_string()
+            && p["botId"] == c["bot"] && p["expectedChat"].is_object()
+            && ["caller","callerSessionId","viewerChat","botToken","localCaller"].iter().all(|k|p[*k].is_null()),
+            "上限に達した会話を選び直してください");
+        store::composer::verify_selection(db,&c,p)?;
+    }
     let id = p.n("id");
     ensure!(
         id > 0 && c.n("retry_message") == id,
@@ -142,8 +157,19 @@ pub fn schedule(db: &Store, op: &str, p: &V) -> Result<V> {
         );
         now() + minutes * 60000
     };
+    let personal = matches!(c.s("kind"),"home"|"chat") && m["role"]=="owner" && c["room"].is_null();
+    if personal {
+        ensure!(!store::chat_goal::guarded(&m) && c["switch_permission"].is_null()
+            && !db.has("SELECT 1 FROM messages WHERE chat=?1 AND delivery IN ('running','held','queued')
+                    UNION ALL SELECT 1 FROM approvals WHERE chat=?1 AND state='open'", [c.s("id")])?,
+            "他の送信または操作が残っています");
+        ensure!(!m.s("error").to_ascii_lowercase().contains("model-unavailable"),"モデルを選び直してください");
+    }
     let item = m["item"].as_i64().or(c["item"].as_i64());
     db.exec("INSERT INTO continuations(chat,message,due,requested,item_revision) VALUES(?,?,?,?,(SELECT revision FROM items WHERE id=?))",params![c["id"],id,at,now(),item])?;
+    if personal {
+        db.exec("INSERT INTO queue_continuations(chat,guard) VALUES(?,?)",params![c["id"],retry_guard(db,&c,&m)?])?;
+    }
     Ok(json!({"due":at}))
 }
 fn newer(db: &Store, id: &str, msg: i64) -> Result<bool> {
@@ -154,15 +180,29 @@ fn newer(db: &Store, id: &str, msg: i64) -> Result<bool> {
     )
 }
 pub fn tick(db: &Store, fx: &mut Effects) -> Result<()> {
-    for row in db.rows("SELECT r.*,c.closed,c.stopped,c.retry_message,m.delivery,m.root,i.revision AS rev,i.state AS state,b.paused,b.archived
+    let mut admitted = 0;
+    for row in db.rows("SELECT r.*,q.guard,c.closed,c.stopped,c.retry_message,m.delivery,m.root,i.revision AS rev,i.state AS state,b.paused,b.archived
         FROM continuations r JOIN chats c ON r.chat=c.id JOIN bots b ON c.bot=b.id JOIN messages m ON r.message=m.id
-        LEFT JOIN items i ON i.id=coalesce(m.item,c.item) WHERE r.due<=?",[now()])? {
+        LEFT JOIN queue_continuations q ON q.chat=r.chat
+        LEFT JOIN items i ON i.id=coalesce(m.item,c.item) WHERE r.due<=? ORDER BY r.due,r.requested,r.chat",[now()])? {
         let cid=row.s("chat");
-        if row.yes("paused"){continue;}
+        if row.yes("paused") || row["guard"].is_string() && admitted>=2 {continue;}
+        if row["guard"].is_string() && db.has("SELECT 1 FROM messages WHERE chat=?1 AND delivery IN ('running','held','queued')
+            AND (id<?2 OR purpose IN ('look','tidy')) UNION ALL SELECT 1 FROM approvals WHERE chat=?1 AND state='open'",
+            params![cid,row["message"]])? { continue; }
         db.exec("DELETE FROM continuations WHERE chat=?",[cid])?;
         if row.yes("closed")||row.yes("archived")||row["retry_message"]!=row["message"]||row["delivery"]!="failed"||
         row.n("root")<=row.n("stopped")||row["item_revision"]!=row["rev"]||matches!(row.s("state"),"canceled"|"done"|"needs_you")||
         db.has("SELECT 1 FROM executions WHERE message=?", [row.n("message")])?||newer(db,cid,row.n("message"))?{continue;}
+        if row["guard"].is_string() {
+            let c=db.chat(cid)?;
+            let m=db.one("SELECT * FROM messages WHERE chat=? AND id=?",params![cid,row["message"]])?;
+            if db.ready(&c).is_err() || retry_guard(db,&c,&m)? != row["guard"] {
+                db.exec("UPDATE messages SET error=error||'（実行条件が変わったため再送予約を取り消しました）' WHERE id=?",[row.n("message")])?;
+                continue;
+            }
+            admitted+=1;
+        }
         let p=json!({"chat":cid,"id":row["message"]});
         rooms::change(db,"message.retry",&p,fx)?;
     }

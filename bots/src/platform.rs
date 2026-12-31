@@ -102,6 +102,41 @@ pub fn read_regular(path: &Path, single_link: bool) -> Result<fs::File> {
     Ok(file)
 }
 
+pub(super) fn file_identity(path: &Path) -> Result<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Closing any descriptor for the database can release this process's
+        // SQLite locks. Inspect the directory entry without opening the file.
+        let data = path.symlink_metadata()?;
+        ensure!(data.is_file(), "通常ファイルを選んでください");
+        Ok((data.dev(), data.ino()))
+    }
+    #[cfg(windows)]
+    {
+        windows::file_identity(&read_regular(path, false)?)
+    }
+}
+
+pub(super) fn directory_identity(path: &Path) -> Result<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let data = path.symlink_metadata()?;
+        ensure!(data.is_dir(), "専用ホームの場所を確認してください");
+        Ok((data.dev(), data.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Open the directory itself, including when it is a reparse point.
+        let file = fs::OpenOptions::new().read(true).custom_flags(0x02200000).open(path)?;
+        ensure!(file.metadata()?.is_dir(), "専用ホームの場所を確認してください");
+        windows::check_file(&file, false)?;
+        windows::file_identity(&file)
+    }
+}
+
 #[cfg(unix)]
 pub struct ProcessGroup(i32);
 #[cfg(unix)]
@@ -181,4 +216,22 @@ fn ordinary_path(path: PathBuf) -> PathBuf {
         }
     }
     path
+}
+
+// Identity of the link itself. Following it would treat a replacement
+// pointing at the same directory as the original managed link.
+#[cfg(any(test,windows))]
+pub(crate) fn skill_link_identity(path:&Path)->Result<(u64,u64)> {
+    link_target(path)?;
+    #[cfg(unix)] {
+        use std::os::unix::fs::MetadataExt;
+        let metadata=path.symlink_metadata()?;
+        ensure!(metadata.is_symlink(),"スキルのリンクを確認してください");
+        Ok((metadata.dev(),metadata.ino()))
+    }
+    #[cfg(windows)] {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file=fs::OpenOptions::new().read(true).custom_flags(0x02200000).open(path)?;
+        windows::file_identity(&file)
+    }
 }

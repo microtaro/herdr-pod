@@ -2,20 +2,34 @@
 use super::*;
 
 cases!(hc:
+    profile_import_authenticated_cli,
+    profile_same_agent_catalog_cli,
+    fork_run_owner_only,
     mod_settings,
     connector_settings,
     connectors,
+    github_owner_access,
+    github_offer_card,
+    github_requester_cursor,
     github_handoff,
     github_comments,
+    github_shared_thread_context,
+    github_switch_discards_legacy_session,
+    github_legacy_queued_input_does_not_fail_worker,
     github_auto,
+    github_reply_backoff,
+    github_scoped_draft,
     github_events,
     claude_memory,
+    codex_launch_controls,
     answered_worker_after_restart,
     legacy_worker_question,
     worker_in_existing_conversation,
     standalone_project_automation,
     scheduled_workspace_choices,
     preserve_agent_memory,
+    reduce_restored_oversize_memory,
+    absolute_worker_brief_keeps_project_guidance,
     distinct_recent_item_actions,
     conversation,
     worker_retention_result_and_release,
@@ -34,6 +48,7 @@ cases!(hc:
     owner_worker_commands,
     worker,
     group,
+    group_close_after_notification_failure,
     room_mentions_and_recovery,
     group_steer,
     claude_group_steer,
@@ -46,6 +61,7 @@ cases!(hc:
     automatic_worker,
     two_workers_and_conversation_lifecycle,
     home_switch,
+    reserved_provider_switch_quotes_old_history,
     abandon_worker_without_deleting_the_workspace,
     worker_question_and_artifact,
     cancel_chat_watch,
@@ -53,12 +69,20 @@ cases!(hc:
     usage_is_per_session,
     retry_once_and_automation,
     automation_destinations_and_prechecks,
+    schedule_idempotent_manual_start,
     timer_singleton,
     stopped_history,
     queue_stop_and_retry,
+    queue_interrupt_turn,
+    queue_interrupt_switch,
+    queue_split_switch,
+    queue_split_steer,
+    queue_claude_ready,
     multiple_recipients,
     worker_does_not_erase_owner_decision,
     user_input_protocols,
+    group_user_input_protocols,
+    group_waiting_checkback_questions,
     approval_protocols,
     recover_abrupt_exit,
     peer_independent_receipts,
@@ -88,6 +112,7 @@ cases!(hc:
     plan_base_drift,
     worker_lifecycle_gate,
     worker_lifecycle_receipts,
+    worker_queued_retry_after_reply,
     worker_rejected_before_ready,
     worker_unconfirmed_start,
     worker_late_start,
@@ -103,6 +128,88 @@ cases!(hc:
     worker_permission_kinds,
     session_grants,
 );
+
+fn profile_same_agent_catalog_cli(t: &Lab) {
+    let made = t.call("bot.save", json!({"name":"モデル照合","agent":"codex"}));
+    let id = &made["bot"];
+    let original = t.profile(id);
+    let controls = Path::new(text(&original["home"])).join(".pod-launch-controls");
+    let set = |flag: &str, value: &str, success: bool| {
+        let out = t.command(CLI).args(["bot","set","--bot",text(id),flag,value]).output().unwrap();
+        assert_eq!(out.status.success(), success, "{flag} {value} {:?} {:?}", out.stdout, out.stderr);
+        let saved = t.profile(id);
+        assert_eq!(saved["permission"], original["permission"]);
+        assert_eq!(saved["agent"], "codex");
+        saved
+    };
+    let listed = "observed-test-model";
+    assert_eq!(set("--model",listed,false)["revision"], original["revision"]);
+    fs::write(&controls, "").unwrap();
+    assert_eq!(set("--model","unlisted",false)["revision"], original["revision"]);
+    assert_eq!(set("--model",listed,true)["model"], listed);
+    assert_eq!(set("--effort","high",false)["effort"], "");
+    let saved = set("--effort","low",true);
+    assert_eq!(saved["effort"], "low");
+    fs::remove_file(&controls).unwrap();
+    assert_eq!(set("--model",listed,true)["revision"], saved["revision"]);
+    assert_eq!(set("--effort","low",true)["revision"], saved["revision"]);
+    assert_eq!(set("--effort","default",true)["effort"], "");
+    assert_eq!(set("--model","default",true)["model"], "");
+}
+
+fn profile_import_authenticated_cli(t:&Lab) {
+    let bot=t.call("bot.save",json!({"name":"取込","agent":"codex"}));
+    t.send(&bot["chat"],"取込カードを検査");
+    let (data,_)=t.reply(&bot["chat"],"取込カードの検査完了");
+    let cards=rows(&data["messages"]).iter().filter(|m| m["role"]=="import").collect::<Vec<_>>();
+    assert_eq!(cards.len(),2);
+    assert_eq!(cards[0]["card"]["presentation"],"bot-import-plan");
+    assert_eq!(cards[0]["card"]["botImportPlan"]["botId"],bot["bot"]);
+    assert_eq!(cards[0]["card"]["botImportPlan"]["items"][1]["to"],"休止");
+    assert!(text(&cards[1]["card"]["text"]).contains("2 件"));
+}
+
+fn fork_run_owner_only(t: &Lab) {
+    let bot = t.call("bot.save", json!({"name":"分岐元","agent":"codex"}));
+    let source = &bot["chat"];
+    let db = t.db();
+    db.execute("INSERT INTO runs(chat,title,created) VALUES(?,'計画',1)",[text(source)]).unwrap();
+    let run = db.last_insert_rowid();
+    db.execute("INSERT INTO gates(run,body,created) VALUES(?,'未回答',1)",[run]).unwrap();
+    db.execute("INSERT INTO messages(chat,role,body,created,delivery) VALUES(?,'agent','回答',1,'saved')",[text(source)]).unwrap();
+    let view = t.chat(source);
+    let fork = t.call("chat.fork",json!({"chat":source,"id":db.last_insert_rowid(),
+        "expectedRoot":view["root"],"expectedEnvironment":view["environmentId"]}));
+    let target = &fork["chat"];
+    assert_eq!(fork["activeRuns"],json!([run.to_string()]));
+    let params = json!({"source":source,"chat":target,"id":run.to_string(),
+        "expectedRoot":view["root"],"expectedEnvironment":view["environmentId"]});
+    t.send(target,&format!("引継ぎ操作の拒否を検査\n{params}"));
+    t.reply(target,"本人の操作を待ちます");
+    let coordinator = || db.query_row("SELECT chat FROM runs WHERE id=?",[run],|row| row.get::<_,String>(0)).unwrap();
+    assert_eq!(coordinator(),text(source));
+    t.call("chat.useForkRun",params);
+    assert_eq!(coordinator(),text(target));
+}
+
+fn codex_launch_controls(t: &Lab) {
+    let bot = t.call("bot.save", json!({"name":"モデル設定","agent":"codex"}));
+    let id = &bot["bot"];
+    let chat = &bot["chat"];
+    let profile = t.profile(id);
+    fs::write(Path::new(text(&profile["home"])).join(".pod-launch-controls"), "").unwrap();
+    let save = |options: V| {
+        t.call("bot.controls", json!({"bot":id,"revision":t.profile(id)["revision"],
+            "updates":{"launch":{"model":"test-dispatch","options":options}}}));
+    };
+    save(json!({"effort":"xhigh","serviceTier":"priority"}));
+    t.send(chat, "推論を選んだ送信");
+    let (_, first) = t.reply(chat, "推論を選んだ送信");
+    save(json!({}));
+    t.send(chat, "推論を解除した送信");
+    let (_, second) = t.reply(chat, "推論を解除した送信");
+    assert_eq!(first["session"], second["session"]);
+}
 
 fn claude_memory(t: &Lab) {
     let launch = |name: &str, expected: &str| {
@@ -296,6 +403,26 @@ fn distinct_recent_item_actions(t: &Lab) {
         assert_eq!(item["chat"], parent);
         assert_eq!(item["state"], "working");
         assert_eq!(item["revision"], 2);
+    }
+    // Repeat the same actions on items already working. No new information
+    // means no additional state event, even on the first item.set.
+    t.send(&parent, "進行中の依頼");
+    let (after, _) = t.reply(&parent, "二件検証");
+    assert_eq!(rows(&after["items"]).len(), 4);
+    let db = t.db();
+    for (title, revision) in [("調査Ａ",2),("調査Ｂ",2),("検証Ａ",1),("検証Ｂ",1)] {
+        let item = find(&after["items"], "title", &json!(title));
+        assert_eq!(item["chat"], parent);
+        assert_eq!(item["state"], "working");
+        assert_eq!(item["revision"], revision);
+        let events: Vec<String> = db.prepare("SELECT kind FROM events WHERE item=? ORDER BY id")
+            .unwrap().query_map([num(&item["id"])], |row| row.get(0)).unwrap()
+            .collect::<Result<_,_>>().unwrap();
+        if revision == 2 {
+            assert_eq!(events, ["add", "state"]);
+        } else {
+            assert_eq!(events, ["add"]);
+        }
     }
 }
 
@@ -643,6 +770,59 @@ fn provider_compaction_dialects(t: &Lab) {
         let (_, after) = t.reply(&id, "再開 二回目");
         assert_eq!(before["session"], after["session"]);
         assert_eq!(before["address"], after["address"]);
+    }
+}
+
+fn group_close_after_notification_failure(t: &Lab) {
+    let bot = t.create_bot(json!({"name":"終了確認","takingOver":true}));
+    let exe = env::current_exe().unwrap();
+    for op in ["room.delete", "bots.groups.delete"] {
+        let parent = t.call("room.create", json!({"name":"班","members":[bot["bot"]]}));
+        let room = &parent["room"];
+        let child = t.call("room.thread", json!({"name":"議題","room":room}));
+        let home: String = t.db().query_row("SELECT home FROM rooms WHERE id=?", [text(room)], |r| r.get(0)).unwrap();
+        let mut addresses = Vec::new();
+        for chat in [&parent["chat"], &child["chat"]] {
+            let chat = text(chat);
+            let token = format!("test-close-{chat}");
+            let result: V = serde_json::from_str(&t.run("hc", &[
+                "run", "--bg", "--json",
+                "--cwd", t.repo.to_str().unwrap(),
+                "--label", &format!("bots_chat={chat}"),
+                "--label", &format!("bots_run={token}"),
+                "--", exe.to_str().unwrap(), "--fixture-sleep",
+            ])).unwrap();
+            let address = text(&result["address"]);
+            t.db().execute("UPDATE chats SET address=?,token=? WHERE id=?", [address,&token,chat]).unwrap();
+            addresses.push(address.to_owned());
+        }
+        let signal = t.home.join("updates/revision");
+        fs::remove_file(&signal).unwrap();
+        fs::create_dir(&signal).unwrap();
+        let mut args = json!({"room":room});
+        if op == "bots.groups.delete" {
+            args["confirm"] = t.call(op, args.clone())["confirm"].clone();
+        }
+        let result = t.call(op, args);
+        assert!(rows(&result["warnings"]).iter().any(|w| text(w).contains("更新を通知できません")));
+        assert!(result["errors"].is_null());
+        for address in addresses {
+            let stopped: V = serde_json::from_str(&t.run("hc", &["get", &address, "--json"])).unwrap();
+            assert_ne!(stopped["state"], "live");
+        }
+        if op == "bots.groups.delete" {
+            assert!(Path::new(text(&result["backup"])).starts_with(t.home.join("trash")));
+            assert!(Path::new(text(&result["backup"])).is_dir());
+            assert!(!Path::new(&home).exists());
+            assert!(!rows(&t.snapshot()["chats"]).iter().any(|c| c["id"] == parent["chat"] || c["id"] == child["chat"]));
+        } else {
+            let snapshot = t.snapshot();
+            for chat in [&parent["chat"], &child["chat"]] {
+                assert_eq!(find(&snapshot["chats"], "id", chat)["closed"], 1);
+            }
+            assert!(Path::new(&home).is_dir());
+        }
+        fs::remove_dir(signal).unwrap();
     }
 }
 
@@ -1071,6 +1251,21 @@ fn home_switch(t: &Lab) {
     assert_eq!(t.terminal(&home)["state"], "finished");
 }
 
+fn reserved_provider_switch_quotes_old_history(t: &Lab) {
+    let b = t.call("bot.save", json!({"name":"予約切替"}));
+    let cid = &b["chat"];
+    let sibling = t.call("chat.new", json!({"bot":b["bot"],"title":"別の会話"}))["chat"].take();
+    t.send(&sibling, "PROVIDER-HANDOFF-SIBLING");
+    t.reply(&sibling, "PROVIDER-HANDOFF-SIBLING");
+    t.send(cid, "PROVIDER-HANDOFF-OLD");
+    t.reply(cid, "PROVIDER-HANDOFF-OLD");
+    t.call("bot.save", merge(t.profile(&b["bot"]),json!({"bot":b["bot"],"agent":"claude"})));
+    t.send(cid, "PROVIDER-HANDOFF-FIRST");
+    t.reply(cid, "切替前の引用を確認");
+    t.send(cid, "PROVIDER-HANDOFF-NEXT");
+    t.reply(cid, "切替引用の再掲なし");
+}
+
 fn abandon_worker_without_deleting_the_workspace(t: &Lab) {
     let cid = t.parent("引継");
     let n = t.add_job(&cid, "資料");
@@ -1203,6 +1398,89 @@ fn stopped_history(t: &Lab) {
     t.reply(c, "未送信の本文を一度だけ確認");
     t.send(c, "停止履歴の再確認");
     t.reply(c, "未送信の再掲なし");
+}
+
+fn queue_interrupt_switch(t:&Lab) {
+    let bot=t.create_bot(json!({"takingOver":true,"name":"次の担当","agent":"codex"}));
+    let id=&bot["chat"];
+    t.send(id,"応答だけの中断を待つ");
+    let view=until(|| {
+        let v=t.chat(id);
+        (v["queue"]["interruptible"]==true).then_some(v)
+    });
+    let c=find(&view["chats"],"id",id);
+    let b=find(&view["bots"],"id",&bot["bot"]);
+    let mut origin=json!({"chat":id,"botId":b["id"],"expectedRoot":view["root"],
+        "expectedEnvironment":view["environmentId"],
+        "expectedChat":{"session":c["session"],"launch":c["launch"],"agent":c["agent"],"cwd":c["cwd"],
+            "botRevision":b["revision"],"effectivePermission":b["permission"]}});
+    let input=merge(origin.clone(),json!({"targetSelection":{"agent":"claude"},"body":"次は別の担当",
+        "nonce":"dedup","steer":true,"forceSteer":true}));
+    let recorded=t.call("chat.sendChecked",input);
+    let current=t.chat(id);
+    let q=&current["queue"];
+    let card=&q["cards"][0];
+    assert_eq!(card["id"],recorded["message"]);
+    assert_eq!(card["agent"],"claude");
+    assert_eq!(card["interrupt"],true);
+    assert_eq!(card["steer"],0);
+    assert_eq!(card["steerable"],false);
+    let mut edit=merge(origin.clone(),json!({"action":"holdEdit","id":card["id"],"fingerprint":card["fingerprint"],"editor":"window","editId":"edit"}));
+    t.call("chat.queue",edit.clone());
+    edit["action"]=json!("edit");
+    for command in ["/compact","  /compact"] {
+        edit["body"]=json!(command);
+        t.reject("chat.queue",edit.clone());
+    }
+    edit["action"]=json!("releaseEdit");
+    t.call("chat.queue",edit);
+    assert_eq!(t.chat(id)["queue"]["cards"][0],*card);
+    origin=merge(origin,json!({"action":"send","id":card["id"],"fingerprint":card["fingerprint"],
+        "version":q["version"],"generation":q["generation"],"operationId":"next","turn":q["turn"],
+        "liveTurnId":q["liveTurnId"],"head":true}));
+    t.reject("chat.queue",origin.clone());
+    origin["head"]=json!(false);
+    let agent=t.root.join("bin/claude").with_extension(env::consts::EXE_EXTENSION);
+    let hidden=t.root.join("hidden-claude");
+    fs::rename(&agent,&hidden).unwrap();
+    t.reject("chat.queue",origin.clone());
+    assert_eq!(t.chat(id)["queue"]["interruptState"],"ready");
+    fs::rename(&hidden,&agent).unwrap();
+    assert_eq!(t.call("chat.queue",origin)["status"],"accepted");
+    let (data,after)=t.reply(id,"次は別の担当");
+    assert_eq!(after["agent"],"claude");
+    assert_eq!(after["session"],"claude-session");
+    assert_eq!(find(&data["bots"],"id",&bot["bot"])["agent"],"codex");
+    assert_eq!(find(&data["bots"],"id",&bot["bot"])["permission"],b["permission"]);
+}
+
+fn queue_interrupt_turn(t:&Lab) {
+    let bot=t.create_bot(json!({"takingOver":true,"name":"中断確認","agent":"codex"}));
+    let id=&bot["chat"];
+    t.send(id,"応答だけの中断を待つ");
+    let view=until(|| {
+        let v=t.chat(id);
+        (v["queue"]["interruptible"]==true).then_some(v)
+    });
+    let q=&view["queue"];
+    let c=find(&view["chats"],"id",id);
+    let b=find(&view["bots"],"id",&bot["bot"]);
+    let mut p=json!({"action":"interrupt","operationId":"interrupt-1","chat":id,"botId":b["id"],
+        "expectedEnvironment":view["environmentId"],"expectedRoot":view["root"],
+        "expectedChat":{"session":c["session"],"launch":c["launch"],"agent":c["agent"],"cwd":c["cwd"],
+            "botRevision":b["revision"],"effectivePermission":b["permission"]},
+        "turn":q["turn"],"generation":q["generation"],"liveTurnId":"earlier"});
+    t.reject("chat.queue",p.clone());
+    p["liveTurnId"]=q["liveTurnId"].clone();
+    assert_eq!(t.call("chat.queue",p.clone())["status"],"pending");
+    let stopped=t.wait_for(id,"messages",|m|m["id"]==q["turn"] && m["delivery"]=="failed");
+    assert_eq!(stopped["manual_stop"],1);
+    assert_eq!(t.call("chat.queue",p.clone())["status"],"confirmed");
+    t.send(id,"中断後の通常応答");
+    let (_,after)=t.reply(id,"中断後の通常応答");
+    assert_eq!(after["pid"],c["pid"]);
+    p["operationId"]=json!("stale");
+    t.reject("chat.queue",p);
 }
 
 fn queue_stop_and_retry(t: &Lab) {
@@ -1578,6 +1856,7 @@ fn owner_kickoff_and_failed_automation(t: &Lab) {
         e["job"] == second["job"] && e["delivery"] == "failed"
     });
     assert_eq!(card["runCard"]["notStarted"], 1);
+    t.reject("bots.sendRunAgain", json!({"sessionId":cid,"runId":card["id"].to_string()}));
     let send = json!({"sessionId":cid,"runId":card["id"].to_string(),"botId":bot});
     assert_eq!(t.call("bots.sendRunAgain", send.clone())["sessionId"], cid);
     t.reject("bots.sendRunAgain", send);
@@ -1871,6 +2150,11 @@ fn idle_plan_terminals(t: &Lab) {
         )["sessionId"]
             .take()
     });
+    // A new session rests until explicitly activated. Start an idle terminal
+    // without sending any input that would make it ineligible for reuse.
+    for id in &workers {
+        t.call("wake", json!({"chat":id}));
+    }
     let snap = t.snapshot();
     let originals = workers.each_ref().map(|id| {
         let row = find(&snap["chats"], "id", id);
@@ -2194,18 +2478,51 @@ fn owner_manual_reply_delivery(t: &Lab) {
         "orchestration.ask",
         json!({"manual":true,"chat":a,"target":b,"body":"他の担当への確認"}),
     );
-    t.call(
-        "orchestration.reply",
-        json!({"id":msg["message"].to_string(),"from":b,"body":"検証済み"}),
-    );
-    t.reply(&a, "検証済み");
-    assert_eq!(
-        t.call(
-            "bots.request.outcome",
-            json!({"messageId":msg["message"].to_string()})
-        )["answer"],
-        "検証済み"
-    );
+    let public = |id: &V| t.call("bots.request.outcome", json!({"messageId":id}));
+    let answer = |id: &V, body: &str, bot_request: bool| {
+        let db = t.db();
+        let pending: i64 = db.query_row("SELECT count(*) FROM messages m
+            WHERE m.id=? AND m.source=? AND m.chat=? AND m.role='peer' AND m.purpose='question'
+            AND m.delivery='saved' AND m.consumed=0 AND m.outcome=''
+            AND EXISTS(SELECT 1 FROM mail_requests WHERE message=m.id)=?",
+            rusqlite::params![text(id),text(&a),text(&b),bot_request], |r| r.get(0)).unwrap();
+        assert_eq!(pending, 1);
+        let receipt = t.call("orchestration.reply", json!({"id":id,"from":b,"body":body}));
+        assert_eq!(receipt["message"]["body"], body);
+        assert_eq!(receipt["message"]["reply_to"], *id);
+        t.reply(&a, body);
+        let received: i64 = db.query_row("SELECT count(*) FROM messages q JOIN messages r ON r.reply_to=q.id
+            WHERE q.id=? AND q.outcome='answered' AND q.consumed=1 AND r.role='answer'
+            AND r.chat=q.source AND r.source=q.chat AND r.body=? AND r.delivery='sent' AND r.consumed=1",
+            [text(id),body], |r| r.get(0)).unwrap();
+        assert_eq!(received, 1);
+        receipt["message"]["id"].clone()
+    };
+
+    // An owner ask has a mailbox reply but no public Bot request card.
+    let id = json!(msg["message"].to_string());
+    let empty = json!({"outcome":null,"answer":null,"mailIds":[],"chatId":null});
+    assert_eq!(public(&id), empty);
+    answer(&id, "検証済み", false);
+    assert_eq!(t.call("bots.request.outcome",json!({"chat":a,"message":msg["message"]}))["answer"], "検証済み");
+    assert_eq!(public(&id), empty);
+
+    let request = t.call("orchestration.send", json!({"from":a,"to":"bot:回答者",
+        "manual":true,"type":"question","subject":"確認","body":"他の担当への確認"}));
+    let bot_id = &request["messageId"];
+    let pending = public(bot_id);
+    assert_eq!(pending["chatId"], b);
+    assert!(pending["answer"].is_null() && pending["outcome"].is_null());
+    let reply_id = answer(bot_id, "カードの回答を検証済み", true);
+    let result = public(bot_id);
+    assert_eq!(result["answer"], "カードの回答を検証済み");
+    assert_eq!(result["outcome"], "answered");
+    assert_eq!(result["chatId"], b);
+    assert_eq!(result["mailIds"], json!([reply_id]));
+    let snapshot = t.chat(&a);
+    let card = rows(&snapshot["messages"]).iter()
+        .find(|m|m["card"]["botRequest"]["messageId"]==*bot_id).unwrap();
+    assert_eq!(card["card"]["botRequest"]["answer"], result["answer"]);
 }
 
 fn all_cli_sessions(t: &Lab) {
@@ -2253,14 +2570,12 @@ fn all_cli_sessions(t: &Lab) {
 fn agy_read_only(t: &Lab) {
     let b =
         t.create_bot(json!({"takingOver":true,"name":"読み取り","agent":"agy","memory":"整理前"}));
-    for (kind, op) in [
-        ("look", "bots.lookAround.lookNow"),
-        ("tidy", "bots.tidyUp.now"),
-    ] {
-        t.call(op, json!({"bot":b["bot"]}));
-        let s = t.wait_for(&b["chat"], "suggestions", |p| p["kind"] == kind);
-        assert_eq!(s["body"], "整理済み");
-    }
+    let err=t.reject("bots.lookAround.lookNow",json!({"bot":b["bot"]}));
+    assert!(err.contains("unsupported"),"{err}");
+    assert_eq!(t.db().query_row("SELECT count(*) FROM messages WHERE purpose='look'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    t.call("bots.tidyUp.now",json!({"bot":b["bot"]}));
+    let s=t.wait_for(&b["chat"],"suggestions",|p|p["kind"]=="tidy");
+    assert_eq!(s["body"],"整理済み");
     assert!(
         !path(&t.profile(&b["bot"])["home"])
             .join("blocked.txt")
@@ -2762,6 +3077,23 @@ fn gated_plan_and_explicit_recipient(t: &Lab) {
     t.check_db();
 }
 
+// Start a real due occurrence in this isolated store. Run now bypasses the
+// scheduled precheck, even when the same job was skipped by its timer.
+fn due_precheck(t:&Lab,job:&V)->V{
+    let db=t.db();
+    let previous:i64=db.query_row("SELECT coalesce(max(id),0) FROM executions WHERE job=?",[num(job)],|r|r.get(0)).unwrap();
+    let minute=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 / 60 - if previous==0{9}else{5};
+    let at=minute*60_000;
+    db.execute("UPDATE schedules SET enabled=1,days='cron',at=?,timezone='UTC' WHERE id=?",
+        rusqlite::params![format!("{} * * * *",minute%60),num(job)]).unwrap();
+    db.execute("UPDATE schedules SET next_run=?1,wake_at=?1 WHERE id=?2",[at,num(job)]).unwrap();
+    t.call("tick",json!({}));
+    let run=t.call("automation.runs",json!({"id":job,"limit":1}))["runs"][0].take();
+    assert!(run["id"].as_str().unwrap().parse::<i64>().unwrap()>previous);
+    assert_eq!(run["trigger"],"scheduled");
+    json!({"chat":run["sessionId"],"runId":run["id"]})
+}
+
 fn automation_destinations_and_prechecks(t: &Lab) {
     let b =
         t.create_bot(json!({"takingOver":true,"name":"予定係","agent":"codex","project":t.repo}));
@@ -2789,7 +3121,7 @@ fn automation_destinations_and_prechecks(t: &Lab) {
         t.call("automation.list", json!({"selector":{"kind":"self"}}))["automations"][0]["missedRunGraceMinutes"],
         15
     );
-    let run = t.call("automation.runNow", json!({"id":job}));
+    let run = due_precheck(t,&job);
     assert_ne!(run["chat"], *c);
     let r = until(|| {
         let r = t.call(
@@ -2804,7 +3136,7 @@ fn automation_destinations_and_prechecks(t: &Lab) {
     assert!(r["result"].is_null());
     let updated=t.call("automation.update",json!({"id":job,"updates":{"name":"毎夕","precheck":{"command":"echo OK"},"prompt":"夕方の確認","rrule":"FREQ=DAILY;BYHOUR=16;BYMINUTE=0"}}));
     assert_eq!(updated["automation"]["name"], "毎夕");
-    let next = t.call("automation.runNow", json!({"id":job}));
+    let next = due_precheck(t,&job);
     assert_ne!(next["chat"], run["chat"]);
     t.reply(&next["chat"], "夕方の確認");
     t.wait_for(c, "messages", |m| {
@@ -3211,6 +3543,61 @@ fn preserve_agent_memory(t: &Lab) {
     let history = t.call("bots.memory.history", json!({"botId":b["bot"]}));
     assert_eq!(history["rows"][0]["by"]["sessionId"], *cid);
     assert_eq!(history["rows"][0]["change"]["removed"], json!([]));
+    let entries = rows(&history["rows"]);
+    let kept = entries.iter().find(|r| r["by"]["kind"] == "kept").unwrap();
+    let edited = entries.iter().find(|r| r["by"]["kind"] == "chat").unwrap();
+    assert_eq!(kept["by"]["sessionId"], *cid);
+    assert_eq!(kept["undoable"], false);
+    assert_eq!(kept["change"]["added"][0]["line"], "- 失ってはいけない値");
+    assert_eq!(edited["change"]["added"][0]["line"], "- 新しい値");
+    t.wait_for(cid, "messages", |m| m["role"] == "tool"
+        && text(&m["body"]).contains("MEMORY.md に追加 1 件、削除 0 件"));
+    t.send(cid, "MEMORY-CHECK-RESTORED");
+    t.reply(cid, "復元された事実を受信");
+}
+
+fn reduce_restored_oversize_memory(t: &Lab) {
+    let b = t.call("bot.save", json!({"name":"長い記憶","memory":format!("- {}\n","a".repeat(47_000))}));
+    t.send(&b["chat"], "MEMORY-OVERSIZE-WRITER");
+    t.reply(&b["chat"], "長い記憶の更新を確認");
+    let saved = t.profile(&b["bot"]);
+    assert!(text(&saved["memory"]).len() > 48_000);
+    assert_eq!(rows(&saved["facts"]).len(), 2);
+    assert!(saved["facts"][1]["source"].is_null());
+    assert!(!text(&saved["memory"]).contains(" · from: fake"));
+    let rewritten = t.call("note.save", json!({"bot":b["bot"],"file":"MEMORY.md",
+        "action":"replace","expected":saved["memoryHash"],"body":"- 所有者が残した事実\n"}));
+    assert_eq!(rewritten["body"], "- 所有者が残した事実\n");
+}
+
+fn absolute_worker_brief_keeps_project_guidance(t: &Lab) {
+    let register = |root: &Path, suffix: &str| {
+        fs::write(root.join("rules.md"), format!("WORKER-SCOPE-PROJECT-{suffix}")).unwrap();
+        let skill = root.join(".agents/skills/review");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(skill.join("SKILL.md"), format!("---\nname: review-{suffix}\ndescription: WORKER-SCOPE-SKILL-{suffix}\n---\nReview the scoped project.\n")).unwrap();
+        t.call("project.save",json!({"root":root,"revision":0,"members":[{"path":root}],"instructionsPath":"rules.md"}));
+    };
+    register(&t.repo, "A");
+    let bot = t.call("bot.save", json!({"name":"委任元","project":t.repo}));
+    let parent = &bot["chat"];
+    let worker = t.call("orchestration.workerStart", json!({"from":parent,"spec":"/tmp/project/src を確認"}));
+    t.reply(&worker["chat"],"絶対パスの委任を完了");
+    t.wait_for(parent,"dispatches",|d|d["id"]==worker["localDispatchId"] && d["state"]=="reported");
+    let failed = t.call("orchestration.workerStart", json!({
+        "from":parent,"spec":"/tmp/project/src を確認","worktree":"new-child","name":"context-retry",
+        "timeoutMs":1,"setup":"skip"
+    }));
+    t.wait_for(parent,"dispatches",|d|d["id"]==failed["localDispatchId"] && d["state"]=="failed");
+    let project = t.root.join("other-project");
+    fs::create_dir(&project).unwrap();
+    register(&project, "B");
+    t.call("bot.save",merge(t.profile(&bot["bot"]),json!({"bot":bot["bot"],"project":project})));
+    let retry = t.call("orchestration.workerStart", json!({
+        "from":parent,"task":failed["taskId"],"retryOf":failed["localDispatchId"].to_string()
+    }));
+    t.reply(&retry["chat"],"絶対パスの委任を完了");
+    assert_eq!(retry["worktree"]["path"], failed["worktree"]["path"]);
 }
 
 fn worker_lifecycle_gate(t: &Lab) {
@@ -3484,6 +3871,14 @@ fn worker_unconfirmed_start(t: &Lab) {
     );
 }
 fn worker_lifecycle_receipts(t: &Lab) {
+    worker_queued_retry(t, true);
+}
+
+fn worker_queued_retry_after_reply(t: &Lab) {
+    worker_queued_retry(t, false);
+}
+
+fn worker_queued_retry(t: &Lab, cancel: bool) {
     let c = t.parent("通知確認");
     let release = t.root.join("release-reply");
     let w = t.call(
@@ -3543,12 +3938,84 @@ fn worker_lifecycle_receipts(t: &Lab) {
     );
     report["mutation"]["replayed"] = json!(true);
     assert_eq!(report, t.call(op, correct));
+    // The provider is still running after the structured result.
+    let k=key(&t.snapshot(),who);
+    t.call("worker.keep",merge(k.clone(),json!({"keep":true})));
+    t.call("worker.keep",merge(k.clone(),json!({"keep":false})));
+    assert!(t.call("worker.result",k.clone())["release_at"].is_null());
     fs::write(release, "").unwrap();
     t.reply(who, "さらに遅れて届いた出力");
+    let rested=t.call("worker.result",k.clone());
+    assert!(num(&rested["release_at"]) >= num(&rested["ended"])+120000);
+    t.call("worker.keep",merge(k.clone(),json!({"keep":true})));
+    assert!(t.call("worker.result",k)["release_at"].is_null());
     let show = t.call("orchestration.workerShow", json!({"dispatch":d}));
     assert_eq!(show["worker"]["state"], "failed");
     assert_eq!(show["worker"]["report"]["reportPath"], "test.md");
     assert_eq!(show["dispatches"][0]["summary"], "検算に失敗");
+    let read = || t.call("orchestration.workerDockResult",json!({"party":c,"dispatch":d}));
+    t.call("worker.ack",merge(key(&t.snapshot(),who),json!({"ack":true})));
+    let before = read();
+    assert_eq!(before["acknowledged"], true);
+    assert_eq!(before["body"], "検算に失敗");
+    t.send(who, "報告済みの会話を続ける");
+    t.reply(who, "会話の続きだけ返します");
+    assert_eq!(read(), before);
+    let repeated = t.call(op, envelope(done, who,
+        json!({"taskId":task,"dispatchId":d,"outcome":"failed","reportPath":"test.md"})));
+    assert_eq!(repeated["duplicate"], true);
+    assert_eq!(repeated["message"], report["message"]);
+    let marker=t.root.join("pending-follow-up");
+    let k=key(&t.snapshot(),who);
+    t.call("worker.keep",merge(k,json!({"keep":false})));
+    t.send(who,&format!("報告後の停止を確認\n{}\n{}",text(&task),marker.display()));
+    until(|| marker.exists().then_some(()));
+    let view=t.chat(who);
+    let retained=find(&view["chats"],"id",who);
+    let entry=find(&view["dispatches"],"worker",who);
+    let turn=&view["workerTurn"];
+    assert!(turn["generation"].is_string());
+    let stop=json!({"chat":who,"botId":retained["bot"],"expectedEnvironment":view["environmentId"],
+        "expectedRoot":view["root"],"expectedParent":entry["parent"],"dispatch":entry["id"],
+        "settled":entry["settled"],"runningMessage":turn["message"],"workerTurn":turn});
+    fs::remove_file(t.root.join("release-reply")).unwrap();
+    let next=t.call("orchestration.workerStart",json!({"from":c,"task":task,"retryOf":d,"worktree":"current"}));
+    fs::write(marker.with_extension("next"),"").unwrap();
+    until(||marker.with_extension("denied").exists().then_some(()));
+    let queued=t.call("chat.send",json!({"chat":who,"body":"旧担当の待機発言"}))["message"].take();
+    assert_eq!(find(&t.chat(who)["messages"],"id",&queued)["delivery"],"queued");
+    assert!(read()["release_at"].is_null());
+    if cancel {
+        let stopped=t.call("stop",stop.clone());
+        assert_eq!(stopped["message"],turn["message"]);
+        t.wait_for(who,"chats",|row|row["id"]==*who && row["pid"].is_null());
+    } else {
+        fs::remove_file(marker).unwrap();
+        t.reply(who,"確認への返答");
+    }
+    t.reject("stop",stop);
+    let rejected=t.wait_for(who,"messages",|row|row["id"]==queued && row["delivery"]=="failed");
+    assert!(text(&rejected["error"]).contains("後続の試行"));
+    assert_eq!(rejected["manual_stop"],0);
+    let after=t.chat(who);
+    let same=find(&after["chats"],"id",who);
+    assert_eq!(same["address"],retained["address"]);
+    assert_eq!(same["token"],retained["token"]);
+    let input=find(&after["messages"],"id",&turn["message"]);
+    assert_eq!(input["manual_stop"],if cancel {1} else {0});
+    assert_eq!(input["delivery"],if cancel {"failed"} else {"sent"});
+    let prior=read();
+    for field in ["id","settlement","acknowledged","body","outcome","report_data"] {
+        assert_eq!(prior[field],before[field],"{field}");
+    }
+    let delay=num(&prior["release_at"])-num(&rejected["finished"]);
+    assert!((120000..=120500).contains(&delay),"{delay}");
+    assert_eq!(find(&after["dispatches"],"worker",who)["release_at"],prior["release_at"]);
+    let receipt=t.call(op,envelope(done,&next["chat"],json!({"taskId":task,"dispatchId":next["dispatchId"],"outcome":"succeeded"})));
+    assert_eq!(receipt["settled"],true);
+    fs::write(t.root.join("release-reply"),"").unwrap();
+    t.reply(&next["chat"],"さらに遅れて届いた出力");
+    assert_eq!(read()["settlement"],before["settlement"]);
     t.reject(
         op,
         envelope(
@@ -3700,7 +4167,7 @@ fn scheduled_workspace_choices(t: &Lab) {
     let once = |name: &str, by: i64| json!({"name":name,"rrule":"FREQ=DAILY;BYHOUR=0;BYMINUTE=0","dtstart":253370764800000i64,"bot":{"botId":b["bot"],"runsIn":"chat","resultsTo":"owner"},"once":{"by":by},"waitInCallerChat":true});
     for bad in [
         once("過去", ms - 1),
-        once("超過", ms + 361 * 86400000i64),
+        once("超過", ms + 366 * 86400000i64),
         merge(once("定期", ms + 86400000), json!({"dtstart":ms})),
     ] {
         t.reject("automation.create", merge(base.clone(), bad));
@@ -4066,6 +4533,7 @@ fn delegated_waiting_owner(t: &Lab) {
     t.wait_for(&flow.b["chat"], "messages", |m| {
         m["purpose"] == "awaiting_owner" && m["reply_to"] == flow.child && m["delivery"] == "sent"
     });
+    flow.pending(t);
     flow.restart(t);
     flow.pending(t);
     let q = t.wait_for(&flow.c["chat"], "questions", |q| {
@@ -4080,6 +4548,7 @@ fn delegated_waiting_owner(t: &Lab) {
     });
     assert_eq!(flow.count(t, "answer"), 1);
     assert_eq!(flow.count(t, "notice"), 0);
+    assert_eq!(flow.count(t, "failure"), 0);
 }
 
 fn delegated_deleted(t: &Lab) {
@@ -4185,9 +4654,17 @@ fn connector_settings(t: &Lab) {
     let inventory = || t.call("bots.connectors.inventory", json!({}));
     let initial_id = inventory()["environmentId"].take();
     assert_eq!(text(&initial_id).len(), 32);
+    assert_eq!(initial_id, t.db().query_row("SELECT id FROM pod_identity", [], |r| r.get::<_,String>(0)).unwrap());
+    let wsl = cfg!(target_os="linux") && fs::read_to_string("/proc/sys/kernel/osrelease")
+        .is_ok_and(|release| release.to_ascii_lowercase().contains("microsoft"));
+    #[cfg(windows)]
+    let root = t.home.clone();
+    #[cfg(not(windows))]
+    let root = t.home.canonicalize().unwrap();
     assert_eq!(
         inventory(),
         json!({"environmentId":initial_id,"bots":[],"accounts":[],"links":[],"schedules":[],"servers":[],
+            "root":root,"wslHost":wsl,"groupBindingProtocol":1,"createProtocol":1,
             "workDefaults":{"codeWork":"workers","questions":"needs-you"},
             "features":{"bots":true,"automations":true,"github":true}})
     );
@@ -4211,6 +4688,17 @@ fn connector_settings(t: &Lab) {
     t.reject("bots.github.setDefaultBot", set(&b["bot"]));
     t.call("bots.github.setDefaultBot", set(&a["bot"]));
     let data = inventory();
+    assert_eq!(data["root"], json!(root));
+    assert_eq!(data["environmentId"], initial_id);
+    assert!(data["connectionRevisions"]["101"].is_string());
+    assert_eq!(data["connectionRevisions"],inventory()["connectionRevisions"]);
+    let db = t.db();
+    let routes: i64 = db.query_row("SELECT count(*) FROM github_routes WHERE bot=?", [text(&a["bot"])], |r| r.get(0)).unwrap();
+    let links: i64 = db.query_row("SELECT count(*) FROM settings WHERE name GLOB 'connector/*'
+        AND json_extract(value,'$.mod')='pod-test' AND json_extract(value,'$.botId')=?",
+        [text(&b["bot"])], |r| r.get(0)).unwrap();
+    assert_eq!((routes,links),(1,2));
+    drop(db);
     assert_eq!(
         data["accounts"],
         json!([{"login":"alice","userId":"101","defaultBotId":a["bot"]}])
@@ -4329,6 +4817,131 @@ fn connectors(t: &Lab) {
     assert_eq!(list(&b["bot"]), json!([second]));
 }
 
+fn github_owner_access(t:&Lab) {
+    use github::*;
+    let b=setup(t);
+    feed(t,"old-cli",json!(true));
+    let local=t.call("bots.github.local",json!({}));
+    assert_eq!(local,json!({"gh":"signed-in"}));
+    let bot=&b["bot"];
+    let access=json!({"botId":bot,"userId":"101","repo":"one/demo"});
+    for (status,message,expected) in [(403,"IP allow list","ip_blocked"),(403,"Forbidden","forbidden"),
+        (404,"Not Found","not_visible")] {
+        feed(t,"denied",json!({"status":status,"message":message}));
+        assert_eq!(t.call("bots.github.access",access.clone())["status"],expected);
+    }
+    fs::remove_file(t.home.join("denied")).unwrap();
+    assert_eq!(t.call("bots.github.access",access)["installations"][0]["installationId"],"123");
+    t.reject("bots.github.access",json!({"botId":bot,"userId":"202","repo":"one/demo"}));
+    t.reject("bots.github.link",json!({"botId":bot,"repo":"one/demo","userId":"101","handle":"m","expectedRepository":"1"}));
+    assert_eq!(t.call("bots.connectors.list",json!({"botId":bot}))["links"],json!([]));
+    for source in ["discord","linear"] {
+        let input=json!({"botId":bot,"mod":source,"externalId":"team","label":"Team"});
+        let row=t.call("bots.connectors.link",input.clone());
+        let remove=json!({"botId":bot,"source":source,"id":"team","expectedLink":row["link"]["id"],"on":false});
+        let mut on=remove.clone();on["on"]=json!(true);
+        t.reject("bots.connection.set",on);
+        t.call("bots.connection.set",remove.clone());
+        t.call("bots.connection.set",remove.clone());
+        t.call("bots.connectors.link",input);
+        t.reject("bots.connection.set",remove);
+    }
+    let route=link(t,&b,true);
+    let state=t.call("bots.github.state",json!({"includeLocal":true}));
+    assert_eq!(state["value"]["memberLimit"],50);
+    assert!(!state.to_string().contains("fixture-authenticated"));
+    let saved=json!({"id":route["route"],"repoId":"123","handle":"mina",
+        "autoRun":1,"autoPost":1,"enabled":1,"members":[{"userId":"202","login":"bob"}]});
+    let mut p=json!({"userId":"101","botId":bot,"repo":"one/demo","handle":"mina",
+        "requesterOnly":true,"expectedRoute":saved,"members":[]});
+    t.call("bots.github.link",p.clone());
+    t.reject("bots.github.link",p.clone());
+    p.as_object_mut().unwrap().remove("members");
+    p["addMembers"]=saved["members"].clone();
+    p["expectedRoute"]["members"]=json!([]);
+    let restored=t.call("bots.github.link",p.clone());
+    assert_eq!(restored["members"],saved["members"]);
+    assert_eq!(t.call("bots.github.link",p.clone()),restored);
+    feed(t,"switched",json!(true));
+    t.reject("bots.github.link",p);
+    fs::remove_file(t.home.join("switched")).unwrap();
+    let off=json!({"source":"github","botId":bot,"id":"123","on":false,
+        "expectedPartial":false,"expectedRoute":route["route"],"userId":"101"});
+    let mut wrong=off.clone();
+    wrong["expectedEnvironment"]=json!("another");
+    t.reject("bots.connection.set",wrong);
+    assert_eq!(t.call("bots.github.state",json!({"sharedBotId":bot}))["value"]["installations"][0]["installationId"],"123");
+    t.call("bots.connection.set",off);
+    t.reject("bots.github.setDefaultBot",json!({"botId":bot,"userId":"101"}));
+    t.call("bots.connection.set",json!({"botId":bot,"id":"123","source":"github","on":true}));
+    let r=t.call("bots.github.state",json!({}))["value"]["routes"][0].clone();
+    assert_eq!(r["members"],json!([]));
+    assert_eq!(r["auto_run"],0);
+    assert_eq!(r["auto_post"],0);
+    assert!(!t.home.join("posts").exists());
+}
+
+fn github_offer_card(t:&Lab) {
+    use github::*;
+    let b=setup(t);
+    t.reject("bots.connector.offer",json!({"callerSessionId":b["chat"],"source":"github"}));
+    for connected in [false,true] {
+        if connected {link(t,&b,false);}
+        for signed_out in [false,true] {
+            if signed_out {feed(t,"signed-out",json!(true));}
+            let chat=t.call("chat.new",json!({"bot":b["bot"],"title":"GitHub"}))["chat"].take();
+            t.send(&chat,"連携カードを検査");
+            let (data,_)=t.reply(&chat,"連携カードの検査完了");
+            let cards=rows(&data["messages"]).iter().filter(|m|m["chat"]==chat && m["purpose"]=="connector-offer").collect::<Vec<_>>();
+            assert_eq!(cards.len(),2);
+            let mut expected=json!({"botId":b["bot"],"source":"github"});
+            if connected && signed_out {expected["signIn"]=json!(true);}
+            else {
+                expected["workspace"]=json!("One_Org");
+                if connected {expected["addAccess"]=json!(true);}
+            }
+            assert_eq!(cards[0]["card"]["connectorOffer"],expected);
+            assert!(cards[1]["card"]["connectorOffer"].get("workspace").is_none());
+            let links=t.call("bots.connectors.list",json!({"botId":b["bot"]}));
+            assert_eq!(rows(&links["links"]).len(),usize::from(connected));
+            if signed_out {fs::remove_file(t.home.join("signed-out")).unwrap();}
+        }
+    }
+}
+
+fn github_requester_cursor(t:&Lab) {
+    use github::*;
+    let b=setup(t);
+    let route=link(t,&b,false);
+    let db=t.db();
+    db.execute("UPDATE github_routes SET created=strftime('%Y-%m-%dT%H:%M:%SZ','now','-2 minutes'),
+        since=strftime('%Y-%m-%dT%H:%M:%SZ','now','-2 minutes'),next_check=777",[]).unwrap();
+    let cursor=||db.query_row("SELECT created,since,next_check FROM github_routes",[],
+        |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?))).unwrap();
+    let before=cursor();
+    let time:String=db.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%SZ','now','-1 minute')",[],|r|r.get(0)).unwrap();
+    feed(t,"renamed",json!(true));
+    let mut entry=comment(801,101,false);
+    entry["updated_at"]=json!(time);
+    entry["created_at"]=json!(time);
+    feed(t,"comments",json!([entry]));
+    let saved=json!({"id":route["route"],"repoId":"123","handle":"mina",
+        "autoRun":0,"autoPost":0,"enabled":1,"members":[{"userId":"202","login":"bob"}]});
+    t.call("bots.github.link",json!({"botId":b["bot"],"repo":"one/demo","handle":"mina","userId":"101",
+        "expectedRoute":saved,"members":[],"autoRun":false,"autoPost":false}));
+    assert_eq!(cursor(),before);
+    let links=t.call("bots.connectors.list",json!({"botId":b["bot"]}));
+    let state=t.call("bots.github.state",json!({"includeLocal":true}));
+    assert_eq!(links["links"][0]["login"],"renamed");
+    assert_eq!(state["value"]["accounts"][0]["login"],"renamed");
+    assert_eq!(state["value"]["current"]["login"],"renamed");
+    assert_eq!(state["value"]["account"]["userId"],"101");
+    assert_eq!(cursor(),before);
+    assert_eq!(t.call("bots.github.sync",json!({}))["received"],1);
+    assert_eq!(t.call("bots.github.sync",json!({}))["received"],0);
+    assert_eq!(rows(&inbox(t)).len(),1);
+}
+
 fn github_handoff(t: &Lab) {
     let b = github::setup(t);
     let tasks = t.call("bots.github.tasks", json!({"repo":"one/demo"}));
@@ -4431,6 +5044,201 @@ fn github_comments(t: &Lab) {
     assert!(t.chat(&first["chat"])["messages"].is_array());
 }
 
+fn github_shared_thread_context(t: &Lab) {
+    use github::*;
+    let b = setup(t);
+    link(t, &b, false);
+    let sibling = t.call("chat.new", json!({"bot":b["bot"],"title":"OWNER-PRIVATE-SIBLING"}))["chat"].take();
+    t.send(&sibling, "OWNER-PRIVATE-SIBLING");
+    t.reply(&sibling, "OWNER-PRIVATE-SIBLING");
+    let external = |number, body| {
+        let mut post = comment(number,202,true);
+        post["body"] = json!(format!("@herdr-pod mina {body}"));
+        feed(t, "reviews", json!([post]));
+        t.call("bots.github.sync", json!({}));
+        t.call("bots.github.dispatch",json!({"id":inbox(t)[0]["id"]}))
+    };
+    let first = external(701, "GITHUB-SCOPE-FIRST");
+    let chat = &first["chat"];
+    let expect = |mid: &V, answer: &str| {
+        t.wait_for(chat, "messages", |m| m["role"] == "agent" && m["reply_to"] == *mid && m["body"] == answer);
+        t.reply(chat, answer);
+    };
+    expect(&first["message"], "scope fresh");
+    t.reject("orchestration.workerStart",json!({"from":b["chat"],"terminal":chat,"spec":"GitHub 会話の委任は禁止"}));
+    assert_eq!(find(&t.chat(chat)["chats"], "id", chat)["kind"],"chat");
+    let ask = t.add_job(chat, "OWNER-PRIVATE-QUESTION");
+    t.call("item.ask", json!({"item":ask,"reason":"OWNER-PRIVATE-QUESTION",
+        "questions":[{"prompt":"OWNER-PRIVATE-QUESTION","options":["A","B"]}]}));
+    // Simulate upgrading an existing conversation whose provider was opened
+    // before shared-thread scoping. Its old session must not be resumed.
+    t.db().execute("DELETE FROM settings WHERE name='chat.github-context/'||?", [text(chat)]).unwrap();
+    let owner = t.call("chat.send",json!({"chat":chat,"body":"GITHUB-SCOPE-OWNER"}));
+    expect(&owner["message"], "scope fresh");
+    let second = external(702, "/compact GITHUB-SCOPE-NEXT");
+    assert_eq!(second["chat"], *chat);
+    expect(&second["message"], "scope resumed");
+    let compact = t.call("chat.send",json!({"chat":chat,"body":"/compact"}));
+    expect(&compact["message"], "会話のコンテキストを要約しました。");
+    // A database from before the restriction could contain a converted
+    // thread. Delivery must allocate a different conversation for it.
+    t.db().execute("UPDATE chats SET kind='worker' WHERE id=?", [text(chat)]).unwrap();
+    let new = external(703, "GITHUB-SCOPE-REPLACEMENT");
+    assert_ne!(new["chat"], *chat);
+    t.reply(&new["chat"], "scope fresh");
+    assert!(!t.home.join("posts").exists());
+}
+
+fn github_switch_discards_legacy_session(t: &Lab) {
+    use github::*;
+    let b = setup(t);
+    link(t, &b, false);
+    let mut post = comment(711,202,true);
+    post["body"] = json!("@herdr-pod mina GITHUB-SCOPE-SWITCH");
+    feed(t, "reviews", json!([post]));
+    t.call("bots.github.sync", json!({}));
+    let first = t.call("bots.github.dispatch",json!({"id":inbox(t)[0]["id"]}));
+    let chat = &first["chat"];
+    t.reply(chat,"scope fresh");
+    let switch = |to: &str| {
+        let (agent, model, effort) = t.db().query_row("SELECT agent,model,agent_effort FROM chats WHERE id=?",
+            [text(chat)], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?))).unwrap();
+        t.call("chat.configure",json!({"chat":chat,"agent":to,"model":"","effort":"",
+            "expected":{"bot":b["bot"],"revision":t.profile(&b["bot"])["revision"],
+                "agent":agent,"model":model,"effort":effort,"permission":null}}));
+    };
+    switch("claude");
+    let key = format!("chat.provider/{}",text(chat));
+    let saved: Option<String> = t.db().query_row("SELECT json_extract(value,'$.session') FROM settings WHERE name=?", [&key], |r| r.get(0)).unwrap();
+    assert!(saved.is_none());
+    // Recreate the deferred handoff record left by an older release, before
+    // its classification had cleared any private context.
+    t.db().execute("UPDATE settings SET value=json_set(value,'$.session','codex-session') WHERE name=?", [&key]).unwrap();
+    t.db().execute("UPDATE settings SET value='1' WHERE name='chat.github-context/'||?", [text(chat)]).unwrap();
+    let home = t.profile(&b["bot"]);
+    let stop = path(&home["home"]).join(".fail-claude-open");
+    fs::write(&stop, "").unwrap();
+    let failed = t.call("chat.send",json!({"chat":chat,"body":"GITHUB-SCOPE-FAILED-OPEN"}));
+    t.wait_for(chat,"messages",|m| m["id"]==failed["message"] && m["delivery"]=="failed");
+    fs::remove_file(stop).unwrap();
+    let saved: i64 = t.db().query_row("SELECT count(*) FROM settings WHERE name=?", [&key], |r| r.get(0)).unwrap();
+    assert_eq!(saved,0);
+    switch("codex");
+    let active: Option<String> = t.db().query_row("SELECT session FROM chats WHERE id=?", [text(chat)], |r| r.get(0)).unwrap();
+    assert!(active.is_none());
+    let fresh = t.call("chat.send",json!({"chat":chat,"body":"GITHUB-SCOPE-NOT-RESUMED"}));
+    t.wait_for(chat,"messages",|m| m["reply_to"]==fresh["message"] && m["body"]=="scope fresh");
+    assert!(!t.home.join("posts").exists());
+}
+
+fn github_legacy_queued_input_does_not_fail_worker(t: &Lab) {
+    let bot = t.call("bot.save", json!({"name":"旧版の委任","project":t.repo}));
+    let parent = &bot["chat"];
+    let item = t.add_job(parent, "既存の仕事");
+    let worker = t.worker(&item, "報告済みの担当", "以前の完了報告");
+    let (snapshot, _) = t.reply(&worker, "以前の完了報告");
+    let dispatch = key(&snapshot, &worker);
+    t.call("worker.keep", merge(dispatch, json!({"keep":true})));
+    let orphan = t.call("chat.new", json!({"bot":bot["bot"],"title":"委任記録なし"}))["chat"].take();
+    t.call("mods.setEnabled", json!({"feature":"automations","enabled":false}));
+    let db = t.db();
+    db.execute("UPDATE chats SET kind='worker',parent=? WHERE id=?", [text(parent),text(&orphan)]).unwrap();
+    let snapshot = || -> (String,String,i64,i64,i64) {
+        db.query_row(
+            "SELECT d.state,d.summary,d.settled,
+                    (SELECT count(*) FROM events e WHERE e.item=d.item),
+                    (SELECT count(*) FROM messages m WHERE m.chat=d.parent AND m.source=d.worker
+                         AND m.role IN ('report','failure','notice'))
+             FROM dispatches d WHERE d.worker=? ORDER BY d.id DESC LIMIT 1",
+             [text(&worker)], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
+        ).unwrap()
+    };
+    let before = snapshot();
+    assert_eq!(before.0, "reported");
+    assert!(before.1.contains("以前の完了報告"));
+
+    // Current GitHub delivery rejects these targets before enqueueing. Seed
+    // precisely the old queue row, then let hc run its ordinary claim loop.
+    let queue = |chat: &V, role: &str, purpose: &str, body: &str| {
+        db.execute("INSERT INTO messages(chat,role,purpose,body,created,delivery)
+                    VALUES(?,?,?,?,0,'queued')", [text(chat),role,purpose,body]).unwrap();
+        let id = db.last_insert_rowid();
+        db.execute("UPDATE messages SET root=id WHERE id=?", [id]).unwrap();
+        json!(id)
+    };
+    for target in [&worker, &orphan] {
+        let wrong = queue(target,"owner","github","旧版で待機中の外部投稿");
+        let held = queue(target,"automation","","別に待機中の入力");
+        t.call("wake",json!({"chat":target}));
+        let failed = t.wait_for(target,"messages",|m| m["id"] == wrong && m["delivery"] == "failed");
+        assert_eq!(failed["error"], "GitHub の依頼には専用の会話が必要です");
+        let (delivery, finished, timing): (String,Option<i64>,i64) = db.query_row(
+            "SELECT delivery,finished,(SELECT count(*) FROM timings WHERE message=?1)
+             FROM messages WHERE id=?2", [num(&wrong),num(&held)],
+            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+        ).unwrap();
+        assert_eq!((delivery.as_str(),finished,timing), ("queued",None,0));
+        assert_eq!(snapshot(), before);
+    }
+    let valid = t.call("chat.send",json!({"chat":worker,"body":"正当な委任の続き"}));
+    t.wait_for(&worker,"messages",|m| m["role"]=="agent" && m["reply_to"]==valid["message"]
+        && text(&m["body"]).contains("正当な委任の続き"));
+    t.wait_for(parent,"dispatches",|d| d["worker"]==worker && d["state"]=="reported" && num(&d["settled"]) > before.2);
+}
+
+fn github_scoped_draft(t: &Lab) {
+    use github::*;
+    let b=setup(t);
+    link(t,&b,false);
+    let mut row=comment(803,202,true);
+    row["body"]=json!("@herdr-pod mina GITHUB-DRAFT-CASE");
+    feed(t,"reviews",json!([row]));
+    t.call("bots.github.sync",json!({}));
+    let first=t.call("bots.github.dispatch",json!({"id":inbox(t)[0]["id"]}));
+    t.reply(&first["chat"],"下書きを保存しました");
+    let saved=inbox(t)[0].clone();
+    assert_eq!(saved["state"],"running");
+    assert_eq!(saved["draft"],true);
+    assert_eq!(saved["answer"],"要確認\n\nlib.rs:7: 行を確認");
+    assert_eq!(saved["auto_reply"],0);
+    t.call("bots.github.sync",json!({}));
+    assert!(!t.home.join("posts").exists());
+}
+
+fn github_reply_backoff(t: &Lab) {
+    use github::*;
+    let b=setup(t);
+    link(t,&b,false);
+    feed(t,"comments",json!([comment(1,101,false)]));
+    t.call("bots.github.sync",json!({}));
+    let item=inbox(t)[0].clone();
+    let first=t.call("bots.github.dispatch",json!({"id":item["id"]}));
+    t.reply(&first["chat"],"新規");
+    let mut req=reply(&item);
+    req["review"]=json!({"comments":[{"path":"lib.rs","line":10,"body":"要確認","side":"LEFT"}]});
+    let attempts=||serde_json::from_slice::<V>(&fs::read(t.home.join("attempts")).unwrap()).unwrap();
+    feed(t,"rate-limit",json!({"after":61,"count":10}));
+    t.reject("bots.github.reply",req.clone());
+    assert_eq!(attempts().as_array().unwrap().len(),1);
+    assert!(text(&attempts()[0]["body"]).contains("lib.rs:10 (old): 要確認"));
+    assert_eq!(inbox(t)[0]["state"],"posting");
+    t.reject("bots.github.reply",req.clone());
+    assert_eq!(attempts().as_array().unwrap().len(),1);
+    req["retry"]=json!(true);
+    feed(t,"rate-limit",json!({"after":"0","count":10}));
+    t.reject("bots.github.reply",req.clone());
+    assert_eq!(attempts().as_array().unwrap().len(),4);
+    assert!(!t.home.join("posts").exists());
+    feed(t,"rate-limit",json!({"after":0,"count":6}));
+    t.call("bots.github.reply",req);
+    let seen=attempts();
+    assert_eq!(seen.as_array().unwrap().len(),7);
+    assert!(seen.as_array().unwrap().iter().all(|a|a==&seen[0]));
+    let posts:V=serde_json::from_slice(&fs::read(t.home.join("posts")).unwrap()).unwrap();
+    assert_eq!(posts.as_array().unwrap().len(),1);
+    assert_eq!(inbox(t),json!([]));
+}
+
 fn github_auto(t: &Lab) {
     use github::*;
     let b = setup(t);
@@ -4454,6 +5262,35 @@ fn github_auto(t: &Lab) {
     let posts: V = serde_json::from_slice(&fs::read(t.home.join("posts")).unwrap()).unwrap();
     assert_eq!(posts[0]["path"], "repos/one/demo/issues/4/comments");
     assert_eq!(inbox(t), json!([]));
+    let db=t.db();
+    let copy=|number:i64,state:&str| {
+        db.execute("INSERT INTO github_inbox(route,origin,number,kind,thread,author_id,author,url,body,state,
+            created,marker,chat,message,auto_reply)
+            SELECT route,'extra'||?1,number,kind,thread,author_id,author,url,body,?2,created,'extra'||?1,chat,message,1
+            FROM github_inbox WHERE id=?3",rusqlite::params![number,state,entries[1]["id"].as_i64().unwrap()]).unwrap();
+    };
+    copy(1,"running");
+    copy(2,"running");
+    feed(t,"rate-limit",json!({"after":61,"count":1}));
+    let batch=t.call("bots.github.sync",json!({}));
+    assert_eq!(batch["posted"],1,"{batch}");
+    assert_eq!(rows(&batch["problems"]).len(),1);
+    let status=|id:i64|db.query_row("SELECT state FROM github_inbox WHERE marker='extra'||?",[id],
+        |r|r.get::<_,String>(0)).unwrap();
+    assert_eq!(status(1),"posting");
+    assert_eq!(status(2),"posted");
+    for id in 3..=11 {copy(id,"posting");}
+    feed(t,"posts",json!([{"user":{"id":101},"body":"<!-- herdr-pod:extra11 -->",
+        "html_url":"https://github.com/one/demo/pull/4#issuecomment-11"}]));
+    feed(t,"switched",json!(true));
+    assert_eq!(t.call("bots.github.sync",json!({}))["posted"],0);
+    fs::remove_file(t.home.join("switched")).unwrap();
+    assert_eq!(t.call("bots.github.sync",json!({}))["posted"],0);
+    assert_eq!(status(11),"posting");
+    assert_eq!(t.call("bots.github.sync",json!({}))["posted"],1);
+    assert_eq!(status(11),"posted");
+    let attempts:V=serde_json::from_slice(&fs::read(t.home.join("attempts")).unwrap()).unwrap();
+    assert_eq!(rows(&attempts).len(),2);
 }
 
 fn github_events(t: &Lab) {
@@ -4494,4 +5331,270 @@ fn github_events(t: &Lab) {
     assert_eq!(count(&other), 0);
     assert_eq!(inbox(t).as_array().unwrap().len(), 2);
     assert!(!t.home.join("posts").exists());
+
+    // Inspect the actual sync boundary. A numeric allow-list alone must not
+    // authorize the account's own PR. Exclusions still win over fromOwner.
+    let rule=json!({"id":"prs","source":"github","event":"pr_opened","in":["one/demo"]});
+    let saved=t.call("automation.create",json!({"name":"PR","prompt":"check","agentId":"codex",
+        "rrule":"FREQ=DAILY;BYHOUR=0;BYMINUTE=0","dtstart":253370764800000_i64,"on":[rule],
+        "bot":{"botId":b["bot"],"runsIn":"chat","resultsTo":"chat"}}));
+    let job=num(&saved["job"]);
+    let mut total=0;
+    for (i,expected) in [0,0,1,0,0].into_iter().enumerate() {
+        let mut filter=rule.clone();
+        if i==1 {filter["from"]=json!(["101"]);}
+        if matches!(i,2|3) {filter["fromOwner"]=json!(true);}
+        if i==3 {filter["exceptFrom"]=json!(["101"]);}
+        if i!=0 {t.call("automation.update",json!({"id":job,"updates":{"on":[filter]}}));}
+        let at=db.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%SZ','now','+2 seconds')",[],|r|r.get::<_,String>(0)).unwrap();
+        feed(t,"issues",json!([{"id":i+31,"number":i+31,"user":{"id":101,"login":"alice","type":"User"},
+            "created_at":at,"pull_request":{},"html_url":format!("https://github.com/one/demo/pull/{}",i+31)}]));
+        let sync=t.call("bots.github.sync",json!({}));
+        assert_eq!(sync["problems"],json!([]),"{sync}");
+        let next=db.query_row("SELECT count(*) FROM executions WHERE job=?",[job],|r|r.get::<_,i64>(0)).unwrap();
+        assert_eq!(next-total,expected,"rule {i}");
+        total=next;
+    }
+}
+
+fn group_waiting_checkback_questions(t: &Lab) {
+    let db = t.db();
+    for agent in ["codex", "claude"] {
+        let bot = t.call("bot.save", json!({"name":agent,"agent":agent}));
+        let room = t.call("room.create", json!({"name":agent,"members":[bot["bot"]]}));
+        let seat = &room["chat"];
+        for allow in [true, false] {
+            let reason = if allow { "対話試験" } else { "見送り試験" };
+            let item = t.add_job(seat, "再確認");
+            t.call("item.set", json!({"item":item,"state":"waiting","reason":reason}));
+            db.execute("UPDATE events SET created=1 WHERE item=?", [num(&item)]).unwrap();
+            t.call("tick", json!({}));
+            let q = t.wait_for(seat, "approvals", |a| a["chat"] == *seat && a["questions"].is_string());
+            let mid = num(&q["message"]);
+            assert!(db.query_row("SELECT m.item=? AND m.purpose='checkback' AND m.operation IS NULL
+                AND m.delivery='running' AND NOT EXISTS(SELECT 1 FROM executions WHERE message=m.id)
+                FROM messages m WHERE m.id=?", [num(&item),mid], |r| r.get::<_,bool>(0)).unwrap());
+            let view = t.snapshot();
+            let mut reply = json!({"id":q["id"],"allow":allow,"answers":["乙","軽いから"],
+                "expectedRoot":view["root"],"expectedEnvironment":view["environmentId"],
+                "groupAnswer":{"room":room["room"],"chat":bot["chat"],"message":mid}});
+            t.reject("approval.answer", reply.clone());
+            reply["groupAnswer"]["chat"] = seat.clone();
+            if (agent == "codex") == allow {
+                reply = json!({"id":q["id"],"allow":allow,"answers":["乙","軽いから"]});
+            }
+            let result = t.call("approval.answer", reply.clone());
+            assert_eq!(result["groupAnswer"]["operationId"], format!("checkback:{mid}"));
+            t.reject("approval.answer", reply);
+            let answer = until(|| db.query_row("SELECT a.body FROM messages a JOIN messages m ON m.id=a.reply_to
+                WHERE m.id=? AND m.delivery='sent' AND a.role='agent' AND a.chat=m.chat",
+                [mid], |r| r.get::<_,String>(0)).ok());
+            assert!(answer.contains(if allow { "対話成功" } else { "見送り成功" }), "{answer}");
+            assert_eq!(db.query_row("SELECT count(*) FROM executions WHERE message=?", [mid],
+                |r| r.get::<_,i64>(0)).unwrap(), 0);
+        }
+        t.call("room.stop",json!({"room":room["room"]}));
+    }
+}
+
+fn group_user_input_protocols(t: &Lab) {
+    let db = t.db();
+    for agent in ["codex","claude"] {
+        let bot = t.call("bot.save",json!({"name":agent,"agent":agent}));
+        let room = t.call("room.create",json!({"name":agent,"members":[bot["bot"]]}));
+        let seat = &room["chat"];
+        for (scheduled, allow) in [(false,true),(true,true),(true,false),(false,false)] {
+            let body = if allow { "対話試験" } else { "見送り試験" };
+            let execution = if scheduled {
+                let job = t.call("job.add",json!({"chat":seat,"title":body,"prompt":body,"days":"daily","at":"03:00"}));
+                let run = t.call("job.run",job);
+                assert_eq!(run["chat"],*seat);
+                Some(num(&run["execution"]))
+            } else {
+                t.call("room.post",json!({"room":room["room"],"members":[bot["bot"]],"body":body}));
+                None
+            };
+            let request = t.wait_for(seat,"approvals",|a| a["chat"] == *seat && a["questions"].is_string());
+            let view = t.snapshot();
+            let reply = json!({"id":request["id"],"allow":allow,"answers":["乙","軽いから"],
+                "expectedRoot":view["root"],"expectedEnvironment":view["environmentId"],
+                "groupAnswer":{"room":room["room"],"chat":seat,"message":request["message"]}});
+            let result = t.call("approval.answer",reply.clone());
+            assert_eq!(result["groupAnswer"]["message"],request["message"]);
+            if let Some(id) = execution {
+                assert_eq!(result["groupAnswer"]["operationId"], format!("execution:{id}"));
+            }
+            t.reject("approval.answer",reply);
+            let mid = num(&request["message"]);
+            let input = until(|| {
+                let row = db.query_row("SELECT delivery,error FROM messages WHERE id=?", [mid],
+                    |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).unwrap();
+                (row.0 != "running").then_some(row)
+            });
+            assert_eq!(input.0,"sent","{input:?}");
+            let answer:String = db.query_row("SELECT body FROM messages WHERE reply_to=? AND role='agent'",[mid],
+                |r|r.get(0)).unwrap();
+            assert!(answer.contains(if allow { "対話成功" } else { "見送り成功" }),"{answer}");
+            let state = db.query_row("SELECT state,handed_off FROM approvals WHERE id=?", [text(&request["id"])],
+                |r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<i64>>(1)?))).unwrap();
+            assert_eq!(state, if allow { ("allowed".into(),Some(1)) } else { ("denied".into(),None) });
+        }
+        t.call("room.stop",json!({"room":room["room"]}));
+    }
+}
+
+fn schedule_idempotent_manual_start(t: &Lab) {
+    let b = t.create_bot(json!({"takingOver":true,"name":"定期確認","agent":"codex","project":t.repo}));
+    let saved = t.call("automation.create", json!({
+        "name":"処理開始前の確認","prompt":"点検","agentId":"codex","enabled":false,"dtstart":1,
+        "rrule":"30 9 * * *","bot":{"botId":b["bot"],"runsIn":"new","resultsTo":"chat"},
+        "precheck":{"command":"printf '%s' \"$ORCA_AGENT_SESSION_ID\"; exit 2"}
+    }));
+    let start=json!({"id":saved["job"],"clientWriteId":"once-only"});
+    let first=t.call("automation.runNow",start.clone());
+    let second=t.call("automation.runNow",start);
+    assert_eq!(first["runId"],second["runId"]);
+    t.reply(&first["chat"], "点検");
+    let manual=t.call("automation.runs",json!({"id":saved["job"]}));
+    assert_eq!(rows(&manual["runs"]).len(),1);
+    assert_eq!(manual["runs"][0]["trigger"],"manual");
+    assert!(manual["runs"][0]["precheckResult"].is_null());
+    due_precheck(t,&saved["job"]);
+    let preview=until(||{
+        let reply=t.call("automation.show",json!({"id":saved["job"],"limit":3,"preview":true}));
+        (reply["runs"][0]["status"]=="skipped_precheck").then_some(reply)
+    });
+    assert_eq!(rows(&preview["runs"]).len(),2);
+    assert_eq!(preview["runs"][0]["precheckResult"]["stdout"],b["chat"]);
+}
+
+fn queue_origin(view:&V,bot:&V) -> V {
+    let c=find(&view["chats"],"id",&bot["chat"]);
+    let b=find(&view["bots"],"id",&bot["bot"]);
+    json!({"chat":bot["chat"],"botId":b["id"],"expectedRoot":view["root"],
+        "expectedEnvironment":view["environmentId"],
+        "expectedChat":{"session":c["session"],"launch":c["launch"],"agent":c["agent"],"cwd":c["cwd"],
+            "botRevision":b["revision"],"effectivePermission":b["permission"]}})
+}
+
+fn queue_split_switch(t:&Lab) {
+    let bot=t.create_bot(json!({"takingOver":true,"name":"分割の受理","agent":"codex"}));
+    let id=&bot["chat"];
+    t.send(id,"応答だけの中断を待つ");
+    let view=until(||{
+        let v=t.chat(id);
+        (v["queue"]["interruptible"]==true).then_some(v)
+    });
+    let mut ids=vec![];
+    for (agent,body) in [("claude","分割後の先頭"),("codex","分割後の後続")] {
+        let sent=t.call("chat.sendChecked",merge(queue_origin(&view,&bot),
+            json!({"targetSelection":{"agent":agent},"body":body,"nonce":agent,"delivery":"queue-if-active"})));
+        ids.push(sent["message"].clone());
+    }
+    t.call("stop",json!({"chat":id}));
+    let before=t.chat(id);
+    let origin=queue_origin(&before,&bot);
+    let batch=merge(origin.clone(),json!({"action":"sendAll","ids":ids,"operationId":"group",
+        "version":before["queue"]["version"]}));
+    assert_eq!(before["queue"]["batch"],true,"{}",before["queue"]);
+    let agent=t.root.join("bin/claude").with_extension(env::consts::EXE_EXTENSION);
+    let hidden=t.root.join("hidden-claude");
+    fs::rename(&agent,&hidden).unwrap();
+    t.reject("chat.queue",batch.clone());
+    assert_eq!(t.chat(id)["queue"]["cards"][0]["body"],"分割後の先頭");
+    fs::rename(&hidden,&agent).unwrap();
+    // Delay only the first automatic claim until the binary has disappeared
+    // after commit. Subsequent retries run through the normal serve loop.
+    t.db().execute_batch("CREATE TRIGGER defer_first AFTER INSERT ON queue_requests WHEN NEW.operation='group'
+        BEGIN INSERT INTO queue_edits SELECT NEW.chat,'delay','lease',json_extract(NEW.result,'$.message'),9000000000000; END;").unwrap();
+    t.call("chat.queue",batch);
+    fs::rename(&agent,&hidden).unwrap();
+    t.call("chat.queue",merge(origin.clone(),json!({"action":"releaseEdit","id":ids[0],"editor":"delay","editId":"lease"})));
+    until(||(t.chat(id)["queue"]["pause"]=="agent").then_some(()));
+    assert_eq!(t.chat(id)["queue"]["cards"][1]["paused"],"split");
+    t.call("chat.queue",merge(origin.clone(),json!({"action":"resume","operationId":"again"})));
+    until(||(t.chat(id)["queue"]["pause"]=="agent").then_some(()));
+    assert_eq!(t.chat(id)["queue"]["cards"][1]["paused"],"split");
+    fs::rename(&hidden,&agent).unwrap();
+    t.call("chat.queue",merge(origin,json!({"action":"resume","operationId":"continue"})));
+    let (after,c)=t.reply(id,"分割後の後続");
+    assert_eq!(c["agent"],"codex");
+    let answers=rows(&after["messages"]).iter().filter(|m|m["role"]=="agent").collect::<Vec<_>>();
+    assert_eq!(answers.len(),2);
+    assert!(text(&answers[0]["body"]).contains("分割後の先頭"));
+    assert!(text(&answers[1]["body"]).contains("分割後の後続"));
+}
+
+fn queue_split_steer(t:&Lab) {
+    let bot=t.create_bot(json!({"takingOver":true,"name":"追記後の分割再開","agent":"codex"}));
+    let id=&bot["chat"];
+    t.send(id,"応答だけの中断を待つ");
+    let ready=||until(||{
+        let v=t.chat(id);
+        (v["queue"]["interruptible"]==true).then_some(v)
+    });
+    let view=ready();
+    let a=t.call("chat.sendChecked",merge(queue_origin(&view,&bot),
+        json!({"body":"同じターンへの追記","nonce":"first","delivery":"queue-if-active"})));
+    let b=t.call("chat.sendChecked",merge(queue_origin(&view,&bot),
+        json!({"body":"分割後の後続","nonce":"second","delivery":"queue-if-active","targetSelection":{"agent":"claude"}})));
+    t.call("stop",json!({"chat":id}));
+    let before=t.chat(id);
+    let origin=queue_origin(&before,&bot);
+    t.db().execute_batch("CREATE TRIGGER defer_first AFTER INSERT ON queue_requests WHEN NEW.operation='group'
+        BEGIN INSERT INTO queue_edits SELECT NEW.chat,'delay','lease',json_extract(NEW.result,'$.message'),9000000000000; END;").unwrap();
+    t.call("chat.queue",merge(origin.clone(),json!({"action":"sendAll","ids":[a["message"],b["message"]],
+        "operationId":"group","version":before["queue"]["version"]})));
+    let hold=|v:&V,r:&V| {
+        t.call("chat.queue",merge(queue_origin(v,&bot),json!({"action":"hold","id":r["message"],"fingerprint":r["fingerprint"]})));
+    };
+    hold(&t.chat(id),&a);
+    t.call("chat.queue",merge(origin,json!({"action":"releaseEdit","id":a["message"],"editor":"delay","editId":"lease"})));
+    t.send(id,"追記を待つ依頼");
+    let live=ready();
+    let c=t.call("chat.sendChecked",merge(queue_origin(&live,&bot),
+        json!({"body":"保留を維持","nonce":"held","delivery":"queue-if-active"})));
+    hold(&live,&c);
+    let live=t.chat(id);
+    let q=&live["queue"];
+    assert_eq!(q["cards"][0]["sendable"],true,"{q}");
+    assert_eq!(q["cards"][1]["paused"],"split");
+    t.call("chat.queue",merge(queue_origin(&live,&bot),json!({"action":"send","operationId":"steer",
+        "id":a["message"],"fingerprint":a["fingerprint"],"version":q["version"],"turn":q["turn"]})));
+    t.wait_for(id,"messages",|m|m["role"]=="agent" && text(&m["body"]).contains("分割後の後続"));
+    let db=t.db();
+    let count=|sql:&str,mid:&V|db.query_row(sql,[num(mid)],|r|r.get::<_,i64>(0)).unwrap();
+    assert_eq!(count("SELECT count(*) FROM turn_inputs WHERE message=? AND kind='steer'",&a["message"]),1);
+    assert_eq!(count("SELECT count(*) FROM messages WHERE reply_to=? AND role='agent'",&b["message"]),1);
+    assert_eq!(count("SELECT count(*) FROM queue_cards WHERE message=? AND predecessor IS NULL AND paused IS NULL",&b["message"]),1);
+    assert_eq!(count("SELECT count(*) FROM queue_cards q JOIN messages m ON q.message=m.id
+        WHERE q.message=? AND q.held=1 AND m.delivery='queued'",&c["message"]),1);
+}
+
+fn queue_claude_ready(t:&Lab) {
+    let bot=t.create_bot(json!({"takingOver":true,"name":"受入確認","agent":"claude"}));
+    let id=&bot["chat"];
+    t.send(id,"一括の準備確認");
+    let view=until(||{
+        let v=t.chat(id);
+        (find(&v["chats"],"id",id)["session"]=="claude-session").then_some(v)
+    });
+    let mut ids=vec![];
+    for body in ["一","二"] {
+        let sent=t.call("chat.sendChecked",merge(queue_origin(&view,&bot),json!({"nonce":body,"body":body,"delivery":"queue-if-active"})));
+        ids.push(sent["message"].clone());
+    }
+    let submit=|v:&V|merge(queue_origin(v,&bot),json!({"action":"sendAll","ids":ids,"operationId":"merge",
+        "version":v["queue"]["version"],"turn":v["queue"]["turn"]}));
+    let before=t.chat(id);
+    assert_eq!(before["queue"]["batch"],false);
+    t.reject("chat.queue",submit(&before));
+    assert_eq!(before["queue"],t.chat(id)["queue"]);
+    fs::write(t.home.join("queue-ready"),b"").unwrap();
+    let ready=until(||{
+        let v=t.chat(id);
+        (v["queue"]["batch"]==true).then_some(v)
+    });
+    t.call("chat.queue",submit(&ready));
+    t.reply(id,"一括を受理しました");
 }

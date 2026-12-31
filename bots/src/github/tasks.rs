@@ -73,6 +73,7 @@ pub(super) fn list(p: &V) -> Result<V> {
 }
 
 pub(super) fn send(db: &Store, p: &V) -> Result<V> {
+    rooms::verify_origin(db, p)?;
     let url = p.field("url", 512)?.trim();
     let (repo, n) = link(url)?;
     let note = p.s("note").trim();

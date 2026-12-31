@@ -24,10 +24,216 @@ cases!(store:
     preview_reads_only_two_notes,
     read_marks_monotonic_and_group_specific,
     migration,
+    legacy_group_home_startup_keeps_mail_and_manual_seat_names,
     hourly_and_daily_do_not_interfere,
     all_template_packages,
     invalid_cron,
 );
+
+fn legacy_group_home_startup_keeps_mail_and_manual_seat_names(t: &Lab) {
+    let [a, b] = pair(t);
+    let group = t.call(
+        "room.create",
+        json!({"name":"元の班","members":[a["bot"],b["bot"]],"mode":"mention"}),
+    );
+    let rid = text(&group["room"]);
+    let thread = t.call(
+        "room.thread",
+        json!({"room":rid,"name":"新規","autoTitle":true}),
+    );
+    let current = text(&group["chat"]);
+    let untitled = text(&thread["chat"]);
+    let db = t.db();
+    let retired: String = db
+        .query_row(
+            "SELECT id FROM chats WHERE room=?1 AND bot=?2",
+            [rid, text(&b["bot"])],
+            |row| row.get(0),
+        )
+        .unwrap();
+    db.execute(
+        "UPDATE chats SET closed=1,title='退席前の手動名' WHERE id=?",
+        [&retired],
+    )
+    .unwrap();
+    t.call(
+        "chat.rename",
+        json!({"chat":current,"title":"主室の手動名"}),
+    );
+    t.call(
+        "chat.rename",
+        json!({"chat":untitled,"title":"無題室の手動名"}),
+    );
+    db.execute("UPDATE bots SET paused=1 WHERE id=?", [text(&a["bot"])])
+        .unwrap();
+    db.execute("UPDATE rooms SET home=NULL WHERE id=?1 OR main=?1", [rid])
+        .unwrap();
+    let revision: i64 = db
+        .query_row("SELECT revision FROM rooms WHERE id=?", [rid], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let queued_mail = |seat: &str| {
+        db.execute("INSERT INTO messages(chat,role,body,created,delivery) VALUES(?,'owner','旧投稿',1,'saved')", [seat]).unwrap();
+        let parent = db.last_insert_rowid();
+        db.execute("INSERT INTO messages(chat,role,body,created,delivery,reply_to) VALUES(?,'answer','旧メール',2,'held',?)",
+            rusqlite::params![seat, parent]).unwrap();
+        db.last_insert_rowid()
+    };
+    let current_mail = queued_mail(current);
+    let retired_mail = queued_mail(&retired);
+    let old_work = [current, untitled].map(|seat| {
+        db.execute("INSERT INTO messages(chat,role,body,created,delivery) VALUES(?,'peer','旧依頼',3,'queued')", [seat]).unwrap();
+        db.last_insert_rowid()
+    });
+    let mail = |id: i64| -> (String, String, String) {
+        db.query_row(
+            "SELECT chat,body,delivery FROM messages WHERE id=?",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
+    };
+    let title = |id: &str| -> String {
+        db.query_row("SELECT title FROM chats WHERE id=?", [id], |row| row.get(0))
+            .unwrap()
+    };
+    let key = format!("room.homeReservation/{rid}");
+    db.execute_batch(&format!(
+        "CREATE TRIGGER refuse_legacy_home BEFORE UPDATE OF home ON rooms
+        WHEN old.id='{}' AND old.main IS NULL AND old.home IS NULL AND new.home IS NOT NULL
+        BEGIN SELECT RAISE(ABORT, 'test home write refusal'); END;",
+        rid.replace('\'', "''")
+    ))
+    .unwrap();
+    let call = |client: &mut super::rpc::Client, operation, params| {
+        let id = client.send(operation, params);
+        let (ok, result) = client.finish(id, 15);
+        assert!(ok, "{operation} {result}");
+        result
+    };
+    let mut first = super::rpc::Client::new(t);
+    let recovery = call(&mut first, "runtime.recovery", json!({}));
+    assert!(
+        recovery["errors"]
+            .to_string()
+            .contains("test home write refusal"),
+        "{recovery}"
+    );
+    assert_eq!(recovery["woken"], 0);
+    assert_eq!(
+        mail(current_mail),
+        (current.into(), "旧メール".into(), "held".into())
+    );
+    let toggle = json!({"bot":a["bot"],"field":"paused"});
+    let resumed = call(&mut first, "bot.toggle", toggle.clone());
+    assert!(
+        !resumed["errors"].as_array().is_some_and(|v| !v.is_empty()),
+        "{resumed}"
+    );
+    let posted = call(
+        &mut first,
+        "room.post",
+        json!({"room":rid,"members":[a["bot"]],"body":"追加の依頼"}),
+    );
+    assert!(posted["message"].is_i64(), "{posted}");
+    let new_work = posted["message"].as_i64().unwrap();
+    let healthy = call(
+        &mut first,
+        "room.create",
+        json!({"name":"通常の班","members":[a["bot"]],"mode":"mention"}),
+    );
+    let note = call(
+        &mut first,
+        "room.post",
+        json!({"room":healthy["room"],"body":"保存しておくメモ"}),
+    );
+    assert_eq!(mail(note["message"].as_i64().unwrap()).2, "saved");
+    for id in old_work.into_iter().chain([new_work]) {
+        assert_eq!(mail(id).2, "queued");
+    }
+    assert_eq!(mail(current_mail).2, "held");
+    call(&mut first, "bot.toggle", toggle);
+    let reserved: String = db
+        .query_row(
+            "SELECT json_extract(value,'$.path') FROM settings WHERE name=?",
+            [&key],
+            |row| row.get(0),
+        )
+        .unwrap();
+    drop(first);
+
+    db.execute_batch("DROP TRIGGER refuse_legacy_home").unwrap();
+    let mut second = super::rpc::Client::new(t);
+    let recovery = call(&mut second, "runtime.recovery", json!({}));
+    assert_eq!(recovery["errors"], json!([]));
+    assert_eq!(
+        recovery["woken"], 0,
+        "the current seat belongs to a paused bot"
+    );
+    assert_eq!(
+        mail(current_mail),
+        (current.into(), "旧メール".into(), "queued".into())
+    );
+    assert_eq!(
+        mail(retired_mail),
+        (retired.clone(), "旧メール".into(), "held".into())
+    );
+    for id in [rid, text(&thread["room"])] {
+        let (home, rev): (String, i64) = db
+            .query_row("SELECT home,revision FROM rooms WHERE id=?", [id], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(home, reserved);
+        assert_eq!(rev, revision + 1);
+    }
+    assert!(
+        !db.prepare("SELECT 1 FROM settings WHERE name=?")
+            .unwrap()
+            .exists([&key])
+            .unwrap()
+    );
+    assert_eq!(title(current), "主室の手動名");
+    assert_eq!(title(untitled), "無題室の手動名");
+    assert_eq!(title(&retired), "退席前の手動名");
+    for id in old_work.into_iter().chain([new_work]) {
+        assert_eq!(mail(id).2, "queued");
+    }
+
+    // A failed title update still leaves the room and other current seats saved.
+    db.execute_batch("CREATE TRIGGER refuse_untitled_seat_name BEFORE UPDATE OF title ON chats
+        WHEN old.title='無題室の手動名' BEGIN SELECT RAISE(ABORT, 'test title write refusal'); END;").unwrap();
+    let save = |client: &mut super::rpc::Client, name| {
+        call(
+            client,
+            "room.update",
+            json!({"room":rid,"name":name,"members":[a["bot"]],"mode":"mention"}),
+        )
+    };
+    let name = "東  西\u{202e} 👩\u{200d}💻";
+    let rendered = "東 西 👩\u{200d}💻";
+    let saved = save(&mut second, name);
+    assert!(
+        saved["warnings"]
+            .to_string()
+            .contains("test title write refusal"),
+        "{saved}"
+    );
+    assert_eq!(title(current), rendered);
+    assert_eq!(title(untitled), "無題室の手動名");
+    db.execute_batch("DROP TRIGGER refuse_untitled_seat_name")
+        .unwrap();
+    let saved = save(&mut second, name);
+    assert_eq!(saved["group"]["name"], name);
+    assert_eq!(title(untitled), rendered);
+    let blank = "\u{202e}\u{200d}";
+    let saved = save(&mut second, blank);
+    assert_eq!(saved["group"]["name"], blank);
+    assert_eq!(title(current), rendered);
+    assert_eq!(title(untitled), rendered);
+    assert_eq!(title(&retired), "退席前の手動名");
+}
 
 fn pair(t: &Lab) -> [V; 2] {
     [
@@ -231,7 +437,7 @@ fn home_independence_and_memory(t: &Lab) {
 
 fn reopen_db(t: &Lab) {
     let [a, _] = pair(t);
-    add(t, &a["chat"]);
+    let id = add(t, &a["chat"]);
     let second = t.db();
     let mut stmt = second.prepare("SELECT * FROM items").unwrap();
     let names = stmt
@@ -254,13 +460,32 @@ fn reopen_db(t: &Lab) {
         sql.push(item);
     }
     let mut snapshot = t.snapshot()["items"].take();
-    assert_eq!(snapshot[0]["stale_days"], 5);
-    assert_eq!(snapshot[0]["open_work"], 0);
-    assert!(snapshot[0]["last_active"].as_i64().is_some());
-    for row in snapshot.as_array_mut().unwrap() {
-        for derived in ["stale_days", "open_work", "last_active", "unseen"] {
-            row.as_object_mut().unwrap().remove(derived);
-        }
+    assert_eq!(snapshot.as_array().unwrap().len(), 1);
+    assert_eq!(snapshot[0]["id"], id);
+    // This fresh item has only the owner's creation event. Verify the
+    // projection against its source tables before comparing every items column.
+    let (uid, event, created): (String, i64, i64) = second.query_row(
+        "SELECT i.uid,e.id,e.created FROM item_identity i JOIN events e ON e.item=i.item
+         WHERE i.item=? AND i.retired_bot IS NULL AND e.actor='owner'",
+        [num(&id)],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).unwrap();
+    assert!(uid.starts_with("i_") && uid.len() == 34);
+    let row = snapshot[0].as_object_mut().unwrap();
+    for (column, expected) in [
+        ("uid", json!(uid)),
+        ("retired_bot", V::Null),
+        ("stale_days", json!(5)),
+        ("createdAt", json!(created)),
+        ("others_event", json!(0)),
+        ("last_event", json!(event)),
+        ("last_active", json!(created)),
+        ("unseen", json!(0)),
+        ("open_work", json!(0)),
+        ("question_move", V::Null),
+        ("superseded", V::Null),
+    ] {
+        assert_eq!(row.remove(column), Some(expected), "{column}");
     }
     assert_eq!(V::Array(sql), snapshot);
     t.check_db();
@@ -505,11 +730,53 @@ fn schedule_at_most_once(t: &Lab) {
 }
 
 fn duplicate_request(t: &Lab) {
-    let [a, _] = pair(t);
-    let msg = json!({"chat":a["chat"],"body":"Hello","nonce":"request"});
-    t.call("chat.send", msg.clone());
-    assert!(t.reject("chat.send", msg).contains("UNIQUE"));
-    assert_eq!(rows(&t.chat(&a["chat"])["messages"]).len(), 1);
+    let [a, b] = pair(t);
+    let post = |chat: &V, body: &str, nonce: &str| json!({"chat":chat,"body":body,"nonce":nonce});
+    let check_saved = |nonce: &str, body: &str, saved: &V, total: i64| {
+        let db = t.db();
+        let n: i64 = db.query_row("SELECT count(*) FROM messages WHERE nonce=?", [nonce], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+        let n: i64 = db.query_row("SELECT count(*) FROM messages", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, total);
+        let n: i64 = db.query_row("SELECT count(*) FROM queue_cards", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, total);
+        let row = db.query_row("SELECT m.id,m.chat,m.body,q.original_hash,q.admission
+            FROM messages m JOIN queue_cards q ON q.message=m.id WHERE m.nonce=? AND m.role='owner'",
+            [nonce], |r| Ok(json!([r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
+                r.get::<_,String>(3)?,r.get::<_,String>(4)?]))).unwrap();
+        assert_eq!(row, json!([saved["message"],a["chat"],body,saved["fingerprint"],saved["admission"]]));
+        assert_eq!(rows(&t.chat(&a["chat"])["messages"]).len(), total as usize);
+        assert!(rows(&t.chat(&b["chat"])["messages"]).is_empty());
+    };
+    let replay = |request: V, saved: &V| {
+        let result = t.call("chat.send", request);
+        assert_eq!(result["replayed"], true);
+        assert_eq!(result["destination"], a["chat"]);
+        assert_eq!(result["outcome"], "queued");
+        for key in ["message","fingerprint","position"] {
+            assert_eq!(result[key], saved[key]);
+        }
+    };
+    let refuse = |request: V| {
+        assert!(t.reject("chat.send", request).contains("messageIdReused"));
+    };
+    let first = post(&a["chat"], "Hello", "request");
+    let sent = t.call("chat.send", first.clone());
+    assert_eq!(sent["admission"], "immediate");
+    replay(first, &sent);
+    refuse(post(&a["chat"], "changed", "request"));
+    refuse(post(&b["chat"], "Hello", "request"));
+    check_saved("request", "Hello", &sent, 1);
+
+    // Queue cards own their saved text even if a retry has a stale draft.
+    let next = post(&a["chat"], "Second", "waiting");
+    let queued = t.call("chat.send", next.clone());
+    assert_eq!(queued["admission"], "queued");
+    replay(next, &queued);
+    replay(post(&a["chat"], "stale", "waiting"), &queued);
+    refuse(post(&b["chat"], "Second", "waiting"));
+    check_saved("waiting", "Second", &queued, 2);
+    check_saved("request", "Hello", &sent, 2);
 }
 
 fn invalid_question_rolls_back(t: &Lab) {

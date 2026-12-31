@@ -12,6 +12,7 @@ pub fn worker_rows(db: &Store) -> Result<Vec<V>> {
 }
 
 pub(super) fn reserve(db: &Store, p: &V) -> Result<V> {
+    rooms::verify_origin(db,p)?;
     let id = p.n("item");
     let row = db.one("SELECT * FROM items WHERE id=?", [id])?;
     ensure!(
@@ -77,11 +78,17 @@ pub(super) fn complete(db: &Store, q: &V, reply: &V, error: Option<&str>) -> Res
     Ok(())
 }
 pub(super) fn stop(db: &Store, p: &V) -> Result<V> {
+    rooms::verify_origin(db,p)?;
     let key = p.field("requestId", 64)?;
     let row = db.one(
         "SELECT * FROM peer_questions WHERE request=? AND item IS NOT NULL AND finished IS NULL",
         [key],
     )?;
+    let member:V=serde_json::from_str(row.s("member"))?;
+    let status:V=serde_json::from_str(row.s("observation")).unwrap_or_default();
+    ensure!(p["workerEnvironment"].is_null() || p["workerEnvironment"]==member["environmentId"],
+        "Worker の実行先が変わりました");
+    ensure!(!status.yes("keepOpen"),"terminal_kept_open: 実行先で保持を解除してください");
     if row["started"].is_null() {
         db.exec("UPDATE peer_questions SET stopped=1,finished=?,state='failed',error='送信前に停止しました' WHERE request=?",params![now(),key])?;
         complete(db, &row, &V::Null, Some("送信前に停止しました"))?;
@@ -102,22 +109,32 @@ pub(super) fn cancel(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
         .context("この依頼は Worker ではありません")?;
     if let Some(work) = db
         .rows(
-            "SELECT worker FROM dispatches WHERE id=? AND state IN ('running','waiting')",
+            "SELECT * FROM dispatches WHERE id=? AND state IN ('running','waiting')",
             [did],
         )?
         .first()
     {
-        rooms::stop(db, &db.chat(work.s("worker"))?, fx)?;
+        if dock::user_kept(work) {
+            let mut current=status(db,did)?;
+            current["stopRefused"]=json!("terminal_kept_open");
+            return Ok(current);
+        }
+        let children=dock::stop_tree(db, work.s("worker"), fx)?;
+        let mut current=status(db,did)?;
+        current["children"]=json!(children);
+        return Ok(current);
     }
     status(db, did)
 }
 pub(super) fn status(db: &Store, did: i64) -> Result<V> {
-    let Some(d)=db.rows("SELECT state,summary,worker,parent,created,ended,progress_note,progress_updated FROM dispatches WHERE id=?",[did])?.pop()else{
+    let Some(d)=db.rows("SELECT state,summary,worker,parent,created,ended,progress_note,progress_updated,kept,start_facts,
+        EXISTS(SELECT 1 FROM worker_rest w WHERE w.dispatch=dispatches.id) AS idle
+        FROM dispatches WHERE id=?",[did])?.pop()else{
         return Ok(json!({"received":true,"finished":true,"error":"相手の仕事が削除されました"}))
     };
     let mut result = json!({"received":true,"finished":!matches!(d.s("state"),"running"|"waiting"),"dispatchId":did});
-    let mut observed = json!({"dispatchId":did,"worker":d["worker"],"state":d["state"],"created":d["created"],"ended":d["ended"],
-        "progress":mask(db,d.s("progress_note")),"progressUpdated":d["progress_updated"]});
+    let mut observed = json!({"dispatchId":did,"keepOpen":dock::user_kept(&d),"worker":d["worker"],"state":d["state"],"created":d["created"],"ended":d["ended"],
+        "progress":mask(db,d.s("progress_note")),"progressUpdated":d["progress_updated"],"idle":d.yes("idle")});
     if !result.yes("finished") {
         if let Some(q)=db.rows("SELECT id,body FROM messages WHERE chat=? AND source=? AND mail_dispatch=? AND role='peer' AND purpose='question' AND outcome='' AND delivery IN ('saved','sent','queued') ORDER BY id LIMIT 1",params![d["parent"],d["worker"],did])?.pop(){
             observed["question"]=json!({"message":q["id"],"body":mask(db,q.s("body"))});
@@ -143,8 +160,12 @@ pub(super) fn status(db: &Store, did: i64) -> Result<V> {
 // A reply is committed at the sender before delivery. Only resend it to the exact
 // question that the worker's server reported. That server checks the body on replay.
 pub(super) fn respond(db: &Store, p: &V) -> Result<V> {
+    rooms::verify_origin(db,p)?;
     let request = p.field("requestId", 64)?;
     let row=db.one("SELECT * FROM peer_questions WHERE request=? AND item IS NOT NULL AND stopped=0 AND finished IS NULL",[request])?;
+    let member:V=serde_json::from_str(row.s("member"))?;
+    ensure!(p["workerEnvironment"].is_null() || p["workerEnvironment"]==member["environmentId"],
+        "Worker の実行先が変わりました");
     let observed: V = serde_json::from_str(row.s("observation"))?;
     ensure!(
         p["message"].is_i64() && p["message"] == observed["question"]["message"],
@@ -159,7 +180,7 @@ pub(super) fn respond(db: &Store, p: &V) -> Result<V> {
         );
     } else {
         db.exec(
-            "UPDATE peer_questions SET response=?,response_error=NULL,due=0 WHERE request=?",
+            "UPDATE peer_questions SET response=?,response_error=NULL,unread=0,due=0 WHERE request=?",
             params![response, request],
         )?;
         work::event(db, row.n("item"), "owner", "peer.reply", &body)?;

@@ -35,6 +35,9 @@ pub(super) fn run(row: &V, preview: bool) -> V {
     let created = row.n("created");
     let status = status(row.s("status"), row["ack_at"].is_number());
     run["status"] = json!(status);
+    for key in ["errorCode","occurrenceCount","lastOccurrenceAt","event","eventKeys","requestedBy","handledInTurn","outputUnavailableReason"]{
+        if !spec[key].is_null(){run[key]=spec[key].clone();}
+    }
     if status == "dispatch_failed"
         && row["status"] != "canceled"
         && matches!(row.s("dispatch_failure"), "transport" | "refused")
@@ -78,7 +81,7 @@ pub(super) fn run(row: &V, preview: bool) -> V {
     }
     run["trigger"] = json!(if row["slot"].is_null() {
         "manual"
-    } else if spec["days"] == "event" {
+    } else if spec["event"].is_object() || spec["days"] == "event" {
         "event"
     } else {
         "scheduled"
@@ -87,11 +90,16 @@ pub(super) fn run(row: &V, preview: bool) -> V {
     run["createdAt"] = json!(created);
     run["startedAt"] = row["started"].clone();
     run["dispatchedAt"] = row["ack_at"].clone();
+    if row["admitted_fingerprint"].is_string() {
+        run["admission"]=json!({"chat":row["chat"],"message":row["message"],"fingerprint":row["admitted_fingerprint"]});
+    }
     if row["ack_at"].is_number() {
         run["launchedAt"] = row["ack_at"].clone();
     }
     run["usage"] = usage::report(row, status);
-    run["workspaceId"] = if def["workspaceMode"] == "new_per_run" {
+    run["agentId"] = row["usage_agent"].clone();
+    run["workspaceId"] = if spec.yes("handledInTurn"){spec["handledWorkspace"].clone()}
+    else if def["workspaceMode"] == "new_per_run" {
         row["workspace_path"].clone()
     } else {
         def["workspaceId"].clone()
@@ -107,8 +115,16 @@ pub(super) fn run(row: &V, preview: bool) -> V {
     ] {
         run[field] = V::Null;
     }
+    if spec["outputUnavailableReason"]=="shared" || spec.yes("silent"){
+        if spec.yes("silent"){run["silent"]=json!(true);}
+        run["result"]=V::Null;run["result_id"]=V::Null;
+    }else if let Some(value)=run["result"].as_str(){
+        run["result"]=json!(silence::text(value));
+    }
     if let Some(value) = run["result"].as_str() {
-        let clipped = cut(value, if preview { 1000 } else { 16000 });
+        let clipped = if preview {
+            task_text::utf16_prefix(value, 8000).to_owned()
+        } else { cut(value, 16000) };
         run["outputSnapshot"] = json!({"format":"plain_text","content":clipped,"truncated":clipped!=value,"capturedAt":row["finished"].as_i64().unwrap_or(created)});
     }
     if row.yes("waiting") && row["status"] != "canceled" {
@@ -140,6 +156,7 @@ pub(super) fn run(row: &V, preview: bool) -> V {
         "usage_record",
         "usage_agent",
         "ack_at",
+        "admitted_fingerprint",
         "canceled_at",
         "spec",
         "job_title",

@@ -97,7 +97,7 @@ pub(crate) fn history(db: &Store, seat: &V, before: i64) -> Result<Vec<V>> {
         {
             continue;
         }
-        let turns=db.rows("SELECT m.chat,m.delivery,m.error,json_extract(m.at_turn,'$.id') AS bot,
+        let turns=db.rows("SELECT m.chat,m.delivery,m.error,t.peer_answer,json_extract(m.at_turn,'$.id') AS bot,
             json_extract(m.at_turn,'$.name') AS name,CASE WHEN ?2 IS NULL AND
             EXISTS(SELECT 1 FROM room_ends e WHERE e.message=m.id) THEN NULL ELSE coalesce(t.reply,
             (SELECT body FROM messages a WHERE a.chat=m.chat AND a.reply_to=m.id AND a.role='agent' ORDER BY id DESC LIMIT 1)) END AS reply
@@ -109,19 +109,18 @@ pub(crate) fn history(db: &Store, seat: &V, before: i64) -> Result<Vec<V>> {
         let remote = if moved {
             vec![]
         } else {
-            peer::asks(db, post.n("id"))?
+            peer::context_asks(db, post.n("id"))?
         };
         let seen = remote.iter().any(|a| {
             peer::roster::address(a) == seat.s("id")
                 && a["state"] == "sent"
-                && post.n("sequence") > seat.n("joinedAfter")
         }) || !moved
             && post["mail_kind"].is_null()
             && (post["role"] == "owner" || post["purpose"] == "mention")
             && turns.iter().any(|t| {
                 t["chat"] == seat["id"]
                     && t.s("error").is_empty()
-                    && !matches!(t.s("delivery"), "failed" | "canceled")
+                    && matches!(t.s("delivery"), "running" | "sent")
             });
         let mut block = vec![];
         if !seen
@@ -136,14 +135,15 @@ pub(crate) fn history(db: &Store, seat: &V, before: i64) -> Result<Vec<V>> {
             block.push(line);
         }
         for t in turns {
-            if t["bot"] != seat["bot"] && !t.s("reply").is_empty() {
-                block.push(json!({"author":author(&t),"text":tail(t.s("reply"))}));
+            let words=record::merged(silence::text(t.s("reply")), t.s("peer_answer"));
+            if t["bot"] != seat["bot"] && !words.is_empty() {
+                block.push(json!({"author":author(&t),"text":tail(&words)}));
             }
         }
         for a in remote {
             let key = peer::roster::address(&a);
             if key != seat.s("id") && a["reply"]["kind"] == "answer" {
-                block.push(json!({"author":{"kind":"bot","id":key,"name":a["name"],"computer":a["computer"]},"text":a["reply"]["text"]}));
+                block.push(json!({"author":{"kind":"bot","id":key,"name":format!("{} ({})",a.s("name"),a.s("computer")),"computer":a["computer"]},"text":a["reply"]["text"]}));
             }
         }
         blocks.push(block);

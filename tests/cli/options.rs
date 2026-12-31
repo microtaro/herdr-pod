@@ -391,7 +391,12 @@ fn run_pages_and_mail(t: &Lab) {
         json!({"callerSessionId":to,"title":"明細"}),
     )["uid"]
         .take();
-    let sent=t.call("orchestration.send",json!({"from":from,"to":to,"subject":"明細","body":"添付を確認","item":item,"files":[picture()],"run":run,"delivery":"queue","waitForLifecycleSettlement":true,"devMode":false}));
+    let mut detail=json!({"from":from,"to":to,"subject":"明細","body":"添付を確認","item":item,"files":[picture()],"run":run,"delivery":"queue","waitForLifecycleSettlement":true,"devMode":false});
+    t.reject("orchestration.send",detail.clone());
+    detail["type"]=json!("question");
+    t.reject("orchestration.send",detail.clone());
+    detail["to"]=json!("bot:集計係");
+    let sent=t.call("orchestration.send",detail);
     assert_eq!(sent["message"]["subject"], "明細");
     let inbox = t.call("orchestration.inbox", json!({"run":run,"terminal":to}));
     assert_eq!(rows(&inbox["messages"]).len(), 2);
@@ -579,22 +584,22 @@ fn worker_snapshot_pages(t: &Lab) {
     let a = bot(t, "一覧");
     let parent = text(&a["chat"]);
     let bot = text(&a["bot"]);
-    let uid = t.call(
+    let created = t.call(
         "bots.items.add",
         json!({"callerSessionId":parent,"title":"集計"}),
-    )["uid"]
-        .take();
+    );
+    let number = num(&created["itemId"]);
     let db = t.db();
     let spawn = || {
         let w = t.call("bots.session.start", json!({"botId":bot,"title":"担当"}))["chat"].take();
         db.execute(
             "UPDATE chats SET kind='worker',item=?,parent=? WHERE id=?",
-            rusqlite::params![text(&uid), parent, text(&w)],
+            rusqlite::params![number, parent, text(&w)],
         )
         .unwrap();
         db.execute(
             "INSERT INTO dispatches(item,worker,parent,created,state) VALUES(?,?,?,125,'running')",
-            rusqlite::params![text(&uid), text(&w), parent],
+            rusqlite::params![number, text(&w), parent],
         )
         .unwrap();
         db.last_insert_rowid()

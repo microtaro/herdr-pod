@@ -1,6 +1,24 @@
 use super::*;
+mod chat_list;
+mod compose;
+mod group_edit;
+mod group_homes;
+mod group_threads;
+mod group_turns;
+mod room;
+mod item_cases;
+mod look_cases;
+mod mail_cases;
+mod notes;
+mod profile;
 mod project_cases;
+mod proposals;
+mod queue;
+mod restart;
+mod schedule_cases;
+mod tool_cases;
 mod turn_context;
+mod worker_control;
 
 #[test]
 fn portrait_files_leave_mod_drafts_intact() -> Result<()> {
@@ -279,41 +297,57 @@ fn dependencies_pause_gate_and_pr_guard() -> Result<()> {
 fn stale_wait_checks_once() -> Result<()> {
     let lab = Lab::new()?;
     let db = &lab.db;
-    let mut fx = Effects::default();
-    let id = lab
-        .work(
+    for snooze in [0, 60_000] {
+        let mut fx = Effects::default();
+        let id = lab.work(
             "item.add",
-            json!({"chat":lab.a["chat"],"title":"待機"}),
+            json!({"chat":lab.a["chat"],"title":format!("待機 {snooze}")}),
             &mut fx,
-        )?
-        .n("item");
-    lab.work(
-        "item.set",
-        json!({"item":id,"state":"waiting","reason":"回答待ち"}),
-        &mut fx,
-    )?;
-    schedule::tick(db, &mut fx)?;
-    assert!(fx.wake.is_empty());
-    db.exec(
-        "UPDATE events SET created=created-3*86400000 WHERE item=?",
-        [id],
-    )?;
-    schedule::tick(db, &mut fx)?;
-    assert!(fx.wake.is_empty());
-    db.exec(
-        "UPDATE events SET created=created-2*86400000 WHERE item=?",
-        [id],
-    )?;
-    db.exec(
-        "UPDATE items SET snoozed=? WHERE id=?",
-        params![now() - 1, id],
-    )?;
-    schedule::tick(db, &mut fx)?;
-    assert!(fx.wake.is_empty());
-    db.exec("UPDATE items SET snoozed=0 WHERE id=?", [id])?;
-    schedule::tick(db, &mut fx)?;
-    schedule::tick(db, &mut fx)?;
-    assert_eq!(fx.wake, vec![lab.a.s("chat")]);
+        )?.n("item");
+        lab.work(
+            "item.set",
+            json!({"item":id,"state":"waiting","reason":"回答待ち"}),
+            &mut fx,
+        )?;
+        let started = db.one(
+            "SELECT created FROM events WHERE item=? AND kind='state' ORDER BY id DESC LIMIT 1",
+            [id],
+        )?.n("created");
+        let due = started + 3 * 86_400_000;
+        let ready = due + snooze;
+        if snooze > 0 {
+            db.exec("UPDATE items SET snoozed=? WHERE id=?", params![ready, id])?;
+        }
+        schedule::tick(db, &mut fx)?;
+        assert!(fx.wake.is_empty());
+        let check = |ms: i64, expected: bool, count: i64| -> Result<()> {
+            let mut fx = Effects::default();
+            db.tx(true, || schedule::waiting_items(db, ms, &mut fx))?;
+            if expected {
+                assert_eq!(fx.wake, vec![lab.a.s("chat")]);
+            } else {
+                assert!(fx.wake.is_empty());
+            }
+            let row = db.one(
+                "SELECT (SELECT count(*) FROM events WHERE item=?1 AND kind='comment' AND actor='waiting-check-back') AS notes,
+                 (SELECT count(*) FROM messages WHERE item=?1 AND purpose='checkback') AS reminders, checked FROM items WHERE id=?1",
+                [id],
+            )?;
+            assert_eq!(row.n("notes"), count);
+            assert_eq!(row.n("reminders"), count);
+            assert_eq!(row.n("checked"), if count == 0 { 0 } else { ready });
+            Ok(())
+        };
+        check(due - 1, false, 0)?;
+        if snooze > 0 {
+            check(due, false, 0)?;
+            check(ready - 1, false, 0)?;
+        }
+        check(ready, true, 1)?;
+        check(ready, false, 1)?;
+        check(ready + 1, false, 1)?;
+        check(ready + 86_400_000, false, 1)?;
+    }
     Ok(())
 }
 #[test]
@@ -816,7 +850,7 @@ fn group_status_and_mail_roots() -> Result<()> {
     assert_eq!(line["serves"], json!({"id":"request-1","text":"検算"}));
     assert!(line["turns"][0].yes("mailbox"));
     assert!(!line.to_string().contains("内部の数値"));
-    let display = group::pages::desktop(db, seat, &V::Null)?;
+    let (display, _) = group::pages::desktop(db, seat, &V::Null)?;
     let notice = &display[1]["roomLine"];
     assert!(notice["requester"].yes("told"));
     assert_eq!(notice["requester"]["name"], "統括");
@@ -1094,6 +1128,7 @@ fn late_post_after_newer() -> Result<()> {
         };
         let top = snap(V::Null)?;
         assert_eq!(top["messages"][0]["body"], "返答");
+        assert_eq!(top["messages"][0]["sourceQuote"], json!({"id": first["id"], "text":"最初"}));
         let earlier = snap(top["messages"][0]["olderThan"].clone())?;
         assert_eq!(earlier["messages"].as_array().unwrap().len(), 2);
         assert_eq!(earlier["messages"][1]["body"], "途中");
@@ -1679,7 +1714,11 @@ fn group_composer_targets_one_member_in_one_room_and_follows_later_bot_changes()
     db.call("chat.configure", &req)?;
     req["expected"] = compose_expected(db, id)?;
     req["permission"] = json!("read");
+    let mut changed_model = req.clone();
+    changed_model["model"] = json!("another");
+    assert!(db.call("chat.configure", &changed_model).is_err());
     db.call("chat.configure", &req)?;
+    assert!(db.call("chat.configure", &req).is_err());
     let mut current = db.chat(id)?;
     chats::follow_group_member(db, &mut current, &original)?;
     assert_eq!(current["model"], "local");
@@ -1915,6 +1954,7 @@ fn project_selection_is_an_independent_update_and_clears_prior_grants() -> Resul
 }
 
 mod peer_hosts;
+mod launch_settings;
 
 #[test]
 fn home_and_side_and_group_model_picks_across_agents() -> Result<()> {
@@ -1952,6 +1992,665 @@ fn home_and_side_and_group_model_picks_across_agents() -> Result<()> {
         assert_eq!(db.bot(bot)?["effort"], home_effort);
         assert_eq!(db.chat(home)?["model"], home_model);
         assert_eq!(db.chat(side.s("chat"))?["model"], local_model);
+    }
+    Ok(())
+}
+
+#[test]
+fn sidebar_ranks_keep_explicit_zero_and_reject_a_stale_position() -> Result<()> {
+    let lab = Lab::new()?;
+    let id = lab.a.s("bot");
+    let payload = |rank, expected| json!({
+        "action":"rank", "entries":[{"kind":"bot","id":id,"rank":rank,"expected":expected}],
+    });
+    let mut wrong = payload(0, V::Null);
+    wrong["expectedEnvironment"] = json!("other");
+    assert!(lab.db.call("sidebar.apply", &wrong).is_err());
+    wrong["expectedEnvironment"] = V::Null;
+    wrong["expectedRoot"] = json!("/different");
+    assert!(lab.db.call("sidebar.apply", &wrong).is_err());
+    lab.db.call("sidebar.apply", &payload(0, V::Null))?;
+    assert_eq!(lab.db.call("sidebar.apply", &payload(0, V::Null))?["affected"], 0);
+    assert!(lab.db.call("sidebar.apply", &payload(1, V::Null)).is_err());
+    let db = Store::open(&lab.db.root)?;
+    let bot = |snapshot: &V| -> V {
+        snapshot["bots"].as_array().unwrap().iter()
+            .find(|row| row["id"] == id).unwrap().clone()
+    };
+    let snapshot = db.call("snapshot", &json!({"rail":true}))?;
+    assert_eq!(bot(&snapshot)["position"], 0);
+    assert_eq!(bot(&snapshot)["sidebarRank"], 0);
+    db.call("sidebar.apply", &payload(1, json!(0)))?;
+    assert_eq!(bot(&db.call("snapshot", &json!({"rail":true}))?)["sidebarRank"], 1);
+    Ok(())
+}
+
+#[test]
+fn sidebar_folder_membership_keeps_ranks_and_rolls_back_a_stale_target() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    db.call("folder.save", &json!({"name":"Test"}))?;
+    let payload = |bot: &V, relative: V| json!({
+        "action":"move", "layoutOnly":true, "folder":"Test",
+        "entries":[{"kind":"bot","id":bot["bot"],"folder":""}],
+        "relative":relative,
+    });
+    db.call("sidebar.apply", &payload(&lab.a, V::Null))?;
+    let stale = payload(&lab.b, json!({"kind":"bot","id":"missing"}));
+    assert!(db.call("sidebar.apply", &stale).is_err());
+    assert_eq!(db.bot(lab.b.s("bot"))?["folder"], "");
+    db.call("sidebar.apply", &payload(&lab.b, json!({"kind":"bot","id":lab.a["bot"]})))?;
+    let snapshot = db.call("snapshot", &json!({"rail":true}))?;
+    assert_eq!(snapshot["sidebarMembers"]["Test"], json!([
+        format!("bot:{}", lab.b.s("bot")), format!("bot:{}", lab.a.s("bot")),
+    ]));
+    assert!(snapshot["bots"].as_array().unwrap().iter().all(|bot|
+        bot["position"] == 0 && bot["sidebarRank"].is_null()
+    ));
+    Ok(())
+}
+
+#[test]
+fn sidebar_message_search_checks_the_exact_post_before_navigation() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let other = lab.b.s("chat");
+    let group = lab.room()?.remove(0);
+    for chat in [lab.a.s("chat"), group.s("id")] {
+        db.exec(
+            "INSERT INTO messages(chat,role,body,created,delivery) VALUES(?,'owner','older post',400,'saved')",
+            [chat],
+        )?;
+        db.exec(
+            "INSERT INTO messages(chat,role,body,created,delivery) VALUES(?,'owner','exact post',500,'queued')",
+            [chat],
+        )?;
+        let id = db.one("SELECT max(id) AS id FROM messages WHERE chat=?", [chat])?.n("id");
+        let check = |chat: &str, created: i64| {
+            db.call("snapshot", &json!({
+                "chat":chat,"rail":true,"expectedRoot":db.root,"searchHit":{"id":id,"created":created}
+            }))
+        };
+        assert_eq!(check(chat, 500)?["verifiedSearchHit"], id);
+        assert!(check(other, 500).is_err());
+        assert!(check(chat, 400).is_err());
+        db.exec("DELETE FROM messages WHERE id=?", [id])?;
+        assert!(check(chat, 500).is_err());
+        assert!(db.has("SELECT 1 FROM messages WHERE chat=? AND created=400", [chat])?);
+    }
+    Ok(())
+}
+
+#[test]
+fn scoped_window_seen_rejects_a_replaced_root() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let id = lab.a.s("chat");
+    let seen = db.chat(id)?.n("seen");
+    let rejected = json!({"chat":id,"seen":seen+1,"expectedRoot":db.root.join("different")});
+    assert!(db.call("chat.seen", &rejected).is_err());
+    assert_eq!(db.chat(id)?.n("seen"), seen);
+    let accepted = json!({"chat":id,"seen":seen+1,"expectedRoot":db.root});
+    db.call("chat.seen", &accepted)?;
+    assert_eq!(db.chat(id)?.n("seen"), seen+1);
+    Ok(())
+}
+
+#[test]
+fn sidebar_snapshot_distinguishes_live_idle_and_undated_workers() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let side = db.call("chat.new", &json!({"bot":lab.a["bot"],"title":"Side"}))?;
+    let parent = side.s("chat");
+    let worker = lab.b.s("chat");
+    let check = |active, pending, ended| -> Result<()> {
+        for rail in [true, false] {
+            let snapshot = db.call("snapshot", &json!({"rail":rail}))?;
+            let chat = snapshot["chats"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|chat| chat["id"] == parent)
+                .unwrap();
+            assert_eq!(chat["sidebarWorkerLive"], active);
+            assert_eq!(chat["sidebarWorkerPending"], pending);
+            assert_eq!(chat["sidebarWorkerEnded"], ended);
+            if rail {
+                assert_eq!(snapshot["dispatches"], json!([]));
+            }
+        }
+        Ok(())
+    };
+    check(0, 0, -1)?;
+    let item = lab.work(
+        "item.add",
+        json!({"chat":parent,"title":"Test"}),
+        &mut Effects::default(),
+    )?.n("item");
+    db.exec(
+        "INSERT INTO dispatches(id,item,parent,worker,state,created) VALUES(1,?,?,?,'running',1)",
+        params![item, parent, worker],
+    )?;
+    check(1, 1, -1)?;
+    let message = db.add(worker, "owner", "Test", false, &V::Null)?;
+    db.exec(
+        "INSERT INTO worker_rest(dispatch,message) VALUES(1,?)",
+        [message],
+    )?;
+    check(0, 1, -1)?;
+    db.exec("UPDATE dispatches SET state='done' WHERE id=1", [])?;
+    check(0, 0, 0)?;
+    db.exec("UPDATE dispatches SET ended=123 WHERE id=1", [])?;
+    check(0, 0, 123)?;
+    Ok(())
+}
+
+#[test]
+fn sidebar_explicit_order_apis_share_ranks_with_legacy_rows_and_reopen() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let bot = lab.a.s("bot");
+    let seats = lab.room()?;
+    let room = seats[0].s("room");
+    db.exec("UPDATE bots SET position=4 WHERE id=?", [bot])?;
+    let lookup = |db: &Store, id: &str| -> Result<V> { catalog::record(db, &json!(id)) };
+    let owner_call = |method, args| db.call(method, &arguments::owner(db, method, args)?);
+    let assert_room = |db: &Store, expected| -> Result<()> {
+        let read = |op, args| db.call(op, &arguments::owner(db, op, args)?);
+        let one = read("bots.groups.read", json!({"groupId":room}))?;
+        assert_eq!(one["room"]["position"], expected);
+        assert_eq!(one["group"]["position"], expected);
+        let all = read("bots.groups.list", json!({}))?;
+        for key in ["rooms", "groups"] {
+            let row = all[key].as_array().unwrap().iter().find(|row| row["id"] == room).unwrap();
+            assert_eq!(row["position"], expected);
+        }
+        Ok(())
+    };
+    assert_eq!(lookup(db, bot)?["sidebarOrder"], 4);
+    db.call("sidebar.apply", &json!({
+        "action":"rank","entries":[{"kind":"bot","id":bot,"rank":0,"expected":4}]
+    }))?;
+    assert_eq!(lookup(db, bot)?["sidebarOrder"], 0);
+    for rank in [8, 0] {
+        owner_call("bots.update", json!({"botId":bot,"updates":{"sidebarOrder":rank}}))?;
+        assert_eq!(lookup(db, bot)?["sidebarOrder"], rank);
+    }
+    owner_call("bots.update", json!({"botId":bot,"updates":{"muted":true}}))?;
+    assert_eq!(lookup(db, bot)?["sidebarOrder"], 0);
+    assert_eq!(db.bot(bot)?["position"], 4);
+
+    db.call("sidebar.apply", &json!({
+        "action":"rank","entries":[{"kind":"room","id":room,"rank":0,"expected":null}]
+    }))?;
+    assert_room(db, 0)?;
+    owner_call("bots.groups.reorder", json!({"kind":"room","ids":[room]}))?;
+    assert_room(db, 1)?;
+    for rank in [0, 8] {
+        owner_call("bots.groups.reorder", json!({"groupId":room,"sidebarOrder":rank}))?;
+        assert_room(db, rank)?;
+    }
+    db.call("order", &json!({"kind":"bot","ids":[lab.b["bot"],lab.a["bot"]]}))?;
+    assert_eq!(lookup(db, bot)?["sidebarOrder"], 2);
+    assert!(db.call("order", &json!({
+        "kind":"bot","ids":[lab.b["bot"],lab.a["bot"]],
+        "expectedRanks":{(lab.b.s("bot")):1,(lab.a.s("bot")):0}
+    })).is_err());
+    let reopened = Store::open(&db.root)?;
+    assert_eq!(lookup(&reopened, bot)?["sidebarOrder"], 2);
+    assert_room(&reopened, 8)?;
+    assert_eq!(reopened.one("SELECT position FROM rooms WHERE id=?", [room])?["position"], 0);
+    let snapshot = reopened.call("snapshot", &json!({"rail":true}))?;
+    assert_eq!(snapshot["rooms"][0]["sidebarRank"], 8);
+    Ok(())
+}
+
+#[test]
+fn sidebar_positional_folder_and_root_moves_follow_effective_order_and_survive_reopen() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let a = lab.a.s("bot");
+    let b = lab.b.s("bot");
+    db.exec("UPDATE bots SET created=10 WHERE id=?", [a])?;
+    db.exec("UPDATE bots SET created=20 WHERE id=?", [b])?;
+    db.exec("UPDATE bots SET archived=1 WHERE id=?", [lab.c.s("bot")])?;
+    db.call("folder.save", &json!({"name":"F"}))?;
+    let a_key = format!("bot:{a}");
+    let b_key = format!("bot:{b}");
+    db.call("sidebar.apply", &json!({
+        "action":"order","layoutOnly":true,"entries":[{"kind":"folder","id":"F"}],
+        "rootBefore":a_key
+    }))?;
+    assert_eq!(sidebar::loose(db)?, [b_key.clone(), "folder:F".into(), a_key.clone()]);
+    db.call("sidebar.apply", &json!({
+        "action":"move","layoutOnly":true,"entries":[{"kind":"bot","id":a,"folder":""}],"folder":"F"
+    }))?;
+    let unfile = json!({
+        "action":"move","layoutOnly":true,"entries":[{"kind":"bot","id":a,"folder":"F"}],
+        "folder":"","rootBefore":b_key,"visibleRoot":["folder:F",b_key],
+    });
+    db.call("sidebar.apply", &unfile)?;
+    let reopened = Store::open(&db.root)?;
+    assert_eq!(sidebar::loose(&reopened)?, [a_key, b_key]);
+    assert_eq!(reopened.bot(a)?["folder"], "");
+    let scope = reopened.call("snapshot", &json!({"rail":true}))?;
+    let other = Lab::new()?;
+    assert!(other.db.call("sidebar.apply", &json!({
+        "action":"order","layoutOnly":true,"entries":[{"kind":"folder","id":"F"}],
+        "rootBefore":"","expectedEnvironment":scope["environmentId"]
+    })).is_err());
+    assert!(sidebar::loose(&other.db)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn sidebar_root_ranks_adopt_new_rows_and_release_slots_with_last_folder() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let a = lab.a.s("bot");
+    let b = lab.b.s("bot");
+    let c = lab.c.s("bot");
+    db.exec("UPDATE bots SET archived=1 WHERE id=?", [c])?;
+    db.call("folder.save", &json!({"name":"F"}))?;
+    db.call("sidebar.apply", &json!({
+        "action":"move","layoutOnly":true,"folder":"F","entries":[{"kind":"bot","id":a,"folder":""}]
+    }))?;
+    db.call("sidebar.apply", &json!({
+        "action":"move","layoutOnly":true,"entries":[{"kind":"bot","id":a,"folder":"F"}],
+        "rootRelative":{"kind":"bot","id":b,"after":false}
+    }))?;
+    assert_eq!(sidebar::loose(db)?, [format!("bot:{a}"), format!("bot:{b}")]);
+    db.exec("UPDATE bots SET archived=0 WHERE id=?", [c])?;
+    let rank = |id, rank| db.call("sidebar.apply", &json!({
+        "action":"rank","entries":[{"kind":"bot","id":id,"expected":null,"rank":rank}]
+    }));
+    rank(a, 0)?;
+    rank(c, 1)?;
+    rank(b, 2)?;
+    let snapshot = db.call("snapshot", &json!({"rail":true}))?;
+    assert_eq!(snapshot["sidebarLoose"], json!([format!("bot:{a}"), format!("bot:{c}"), format!("bot:{b}")]));
+    let seats = lab.room()?;
+    let g = seats[0].s("room");
+    db.call("sidebar.apply", &json!({
+        "action":"rank","entries":[{"kind":"room","id":g,"expected":null,"rank":3}]
+    }))?;
+    db.call("sidebar.apply", &json!({
+        "action":"rank","entries":[{"kind":"room","id":g,"expected":3,"rank":1}]
+    }))?;
+    db.call("sidebar.apply", &json!({
+        "action":"rank","entries":[{"kind":"bot","id":c,"expected":1,"rank":3}]
+    }))?;
+    assert_eq!(sidebar::loose(db)?, [format!("bot:{a}"), format!("room:{g}"), format!("bot:{b}"), format!("bot:{c}")]);
+    db.call("folder.save", &json!({"old":"F","name":"","layoutOnly":true}))?;
+    assert!(sidebar::loose(db)?.is_empty());
+    assert_eq!(sidebar::current_rank(db, "room", g, 0)?, Some(1));
+    assert_eq!(sidebar::current_rank(db, "bot", b, 0)?, Some(2));
+    Ok(())
+}
+
+#[test]
+fn sidebar_positional_anchor_and_old_folder_order_use_current_membership() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let a = lab.a.s("bot");
+    let b = lab.b.s("bot");
+    let c = lab.c.s("bot");
+    db.call("folder.save", &json!({"name":"F"}))?;
+    db.call("folder.save", &json!({"name":"H"}))?;
+    db.exec("UPDATE bots SET created=10,folder='F' WHERE id=?", [a])?;
+    db.exec("UPDATE bots SET created=20,folder='F' WHERE id=?", [b])?;
+    db.call("sidebar.apply", &json!({
+        "action":"move","layoutOnly":true,"folder":"F","entries":[{"kind":"bot","id":c,"folder":""}]
+    }))?;
+    assert_eq!(sidebar::member_orders(db)?["F"], json!([format!("bot:{a}"), format!("bot:{b}"), format!("bot:{c}")]));
+    db.call("sidebar.apply", &json!({
+        "action":"move","layoutOnly":true,"folder":"H","entries":[{"kind":"bot","id":b,"folder":"F"}]
+    }))?;
+    let saved = sidebar::loose(db)?;
+    assert!(db.call("sidebar.apply", &json!({
+        "action":"move","layoutOnly":true,"folder":"","entries":[{"kind":"bot","id":a,"folder":"F"}],
+        "rootRelative":{"kind":"bot","id":b,"after":true}
+    })).is_err());
+    assert_eq!(db.bot(a)?["folder"], "F");
+    assert_eq!(sidebar::loose(db)?, saved);
+    let stale_folder = json!({
+        "action":"order","layoutOnly":true,"entries":[{"kind":"folder","id":"H"}],
+        "folderTarget":{"id":"missing","after":true}
+    });
+    assert!(db.call("sidebar.apply", &stale_folder).is_err());
+    assert_eq!(db.call("snapshot", &json!({"rail":true}))?["folders"], json!(["F","H"]));
+    db.call("sidebar.apply", &json!({
+        "action":"order","layoutOnly":true,"entries":[{"kind":"folder","id":"H"}],
+        "folderTarget":{"id":"F","after":false}
+    }))?;
+    assert_eq!(db.call("snapshot", &json!({"rail":true}))?["folders"], json!(["H","F"]));
+    Ok(())
+}
+
+#[test]
+fn sidebar_snapshot_keeps_remote_worker_state_and_completion() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let side = db.call("chat.new", &json!({"bot":lab.a["bot"],"title":"Remote"}))?;
+    let parent = side.s("chat");
+    let worker = lab.b.s("chat");
+    let item = lab.work(
+        "item.add",
+        json!({"chat":parent,"title":"Test"}),
+        &mut Effects::default(),
+    )?.n("item");
+    db.exec(
+        "INSERT INTO dispatches(id,item,parent,worker,state,created) VALUES(1,?,?,?,'running',1)",
+        params![item, parent, worker],
+    )?;
+    db.exec(
+        "INSERT INTO peer_receipts(origin,request,payload,chat,dispatch) VALUES('east','task','{}',?,1)",
+        [parent],
+    )?;
+    db.exec(
+        "INSERT INTO peer_questions(request,item,address,member,envelope) VALUES('task',?,'remote:e:a','{}','{}')",
+        [item],
+    )?;
+    let status = || peer::status(db, &json!({"origin":"east","requestId":"task"}));
+    let check = |idle, reachable| -> Result<()> {
+        let reply = status()?;
+        assert_eq!(reply["finished"], false);
+        assert_eq!(reply["observation"]["state"], "running");
+        assert_eq!(reply["observation"]["idle"], idle);
+        db.exec(
+            "UPDATE peer_questions SET observation=?,reachable=? WHERE request='task'",
+            params![reply["observation"], reachable],
+        )?;
+        for rail in [true, false] {
+            let screen = db.call("snapshot", &json!({"rail":rail}))?;
+            assert_eq!(screen["peerWorkers"][0]["item"], item);
+            assert_eq!(screen["peerWorkers"][0]["observation"]["idle"], idle);
+            assert_eq!(screen["peerWorkers"][0]["reachable"], reachable);
+            assert_eq!(screen["sidebarPeerEnds"], json!([]));
+        }
+        Ok(())
+    };
+
+    check(false, 1)?;
+    let message = db.add(worker, "owner", "Test", false, &V::Null)?;
+    db.exec("INSERT INTO worker_rest(dispatch,message) VALUES(1,?)", [message])?;
+    check(true, 1)?;
+    db.exec("DELETE FROM worker_rest WHERE dispatch=1", [])?;
+    check(false, 1)?;
+    check(false, 0)?;
+    let at = 3 * 86_400_000;
+    db.exec("UPDATE peer_questions SET finished=?,state='done' WHERE request='task'", [at])?;
+    db.exec(
+        "INSERT INTO peer_questions(request,item,address,member,envelope,finished) VALUES('old',?,'remote:e:a','{}','{}',?)",
+        params![item, at - 1000],
+    )?;
+    for rail in [true, false] {
+        let screen = db.call("snapshot", &json!({"rail":rail}))?;
+        assert_eq!(screen["peerWorkers"], json!([]));
+        assert_eq!(screen["sidebarPeerEnds"], json!([{"chat":parent,"at":at}]));
+    }
+    Ok(())
+}
+
+#[test]
+fn sidebar_root_placement_replays_a_move_even_if_host_ranks_already_match() -> Result<()> {
+    for kind in ["bot", "room"] {
+        let lab = Lab::new()?;
+        let db = &lab.db;
+        let a = lab.a.s("bot");
+        let second = if kind == "room" {
+            db.call("room.create", &json!({"name":"B","members":[a,lab.b["bot"]]}))?.s("room").to_owned()
+        } else {
+            lab.b.s("bot").to_owned()
+        };
+        db.exec("UPDATE bots SET created=10 WHERE id=?", [a])?;
+        db.exec("UPDATE bots SET created=20 WHERE id=?", [lab.b.s("bot")])?;
+        db.exec("UPDATE bots SET archived=1 WHERE id=?", [lab.c.s("bot")])?;
+        if kind == "room" {
+            db.exec("UPDATE bots SET archived=1 WHERE id=?", [lab.b.s("bot")])?;
+            db.exec("UPDATE rooms SET created=20 WHERE id=?", [&second])?;
+        }
+        db.call("folder.save", &json!({"name":"F"}))?;
+        db.call("sidebar.apply", &json!({
+            "action":"move","layoutOnly":true,"folder":"F","entries":[{"kind":"bot","id":a,"folder":""}]
+        }))?;
+        db.call("sidebar.apply", &json!({
+            "action":"move","layoutOnly":true,"entries":[{"kind":"bot","id":a,"folder":"F"}],
+            "rootRelative":{"kind":kind,"id":second,"after":false}
+        }))?;
+        let a_key = format!("bot:{a}");
+        let b_key = format!("{kind}:{second}");
+        assert_eq!(db.call("snapshot", &json!({"rail":true}))?["sidebarLoose"], json!([a_key,b_key]));
+        assert_eq!(sidebar::current_rank(db, kind, &second, 0)?, None);
+        assert_eq!(sidebar::current_rank(db, "bot", a, 0)?, None);
+        db.call("sidebar.apply", &json!({
+            "action":"move","layoutOnly":true,"entries":[{"kind":kind,"id":second,"folder":""}],
+            "rootRelative":{"kind":"bot","id":a,"after":false}
+        }))?;
+        let reopened = Store::open(&db.root)?;
+        let saved = reopened.call("snapshot", &json!({"rail":true}))?;
+        assert_eq!(saved["folders"], json!(["F"]));
+        assert_eq!(saved["sidebarLoose"], json!([b_key,a_key]));
+        assert_eq!(sidebar::current_rank(&reopened, kind, &second, 0)?, None);
+    }
+    Ok(())
+}
+
+#[test]
+fn sidebar_folder_heading_position_saves_visible_member_order_only_at_its_origin() -> Result<()> {
+    let lab = Lab::new()?;
+    let other = Lab::new()?;
+    let db = &lab.db;
+    let a = lab.a.s("bot");
+    let b = lab.b.s("bot");
+    let c = lab.c.s("bot");
+    db.call("folder.save", &json!({"name":"F"}))?;
+    other.db.call("folder.save", &json!({"name":"F"}))?;
+    for id in [b, a] {
+        db.call("sidebar.apply", &json!({
+            "action":"move","layoutOnly":true,"folder":"F","entries":[{"kind":"bot","id":id,"folder":""}]
+        }))?;
+    }
+    let a_key = format!("bot:{a}");
+    let b_key = format!("bot:{b}");
+    let c_key = format!("bot:{c}");
+    assert_eq!(sidebar::member_orders(db)?["F"], json!([b_key,a_key]));
+    let origin = db.call("snapshot", &json!({"rail":true}))?;
+    let order = json!({
+        "action":"order","layoutOnly":true,"entries":[{"kind":"folder","id":"F"}],
+        "expectedEnvironment":origin["environmentId"],"expectedRoot":origin["root"],
+        "rootRelative":{"kind":"bot","id":c,"after":true},
+        "visibleRoot":["folder:F",c_key],
+        "visibleFolders":[{"folder":"F","visible":[a_key,b_key]}],
+    });
+    assert!(other.db.call("sidebar.apply", &order).is_err());
+    db.call("sidebar.apply", &order)?;
+    let reopened = Store::open(&db.root)?;
+    let saved = reopened.call("snapshot", &json!({"rail":true}))?;
+    assert_eq!(saved["sidebarLoose"], json!([c_key,"folder:F"]));
+    assert_eq!(saved["sidebarMembers"]["F"], json!([a_key,b_key]));
+    reopened.call("sidebar.apply", &json!({
+        "action":"move","layoutOnly":true,"folder":"F",
+        "entries":[{"kind":"bot","id":b,"folder":"F"}],
+        "relative":{"kind":"bot","id":a,"after":false},
+        "visible":[a_key,b_key],"visibleRoot":["folder:F",c_key],
+        "visibleFolders":[{"folder":"F","visible":[a_key,b_key]}],
+    }))?;
+    let updated = reopened.call("snapshot", &json!({"rail":true}))?;
+    assert_eq!(updated["sidebarLoose"], json!([c_key]));
+    assert_eq!(updated["sidebarMembers"]["F"], json!([b_key,a_key]));
+    assert!(sidebar::loose(&other.db)?.is_empty());
+    assert_eq!(sidebar::member_orders(&other.db)?, json!({}));
+    Ok(())
+}
+
+#[test]
+fn sidebar_name_drop_keeps_leading_pinned_folder_position_after_reopen() -> Result<()> {
+    let lab = Lab::new()?;
+    let other = Lab::new()?;
+    let db = &lab.db;
+    let a = lab.a.s("bot");
+    let b = lab.b.s("bot");
+    db.exec("UPDATE bots SET archived=1 WHERE id=?", [lab.c.s("bot")])?;
+    db.call("folder.save", &json!({"name":"F"}))?;
+    other.db.call("folder.save", &json!({
+        "name":"F","layoutOnly":true,"entries":[{"kind":"bot","id":other.a["bot"],"folder":""}]
+    }))?;
+    let a_key = format!("bot:{a}");
+    let b_key = format!("bot:{b}");
+    let origin = db.call("snapshot", &json!({"rail":true}))?;
+    let foreign = other.db.call("snapshot", &json!({"rail":true}))?;
+    let order = json!({
+        "action":"move","layoutOnly":true,"entries":[{"kind":"bot","id":b,"folder":""}],
+        "expectedEnvironment":origin["environmentId"],"expectedRoot":origin["root"],
+        "rootRelative":{"kind":"bot","id":a,"after":false},
+        "visibleRoot":["folder:F",a_key,b_key],
+        "visibleFolders":[{"folder":"F","visible":[]}],
+    });
+    assert!(other.db.call("sidebar.apply", &order).is_err());
+    db.call("sidebar.apply", &order)?;
+    let opened = Store::open(&db.root)?;
+    let snapshot = opened.call("snapshot", &json!({"rail":true}))?;
+    assert_eq!(snapshot["folders"], json!(["F"]));
+    assert_eq!(snapshot["sidebarLoose"], json!([b_key,a_key]));
+    assert_eq!(snapshot["sidebarMembers"]["F"], json!([]));
+    let after = other.db.call("snapshot", &json!({"rail":true}))?;
+    assert_eq!(after["sidebarLoose"], foreign["sidebarLoose"]);
+    assert_eq!(after["sidebarMembers"], foreign["sidebarMembers"]);
+    assert_eq!(other.db.bot(other.a.s("bot"))?["folder"], "F");
+    Ok(())
+}
+
+#[test]
+fn sidebar_relative_move_and_folder_membership_keep_selected_pin_positions() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let a = lab.a.s("bot");
+    let b = lab.b.s("bot");
+    let c = lab.c.s("bot");
+    let a_key = format!("bot:{a}");
+    let b_key = format!("bot:{b}");
+    let c_key = format!("bot:{c}");
+    db.call("folder.save", &json!({"name":"F"}))?;
+    db.call("sidebar.apply", &json!({
+        "action":"move","layoutOnly":true,"entries":[{"kind":"bot","id":a,"folder":""}],
+        "rootRelative":{"kind":"bot","id":b,"after":true},
+        "visibleRoot":["folder:F",a_key,b_key,c_key],
+        "visibleFolders":[{"folder":"F","visible":[]}]
+    }))?;
+    let reopened = Store::open(&db.root)?;
+    let placed = reopened.call("snapshot", &json!({"rail":true}))?;
+    assert_eq!(placed["folders"], json!(["F"]));
+    assert_eq!(placed["sidebarLoose"], json!([b_key,a_key,c_key]));
+    assert_eq!(reopened.bot(c)?["folder"], "");
+    reopened.call("sidebar.apply", &json!({
+        "action":"move","layoutOnly":true,"folder":"F",
+        "entries":[{"kind":"bot","id":c,"folder":""},{"kind":"bot","id":a,"folder":""}]
+    }))?;
+    let filed = reopened.call("snapshot", &json!({"rail":true}))?;
+    assert_eq!(filed["sidebarMembers"]["F"], json!([c_key,a_key]));
+    assert_eq!(reopened.bot(a)?["folder"], "F");
+    assert_eq!(reopened.bot(c)?["folder"], "F");
+    Ok(())
+}
+
+#[test]
+fn sidebar_relative_moves_cross_the_original_slot_of_a_pinned_folder() -> Result<()> {
+    for after in [false, true] {
+        let lab = Lab::new()?;
+        let db = &lab.db;
+        let a = lab.a.s("bot");
+        let b = lab.b.s("bot");
+        let a_key = format!("bot:{a}");
+        let b_key = format!("bot:{b}");
+        db.exec("UPDATE bots SET created=20 WHERE id=?", [a])?;
+        db.exec("UPDATE bots SET created=10 WHERE id=?", [b])?;
+        db.exec("UPDATE bots SET archived=1 WHERE id=?", [lab.c.s("bot")])?;
+        db.call("folder.save", &json!({"name":"F"}))?;
+        db.call("sidebar.apply", &json!({
+            "action":"order","layoutOnly":true,"entries":[{"kind":"folder","id":"F"}],
+            "rootRelative":{"kind":"bot","id":b,"after":false}
+        }))?;
+        assert_eq!(sidebar::loose(db)?, [a_key.clone(), "folder:F".to_owned(), b_key.clone()]);
+        let (moving, target) = if after { (b, a) } else { (a, b) };
+        db.call("sidebar.apply", &json!({
+            "action":"move","layoutOnly":true,"entries":[{"kind":"bot","id":moving,"folder":""}],
+            "rootRelative":{"kind":"bot","id":target,"after":after}
+        }))?;
+        let reopened = Store::open(&db.root)?;
+        let saved = reopened.call("snapshot", &json!({"rail":true}))?;
+        let expected = if after { json!([a_key,b_key,"folder:F"]) } else { json!([a_key,b_key]) };
+        assert_eq!(saved["sidebarLoose"], expected);
+        assert_eq!(saved["folders"], json!(["F"]));
+        assert_eq!(reopened.bot(a)?["folder"], "");
+        assert_eq!(reopened.bot(b)?["folder"], "");
+    }
+    Ok(())
+}
+
+#[test]
+fn sidebar_folder_heading_crosses_the_original_position_of_a_pinned_folder() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let a = lab.a.s("bot");
+    let b = lab.b.s("bot");
+    let c = lab.c.s("bot");
+    for (name, id) in [("F", b), ("H", c)] {
+        db.call("folder.save", &json!({
+            "name":name,"layoutOnly":true,"entries":[{"kind":"bot","id":id,"folder":""}]
+        }))?;
+    }
+    let initial = db.call("snapshot", &json!({"rail":true}))?;
+    assert_eq!(initial["folders"], json!(["F","H"]));
+    assert_eq!(initial["sidebarLoose"], json!([]));
+    db.call("sidebar.apply", &json!({
+        "action":"order","layoutOnly":true,"entries":[{"kind":"folder","id":"F"}],
+        "before":"","rootRelative":{"kind":"bot","id":a,"after":false}
+    }))?;
+
+    let reopened = Store::open(&db.root)?;
+    let saved = reopened.call("snapshot", &json!({"rail":true}))?;
+    assert_eq!(saved["folders"], json!(["H","F"]));
+    assert_eq!(saved["sidebarLoose"], json!([format!("bot:{a}")]));
+    assert_eq!(saved["sidebarMembers"], initial["sidebarMembers"]);
+    assert_eq!(reopened.bot(b)?["folder"], "F");
+    assert_eq!(reopened.bot(c)?["folder"], "H");
+    Ok(())
+}
+
+#[test]
+fn sidebar_folder_heading_keeps_hidden_unsaved_rows_in_the_manual_order() -> Result<()> {
+    for previously_placed in [false, true] {
+        let lab = Lab::new()?;
+        let db = &lab.db;
+        let a = lab.a.s("bot");
+        let b = lab.b.s("bot");
+        db.exec("UPDATE bots SET created=10 WHERE id=?", [a])?;
+        db.exec("UPDATE bots SET created=20,paused=1 WHERE id=?", [b])?;
+        db.exec("UPDATE bots SET archived=1 WHERE id=?", [lab.c.s("bot")])?;
+        db.call("folder.save", &json!({"name":"F"}))?;
+
+        let a_key = format!("bot:{a}");
+        let b_key = format!("bot:{b}");
+        if previously_placed {
+            db.call("sidebar.apply", &json!({
+                "action":"move","layoutOnly":true,"entries":[{"kind":"bot","id":b,"folder":""}],
+                "rootRelative":{"kind":"bot","id":a,"after":false}
+            }))?;
+            assert_eq!(sidebar::loose(db)?, [b_key.clone(), a_key.clone()]);
+        } else {
+            assert!(sidebar::loose(db)?.is_empty());
+        }
+
+        db.call("sidebar.apply", &json!({
+            "action":"order","layoutOnly":true,"entries":[{"kind":"folder","id":"F"}],
+            "rootRelative":{"kind":"bot","id":a,"after":false}
+        }))?;
+        let reopened = Store::open(&db.root)?;
+        let saved = reopened.call("snapshot", &json!({"rail":true}))?;
+        assert_eq!(saved["sidebarLoose"], json!([b_key,"folder:F",a_key]));
+        assert_eq!(saved["folders"], json!(["F"]));
+        assert!(reopened.bot(b)?.yes("paused"));
     }
     Ok(())
 }

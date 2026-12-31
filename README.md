@@ -2,6 +2,8 @@
 
 **English** · [日本語](README.ja.md)
 
+**Development version** · `main` changes bot ordering, group recipients, workspaces, permissions and chat recovery. Upgrades with existing data are unverified. For everyday use, choose [0.1.10](https://github.com/microtaro/herdr-pod/tree/v0.1.10).
+
 **New in 0.1.10** · Copy or reply to a message, branch from a bot’s answer, or rewind a chat. Pod now reuses connections from Windows to WSL on the same PC. [Upgrade instructions](#upgrade-to-0110).
 
 **Give each AI bot a role, bring the team into a group chat and share work in [Herdr Desktop](https://github.com/herdrdev/herdr-app) for Windows.**
@@ -93,13 +95,13 @@ bash scripts/bots-mod.sh --install
 
 Both installers default to `%USERPROFILE%\.config\herdr-app\mods\bots`. They stop if that folder already exists.
 
-### Upgrade to 0.1.10
+### Updating to the development version
 
-The database format is unchanged from 0.1.9 (v64). Update both Windows and WSL to reuse the connection. Back up the data directory before replacing the mod and the executable on each host.
+On first launch, the development version updates the 0.1.10 database from v64 to v73. Back up the data directory before updating the mod and executable on each host. Update both Windows and WSL for groups spanning the two hosts. To return to 0.1.10, stop the updated runtime and restore the pre-upgrade data directory together with the earlier executable and mod.
 
 ### Upgrade from 0.1.8 or earlier
 
-Finish any work, stop the timer, close Herdr and the Bots terminals, and wait for the background processes to exit. Back up the [data directory](#data-and-permissions) and the old mod. Update both the mod and the Rust executable on each host. The first launch upgrades the database to v64. **Pod 0.1.8 and earlier cannot open v64.** Keep your pre-upgrade backup for rollback.
+Finish any work, stop the timer, close Herdr and the Bots terminals, and wait for the background processes to exit. Back up the [data directory](#data-and-permissions) and the old mod. Update both the mod and the Rust executable on each host. The first launch applies all database updates through v73. Keep your pre-upgrade backup for rollback.
 
 If you have a pending Worker proposal from 0.1.8 or earlier, ask the bot to propose it again so you can verify the working directory and permissions.
 

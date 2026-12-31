@@ -22,6 +22,10 @@ fn line(reader: &mut impl BufRead) -> String {
     s
 }
 impl Client {
+    pub fn disconnect(self) -> Process {
+        self._server
+    }
+
     pub fn crash(&mut self) {
         self._server.0.kill().unwrap();
         self._server.0.wait().unwrap();

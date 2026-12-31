@@ -358,3 +358,74 @@ fn decisions() -> Result<()> {
     assert!(view.0[1].yes("keep"));
     Ok(())
 }
+
+// Choosing a proposal and parsing a reply are deliberately side-effect free.
+// A number can refer only to a candidate actually displayed in that proposal.
+#[allow(dead_code)]
+fn candidates(rows: &[V]) -> Vec<String> {
+    let mut waiting: Vec<_> = rows
+        .iter()
+        .filter(|r| r["state"] == "candidate" || r["state"] == "expired" && r.n("expiries") < 2)
+        .collect();
+    waiting.sort_by_cached_key(|r| {
+        let date = memory::facts(r.s("line"))
+            .first()
+            .and_then(|f| f["date"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| r.s("month").to_owned());
+        (r.n("expiries") == 0, date)
+    });
+    waiting
+        .into_iter()
+        .take(20)
+        .map(|r| r.s("source").to_owned())
+        .collect()
+}
+
+#[allow(dead_code)]
+fn answer(text: &str, count: usize) -> Option<Vec<usize>> {
+    static VALID: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[0-9]+(?:(?: *, *| and | )[0-9]+)*$").unwrap());
+    let value = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    match value.as_str() {
+        "all" | "keep all" => Some((1..=count).collect()),
+        "none" | "keep none" => Some(vec![]),
+        _ if VALID.is_match(&value) => {
+            let mut yes = BTreeSet::new();
+            for token in value
+                .split(|c: char| !c.is_ascii_digit())
+                .filter(|s| !s.is_empty())
+            {
+                let index = token.parse::<usize>().ok()?;
+                if !(1..=count).contains(&index) {
+                    return None;
+                }
+                yes.insert(index);
+            }
+            Some(yes.into_iter().collect())
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn unanswered_first_and_bounded_reply() {
+    let mut rows = (0..23)
+        .map(|n| json!({"state":"candidate","source":n.to_string(),"month":"2026-01"}))
+        .collect::<Vec<_>>();
+    rows.push(json!({"state":"expired","expiries":1,"source":"retry","month":"2026-10"}));
+    rows.push(json!({"state":"expired","expiries":2,"source":"settled","month":"2025-10"}));
+    rows.push(json!({"state":"restored","source":"kept","month":"2025-01"}));
+    let proposal = candidates(&rows);
+    assert_eq!(proposal.len(), 20);
+    assert_eq!(&proposal[..2], ["retry", "0"]);
+    assert_eq!(answer(" Keep All ", 3), Some(vec![1, 2, 3]));
+    assert_eq!(answer("none", 3), Some(vec![]));
+    assert_eq!(answer("3, 1 and 3", 3), Some(vec![1, 3]));
+    for bad in ["0", "4", "1..2", "keep 1", "2 or 3"] {
+        assert_eq!(answer(bad, 3), None);
+    }
+}

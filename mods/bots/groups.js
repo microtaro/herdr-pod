@@ -13,9 +13,13 @@ import {
   title,
   scroll,
 } from "./ui.js";
-import { otherBots, groupLocation, remoteFace } from "./remote-members.js";
-import { fold } from "./mentions.js";
-import { groupPortraits, missingGroup, suggestGroup, orderMembers, groupMode } from "./group-pick.js";
+import { notify, openOverlay } from "herdr";
+import { bindGroupHost, clearRegisteredGroupPicks, groupCandidates, groupLocation, groupOrigin, groupPickProblem, groupRoster,
+  remoteFace, sameGroupOrigin } from "./remote-members.js";
+import { filterGroupName, groupPortraits, missingGroup, suggestGroup, orderMembers, groupMode,
+  unchangedGroup } from "./group-pick.js";
+import { createGroupOnHost } from "./group-write.js";
+import { manualOrder, sortRank } from "./sidebar-order.js";
 
 export function groupMembers(v) {
   return v.data.chats
@@ -64,51 +68,59 @@ export function groupFace(bots, size = 36, tab = false) {
 }
 
 function more(v, editing) {
-  const extras = col().flex_none().child(form("フォルダー", v.inputs.folder));
-  if (!editing) return extras;
+  const extras = col().flex_none();
+  if (!editing) return extras.child(form("フォルダー", v.inputs.folder));
+  extras.child(small("フォルダーを変えるには、左欄のグループを右クリックして移動先を選んでください。"));
   return extras.child(
     row()
       .flex_wrap()
       .children(
         [-1, 1].map((dir) =>
           button("shift-room-" + dir, dir < 0 ? "上へ" : "下へ", (cx) => {
-            const ids = v.data.rooms.map((r) => r.id);
-            const n = ids.indexOf(v.parentRoom.id);
+            if (v.roomSaving || v.bindingGroup) return;
+            if (!sameGroupOrigin(v.groupDraftOrigin, groupOrigin(v))) {
+              v.error = "接続先または保存先が変更されました。もう一度開いてください。";
+              return;
+            }
+            const rooms = manualOrder(v.data.rooms.filter((r) => !r.main)
+              .map((r) => ({ ...r, rank: sortRank(r) })));
+            const ids = rooms.map((r) => r.id);
+            const n = ids.indexOf(v.groupDraftRoom.id);
             if (n < 0 || n + dir < 0 || n + dir >= ids.length) return;
             ids.splice(n, 1);
-            ids.splice(n + dir, 0, v.parentRoom.id);
-            v.request(cx, "order", { kind: "room", ids });
+            ids.splice(n + dir, 0, v.groupDraftRoom.id);
+            const expectedRanks = Object.fromEntries(rooms.map((r) => [r.id, r.rank ?? null]));
+            v.request(cx, "order", { kind: "room", ids, expectedRanks, ...v.groupDraftOrigin });
           }),
         ),
       ),
   );
 }
 
-function state(v) {
+function groupState(v) {
   const editing = v.roomAction === "room.update",
     thread = v.roomAction === "room.thread";
   const selected = orderMembers(v.savedMembers, v.members);
-  const bots = v.data.bots
-    .filter((b) => !b.archived)
-    .concat(otherBots(v, editing || thread ? v.parentRoom?.remoteMembers : []));
+  const bots = groupCandidates(v, editing || thread,
+    editing || thread ? v.groupDraftRoom?.remoteMembers : [], v.groupScope);
   const picked = selected.map((id) => bots.find((b) => b.id === id)).filter(Boolean);
   const name = v.inputs.groupName.value(),
     folder = v.inputs.folder.value().trim();
   const suggestion = !name && !thread ? suggestGroup(picked.map((b) => b.name)) : "";
-  const location = groupLocation(picked, editing || thread);
+  const location = groupLocation(picked, editing || thread, v.savedMembers);
+  const target = location.target || location.targetHost;
+  const isOther = (b) => b.environmentId || b.panelKey;
   const mode = groupMode(
     v.replyMode,
-    picked.filter((b) => !b.environmentId || location.target).map((b) => (location.target ? b.botId : b.id)),
+    picked.filter((b) => !isOther(b) || target).map((b) => (target ? b.botId : b.id)),
   );
-  const unchanged =
-    editing &&
-    name.trim() === v.parentRoom?.name &&
-    folder === (v.parentRoom?.folder || "") &&
-    selected.join() === v.savedMembers.join();
+  const unchanged = editing && unchangedGroup(v.groupDraftRoom?.name, v.savedMembers, name, selected);
+  const remote = target ? [] : picked.filter((b) => b.environmentId);
+  const needsChat = !thread && remote.find((b) => !b.chatSessionId && !v.savedMembers.includes(b.id));
   const problem =
     picked.length !== selected.length
       ? "メンバーの変更を確認してください"
-      : location.problem || missingGroup(name, selected.length, editing || thread);
+      : location.problem || missingGroup(name, selected.length, editing || thread, remote.length, v.groupDraftRoom?.name);
   return {
     editing,
     thread,
@@ -121,72 +133,149 @@ function state(v) {
     suggestion,
     problem,
     unchanged,
-    target: location.target,
+    target,
+    targetHost: location.targetHost,
+    targetEnvironment: location.target,
+    needsChat,
   };
 }
 
 export function groupKey(v, key, cx) {
-  const s = state(v);
-  if (v.removingGroup) return false;
+  const s = groupState(v);
+  if (v.removingGroup || v.groupSearchFocused) return false;
   if (key === "tab" && s.suggestion) {
+    if (v.roomSaving || v.bindingGroup) return true;
     v.inputs.groupName.set_value(s.suggestion);
     v.inputs.groupName.focus();
-  } else if (["enter", "ctrl-enter", "cmd-enter"].includes(key)) save(v, s, cx);
+  } else if (["enter", "ctrl-enter", "cmd-enter"].includes(key)) saveGroup(v, cx);
   else return false;
   return true;
 }
 
-function save(v, s, cx) {
-  if (s.unchanged || s.problem || v.busy) return;
+function saveGroup(v, cx) {
+  const s = groupState(v);
+  if (s.unchanged || s.problem || v.busy || v.roomSaving || v.bindingGroup || v.groupSaved) return;
+  if (s.needsChat) {
+    v.error = `${s.needsChat.name} と一度チャットを開いてから追加してください`;
+    return;
+  }
   const action = v.roomAction;
-  const destination = s.target ? v.fleet.panels.find((p) => p.host.environmentId === s.target) : v;
-  if (!destination || destination.offline || destination.busy) {
+  const destination = s.target ? v.fleet.panels.find((p) =>
+    s.targetHost ? p.host.key === s.targetHost : p.host.environmentId === s.targetEnvironment) : v;
+  if (!destination?.ready || destination.offline || destination.busy) {
     v.error = "接続先が利用できません";
     return;
   }
-  const remote = s.picked.filter((b) => b.environmentId);
-  const args = {
-    room: action !== "room.create" ? v.parentRoom?.id : undefined,
-    revision: s.editing ? v.editRevision : undefined,
-    name: s.name.trim(),
-    folder: s.folder,
-    members: s.target
-      ? s.picked.map((b) => b.botId)
-      : s.picked.filter((b) => !b.environmentId).map((b) => b.id),
-    remoteBots:
-      s.target || s.thread || (!remote.length && !v.parentRoom?.remoteMembers)
-        ? undefined
-        : remote.map(({ environmentId, botId, chatSessionId }) => ({ environmentId, botId, chatSessionId })),
-    mode: s.mode,
-  };
-  if (destination !== v) {
-    v.busy = true;
-    cx.spawn(async (c) => {
-      try {
-        const r = await destination.rpc.call(action, args);
-        if (v.mode === "room") {
-          v.dismiss();
-          if (!v.fleet.settings) v.fleet.activate(destination, c, r.chat);
-        }
-      } catch (e) {
-        v.error = String(e);
-      } finally {
-        v.busy = false;
-        c.notify();
-      }
-    });
+  if (destination.data.groupBindingProtocol !== 1 || s.picked.some((bot) =>
+      v.groupPickOrigins.has(bot.id) && !v.groupPickOrigins.get(bot.id))) {
+    v.error = "保存先を確認できません。対象の実行先の Pod を更新してから開き直してください。";
     return;
   }
-  v.request(cx, action, args, (r, c) => {
-    if (v.mode !== "room") return;
-    if (v.fleet.settings) v.dismiss();
-    else v.select(c, r.chat);
+  const expected = s.target ? v.groupPickOrigins.get(s.picked[0]?.id) : v.groupDraftOrigin;
+  if (!sameGroupOrigin(expected, groupOrigin(destination)) || s.picked.some((bot) =>
+      v.groupPickOrigins.has(bot.id) && !sameGroupOrigin(v.groupPickOrigins.get(bot.id), bot.origin))) {
+    v.error = "接続先または保存先が変更されました。もう一度開いてください。";
+    return;
+  }
+  const args = {
+    room: action !== "room.create" ? v.groupDraftRoom?.id : undefined,
+    revision: s.editing ? v.editRevision : undefined,
+    name: s.name.trim(),
+    folder: s.editing ? undefined : s.folder,
+    ...expected,
+    ...groupRoster(s.picked, s.target, s.thread, v.groupDraftRoom?.remoteMembers, v.groupPickOrigins),
+    mode: s.mode,
+  };
+  v.roomSaving = true;
+  v.error = "";
+  cx.spawn(async (c) => {
+    try {
+      const r = action === "room.create"
+        ? await createGroupOnHost(destination, args, c)
+        : await destination.rpc.call(action, args);
+      v.groupSaved = true;
+      v.roomSaving = false;
+      if (action==="room.create") v.groupRetry={destination,expected,chat:r.chat,name:r.group?.name||s.name.trim()};
+      if (v.mode !== "room" || v.closed) return;
+      if (!sameGroupOrigin(expected, groupOrigin(destination)) || destination.closed || destination.offline) {
+        v.error = "元の実行先に保存しました。その実行先のグループ一覧から開いてください。";
+        return;
+      }
+      const warnings = [...(r.warnings || []), ...(r.errors || [])];
+      if (v.fleet.settings) {
+        if (warnings.length) notify({ title: "グループは保存済みです", body: warnings.join("\n") });
+        if (action === "room.create") openOverlay({
+          mod: "bots", kind: "window", width: 0.71, height: 0.78,
+          props: { host: destination.host.key, binding: destination.host,
+            groupOpenOrigin: { chat: r.chat, origin: expected },
+            tabs: [{ chat: r.chat, name: r.group?.name || s.name.trim() }] },
+        });
+        v.dismiss();
+      } else if (destination === v) {
+        if (v.tabs && action === "room.create")
+          v.tabs = [...v.tabs, { chat: r.chat, name: r.group?.name || s.name.trim() }];
+        v.groupOpenOrigin = { chat: r.chat, origin: expected };
+        v.select(c, r.chat);
+      } else {
+        v.dismiss();
+        if (v.active) {
+          destination.groupOpenOrigin = { chat: r.chat, origin: expected };
+          v.fleet.activate(destination, c, r.chat);
+        }
+      }
+      if (action==="room.create" && !v.fleet.settings) destination.groupRetry=v.groupRetry;
+      if (warnings.length) destination.error = warnings.join("\n");
+    } catch (e) {
+      v.error = v.groupSaved ? "保存済みです。グループはサイドバーから開けます。" + String(e) : String(e);
+      if (!v.groupSaved && ["remote_runtime_unavailable", "invalid_runtime_response", "runtime_timeout"].includes(e?.code) &&
+          e?.requestSent !== false && !v.error.includes("履歴を確認"))
+        v.error += "　再送する前に接続先のグループ一覧を確認してください。";
+    } finally {
+      v.roomSaving = false;
+      if (!destination.closed) destination.reload(c);
+      c.notify();
+    }
   });
 }
 
-export function groupDialog(v) {
+function refreshPurposes(v, cx, candidates) {
+  const purposes = v.groupPurposes;
+  for (const panel of v.fleet.panels) {
+    if (!panel.ready || panel.offline || v.groupPurposeHosts.has(panel.host.key) ||
+        !candidates.some((b) => panel.host.key === (b.panelKey || v.host.key))) continue;
+    v.groupPurposeHosts.add(panel.host.key);
+    cx.spawn(async (c) => {
+      await c.sleep(0);
+      try {
+        const { bots } = await panel.rpc.call("bots.roster", { withoutChats: true });
+        if (v.mode !== "room" || v.groupPurposes !== purposes) return;
+        for (const bot of bots) if (typeof bot.specialty === "string")
+          purposes.set(JSON.stringify([panel.host.key, bot.id]), bot.specialty);
+        c.notify();
+      } catch {
+        // The selectable names and the saved roster are independent of purpose text.
+      }
+    });
+  }
+}
+
+export function groupDialog(v, cx) {
   const t = theme(),
-    s = state(v);
+    s = groupState(v);
+  if (v.groupFocusPending) {
+    const purposeRoster = v.groupPurposes;
+    v.groupFocusPending = false;
+    cx.spawn(async (c) => {
+      await c.sleep(0);
+      if (v.mode !== "room" || v.groupPurposes !== purposeRoster || v.removingGroup ||
+          !v.editorFocus.is_focused()) return;
+      v.inputs.groupName.focus();
+      v.inputs.groupName.set_selected_range({ start: 0, end: v.inputs.groupName.value().length });
+      c.notify();
+    });
+  }
+  if (!s.thread && !v.removingGroup) refreshPurposes(v, cx, s.bots);
+  const locked = !!(v.busy || v.roomSaving || v.bindingGroup);
   const narrow = v.width < 475;
   const dialog = col(12)
     .w(Math.min(448, Math.max(v.width - 16, 230)))
@@ -197,20 +286,28 @@ export function groupDialog(v) {
     .border_1()
     .border_color(t.border);
   if (v.removingGroup && s.editing) {
+    const originalRoom = () => {
+      if (!locked && sameGroupOrigin(v.groupDraftOrigin, groupOrigin(v)))
+        return { room: v.groupDraftRoom.id, ...v.groupDraftOrigin };
+      if (!locked) v.error = "接続先または保存先が変更されました。もう一度開いてください。";
+      return null;
+    };
     dialog
-      .child(title(v.parentRoom.name + " を削除"))
+      .child(title(v.groupDraftRoom.name + " を削除"))
       .child(small("メンバーのボットは残ります。グループの履歴を残すか選んでください。"))
       .child(
         button(
           "archive-group",
           "閉じて履歴を残す",
-          (cx) =>
-            v.confirmAction(
+          (cx) => {
+            const params = originalRoom();
+            if (params) v.confirmAction(
               cx,
               "room.delete",
-              { room: v.parentRoom.id },
+              params,
               "実行を止めてグループを一覧から取り除きますか？",
-            ),
+            );
+          },
           "raised",
         ),
       )
@@ -218,7 +315,10 @@ export function groupDialog(v) {
         button(
           "delete-group",
           "履歴ごと削除…",
-          (cx) => v.removeRecords(cx, "bots.groups.delete", { room: v.parentRoom.id }),
+          (cx) => {
+            const params = originalRoom();
+            if (params) v.removeRecords(cx, "bots.groups.delete", params);
+          },
           "warn",
         ),
       )
@@ -241,10 +341,10 @@ export function groupDialog(v) {
     .child(fill())
     .child(
       button("group-more", "…", () => {
-        v.roomExtras = !v.roomExtras;
+        if (!locked) v.roomExtras = !v.roomExtras;
       }),
     )
-    .child(button("group-close", "×", () => v.dismiss()));
+    .child(button("group-close", "×", () => { if (!locked) v.dismiss(); }).opacity(locked ? 0.45 : 1));
   dialog.child(header);
   const body = col(8).id("group-body").overflow_y_scrollbar();
   if (s.editing)
@@ -317,6 +417,7 @@ export function groupDialog(v) {
           )
           .child(small("Tab").px(4).rounded(3).bg(t.raised)),
         () => {
+          if (locked) return;
           v.inputs.groupName.set_value(s.suggestion);
           v.inputs.groupName.focus();
         },
@@ -335,9 +436,50 @@ export function groupDialog(v) {
         .child(fill())
         .when(s.selected.length > 0, (el) => el.child(small(s.selected.length + " 件選択"))),
     );
-    const q = fold(v.inputs.groupSearch.value().trim());
+    if (v.host.primary && !v.groupScope) {
+      for (const p of v.fleet.panels) {
+        if (p.host.primary || !p.host.machine || p.host.environmentId) continue;
+        if (p.offline || !p.ready) {
+          body.child(small(p.host.name + (p.offline ? " · 切断" : " · 接続中")));
+          continue;
+        }
+        body.child(button("bind-group-" + p.host.machine,
+          v.bindingGroup ? "接続先を確認中…" : p.host.name + " をグループで使う", (cx) => {
+            if (locked || v.fleet.savingServer) return;
+            const remoteOrigin = groupOrigin(p);
+            if (!remoteOrigin || !sameGroupOrigin(v.groupDraftOrigin, groupOrigin(v))) {
+              v.error = "接続先の保存先を確認できません。Pod を更新して開き直してください。";
+              return;
+            }
+            v.bindingGroup = true;
+            v.error = "";
+            cx.spawn(async (c) => {
+              try {
+                const bound = await bindGroupHost(v, p.host, remoteOrigin, v.groupDraftOrigin);
+                v.members = clearRegisteredGroupPicks(v.members, v.groupPickOrigins, s.bots, p.host.key);
+                if (bound.warnings?.length) v.error = bound.warnings.join("\n");
+              } catch (e) {
+                v.error = String(e);
+              } finally {
+                v.bindingGroup = false;
+                v.reload(c);
+                c.notify();
+              }
+            });
+          }, "raised").tooltip("登録済みの hc 接続先を Pod に登録して、メンバー候補に追加します"));
+      }
+    }
+    const q = filterGroupName(v.inputs.groupSearch.value());
     if (s.bots.length > 10 || q || (!s.editing && v.groupFilterUsed)) body.child(field(v.inputs.groupSearch));
-    const rows = s.bots.filter((b) => fold(b.name).includes(q));
+    if (s.selected.length !== s.picked.length) {
+      body.child(button("remove-unavailable-group-picks", "候補にいないボットを選択から外す", () => {
+        if (locked) return;
+        const shown = new Set(s.picked.map((bot) => bot.id));
+        for (const id of v.members) if (!shown.has(id)) v.groupPickOrigins.delete(id);
+        v.members = v.members.filter((id) => shown.has(id));
+      }));
+    }
+    const rows = s.bots.filter((b) => filterGroupName(b.name).includes(q));
     const list = col(2)
       .p(4)
       .id("member-list")
@@ -346,15 +488,22 @@ export function groupDialog(v) {
       .rounded(9)
       .border_1()
       .border_color(t.border);
-    if (!rows.length)
-      list.child(button("reset-search", "該当なし　検索を解除", () => v.inputs.groupSearch.set_value("")));
+    if (!rows.length && q)
+      list.child(button("reset-search", "該当なし　検索を解除", () => {
+        v.inputs.groupSearch.set_value("");
+        v.inputs.groupSearch.focus();
+      }));
+    else if (!rows.length) list.child(small("選べるボットがいません").px(8));
     let previousHost;
-    const showHosts = s.bots.some((b) => b.environmentId);
+    const showHosts = s.bots.some((b) => b.environmentId || b.panelKey);
     for (const b of rows) {
       const host = b.computer || v.host.name;
-      if (showHosts && previousHost !== host) list.child(small(host).font_semibold().px(8).py(3));
-      previousHost = host;
+      const hostId = b.environmentId || b.panelKey || v.host.key;
+      if (showHosts && !s.editing && previousHost !== hostId)
+        list.child(small(host).font_semibold().px(8).py(3));
+      previousHost = hostId;
       const on = v.members.includes(b.id);
+      const blocked = groupPickProblem(v, b, s.picked, s.editing, v.savedMembers);
       const picture = col(0).relative().size(24).flex_none().child(avatar(b, 24));
       if (s.editing && on)
         picture.child(
@@ -369,20 +518,30 @@ export function groupDialog(v) {
             .bg(t.solid)
             .child(small("✓", t.solid_foreground).text_size(10)),
         );
-      const item = row(10).flex_1().child(picture).child(clip(b.name));
+      const purposeHost = b.panelKey || (b.environmentId ? null : v.host.key);
+      const purpose = purposeHost && v.groupPurposes.get(JSON.stringify([purposeHost, b.botId || b.id]));
+      const description = col(2).flex_1().min_w(0).child(clip(b.name));
+      if (blocked || purpose) description.child(small(blocked || purpose).truncate());
+      const item = row(10).flex_1().child(picture).child(description);
       if (b.offline) item.child(small("切断"));
+      if (showHosts && s.editing) item.child(small(host).truncate());
       if (!s.editing) item.child(small(on ? "☑" : "☐", on ? t.foreground : t.muted).text_size(17));
       list.child(
         button(
           "pick-" + b.id,
           item,
           () => {
-            if (on) v.members = v.members.filter((id) => id !== b.id);
-            else v.members.push(b.id);
-            if (!v.roomExtras && !q && !s.editing) v.inputs.groupName.focus();
+            if (locked || blocked) return;
+            if (on) {
+              v.members = v.members.filter((id) => id !== b.id);
+              v.groupPickOrigins.delete(b.id);
+            } else {
+              v.members.push(b.id);
+              if (b.panelKey && !v.savedMembers.includes(b.id)) v.groupPickOrigins.set(b.id, b.origin);
+            }
           },
           on ? "raised" : "quiet",
-        ).h(42),
+        ).h(42).opacity(blocked ? 0.55 : 1).accessibility_label([b.name, purpose, host, blocked].filter(Boolean).join(" ")),
       );
     }
     body.child(list);
@@ -394,11 +553,24 @@ export function groupDialog(v) {
     }
   }
   dialog.child(body);
-  const disabled = !!s.problem || s.unchanged || v.busy;
+  const disabled = !!s.problem || s.unchanged || locked || v.groupSaved;
   const foot = row(5).flex_none().flex_wrap();
+  if (v.groupRetry) foot.child(button("reopen-saved-group", "開くのを再試行", () => {
+    const {destination,expected,chat,name}=v.groupRetry;
+    if (destination.closed || destination.offline || !sameGroupOrigin(expected,groupOrigin(destination))) {
+      v.error="作成した実行先に再接続してから開いてください。";
+      return;
+    }
+    try {
+      openOverlay({mod:"bots",kind:"window",width:0.71,height:0.78,
+        props:{host:destination.host.key,binding:destination.host,groupOpenOrigin:{chat,origin:expected},tabs:[{chat,name}]}});
+      v.dismiss();
+    } catch (e) {v.error="保存済みのグループを開けませんでした。"+String(e);}
+  }));
   if (s.editing)
     foot.child(
       button("remove-room", small("グループを削除", t.blocked), () => {
+        if (locked) return;
         v.editingRemoval = v.removingGroup = true;
         v.editorFocus.focus();
       }).px(3),
@@ -408,9 +580,9 @@ export function groupDialog(v) {
   if (s.problem && (narrow || s.editing)) dialog.child(small(s.problem));
   dialog.child(
     foot
-      .child(button("cancel-group", "キャンセル", () => v.dismiss()))
+      .child(button("cancel-group", "キャンセル", () => { if (!locked) v.dismiss(); }).opacity(locked ? 0.45 : 1))
       .child(
-        button("save-group", s.editing ? "保存" : "作成", (cx) => save(v, s, cx), "primary").opacity(
+        button("save-group", v.roomSaving ? "保存中…" : s.editing ? "保存" : "作成", (cx) => saveGroup(v, cx), "primary").opacity(
           disabled ? 0.45 : 1,
         ),
       ),
@@ -460,10 +632,16 @@ export function replyPicker(v) {
   const choose = (cx, key) => {
     v.drafts.target([]);
     v.replyPopup = "";
-    if (key === room.mode) return;
+    if (v.busy || v.roomSaving || key === room.mode) return;
+    const origin = groupOrigin(v);
+    if (!origin) {
+      v.error = "保存先を確認できません。対象の実行先の Pod を更新してから開き直してください。";
+      return;
+    }
     v.request(cx, "bots.groups.update", {
       groupId: room.main || room.id,
-      revision: room.revision,
+      revision: (v.parentRoom || room).revision,
+      ...origin,
       replyMode:
         key === "all"
           ? { kind: "all" }

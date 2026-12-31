@@ -13,6 +13,7 @@ fn move_files(db: &Store, id: i64, folder: &str) -> Result<()> {
         let path = link.s("target");
         let drive = path.as_bytes();
         if path.starts_with(['/', '\\'])
+            || path.starts_with("https://")
             || path == "~"
             || path.starts_with("~/")
             || path.starts_with("~\\")
@@ -30,7 +31,13 @@ fn move_files(db: &Store, id: i64, folder: &str) -> Result<()> {
             match part {
                 CurDir => (),
                 ParentDir => {
-                    next.pop();
+                    // Preserve an escaping path as invalid; never turn it into
+                    // an authorized absolute link into another bot's home.
+                    if next == Path::new(folder) {
+                        next.push("..");
+                    } else if !next.ends_with("..") {
+                        next.pop();
+                    }
                 }
                 _ => next.push(part.as_os_str()),
             }
@@ -59,6 +66,27 @@ pub(crate) fn reassign(db: &Store, row: &V, p: &V, by: &str, fx: &mut Effects) -
     );
     let dest = p.s("bot");
     let cid = row.s("chat");
+    if by != "owner" && !dest.is_empty() {
+        let caller = db.chat(by)?;
+        let origin = db.chat(cid)?;
+        for source in [&caller, &origin] {
+            if source["room"].is_string() && source["bot"] != dest {
+                ensure!(
+                    rooms::destinations(db, source)?
+                        .iter()
+                        .any(|c| c["bot"] == dest),
+                    "グループの参加者を選んでください"
+                );
+            }
+        }
+        if let Some(target) = p["chat"].as_str() {
+            let chat = db.chat(target)?;
+            ensure!(
+                chat["room"].is_null() || chat["room"] == caller["room"],
+                "指定した会話は別のグループです"
+            );
+        }
+    }
     let personal = dest.is_empty();
     let who = p["chat"].as_str();
     ensure!(
@@ -92,7 +120,8 @@ pub(crate) fn reassign(db: &Store, row: &V, p: &V, by: &str, fx: &mut Effects) -
     if !note.is_empty() {
         detail["note"] = json!(note);
     }
-    db.exec("UPDATE messages SET delivery='canceled',outcome='stopped',finished=?,error='担当が変わりました' WHERE item=? AND purpose='reassign' AND delivery IN ('queued','held')",params![now(),id])?;
+    db.exec("UPDATE messages SET delivery='canceled',consumed=1,outcome='stopped',finished=?,error='担当が変わりました' WHERE item=? AND (purpose IN ('reassign','item-handoff') OR
+        (role='handoff' AND nonce=(SELECT 'msg_item_'||uid FROM item_identity WHERE item=messages.item))) AND delivery IN ('queued','held')",params![now(),id])?;
     let mut notice = None;
     let name = if personal {
         db.exec("UPDATE items SET personal=1 WHERE id=?", [id])?;
@@ -114,7 +143,14 @@ pub(crate) fn reassign(db: &Store, row: &V, p: &V, by: &str, fx: &mut Effects) -
             c["bot"] == dest && c["kind"] != "worker",
             "引き継ぎ先が違います"
         );
-        db.ready(&c)?;
+        let paused = by == "owner" && bot.yes("paused");
+        ensure!(
+            !bot.yes("archived") && !c.yes("closed"),
+            "引き継ぎ先の会話は終了しています"
+        );
+        if !paused {
+            db.ready(&c)?;
+        }
         if !p.yes("planOnly") || by != "owner" {
             ensure!(work::allowed(db, row)?, "先行の仕事か承認を待っています");
         }
@@ -127,6 +163,7 @@ pub(crate) fn reassign(db: &Store, row: &V, p: &V, by: &str, fx: &mut Effects) -
             params![dest, c["id"], id],
         )?;
         detail["to"] = json!({"kind":"bot","botId":dest,"name":bot["name"]});
+        detail["source"] = item_source(&c);
         if by == "owner" && p.yes("planOnly") {
             db.exec("UPDATE items SET state='planned' WHERE id=?", [id])?;
         } else if c["id"] != by {
@@ -145,7 +182,14 @@ pub(crate) fn reassign(db: &Store, row: &V, p: &V, by: &str, fx: &mut Effects) -
                     "actorName":if by=="owner"{"Your owner"}else{previous.s("name")},
                     "change":if note.is_empty(){"reassigned it to you".to_owned()}else{format!("reassigned it to you: \"{note}\"")}}),
             )?);
-            fx.wake.push(c.s("id").into());
+            if paused {
+                db.exec(
+                    "UPDATE messages SET delivery='held' WHERE id=?",
+                    params![notice],
+                )?;
+            } else {
+                fx.wake.push(c.s("id").into());
+            }
         }
         bot.s("name").to_owned()
     };

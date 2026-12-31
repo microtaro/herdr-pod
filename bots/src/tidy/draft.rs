@@ -15,15 +15,40 @@ pub fn pilot(b: &V) -> bool {
     let path = Path::new(b.s("home")).join(".orca-memory-pilot");
     !path.is_symlink() && path.is_file()
 }
+fn units(text: &str, cap: usize, tail: bool) -> String {
+    let mut left = cap;
+    let take = |c: &char| {
+        if c.len_utf16() > left {
+            return false;
+        }
+        left -= c.len_utf16();
+        true
+    };
+    if tail {
+        text.chars()
+            .rev()
+            .take_while(take)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect()
+    } else {
+        text.chars().take_while(take).collect()
+    }
+}
+
 pub fn details(b: &V) -> Result<V> {
-    use std::io::Read;
+    use std::io::{Read, Seek, SeekFrom};
     let dir = Path::new(b.s("home")).join("memory");
     let mut docs = json!({});
     if !dir.is_dir() || dir.is_symlink() {
         return Ok(docs);
     }
     let mut left = 12000;
-    let mut names = fs::read_dir(dir)?
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Ok(docs);
+    };
+    let mut names = entries
         .filter_map(Result::ok)
         .map(|f| f.path())
         .collect::<Vec<_>>();
@@ -38,30 +63,118 @@ pub fn details(b: &V) -> Result<V> {
         if cap == 0 {
             continue;
         }
+        let Ok(mut file) = platform::read_regular(&path, true) else {
+            continue;
+        };
+        if archive
+            && file.metadata().is_ok_and(|meta| meta.len() > 24_000)
+            && file.seek(SeekFrom::End(-24_000)).is_err()
+        {
+            continue;
+        }
         let mut bytes = vec![];
-        fs::File::open(&path)?
-            .take(cap * 4)
-            .read_to_end(&mut bytes)?;
-        let text = String::from_utf8_lossy(&bytes);
-        let text = cut(&text, cap as usize);
+        if file.take(cap as u64 * 4).read_to_end(&mut bytes).is_err() {
+            continue;
+        }
+        let text = units(&String::from_utf8_lossy(&bytes), cap, archive);
+        if text.trim().is_empty() || look::sensitive(&text) {
+            continue;
+        }
         if !archive {
-            left = left.saturating_sub(text.encode_utf16().count() as u64)
+            left -= text.encode_utf16().count();
         }
-        if !look::sensitive(&text) {
-            docs[name.as_ref()] = json!(text)
-        }
+        docs[name.as_ref()] = json!(text);
     }
     Ok(docs)
 }
-fn blocks(text: &str) -> Result<BTreeMap<String, String>> {
-    let mut result = BTreeMap::new();
+
+pub fn skills(b: &V) -> String {
+    use std::io::Read;
+    let root = Path::new(b.s("home")).join("skills");
+    if root.is_symlink() {
+        return String::new();
+    }
+    let mut texts = vec![];
+    for name in b["skills"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(V::as_str)
+    {
+        if name.starts_with('.') || name.contains(['/', '\\', ':']) {
+            continue;
+        }
+        let folder = root.join(name);
+        if folder.is_symlink() || folder.resolved().ok().as_ref() != Some(&folder) {
+            continue;
+        }
+        let Some(meta) = files::declared_skill(&folder) else {
+            continue;
+        };
+        let Ok(file) = platform::read_regular(&folder.join("SKILL.md"), true) else {
+            continue;
+        };
+        let mut text = String::new();
+        if file.take(256 * 1024).read_to_string(&mut text).is_err() || look::sensitive(&text) {
+            continue;
+        }
+        let text = text.replace("\r\n", "\n");
+        let Some((_, body)) = text.split_once("\n---\n") else {
+            continue;
+        };
+        texts.push(format!(
+            "Skill {}: {}\n{}",
+            meta.s("name"),
+            meta.s("description"),
+            body.trim()
+        ));
+    }
+    format_skills(texts)
+}
+fn format_skills(mut texts: Vec<String>) -> String {
+    const CUT: &str = "\n（このスキルの残りは省略しました）";
+    if texts
+        .iter()
+        .map(|s| s.encode_utf16().count() + 2)
+        .sum::<usize>()
+        > 40_002
+    {
+        texts.sort_by_cached_key(|s| s.encode_utf16().count());
+        let omitted = texts.len().saturating_sub(100);
+        texts.truncate(100);
+        let mut room = 40_000;
+        let count = texts.len();
+        for (i, text) in texts.iter_mut().enumerate() {
+            let share = room / (count - i);
+            if text.encode_utf16().count() > share {
+                *text = units(text, share - CUT.encode_utf16().count(), false) + CUT;
+            }
+            room -= text.encode_utf16().count();
+        }
+        if omitted > 0 {
+            texts.push(format!("（ほか{omitted}件のスキルを省略しました）"));
+        }
+    }
+    texts
+        .join("\n\n")
+        .lines()
+        .map(|s| format!("| {s}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+fn blocks(text: &str) -> Result<Vec<(String, String)>> {
+    let mut result = Vec::new();
     let mut open = None;
     let mut body = String::new();
     for line in text.lines() {
         let tag = line.trim();
         if let Some(ref name) = open {
             if tag == format!("END {name}") {
-                result.insert(open.take().unwrap(), std::mem::take(&mut body));
+                ensure!(
+                    !result.iter().any(|(n, _)| n == name),
+                    "同じ区画が重複しています"
+                );
+                result.push((open.take().unwrap(), std::mem::take(&mut body)));
             } else {
                 body.push_str(line);
                 body.push('\n')
@@ -71,7 +184,7 @@ fn blocks(text: &str) -> Result<BTreeMap<String, String>> {
         }
     }
     ensure!(
-        open.is_none() && result.contains_key("MEMORY.md"),
+        open.is_none() && result.iter().any(|(n, _)| n == "MEMORY.md"),
         "整理の返信が途中で切れました"
     );
     Ok(result)
@@ -92,101 +205,273 @@ fn topic(name: &str) -> Result<&str> {
     );
     Ok(t)
 }
-pub(super) fn apply(db: &Store, bot: &str, source: i64, base: &str, text: &str) -> Result<bool> {
+fn key_set(s: &str) -> BTreeSet<String> {
+    memory::facts(s)
+        .into_iter()
+        .map(|f| memorylog::key(f.s("text")))
+        .collect()
+}
+fn pointer(text: &str) -> bool {
+    static REF: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"memory/[a-z0-9-]+\.md").unwrap());
+    REF.is_match(text)
+}
+fn consolidate(text: &str, retained: &BTreeMap<String, &str>) -> (String, usize) {
+    let mut indices = BTreeMap::<String, Vec<usize>>::new();
+    for fact in memory::facts(text) {
+        let key = memorylog::key(fact.s("text"));
+        if retained.contains_key(&key) {
+            indices
+                .entry(key)
+                .or_default()
+                .push(fact.n("line") as usize);
+        }
+    }
+    let mut lines = text
+        .split_inclusive('\n')
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let mut count = 0;
+    for (key, positions) in indices {
+        if positions.len() < 2 {
+            continue;
+        }
+        let first = &mut lines[positions[0]];
+        let newline = if first.ends_with("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        *first = format!("{}{newline}", retained[&key]);
+        for &n in &positions[1..] {
+            lines[n].clear();
+        }
+        count += 1;
+    }
+    (lines.concat(), count)
+}
+
+pub(super) fn apply(
+    db: &Store,
+    bot: &str,
+    source: i64,
+    base: &str,
+    text: &str,
+    plan: &V,
+) -> Result<bool> {
     let b = db.profile(db.bot(bot)?)?;
+    let live = b.s("memory");
+    let prior = plan["original"].as_str().unwrap_or(live);
     ensure!(
-        b["memoryHash"] == base,
+        hash(prior) == base,
         "記憶が変更されたため整理を中止しました"
     );
-    let prior = b.s("memory");
-    let mut split = blocks(text)?;
-    let index = split.remove("MEMORY.md").unwrap();
-    let replaced = split.remove("REPLACED").unwrap_or_default();
-    let keys = |s: &str| {
-        memory::facts(s)
-            .into_iter()
-            .map(|f| memorylog::key(f.s("text")))
-            .collect::<BTreeSet<_>>()
+    let split = blocks(text)?;
+    let section = |key: &str| {
+        split
+            .iter()
+            .find(|(n, _)| n == key)
+            .map_or("", |(_, text)| text.as_str())
     };
+    // Remove unsafe lines before selecting or reusing a fact by its key.
+    let index = section("MEMORY.md")
+        .lines()
+        .filter(|line| !look::sensitive(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let replacement = section("REPLACED");
+    let replacing = key_set(replacement);
     let prev = memory::facts(prior);
     let originals = prior.lines().collect::<Vec<_>>();
     let raw = prev
         .iter()
         .map(|f| (memorylog::key(f.s("text")), originals[f.n("line") as usize]))
         .collect::<BTreeMap<_, _>>();
-    let retain = keys(&index);
+    let retain = key_set(&index);
     let mut filed = BTreeSet::new();
     let mut keep = BTreeSet::new();
     let mut moves = BTreeMap::<String, Vec<&str>>::new();
-    for (name, content) in split {
-        let name = topic(&name)?;
-        for f in memory::facts(&content) {
-            let k = memorylog::key(f.s("text"));
-            let Some(&line) = raw.get(&k) else { continue };
-            if filed.len() >= 20 || look::sensitive(line) {
-                keep.insert(k);
+    // Reserve one slot per nonempty topic before distributing the rest.
+    let mut topics = vec![];
+    for (name, content) in &split {
+        if !name.starts_with("memory/") || !name.ends_with(".md") {
+            continue;
+        }
+        let name = topic(name)?;
+        let mut lines = vec![];
+        let mut title = None;
+        for (at, line) in content
+            .lines()
+            .map(str::trim_end)
+            .filter(|s| !s.trim().is_empty())
+            .enumerate()
+        {
+            if at == 0 && line.starts_with("# ") && !look::sensitive(line) {
+                title = Some(line);
                 continue;
             }
-            if filed.insert(k) {
-                moves.entry(name.into()).or_default().push(line)
+            let key = key_set(line).into_iter().next();
+            let Some((key, original)) = key.and_then(|k| raw.get(&k).map(|&l| (k, l))) else {
+                // Legacy local drafts lack a captured plan. They filter rather
+                // than copy unknown lines. Provider replies fail as a unit.
+                ensure!(plan.is_null(), "分類には元の記憶にある行を指定してください");
+                continue;
+            };
+            ensure!(
+                !look::sensitive(original),
+                "機密情報を含む行は移動できません"
+            );
+            lines.push((key, original.trim_end()));
+        }
+        topics.push((name, title, lines));
+    }
+    let needed = topics
+        .iter()
+        .filter(|(_, _, lines)| !lines.is_empty())
+        .count();
+    ensure!(needed <= 20, "一度に分類できるトピックは20件までです");
+    let mut room = 20 - needed;
+    for (name, title, lines) in topics {
+        let take = lines.len().min(room + 1);
+        room -= take.saturating_sub(1);
+        if let Some(title) = title {
+            moves.entry(name.into()).or_default().push(title);
+        }
+        for (i, (key, line)) in lines.into_iter().enumerate() {
+            if i < take {
+                filed.insert(key);
+                moves.entry(name.into()).or_default().push(line);
+            } else if !replacing.contains(&key) {
+                keep.insert(key);
             }
+        }
+    }
+    for f in &prev {
+        if f["date"].is_null() || look::sensitive(originals[f.n("line") as usize]) {
+            keep.insert(memorylog::key(f.s("text")));
         }
     }
     let mut removed = BTreeSet::new();
+    let mut removed_lines = 0;
+    let mut archived = 0;
     for f in &prev {
         let k = memorylog::key(f.s("text"));
-        if f["date"].is_null() || look::sensitive(raw[&k]) {
-            keep.insert(k);
-        }
-    }
-    for (k, &line) in &raw {
-        if !retain.contains(k) && !keep.contains(k) {
-            removed.insert(k.clone());
-            if !filed.contains(k) {
-                moves.entry("archive".into()).or_default().push(line)
+        if !retain.contains(&k) && !keep.contains(&k) {
+            removed_lines += 1;
+            if !filed.contains(&k) {
+                archived += 1;
             }
+            removed.insert(k);
         }
     }
-    let archived = moves.get("archive").map_or(0, Vec::len);
     ensure!(
         archived <= prev.len().div_ceil(5).max(prev.len().saturating_sub(60)),
         "一度に除外できる記憶を超えています"
     );
-    let mut allowed = removed.len() + 6;
-    let mut more = false;
+    let allowed = removed_lines + 6;
     let mut added = BTreeSet::new();
-    let mut proposal = String::new();
+    let mut choices = vec![];
     let lines = index.lines().collect::<Vec<_>>();
     for f in memory::facts(&index) {
         let k = memorylog::key(f.s("text"));
         let line = lines[f.n("line") as usize];
-        if !raw.contains_key(&k) {
-            if look::sensitive(line) || f["source"].is_string() || k.is_empty() || !added.insert(k)
-            {
-                continue;
-            }
-            if allowed == 0 {
-                more = true;
-                continue;
-            }
-            allowed -= 1;
+        if !raw.contains_key(&k)
+            && !look::sensitive(line)
+            && !f["source"].is_string()
+            && !k.is_empty()
+            && added.insert(k.clone())
+        {
+            choices.push(k);
         }
-        proposal.push_str(line);
-        proposal.push('\n')
+    }
+    let more = choices.len() > allowed;
+    if more {
+        ensure!(
+            archived == 0
+                && replacement.trim().is_empty()
+                && choices.iter().filter(|k| pointer(k)).count() <= allowed,
+            "一度に追加できる記憶を超えています"
+        );
+        choices.sort_by_key(|k| !pointer(k));
+        choices.truncate(allowed);
+    }
+    let fresh = choices.into_iter().collect::<BTreeSet<_>>();
+    let mut proposal = String::new();
+    let mut retained = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    for f in memory::facts(&index) {
+        let k = memorylog::key(f.s("text"));
+        let line = lines[f.n("line") as usize];
+        if raw.contains_key(&k) && (!f["source"].is_string() || raw[&k] == line) {
+            retained.insert(k.clone(), line);
+        }
+        if (raw.contains_key(&k) || fresh.contains(&k) && !f["source"].is_string())
+            && seen.insert(k)
+        {
+            proposal.push_str(lines[f.n("line") as usize]);
+            proposal.push('\n');
+        }
     }
     for key in &keep {
         if let Some(line) = raw.get(key) {
             proposal.push_str(line);
-            proposal.push('\n')
+            proposal.push('\n');
         }
     }
-    let next = memorylog::apply_edit(prior, &proposal);
-    let lines = next.trim_end().lines().count();
+    let planned = memorylog::apply_edit(prior, &proposal);
+    let length = consolidate(&planned, &retained)
+        .0
+        .trim_end()
+        .lines()
+        .count();
     ensure!(
-        next.len() <= 48_000 && (lines <= 200 || lines < prior.trim_end().lines().count()),
+        length <= 200 || length < prior.trim_end().lines().count(),
         "整理後の記憶が長すぎます"
     );
-    let changed = keys(&replaced).intersection(&removed).count();
-    let meta = json!({"removed":removed.len(),"archived":archived,"merged":changed,"moved":archived.saturating_sub(changed),"moreToAdd":more});
+    let live_keys = key_set(live);
+    ensure!(removed.is_subset(&live_keys), "整理の対象が変更されました");
+    let (next, merged) = consolidate(&memorylog::rebase(prior, &planned, live), &retained);
+    let mut replaced = vec![];
+    let live_lines = live.lines().collect::<Vec<_>>();
+    let mut copied = BTreeSet::new();
+    for f in memory::facts(live) {
+        let key = memorylog::key(f.s("text"));
+        if !removed.contains(&key) {
+            continue;
+        }
+        let line = live_lines[f.n("line") as usize];
+        ensure!(!look::sensitive(line), "機密情報を含む行は移動できません");
+        if !filed.contains(&key)
+            || !moves
+                .values()
+                .flatten()
+                .any(|l| l.trim_end() == line.trim_end())
+        {
+            moves.entry("archive".into()).or_default().push(line);
+            if replacing.contains(&key) && copied.insert(key) {
+                replaced.push(f["text"].clone());
+            }
+        }
+    }
+    let learned = memory::facts(&next)
+        .into_iter()
+        .filter(|f| !pointer(f.s("text")) && !live_keys.contains(&memorylog::key(f.s("text"))))
+        .map(|f| f["text"].clone())
+        .collect::<Vec<_>>();
+    let meta = json!({"removed":removed_lines,"archived":archived,"merged":merged,"replaced":replaced,
+        "learned":learned,"moved":removed.difference(&filed).count().saturating_sub(replaced.len()),"moreToAdd":more});
     store(db, &b, source, base, next, moves, meta)
+}
+
+#[test]
+fn skill_budget_is_shared_shortest_first() {
+    let mut texts = vec!["あ".repeat(45_000); 100];
+    texts.push("短いスキル".into());
+    let shown = format_skills(texts);
+    assert!(shown.starts_with("| 短いスキル"));
+    assert_eq!(shown.matches("このスキルの残り").count(), 99);
+    assert!(shown.contains("ほか1件"));
+    assert!(shown.encode_utf16().count() < 41000);
+    assert_eq!(units("🍵字", 2, false), "🍵");
+    assert_eq!(units("字🍵", 2, true), "🍵");
 }

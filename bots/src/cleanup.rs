@@ -15,6 +15,9 @@ pub fn apply(db: &Store, op: &str, p: &V) -> Result<V> {
                 names[0]
             }
         };
+        if matches!(scope, "bot" | "group") {
+            rooms::verify_origin(db, p)?;
+        }
         let bot = if scope == "bot" { db.bot(p.field("bot", 100)?)? } else { V::Null };
         let group = if scope == "group" { db.one("SELECT * FROM rooms WHERE id=?", [p.s("room")])? } else { V::Null };
         let tasks = matches!(scope, "all" | "tasks");
@@ -62,6 +65,9 @@ pub fn apply(db: &Store, op: &str, p: &V) -> Result<V> {
         if scope=="bot"{
             ensure!(p["deleteFolder"].is_null()||p["deleteFolder"].is_boolean(),"削除する範囲を指定してください");
             preview["deleteFolder"]=json!(p.yes("deleteFolder"));
+            preview["home"]=bot["home"].clone();
+            preview["draftChats"]=json!(db.rows("SELECT id,bot FROM chats WHERE bot=? AND room IS NULL ORDER BY id",params![bot["id"]])?);
+            preview["draftItems"]=json!(db.rows("SELECT id,bot FROM items WHERE bot=? AND id IN del_item ORDER BY id",params![bot["id"]])?);
             preview["publishedSeats"]=db.one("SELECT count(*) AS n FROM del_retired",[])?["n"].clone();
         }
         let mut target = String::new();
@@ -71,8 +77,20 @@ pub fn apply(db: &Store, op: &str, p: &V) -> Result<V> {
             target.push_str(&format!("{name}={}", counts.s("ids")));
         }
         preview["schedules"] = db.one("SELECT count(*) AS n FROM schedules WHERE chat IN del_chat OR item IN del_item", [])?["n"].clone();
+        let owned_jobs=if scope=="bot"{
+            let jobs=db.rows("SELECT id,version FROM schedules WHERE chat IN del_chat AND kind='normal'
+                AND json_valid(definition) AND json_extract(definition,'$.bot.botId')=? ORDER BY id",params![bot["id"]])?;
+            target.push_str(&json!(jobs).to_string());
+            jobs
+        }else{vec![]};
         let rev = fs::read_to_string(db.root.join("updates/revision")).unwrap_or_default();
-        let key = hash(&format!("{op}|{preview}|{}|{target}|{rev}", bot["id"]));
+        let qualified = format!("{op}|{preview}|{}|{target}|{rev}", bot["id"]);
+        let key = if matches!(scope, "bot" | "group") {
+            let origin = json!([servers::identity(db)?, db.root]);
+            hash(&format!("{qualified}|{origin}"))
+        } else {
+            hash(&qualified)
+        };
         if p.s("confirm").is_empty() {
             preview["confirm"] = json!(key);
             if op=="orchestration.reset"{mail::commit(db,p,&mut preview)?;}
@@ -80,12 +98,40 @@ pub fn apply(db: &Store, op: &str, p: &V) -> Result<V> {
         }
         ensure!(key == p["confirm"], "件数または記録が変わりました。もう一度確認してください");
         fx.stop = db.rows("SELECT * FROM chats WHERE id IN del_chat AND address IS NOT NULL", [])?;
+        if scope=="bot" && let Err(error)=db.exec(
+            "INSERT OR IGNORE INTO settings(name,value)
+             SELECT 'work.closed/'||id,json_object('reason','bot_gone','at',?1) FROM del_dispatch",[now()]) {
+            eprintln!("削除したボットの仕事を整理できません　{error:#}");
+        }
         if scope=="bot"{
+            // Verify the chosen directory first, then retire the Bot's plans
+            // before a group seat loses its owner. Roll back on any failure.
+            if p.yes("deleteFolder") {
+                let home=PathBuf::from(bot.s("home"));
+                homes::check(&bot)?;
+                ensure!(home.resolved()?==home && home.parent()==Some(db.root.join("bots").as_path()),
+                    "専用ホームの保存先を確認してください");
+            }
+            for job in &owned_jobs {
+                ensure!(db.exec("DELETE FROM schedules WHERE id=? AND version=? AND chat IN del_chat",
+                    params![job["id"],job["version"]])?==1,"予定が更新されました。削除対象を確認してください");
+            }
+            db.exec("DELETE FROM settings WHERE name IN (SELECT 'chat.background/'||id FROM del_chat)",[])?;
+            // Keep immutable owner history under its existing UID. del_item
+            // still drives the cleanup of live mail, links, questions and jobs.
+            db.exec("UPDATE item_identity SET retired_bot=? WHERE item IN del_item",params![bot["id"]])?;
+            db.exec("UPDATE items SET state='canceled',reason='Bot deleted',question_event=NULL,
+                snoozed=0,updated=max(updated+1,?),revision=revision+1 WHERE id IN del_item AND state NOT IN ('done','canceled')",[now()])?;
+            for row in db.rows("SELECT id FROM chats WHERE id IN del_retired AND closed=0",[])? {
+                group::record::freeze(db,row.s("id"))?;
+            }
             db.exec("UPDATE rooms SET revision=revision+1,mode=CASE WHEN mode=? THEN 'mention' ELSE mode END WHERE id IN (SELECT room FROM chats WHERE id IN del_retired AND closed=0)",params![bot["id"]])?;
             db.exec("UPDATE chats SET former_bot=bot,former_name=?,bot=NULL,closed=1,stopped=1,session=NULL,token=NULL,address=NULL,pid=NULL,retry_at=NULL,retry_message=NULL,cwd='',seen=coalesce((SELECT max(id) FROM messages WHERE chat=chats.id),0) WHERE id IN del_retired",params![bot["name"]])?;
+            db.exec("DELETE FROM settings WHERE name IN (SELECT 'bot.kickoff/'||id FROM del_chat)",[])?;
             db.exec("DELETE FROM continuations WHERE chat IN del_retired",[])?;
             db.exec("DELETE FROM workspaces WHERE chat IN del_retired",[])?;
         }
+        db.exec("DELETE FROM settings WHERE name IN (SELECT 'chat.project/'||id FROM del_chat)",[])?;
         let watermark=db.one("SELECT coalesce(max(seq),0) AS seq FROM removed_work",[])?.n("seq");
         db.conn.execute_batch(include_str!("../cleanup.sql"))?;
         if scope=="all" {
@@ -116,9 +162,11 @@ pub fn apply(db: &Store, op: &str, p: &V) -> Result<V> {
         }
         if scope == "bot" {
             let id = bot.s("id");
+            db.exec("DELETE FROM settings WHERE name IN ('tidy.firstFrom/'||?1,'tidy.through/'||?1,'tidy.offeredAt/'||?1,'bot.project/'||?1)",[id])?;
             db.exec("DELETE FROM revisions WHERE bot=?", [id])?;
             db.exec("DELETE FROM suggestions WHERE bot=?", [id])?;
             connectors::forget(db, id)?;
+            mcp::forget(db,&bot)?;
             db.exec("DELETE FROM bots WHERE id=?", [id])?;
             if !p.yes("deleteFolder"){preview["retainedFolder"]=bot["home"].clone();}
         }
@@ -127,6 +175,14 @@ pub fn apply(db: &Store, op: &str, p: &V) -> Result<V> {
             // The existing owner confirmation covers the chosen directory.
             // Keep recovery outside the active homes and never follow a link.
             let home=PathBuf::from(if scope=="bot"{homes::check(&bot)?;bot.s("home")}else{group.s("home")});
+            let shared = scope=="group" && db.has("SELECT 1 FROM rooms WHERE home=?1
+                UNION ALL SELECT 1 FROM bots WHERE home=?1
+                UNION ALL SELECT 1 FROM chats WHERE cwd=?1
+                UNION ALL SELECT 1 FROM workspaces WHERE folder=?1", params![home])?;
+            if shared {
+                preview["retainedFolder"]=json!(home);
+                preview["warnings"]=json!(["別の会話や作業場所が参照しているためフォルダーを残しました。"]);
+            } else {
             ensure!(home.resolved()?==home,"削除対象の保存先が違います");
             ensure!(home.parent()==Some(db.root.join("bots").as_path()), "専用ホームの保存先を確認してください");
             let trash = db.root.join("trash");
@@ -136,6 +192,7 @@ pub fn apply(db: &Store, op: &str, p: &V) -> Result<V> {
             fs::rename(&home, &dst)?;
             preview["backup"] = json!(dst);
             moved = Some((home, dst));
+            }
         }
         mail::requests::reconcile(db,&mut fx)?;
         ensure!(!db.has("PRAGMA foreign_key_check", [])?, "記録に参照が残っています");
@@ -150,8 +207,16 @@ pub fn apply(db: &Store, op: &str, p: &V) -> Result<V> {
     }
     let mut result = result?;
     if result.yes("applied") {
-        db.signal()?;
-        let errors = runtime::flush(db, fx);
+        let errors = if matches!(op,"bots.groups.delete"|"bots.delete") {
+            let errors = runtime::flush(db, fx);
+            if let Err(error) = db.signal() {
+                result["warnings"] = json!([format!("削除済みですが、更新を通知できませんでした。{error:#}")]);
+            }
+            errors
+        } else {
+            db.signal()?;
+            runtime::flush(db, fx)
+        };
         if !errors.is_empty() {
             result["errors"] = json!(errors);
         }

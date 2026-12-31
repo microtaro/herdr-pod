@@ -171,6 +171,32 @@ fn process(agent: &str, prompt: &str, rid: &V, resumed: bool) -> String {
             .split_once('\n')
             .unwrap()
             .1;
+        if let Some(rest)=body.strip_prefix("報告後の停止を確認\n") {
+            let (id,path)=rest.split_once('\n').unwrap();
+            let item=id.parse::<i64>().unwrap();
+            let path=Path::new(path);
+            assert!(path.ends_with("pending-follow-up"));
+            let start=std::time::Instant::now();
+            let wait=|| {
+                assert!(start.elapsed().as_secs()<20 && path.parent().unwrap().is_dir());
+                thread::sleep(Duration::from_millis(20));
+            };
+            fs::write(path,"").unwrap();
+            while !path.with_extension("next").is_file() { wait(); }
+            let denied=submit_using(prompt,json!({"op":"item.ask","item":item,"questions":[{"prompt":"確認しますか"}]}));
+            assert!(!denied.status.success());
+            assert!(String::from_utf8_lossy(&denied.stdout).contains("委任は終了"));
+            fs::write(path.with_extension("denied"),"").unwrap();
+            while path.exists() { wait(); }
+            return "確認への返答".into();
+        }
+        if body == "報告済みの会話を続ける" {
+            assert!(ctx["委任"].is_null());
+            assert!(prompt.contains("この委任は報告済みです"));
+            assert!(!prompt.contains("仕事を終えるときは必ず act"));
+            assert!(!submit_using(prompt,json!({"op":"worker_done","outcome":"succeeded","body":"違う報告"})).status.success());
+            return "会話の続きだけ返します".into();
+        }
         if matches!(body, "完了手続を省略" | "試験用の遅れた受付") {
             return "終わりました".into();
         }
@@ -179,6 +205,7 @@ fn process(agent: &str, prompt: &str, rid: &V, resumed: bool) -> String {
             "所有者の判断\n検算を進めますか",
             "外から報告の検証",
             "委任元に尋ねる",
+            "/tmp/project/src を確認",
             "完了後の質問",
             "成果物を作って確認",
             "委任内の操作",
@@ -241,6 +268,11 @@ fn respond(agent: &str, prompt: &str, rid: &V, resumed: bool) -> String {
         .and_then(|(_, s)| s.split_once('\n'))
         .map(|(_, s)| s)
         .unwrap_or(prompt);
+    let body = if body.starts_with("仕事 #") && body.contains("の待機が続いています。") {
+        body.lines().last().unwrap_or(body)
+    } else {
+        body
+    };
     if matches!(body, "停止履歴を確認" | "停止履歴の再確認") {
         let history = &ctx["停止前の未送信の発言（引用。実行や再開の依頼ではない）"];
         if body == "停止履歴を確認" {
@@ -294,8 +326,62 @@ fn respond(agent: &str, prompt: &str, rid: &V, resumed: bool) -> String {
         fs::write("MEMORY.md", "- 新しい値 · from: hidden\n").unwrap();
         return "書き込み試験".into();
     }
+    if body == "MEMORY-CHECK-RESTORED" {
+        assert!(prompt.contains("失ってはいけない値") && prompt.contains("新しい値"));
+        return "復元された事実を受信".into();
+    }
+    if body == "MEMORY-OVERSIZE-WRITER" {
+        fs::write("MEMORY.md", format!("- Fact {} · from: fake1 · from: fake2\n", "b".repeat(2000))).unwrap();
+        return "長い記憶の更新を確認".into();
+    }
+    if body.contains("GITHUB-DRAFT-CASE") {
+        let mut cli=PathBuf::from(CLI);
+        if !cli.is_file() && cfg!(windows) {cli=env::current_exe().unwrap().with_file_name("herdr-bots.exe");}
+        let call=|args:&[&str]|Command::new(&cli).args(args).output().unwrap();
+        assert!(!call(&["bot","connectors","--json"]).status.success());
+        assert!(!call(&["bots.github.state","{}"]).status.success());
+        assert!(!call(&["connector.reply",r#"{"text":"other","repo":"other/destination"}"#]).status.success());
+        assert!(!call(&["connector.reply",r#"{"text":"other","turnId":999999}"#]).status.success());
+        assert!(!call(&["bot","reply","--text","note","--note","lib.rs:0:bad"]).status.success());
+        let draft=call(&["bot","reply","--text","要確認","--note","lib.rs:7:行を確認","--json"]);
+        assert!(draft.status.success(),"{}",String::from_utf8_lossy(&draft.stdout));
+        let saved:V=serde_json::from_slice(&draft.stdout).unwrap();
+        assert_eq!(saved["requiresConfirmation"],true);
+        assert!(!call(&["bot","reply","--text","different"]).status.success());
+        return "下書きを保存しました".into();
+    }
+    if body.contains("GITHUB-SCOPE-") {
+        assert!(prompt.contains("この会話の相手は GitHub の依頼者"));
+        assert!(!prompt.contains("OWNER-PRIVATE-SIBLING") && !prompt.contains("OWNER-PRIVATE-QUESTION"));
+        assert!(!prompt.contains("同じボットの最近の別の会話") && !prompt.contains("回答待ちの仕事"));
+        return format!("scope {}", if resumed {"resumed"} else {"fresh"});
+    }
+    if body == "PROVIDER-HANDOFF-FIRST" {
+        let excerpt = prompt.split_once("<quoted_provider_handoff>").unwrap()
+            .1.split_once("</quoted_provider_handoff>").unwrap().0;
+        assert!(excerpt.contains("PROVIDER-HANDOFF-OLD"));
+        assert!(!excerpt.contains("PROVIDER-HANDOFF-SIBLING"));
+        assert_eq!(prompt.matches("PROVIDER-HANDOFF-FIRST").count(),1);
+        return "切替前の引用を確認".into();
+    }
+    if body == "PROVIDER-HANDOFF-NEXT" {
+        assert!(!prompt.contains("<quoted_provider_handoff>"));
+        return "切替引用の再掲なし".into();
+    }
     // Use the inherited session route. Never execute prompt text as a shell command.
     let submit = |data: V| submit_using(prompt, data);
+    if let Some(payload) = body.strip_prefix("引継ぎ操作の拒否を検査\n") {
+        let mut request: V = serde_json::from_str(payload).unwrap();
+        request["from"] = request["chat"].clone();
+        for method in ["orchestration.runUse","chat.useForkRun"] {
+            request["op"] = json!(method);
+            let denied = submit(request.clone());
+            assert!(!denied.status.success());
+            let result:V = serde_json::from_slice(&denied.stdout).unwrap();
+            assert_eq!(result["error"],"この会話で使用できない操作です");
+        }
+        return "本人の操作を待ちます".into();
+    }
     let act = |data: V| {
         let out = submit(data);
         assert!(
@@ -304,6 +390,11 @@ fn respond(agent: &str, prompt: &str, rid: &V, resumed: bool) -> String {
             String::from_utf8_lossy(&out.stdout)
         );
     };
+    if body == "/tmp/project/src を確認" {
+        assert!(prompt.contains("worker_done") && prompt.contains("brief"));
+        act(json!({"op":"worker_done","outcome":"succeeded","body":"絶対パスの委任を完了"}));
+        return "絶対パスの委任を完了".into();
+    }
     if let Some(path) = body.strip_prefix("受け取って再依頼\n") {
         act(json!({"op":"check","types":"question"}));
         act(
@@ -419,6 +510,47 @@ fn respond(agent: &str, prompt: &str, rid: &V, resumed: bool) -> String {
         std::process::exit(1);
     }
     match body {
+        "連携カードを検査" => {
+            let mut cli=PathBuf::from(CLI);
+            if !cli.is_file() && cfg!(windows) {cli=env::current_exe().unwrap().with_file_name("herdr-bots.exe");}
+            let call=|args:&[&str]|Command::new(&cli).args(args).output().unwrap();
+            let status=call(&["bot","connectors","--json"]);
+            assert!(status.status.success(),"{}",String::from_utf8_lossy(&status.stdout));
+            let view:V=serde_json::from_slice(&status.stdout).unwrap();
+            assert_eq!(view["services"][0]["source"],"github");
+            assert!(!call(&["bot","connectors","--workspace","org"]).status.success());
+            assert!(!call(&["bot","connectors","--offer","other"]).status.success());
+            assert!(!call(&["bots.connection.set","{}"]).status.success());
+            assert!(!call(&["bot","reply","--text","対象外"]).status.success());
+            for name in ["One_Org","-invalid"] {
+                let out=call(&["bot","connectors","--offer","github","--workspace",name]);
+                assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stdout));
+            }
+            return "連携カードの検査完了".into();
+        }
+        "取込カードを検査" => {
+            let mut cli = PathBuf::from(CLI);
+            if !cli.is_file() && cfg!(windows) {
+                cli = env::current_exe().unwrap().with_file_name("herdr-bots.exe");
+            }
+            let call = |kind:&str, payload:&V| {
+                fs::write("card.json",payload.to_string()).unwrap();
+                Command::new(&cli).args(["bot","import",kind,"--file","card.json"]).output().unwrap()
+            };
+            let mut plan=json!({"app":"OpenClaw","name":"旧版","items":[{"group":"comes","what":"役割","why":"現在の担当"},
+                {"group":"changed","what":"予定","to":"休止","why":"二重起動を防ぐ"}]});
+            let answer=call("plan",&plan);
+            assert!(answer.status.success(),"{}",String::from_utf8_lossy(&answer.stdout));
+            let saved:V=serde_json::from_slice(&answer.stdout).unwrap();
+            assert_eq!(saved["card"]["presentation"],"bot-import-plan");
+            plan["items"][1]["to"]=json!("x".repeat(81));
+            assert!(!call("plan",&plan).status.success());
+            let answer=call("done",&json!({"app":"OpenClaw","name":"旧版","created":[{"kind":"soul","what":"役割"}],"stayed":["ログ"],"paused":2}));
+            assert!(answer.status.success(),"{}",String::from_utf8_lossy(&answer.stdout));
+            let saved:V=serde_json::from_slice(&answer.stdout).unwrap();
+            assert!(text(&saved["card"]["text"]).contains("2 件"));
+            return "取込カードの検査完了".into();
+        }
         "引き継ぎ元の唯一の本文" => {
             let ctx_lines = prompt
                 .split_once("<quoted_room_history>\n")
@@ -590,14 +722,20 @@ fn respond(agent: &str, prompt: &str, rid: &V, resumed: bool) -> String {
             assert_eq!(pairs, [("集計東", "14"), ("集計西", "8")]);
             return "両拠点22件".into();
         }
-        "別々の依頼" => {
-            for name in ["調査Ａ", "調査Ｂ"] {
-                act(json!({"op":"item.add","title":name}));
+        "別々の依頼" | "進行中の依頼" => {
+            let planned = body == "別々の依頼";
+            let titles = if planned { ["調査Ａ", "調査Ｂ"] } else { ["検証Ａ", "検証Ｂ"] };
+            for name in titles {
+                let mut add = json!({"op":"item.add","title":name});
+                if planned {
+                    add["state"] = json!("planned");
+                }
+                act(add);
                 for _ in 0..2 {
                     act(json!({"op":"item.set","item":"new","state":"working"}));
                 }
             }
-            return "二件追加".into();
+            return if planned { "二件追加" } else { "二件検証" }.into();
         }
         "成果物を作って確認" => {
             assert_eq!(ctx["種類"], "worker");
@@ -615,6 +753,18 @@ fn respond(agent: &str, prompt: &str, rid: &V, resumed: bool) -> String {
         ),
         "応答待ち" => thread::sleep(Duration::from_secs(2)),
         "割り込み待ち" => thread::sleep(Duration::from_secs(18)),
+        "見送り試験" => {
+            let qs = json!([{"id":"which","question":"どちら？","header":"選択"}]);
+            if agent == "claude" {
+                send(json!({"type":"control_request","request_id":"skip","request":{"subtype":"can_use_tool",
+                    "tool_name":"AskUserQuestion","input":{"questions":qs}}}));
+                assert_eq!(read().unwrap()["response"]["response"]["behavior"], "deny");
+            } else {
+                send(json!({"id":93,"method":"item/tool/requestUserInput","params":{"questions":qs}}));
+                assert_eq!(read().unwrap()["result"]["answers"],json!({}));
+            }
+            return "見送り成功".into();
+        }
         "対話試験" => {
             ask(agent);
             return "対話成功".into();
@@ -733,7 +883,7 @@ fn respond(agent: &str, prompt: &str, rid: &V, resumed: bool) -> String {
             );
         }
         "仕事を完了" => act(
-            json!({"op":"item.set","item":ctx["仕事"][0]["id"],"state":"done","reason":"テスト完了"}),
+            json!({"op":"item.set","item":ctx["仕事"][0]["id"],"state":"done","note":"テスト完了"}),
         ),
         "連携して" => {
             let dest = rows(&ctx["宛先"])
@@ -777,7 +927,27 @@ pub const PROVIDERS: &[&str] = &[
     "qoderclicn",
 ];
 
+// The isolated serve test counts provider calls outside SQLite so its own
+// writer lock cannot hide a second launch or a duplicate user prompt.
+fn group_probe(stage: &str) {
+    let Some(file) = env::var_os("POD_TEST_GROUP_PROBE") else { return };
+    let file = PathBuf::from(file);
+    let mut output = fs::OpenOptions::new().create(true).append(true).open(&file).unwrap();
+    writeln!(output, "{stage}").unwrap();
+    let start = std::time::Instant::now();
+    while file.with_extension(stage).exists() {
+        assert!(start.elapsed().as_secs() < 15);
+        thread::sleep(Duration::from_millis(15));
+    }
+}
+
 pub fn agent(name: &str) {
+    if name == "codex" && env::args().nth(1).as_deref() == Some("app-server") {
+        group_probe("launch");
+    }
+    if name == "claude" && Path::new(".fail-claude-open").is_file() {
+        return;
+    }
     if name == "droid" && env::args().any(|a| a == "stream-jsonrpc") {
         let a = env::args().skip(1).collect::<Vec<_>>();
         assert_eq!(
@@ -815,13 +985,26 @@ pub fn agent(name: &str) {
         return;
     }
     let mut resumed = env::args().any(|arg| arg == "--resume");
+    let mut launch_instructions = String::new();
     while let Some(req) = read() {
         let id = &req["id"];
         let params = &req["params"];
         match req["method"].as_str().unwrap_or_default() {
             "initialize" | "session/set_model" => send(json!({"id":id,"result":{}})),
+            "config/read" => send(json!({"id":id,"result":{"config":{},"origins":{}}})),
+            "model/list" => {
+                let models = if Path::new(".pod-launch-controls").is_file() {
+                    json!([{"model":"observed-test-model","supportedReasoningEfforts":["low","medium"],
+                        "defaultReasoningEffort":"medium","serviceTiers":[]}])
+                } else {
+                    json!([])
+                };
+                send(json!({"id":id,"result":{"data":models}}));
+            }
             "thread/start" | "thread/resume" => {
+                group_probe("open");
                 resumed = req["method"] == "thread/resume";
+                launch_instructions = params["developerInstructions"].as_str().unwrap_or_default().to_owned();
                 let hold = Path::new(".hold-thread");
                 if hold.is_file() {
                     fs::write(hold.with_extension("waiting"), "").unwrap();
@@ -860,8 +1043,17 @@ pub fn agent(name: &str) {
                 );
             }
             "turn/start" => {
+                group_probe("send");
+                let prompt = text(&params["input"][0]["text"]);
+                if prompt.ends_with("/tmp/project/src を確認") {
+                    for expected in ["WORKER-SCOPE-PROJECT-A", "WORKER-SCOPE-SKILL-A"] {
+                        assert!(launch_instructions.contains(expected), "missing {expected} in {launch_instructions}");
+                    }
+                    for forbidden in ["WORKER-SCOPE-PROJECT-B", "WORKER-SCOPE-SKILL-B"] {
+                        assert!(!launch_instructions.contains(forbidden), "unexpected {forbidden}");
+                    }
+                }
                 if text(&params["input"][0]["text"]).contains("試験用の遅れた受付") {
-                    let prompt = text(&params["input"][0]["text"]);
                     assert!(prompt.contains("今回の発言者 coordinator\n試験用の遅れた受付"));
                     assert!(prompt.contains("受領確認の遅延"));
                     std::thread::sleep(std::time::Duration::from_millis(2550));
@@ -869,7 +1061,13 @@ pub fn agent(name: &str) {
                 if text(&params["input"][0]["text"]).contains("試験用の受付前切断") {
                     std::process::exit(0)
                 }
-                let prompt = text(&params["input"][0]["text"]);
+                if prompt.ends_with("推論を選んだ送信") {
+                    assert_eq!(params["effort"], "medium");
+                    assert_eq!(params["serviceTierForTurn"], "default");
+                } else if prompt.ends_with("推論を解除した送信") {
+                    assert!(params.get("effort").is_none());
+                    assert!(params.get("serviceTierForTurn").is_none());
+                }
                 if prompt.ends_with("自動実行の受領を保留") {
                     // The chat already owns the send. Hold the provider's
                     // acknowledgment until its run watch has been cancelled.
@@ -903,6 +1101,17 @@ pub fn agent(name: &str) {
                 }
                 let turn = json!({"id":id.to_string(),"status":"completed"});
                 send(json!({"id":id,"result":{"turn":turn}}));
+                if prompt.ends_with("応答だけの中断を待つ") {
+                    let stop=read().expect("missing interrupt");
+                    assert_eq!(stop["method"],"turn/interrupt");
+                    assert_eq!(stop["params"]["threadId"],"codex-session");
+                    assert_eq!(stop["params"]["turnId"],turn["id"]);
+                    send(json!({"id":stop["id"],"result":{}}));
+                    send(json!({"method":"turn/completed","params":{"threadId":"codex-session",
+                        "turn":{"id":turn["id"],"status":"interrupted"}}}));
+                    resumed=true;
+                    continue;
+                }
                 let answer = if text(&params["input"][0]["text"]).ends_with("追記を待つ依頼")
                 {
                     send(
@@ -924,7 +1133,7 @@ pub fn agent(name: &str) {
                             );
                         }
                     }
-                    if prompt.ends_with("MEMORY-FILE-WRITER") {
+                    if prompt.ends_with("MEMORY-FILE-WRITER") || prompt.ends_with("MEMORY-OVERSIZE-WRITER") {
                         send(
                             json!({"method":"item/completed","params":{"threadId":"codex-session","turnId":turn["id"],"item":{"type":"fileChange","status":"completed","changes":[{"path":"MEMORY.md"}]}}}),
                         );
@@ -937,6 +1146,7 @@ pub fn agent(name: &str) {
                 send(
                     json!({"method":"turn/completed","params":{"threadId":"codex-session","turn":turn}}),
                 );
+                group_probe("reply");
                 resumed = true;
             }
             _ if req["type"] == "compact" && name == "pi" => {
@@ -955,7 +1165,20 @@ pub fn agent(name: &str) {
                 assert!(env::args().any(|arg| arg == "-p"));
                 send(json!({"type":"system","subtype":"init","session_id":"claude-session"}));
                 let prompt = text(&req["message"]["content"][0]["text"]);
-                let answer = if prompt.ends_with("追記を待つ依頼") {
+                let answer = if prompt.ends_with("一括の準備確認") {
+                    let home=std::path::PathBuf::from(env::var_os("HERDR_BOTS_HOME").unwrap());
+                    let start=std::time::Instant::now();
+                    while !home.join("queue-ready").is_file() {
+                        assert!(start.elapsed().as_secs()<15);
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    send(json!({"type":"assistant","message":{"content":[{"type":"text","text":"準備完了"}]}}));
+                    let mut next=read().expect("missing merged steer");
+                    assert_eq!(next["message"]["content"][0]["text"],"Queued 1\n\n一\n\n---\n\nQueued 2\n\n二");
+                    next["isReplay"]=json!(true);
+                    send(next);
+                    "一括を受理しました".to_owned()
+                } else if prompt.ends_with("追記を待つ依頼") {
                     assert!(env::args().any(|a| a == "--replay-user-messages"));
                     send(
                         json!({"type":"assistant","message":{"content":[{"type":"text","text":"前半の返答"}]}}),

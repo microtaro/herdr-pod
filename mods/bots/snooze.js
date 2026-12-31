@@ -1,3 +1,4 @@
+import { backFromSnooze } from "./item-list.js";
 import { CalendarState, Popup } from "gpui-base";
 import { button, col, row, clip, small, fill, line, card, field } from "./ui.js";
 import { dateTime, names } from "./model.js";
@@ -40,10 +41,10 @@ export function statusControl(v, item, closed, change, submit) {
     const on = key === item.state;
     menu.child(
       button("status-" + key, names[key] + (on ? "  ✓" : ""), (cx) => {
-        if (!on) change(cx, key);
+        if (!on || key==="waiting") change(cx, key);
       })
         .py(4)
-        .opacity(on ? 0.55 : 1)
+        .opacity(on && key!=="waiting" ? 0.55 : 1)
         .on_hover(leave),
     );
   }
@@ -96,10 +97,16 @@ function openCalendar(v) {
   v.snoozeSlots = false;
 }
 
-function snoozeMenu(v, submit, side = false) {
+export function snoozeMenu(v, submit, side = false) {
   const custom = v.picker === "customTime";
   const menu = card().gap(3).p(6);
-  if (v.picker === "calendar") return calendarMenu(v, menu, submit);
+  if (v.picker === "calendar") return calendarMenu(v, menu, submit)
+    .track_focus(v.snoozeFocus).on_key_down((e,cx)=>{
+      if (e.keystroke!=="escape" && e.keystroke!=="left") return;
+      backFromSnooze(v,true);
+      cx.stop_propagation();
+      cx.notify();
+    });
   const options = snoozeOptions(new Date(v.snoozeOpened ?? Date.now()), custom);
   const pick = (index, cx) => {
     if (index < options.length) return submit(cx, options[index][1]);
@@ -113,9 +120,7 @@ function snoozeMenu(v, submit, side = false) {
   menu.track_focus(v.snoozeFocus).on_key_down((e, cx) => {
     const count = options.length + 1;
     if (e.keystroke === "left" || e.keystroke === "escape") {
-      v.picker = custom ? "later" : "state";
-      if (!custom) v.editorFocus.focus();
-      v.snoozeIndex = 0;
+      backFromSnooze(v,custom);
     } else if (e.keystroke === "up") v.snoozeIndex = (v.snoozeIndex + count - 1) % count;
     else if (e.keystroke === "down") v.snoozeIndex = (v.snoozeIndex + 1) % count;
     else if (e.keystroke === "enter") pick(v.snoozeIndex, cx);
@@ -126,10 +131,8 @@ function snoozeMenu(v, submit, side = false) {
   const highlight = (index) => (v.snoozeIndex === index ? "selected" : "quiet");
   if (!side)
     menu.child(
-      button("back-status", custom ? "‹ スヌーズの終了日時" : "‹ 状態", () => {
-        v.picker = custom ? "later" : "state";
-        v.snoozeIndex = 0;
-      }),
+      button("back-status", custom ? "‹ スヌーズの終了日時" : v.itemMenu?.mode==="snooze" && !v.itemMenu.fromSelection ? "‹ 一覧" : "‹ 状態",
+        () => backFromSnooze(v,custom)),
     );
   for (const [n, [label, at]] of options.entries())
     menu.child(

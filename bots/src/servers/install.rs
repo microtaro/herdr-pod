@@ -114,8 +114,18 @@ fn package(db: &Store, machine: &V) -> Result<(V, Vec<u8>)> {
     if !build {
         append_file(&mut tar, &binary, exe, true)?;
     }
-    // The inventory is compiled in. Never enumerate a user's checkout, data,
-    // configuration, .git directory, credential files, or project contents.
+    append_payload(&mut tar, &src, build)?;
+    tar.resize(tar.len() + 1024, 0);
+    let sha = format!("{:x}", Sha256::digest(&tar));
+    Ok((
+        json!({"core":core,"machine":machine["name"],"target":target,"version":VERSION,
+        "sha256":sha,"bytes":tar.len(),"build":build}),
+        tar,
+    ))
+}
+
+fn append_payload(tar: &mut Vec<u8>, src: &Path, build: bool) -> Result<()> {
+    // Include only the reviewed inventory. The target never receives host configuration.
     let mut checks = String::new();
     for path in FILES.lines() {
         let asset = path.strip_prefix("mods/bots/");
@@ -135,25 +145,20 @@ fn package(db: &Store, machine: &V) -> Result<(V, Vec<u8>)> {
             _ => None,
         };
         if let Some((from, to)) = runtime {
-            checks.push_str(&append_file(&mut tar, &from, &to, false)?);
+            checks.push_str(&append_file(tar, &from, &to, false)?);
             if build && (template.is_some() || asset == Some("faces/A1.webp")) {
-                append_file(&mut tar, &from, &format!("source/{path}"), false)?;
+                append_file(tar, &from, &format!("source/{path}"), false)?;
             }
         } else if build {
-            append_file(&mut tar, &src.join(path), &format!("source/{path}"), false)?;
+            append_file(tar, &src.join(path), &format!("source/{path}"), false)?;
         }
     }
-    archive::append(&mut tar, "runtime.sha256", false, checks.as_bytes(), b'0');
-    tar.resize(tar.len() + 1024, 0);
-    let sha = format!("{:x}", Sha256::digest(&tar));
-    Ok((
-        json!({"core":core,"machine":machine["name"],"target":target,"version":VERSION,
-        "sha256":sha,"bytes":tar.len(),"build":build}),
-        tar,
-    ))
+    archive::append(tar, "runtime.sha256", false, checks.as_bytes(), b'0');
+    Ok(())
 }
 
 pub(super) fn plan(db: &Store, p: &V) -> Result<V> {
+    check_previous(db,p)?;
     let machine = select_machine(db, p)?;
     let (plan, _) = package(db, &machine)?;
     Ok(plan)
@@ -211,16 +216,17 @@ pub(super) fn apply(db: &Store, p: &V) -> Result<V> {
         &current == plan,
         "導入するファイルか接続先が変わりました。もう一度確認してください"
     );
+    let mut args=json!({"machine":current["machine"],"core":current["core"],"name":p["name"],
+        "remoteRoot":p["remoteRoot"],"environmentId":p["environmentId"],"expectedEnvironment":p["expectedEnvironment"],"expectedRoot":p["expectedRoot"]});
+    if let Some(expected)=p.get("expectedServer"){args["expectedServer"]=expected.clone();}
+    check_previous(db,&args)?;
     let cli = transfer(&current, &tar)?;
-    register(
-        db,
-        &json!({"machine":current["machine"],"core":current["core"],"name":p["name"],
-        "environmentId":p["environmentId"],"cli":cli}),
-    )
+    args["cli"]=json!(cli);
+    register(db,&args)
 }
 
 #[test]
-fn peer_hosts_install_inventory() {
+fn peer_hosts_install_inventory() -> Result<()> {
     let mut seen = std::collections::HashSet::new();
     for name in FILES.lines() {
         assert!(
@@ -237,9 +243,63 @@ fn peer_hosts_install_inventory() {
         "bots/src/servers/install.rs",
         "bots/src/servers/install.ps1",
         "bots/src/servers/install.sh",
+        "bots/src/rooms/history.rs",
+        "bots/src/rooms/write_answers.rs",
+        "bots/src/rpc/machines/bridge.rs",
+        "bots/src/tests/group_edit.rs",
+        "bots/v65.sql",
+        "bots/v66.sql",
+        "bots/v67.sql",
+        "bots/src/worker_cli.rs",
+        "bots/src/tests/worker_control.rs",
         "mods/bots/faces/A1.webp",
         "bots/templates/packages.json",
     ] {
         assert!(seen.contains(name));
     }
+
+    let src = Path::new(BASE);
+    let mut tar = Vec::new();
+    append_payload(&mut tar, src, true)?;
+    let staging = env::temp_dir().join(format!("pod-install-inventory-{}", uid()));
+    let mut entries = tar.as_slice();
+    let mut long_path = None;
+    while !entries.is_empty() {
+        let header = &entries[..512];
+        let end = header[..100].iter().position(|c| *c == 0).unwrap_or(100);
+        let path = std::str::from_utf8(&header[..end])?;
+        let octal = std::str::from_utf8(&header[124..136])?.trim_matches(['\0', ' ']);
+        let size = usize::from_str_radix(octal, 8)?;
+        let data = &entries[512..512 + size];
+        if header[156] == b'x' {
+            long_path = std::str::from_utf8(data)?.split_once(" path=")
+                .map(|(_, name)| name.trim_end_matches('\n'));
+        } else if let Some(path) = Some(long_path.take().unwrap_or(path)).filter(|p| p.starts_with("source/")) {
+            let file = staging.join(path);
+            fs::create_dir_all(file.parent().context("隔離先がありません")?)?;
+            fs::write(file, data)?;
+        }
+        entries = &entries[512 + size.next_multiple_of(512)..];
+    }
+    // Require every Rust source and top-level SQL migration in the checkout,
+    // independently of the list that produced the staging archive.
+    let mut folders = vec![src.join("bots/src")];
+    let mut required = vec![src.join("Cargo.toml"), src.join("Cargo.lock")];
+    for entry in fs::read_dir(src.join("bots"))? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "sql") { required.push(path); }
+    }
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder)? {
+            let path = entry?.path();
+            if path.is_dir() { folders.push(path); }
+            else if path.extension().is_some_and(|ext| ext == "rs") { required.push(path); }
+        }
+    }
+    for path in required {
+        let copied = staging.join("source").join(path.strip_prefix(src)?);
+        assert_eq!(fs::read(&copied).with_context(|| copied.display().to_string())?, fs::read(path)?);
+    }
+    fs::remove_dir_all(staging)?;
+    Ok(())
 }

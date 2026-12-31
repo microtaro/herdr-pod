@@ -89,6 +89,35 @@ pub(super) fn owner(text: &str, files: &[String]) -> String {
     }
 }
 
+pub(super) fn desktop_source(db: &Store, room: &str, turn: i64, request: &V) -> Result<V> {
+    if let Some(operation) = request["from"]["operationId"].as_str() {
+        // The originating operation is only a locator. Use its visible answer
+        // row and the public excerpt already saved at the time of the mention.
+        let answer = db.rows(
+            "SELECT a.id FROM messages source JOIN chats seat ON seat.id=source.chat
+             JOIN messages a ON a.reply_to=source.id AND a.chat=source.chat AND a.role='agent'
+             WHERE seat.room=? AND source.operation=? AND EXISTS(
+                SELECT 1 FROM room_order o WHERE o.room=seat.room
+                AND o.post=CASE WHEN source.role='copy' THEN source.root ELSE source.id END
+             ) ORDER BY a.id LIMIT 1",
+            params![room,operation],
+        )?.pop();
+        return Ok(answer.map_or(V::Null, |answer| json!({
+            "id":answer["id"],"text":request["text"],"name":request["from"]["name"]
+        })));
+    }
+    let root = db.rows(
+        "SELECT l.id,l.text,l.attachments FROM messages origin JOIN chats seat ON seat.id=origin.chat
+         JOIN room_lines l ON l.id=coalesce(origin.root,origin.id) JOIN chats c ON c.id=l.chat
+         WHERE c.room=? AND seat.room=c.room AND origin.id=? AND l.role='owner' AND l.mail_kind IS NULL
+         AND coalesce(l.nonce,CAST(l.id AS TEXT))=?",
+        params![room,turn,request["id"]],
+    )?.pop();
+    let Some(root) = root else { return Ok(V::Null); };
+    let images: Vec<String> = serde_json::from_str(root.s("attachments"))?;
+    Ok(json!({"id":root["id"],"text":owner(root.s("text"), &images)}))
+}
+
 pub(crate) fn reserve(db: &Store, mid: i64, reply: Option<&str>) -> Result<()> {
     // Only use a public post from this same room. A private request, even
     // if the sender and recipient are both members, is not public text.

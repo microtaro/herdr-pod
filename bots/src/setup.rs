@@ -258,16 +258,22 @@ fn run(db: &Store, c: &V, mid: i64, row: &V, mut data: V) -> Result<()> {
     };
     let info = output.unwrap_or_else(|e| json!({"error":e.to_string()}));
     data["state"] = json!(status);
-    db.exec(
-        "UPDATE workspace_setup SET script='',receipt=?,result=?,finished=? WHERE chat=?",
-        params![data, info, now(), c["id"]],
-    )?;
-    if status != "succeeded" && c["kind"] == "worker" {
+    db.tx(true, || {
         db.exec(
-            "UPDATE dispatches SET kept=1,release_at=NULL WHERE worker=?",
-            params![c["id"]],
+            "UPDATE workspace_setup SET script='',receipt=?,result=?,finished=? WHERE chat=?",
+            params![data, info, now(), c["id"]],
         )?;
-    }
+        if status != "succeeded" && c["kind"] == "worker" {
+            db.exec(
+                "UPDATE dispatches SET kept=1,release_at=NULL,start_facts=CASE WHEN kept=1 THEN start_facts ELSE
+                    json_set(coalesce(start_facts,'{}'),'$.keepReason','setup_failed') END
+                    WHERE worker=?1 AND id=(SELECT dispatch FROM worker_inputs WHERE message=?2)",
+                params![c["id"],mid],
+            )?;
+            notify_failure(db,c.s("id"),mid)?;
+        }
+        Ok(())
+    })?;
     db.signal()?;
     ensure!(
         status == "succeeded",
@@ -275,6 +281,23 @@ fn run(db: &Store, c: &V, mid: i64, row: &V, mut data: V) -> Result<()> {
     );
     Ok(())
 }
+// Setup and provider acceptance can arrive in either order. The second
+// writer publishes exactly one notice in the same transaction.
+pub(super) fn notify_failure(db: &Store, cid: &str, mid: i64) -> Result<()> {
+    if db.exec("UPDATE dispatches SET start_facts=json_set(coalesce(start_facts,'{}'),'$.setupFailureNotice',1)
+        WHERE worker=?1 AND id=(SELECT dispatch FROM worker_inputs WHERE message=?2)
+        AND ready IS NOT NULL AND json_extract(start_facts,'$.setupFailureNotice') IS NULL
+        AND EXISTS(SELECT 1 FROM workspace_setup WHERE chat=?1
+          AND json_extract(receipt,'$.state') IN ('failed','spawn_failed'))",
+        params![cid,mid])? == 1 {
+        let d=db.one("SELECT * FROM dispatches WHERE id=(SELECT dispatch FROM worker_inputs WHERE message=?)",[mid])?;
+        let parent = mail::delivery::receiver(db,&d)?;
+        db.add(&parent,"notice","Worker 起動後に作業場所の初期化に失敗しました。初期化の結果を確認してください。",
+            false,&json!({"source":cid,"item":d["item"],"purpose":"status"}))?;
+    }
+    Ok(())
+}
+
 pub fn before_turn(db: &Store, c: &V, m: &V) -> Result<()> {
     let Some(row) = db
         .rows(

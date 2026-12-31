@@ -26,6 +26,7 @@ pub(super) fn poll(db: &Store, id: i64, background: bool) -> Result<V> {
     let mut errors = vec![];
     let mut changed = false;
     for route in &rows {
+        let mut replying=false;
         let result = (|| -> Result<()> {
             let u = user.as_ref().map_err(|e| anyhow!("{e}"))?;
             ensure!(
@@ -46,7 +47,8 @@ pub(super) fn poll(db: &Store, id: i64, background: bool) -> Result<V> {
                 params![cutoff, route["id"]],
             )?;
             if flags.automations {
-                posted += delivery::auto_replies(db, route.n("id"))?;
+                replying=true;
+                delivery::auto_replies(db, route.n("id"), &mut posted)?;
             }
             Ok(())
         })();
@@ -59,7 +61,7 @@ pub(super) fn poll(db: &Store, id: i64, background: bool) -> Result<V> {
             60_000
         } else {
             errors.push(format!("{} · {error}", route.s("repo")));
-            300_000
+            if replying {30_000} else {300_000}
         };
         db.exec(
             "UPDATE github_routes SET next_check=?,error=? WHERE id=?",
@@ -84,7 +86,7 @@ fn owned_pr(r: &V, pr: &V) -> Option<V> {
     let n = pr["number"].as_i64()?;
     let url = format!("https://github.com/{}/pull/{n}", r.s("repo"));
     Some(
-        json!({"number":n,"url":url,"title":pr["title"],"draft":pr["draft"],"branch":pr["head"]["ref"],"repo":r["repo"]}),
+        json!({"number":n,"url":url,"title":pr["title"],"draft":pr["draft"],"branch":pr["head"]["ref"],"repo":r["repo"],"headSha":pr["head"]["sha"],"state":if pr.yes("draft") {"draft"} else {"open"}}),
     )
 }
 fn refresh_work(db: &Store, r: &V, path: &str) -> Result<()> {
@@ -241,7 +243,7 @@ fn receive(db: &Store, r: &V, kind: &str, row: &V) -> Result<bool> {
             .unwrap_or_else(|| row.n("id"))
     });
     let event =
-        json!({"repo":repo,"number":number,"author":user["login"],"url":url,"text":cut(body,1500)});
+        json!({"repo":repo,"number":number,"author":user["login"],"url":url,"actorId":author,"occurred":row["created_at"],"text":task_text::utf16_prefix(body,4097)});
     if author == r.s("owner") {
         emit(db, r, kind, &origin, &event)?;
     }
@@ -271,21 +273,36 @@ fn receive(db: &Store, r: &V, kind: &str, row: &V) -> Result<bool> {
     Ok(inserted == 1)
 }
 
-fn interested(db: &Store, r: &V, name: &str) -> Result<bool> {
-    db.has("SELECT 1 FROM schedules s JOIN chats c ON c.id=s.chat WHERE s.days='event' AND s.enabled=1 AND c.bot=? AND s.at=?",
-        params![r["bot"],format!("github.{name}")])
+// Conditions with a deadline may fire before their fallback clock.
+fn subscriptions(db:&Store,r:&V)->Result<Vec<V>>{
+    db.rows("WITH rules AS (
+        SELECT s.days,s.at,s.definition,s.deadline FROM schedules s JOIN chats c ON c.id=s.chat
+        WHERE s.enabled=1 AND c.bot=? AND json_valid(s.definition)
+    ) SELECT substr(CASE WHEN days='event' THEN at ELSE json_extract(definition,'$.localEvent') END,8) event
+        FROM rules WHERE deadline IS NULL AND json_type(definition,'$.on') IS NULL
+    UNION SELECT json_extract(t.value,'$.event') FROM rules s,json_each(s.definition,'$.on') t
+        WHERE json_extract(t.value,'$.source')='github'",[r.s("bot")])
 }
-
 fn emit(db: &Store, r: &V, name: &str, key: &str, event: &V) -> Result<()> {
-    if !interested(db, r, name)? {
-        return Ok(());
-    }
-    let event_name = format!("github.{name}");
-    let key = format!("{}:{key}", r.s("repo_id"));
-    db.call(
-        "event.emit",
-        &json!({"event":event_name,"key":key,"body":event.to_string(),"_eventBot":r["bot"],"_eventRepo":r["repo"],"_eventActor":event["author"],"_eventUrl":event["url"]}),
-    )?;
+    if !subscriptions(db,r)?.iter().any(|s|s["event"]==name) {return Ok(())}
+    let key = format!("{}:{name}:{key}", r.s("repo_id"));
+    let mut fx=Effects::default();
+    let before=db.conn.total_changes();
+    db.tx(true,||{
+        ensure!(db.has("SELECT 1 FROM github_routes WHERE id=? AND owner=? AND repo_id=? AND bot=? AND enabled=1",
+            params![r["id"],r["owner"],r["repo_id"],r["bot"]])?,"GitHub の接続先が変わりました");
+        let at=db.one("SELECT CAST(strftime('%s',?) AS INTEGER)*1000 AS at",params![event["occurred"]])?;
+        let subject=event["number"].as_i64().map(|n|format!("{}#{n}",r.s("repo").to_ascii_lowercase()));
+        schedule::events::emit(db,&json!({"event":format!("github.{name}"),"key":key,
+            "body":event["text"].as_str().map(str::to_owned).unwrap_or_else(||event.to_string()),
+            "_eventBot":r["bot"],"_eventRepo":r["repo"],"_eventActor":event["author"],"_eventUrl":event["url"],
+            "_actorId":event["actorId"],"_owner":event["actorId"]==r["owner"],
+            "_placeId":format!("github:{}:{}",r.s("owner"),r.s("repo_id")),"_run":event["run"].as_u64().map(|id|id.to_string()),
+            "subject":subject,"occurredAt":at["at"]}),&mut fx,true)?;
+        Ok(())
+    })?;
+    if db.conn.total_changes()!=before{db.signal()?;}
+    runtime::flush(db,fx);
     Ok(())
 }
 
@@ -294,11 +311,7 @@ fn events(db: &Store, r: &V, path: &str, since: &str) -> Result<()> {
         return Ok(());
     }
     // Request extra endpoints only when the owner has created a matching job.
-    let subscriptions = db.rows(
-        "SELECT DISTINCT substr(s.at,8) AS event FROM schedules s JOIN chats c ON c.id=s.chat
-        WHERE s.days='event' AND s.enabled=1 AND c.bot=? AND s.at LIKE 'github.%'",
-        [r.s("bot")],
-    )?;
+    let subscriptions = subscriptions(db,r)?;
     let watches = |kinds: &[&str]| subscriptions.iter().any(|s| kinds.contains(&s.s("event")));
     if watches(&[
         "issue_opened",
@@ -316,8 +329,8 @@ fn events(db: &Store, r: &V, path: &str, since: &str) -> Result<()> {
                 if source != r.s("owner") {
                     return Ok(());
                 }
-                let event =
-                    json!({"repo":r["repo"],"number":item["number"],"url":item["html_url"]});
+                let mut event =
+                    json!({"repo":r["repo"],"number":item["number"],"url":item["html_url"],"actorId":source,"author":item["user"]["login"]});
                 for (time, name) in [
                     ("created_at", if pr { "pr_opened" } else { "issue_opened" }),
                     (
@@ -332,6 +345,7 @@ fn events(db: &Store, r: &V, path: &str, since: &str) -> Result<()> {
                     ),
                 ] {
                     if item.s(time).get(..19).is_some_and(|t| t >= since) {
+                        event["occurred"]=item[time].clone();
                         emit(
                             db,
                             r,
@@ -362,9 +376,12 @@ fn events(db: &Store, r: &V, path: &str, since: &str) -> Result<()> {
                 continue;
             }
             let key = format!("{}:{}", api::id(run)?, run.n("run_attempt"));
-            let event = json!({"repo":r["repo"],"run":run["id"],"conclusion":run["conclusion"],"url":run["html_url"],"head":run["head_sha"]});
+            let mut event = json!({"repo":r["repo"],"occurred":run["updated_at"],"run":run["id"],"conclusion":run["conclusion"],"url":run["html_url"],"head":run["head_sha"]});
             emit(db, r, "workflow_finished", &key, &event)?;
             if run["event"] == "pull_request" {
+                if let Some(prs)=run["pull_requests"].as_array() && prs.len()==1 && prs[0]["base"]["repo"]["id"]==repository_id{
+                    event["number"]=prs[0]["number"].clone();
+                }
                 emit(db, r, "ci_finished", &key, &event)?;
                 match run.s("conclusion") {
                     "success" => emit(db, r, "ci_passed", &key, &event)?,

@@ -65,7 +65,7 @@ impl Store {
     pub(super) fn room_delta(&self, p: &V, revision: &str, rooms: &[String]) -> Result<V> {
         let chats=self.rows(&format!("{CHAT_ROWS} WHERE c.room IN (SELECT value FROM json_each(?)) ORDER BY c.created,c.rowid"),params![rooms])?;
         let room_rows = self.rows(
-            "SELECT * FROM rooms WHERE archived=0 AND id IN (SELECT value FROM json_each(?))",
+            "SELECT rooms.*,rowid AS threadOrder,(SELECT CAST(value AS INTEGER) FROM settings WHERE name='sidebar.rank/room/'||rooms.id) AS sidebarRank FROM rooms WHERE archived=0 AND id IN (SELECT value FROM json_each(?))",
             params![rooms],
         )?;
         let mut out =
@@ -75,7 +75,7 @@ impl Store {
             out["streams"]=json!(self.rows("SELECT s.* FROM streams s JOIN messages m ON m.id=s.message JOIN chats c ON c.id=s.chat WHERE m.delivery='running' AND c.room IN (SELECT value FROM json_each(?))",params![rooms])?);
             out["pending"] = json!(self.rows(PENDING_ROWS, [])?);
             if let Some(c) = chats.iter().find(|c| c["id"] == p["chat"]) {
-                out["messages"] = self.transcript(c, p)?;
+                self.transcript(c, p, &mut out)?;
             }
         }
         Ok(out)

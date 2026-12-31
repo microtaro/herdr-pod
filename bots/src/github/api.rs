@@ -1,7 +1,7 @@
 use super::*;
 use std::io::Read;
 
-pub(super) fn valid_login(s: &str) -> bool {
+pub(crate) fn valid_login(s: &str) -> bool {
     (1..=39).contains(&s.len())
         && s.as_bytes()[0].is_ascii_alphanumeric()
         && s.bytes()
@@ -30,6 +30,72 @@ pub(super) fn id(v: &V) -> Result<String> {
         .to_string())
 }
 
+// An offline status hint only. Never use the cache to authorize a write.
+// Drain both streams, discard credentials immediately and expose no diagnostics.
+pub(crate) fn local_status() -> Option<&'static str> {
+    type Sample = (Instant, PathBuf, Option<&'static str>);
+    static LAST: std::sync::Mutex<Option<Sample>> = std::sync::Mutex::new(None);
+    let Some(path) = binary() else { return Some("missing") };
+    let mut cache = LAST.lock().ok()?;
+    if let Some((start, exe, status)) = cache.as_ref()
+        && start.elapsed() < Duration::from_secs(15) && *exe == path {
+        return *status;
+    }
+    let at = Instant::now();
+    let result = probe(&path, "token");
+    *cache = Some((at, path, result));
+    result
+}
+
+fn probe(path: &Path, action: &str) -> Option<&'static str> {
+    let mut cmd = Command::new(path);
+    cmd.args(["auth",action,"--hostname","github.com"]).stdin(Stdio::null())
+        .stdout(Stdio::piped()).stderr(Stdio::piped())
+        .env_remove("GH_DEBUG").env("GH_PROMPT_DISABLED","1").env("GH_NO_UPDATE_NOTIFIER","1");
+    #[cfg(windows)] {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let mut out = child.stdout.take()?;
+    let mut err = child.stderr.take()?;
+    let (tx,rx)=std::sync::mpsc::channel();
+    let tx_err=tx.clone();
+    thread::spawn(move || { let _=tx.send(read_probe(&mut out, false)); });
+    thread::spawn(move || { let _=tx_err.send(read_probe(&mut err, true)); });
+    let start = Instant::now();
+    let limit=Duration::from_secs(5);
+    let status=loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() < limit => thread::sleep(Duration::from_millis(15)),
+            _ => {let _=child.kill(); let _=child.wait(); return None}
+        }
+    };
+    let mut out=false;
+    let mut old=false;
+    let mut expired=false;
+    for _ in 0..2 {
+        let (token, legacy, signed_out)=rx.recv_timeout(limit.saturating_sub(start.elapsed())).ok()??;
+        out |= token;
+        old |= legacy;
+        expired |= signed_out;
+    }
+    if status.success() { Some(if action=="status" || out {"signed-in"} else {"signed-out"}) }
+    else if old && action=="token" { probe(path, "status") }
+    else if expired || status.code()==Some(4) { Some("signed-out") }
+    else { None }
+}
+
+fn read_probe(stream:&mut impl Read, stderr:bool)->Option<(bool,bool,bool)> {
+    let mut bytes=Vec::new();
+    stream.take(8192).read_to_end(&mut bytes).ok()?;
+    let s=String::from_utf8_lossy(&bytes);
+    let old=s.contains("unknown command \"token\" for \"gh auth\"");
+    let expired=stderr && ["no oauth token","not logged in","has expired"].iter().any(|p|s.to_ascii_lowercase().contains(p));
+    Some((!stderr && !s.trim().is_empty(),old,expired))
+}
+
 fn binary() -> Option<PathBuf> {
     platform::program("gh").filter(|p| {
         p.is_absolute()
@@ -45,6 +111,30 @@ impl std::fmt::Display for SignedOut {
     }
 }
 impl std::error::Error for SignedOut {}
+
+// Only an explicit rejection is safe to replay with gh. A timeout or a
+// server-side error can also mean that the comment has already been posted.
+#[derive(Debug)]
+pub(super) struct RateLimit(pub u64);
+impl std::fmt::Display for RateLimit {
+    fn fmt(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        f.write_str("GitHub の利用上限に達しました。時間をおいてから再試行してください")
+    }
+}
+impl std::error::Error for RateLimit {}
+
+#[derive(Debug)]
+pub(super) struct RepositoryUnavailable(pub &'static str);
+impl std::fmt::Display for RepositoryUnavailable {
+    fn fmt(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        f.write_str(match self.0 {
+            "ip_blocked"=>"組織の IP 許可リストで接続が拒否されました",
+            "forbidden"=>"GitHub のアクセス権を確認してください",
+            _=>"GitHub に対象がないか、閲覧できません",
+        })
+    }
+}
+impl std::error::Error for RepositoryUnavailable {}
 
 // GraphQL queries and comments use JSON on stdin. No shell, token export,
 // command-line comment bodies, or propagation of gh's diagnostic output.
@@ -129,8 +219,25 @@ pub(super) fn request(path: &str, post: Option<&V>) -> Result<V> {
         bail!("GitHub Projects の所有者、番号と閲覧権限を確認してください")
     }
     if !status.success() {
+        if data["status"]==429 || data["status"]=="429" {
+            // Without a parseable delay, leave the attempt for manual review.
+            let wait=data["retry_after"].as_u64().or_else(||data.s("retry_after").parse().ok()).unwrap_or(u64::MAX);
+            return Err(RateLimit(wait).into());
+        }
+        if post.is_none() && path.starts_with("repos/") && path.split('/').count()==3 {
+            let message=data.s("message").to_ascii_lowercase();
+            if data["status"]==403 || data["status"]=="403" {
+                if message.contains("ip allow list") || message.contains("ip allowlist") {
+                    return Err(RepositoryUnavailable("ip_blocked").into());
+                }
+                if !message.contains("rate limit") {return Err(RepositoryUnavailable("forbidden").into());}
+            }
+            if data["status"]==404 || data["status"]=="404" {
+                return Err(RepositoryUnavailable("not_visible").into());
+            }
+        }
         match data.s("status") {
-            "403" | "429" => bail!("GitHub の権限か利用上限を確認してください"),
+            "403" => bail!("GitHub の権限か利用上限を確認してください"),
             "404" => bail!("GitHub に対象がないか、閲覧できません"),
             _ => bail!(
                 "GitHub に接続できません。実行先の gh auth status とアクセス権を確認してください"

@@ -91,6 +91,7 @@ pub fn remote_operation(db: &Store, op: &str, p: &V) -> Option<Result<V>> {
         return None;
     }
     Some((|| {
+        rooms::verify_origin(db,p)?;
         let q = db.one(
             &format!("SELECT {COLUMNS},q.answer,i.chat {FROM} WHERE q.request=?"),
             [key],

@@ -41,6 +41,15 @@ mod store;
 fn main() {
     let exe = env::args().next().unwrap();
     let name = Path::new(&exe).file_stem().unwrap().to_str().unwrap();
+    if name == "hc" {
+        // The local look tests drive the captured opening by hand.
+        match env::args().nth(1).as_deref() {
+            Some("run")=>println!("{}",json!({"address":"fixture-look"})),
+            Some("get")=>println!("null"),
+            _=>std::process::exit(1),
+        }
+        return;
+    }
     if name == "gh" {
         return github::serve();
     }

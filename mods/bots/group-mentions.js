@@ -20,7 +20,7 @@ export function groupStart(v, body) {
     .child(
       small("このグループとの会話を始めましょう。@名前 または @everyone でボットをメンションできます。"),
     );
-  if (!input.value() && v.height >= 396) {
+  if (!input.value() && (v.scroll?.viewport_size?.().height || v.height) >= 384) {
     const candidates = row(8).justify_center().flex_wrap();
     for (const b of bots.slice(0, 4)) {
       const insert = mentionToken(b.name);

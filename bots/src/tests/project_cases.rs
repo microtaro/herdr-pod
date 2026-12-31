@@ -342,6 +342,11 @@ fn proposal_answer_is_private_and_idempotent() -> Result<()> {
         json!({"botId":"wrong","offerId":offer["offerId"],"sessionId":chat["id"],"text":"Dismiss"});
     assert!(catalog::answer(db, &p, &mut fx).is_err());
     p["botId"] = chat["bot"].clone();
+    db.conn.execute_batch("CREATE TEMP TRIGGER fail_dismiss BEFORE INSERT ON messages WHEN NEW.purpose='offer-answer'
+        BEGIN SELECT RAISE(ABORT,'full'); END")?;
+    assert!(!catalog::answer(db,&p,&mut fx)?.yes("sent"));
+    assert!(fx.wake.is_empty());
+    db.conn.execute_batch("DROP TRIGGER fail_dismiss")?;
     assert!(catalog::answer(db, &p, &mut fx)?.yes("sent"));
     assert!(catalog::answer(db, &p, &mut fx)?.yes("duplicate"));
     assert_eq!(fx.wake, vec![chat.s("id")]);
@@ -350,6 +355,14 @@ fn proposal_answer_is_private_and_idempotent() -> Result<()> {
         db.call("bot.save", &json!({"fromOffer":p,"name":"Hana"}))
             .is_err()
     );
+    let snapshot=db.call("snapshot",&lab.a)?;
+    let card=&snapshot["messages"][0]["card"]["botOffer"];
+    assert!(card.yes("dismissed") && card["answer"].is_null());
+    let create=json!({"fromOffer":{"botId":chat["bot"],"offerId":offer["offerId"]},
+        "name":"Hana","shared":false,"agent":"codex"});
+    let first=db.call("bot.save",&create)?;
+    assert_eq!(db.call("bot.save",&create)?["bot"],first["bot"]);
+    assert!(catalog::answer(db,&p,&mut fx).is_err());
     Ok(())
 }
 
@@ -511,5 +524,1015 @@ fn modes_defaults_and_http() -> Result<()> {
         mcp::resolve(db, &viewer)?["docs"]["headers"]["x-test"],
         "scoped"
     );
+    Ok(())
+}
+
+#[test]
+fn project_admission_and_environment() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let create = |name: &str| {
+        db.call(
+            "project.create",
+            &json!({"parent":db.root,"name":name,"kind":"folder"}),
+        )
+    };
+    for name in ["", "..", "one/two", "one\\two"] {
+        assert!(create(name).is_err());
+    }
+    let first = create("workspace")?;
+    let root = first["project"].s("root");
+    let again = create("workspace")?;
+    assert!(again.yes("existing"));
+    assert_eq!(first["project"]["id"], again["project"]["id"]);
+    let project = &again["project"];
+    assert!(
+        db.call(
+            "project.remove",
+            &json!({"root":root,"revision":1,"expectedEnvironment":"elsewhere"})
+        )
+        .is_err()
+    );
+    let bot = lab.a.s("bot");
+    let bind = |updates: V| {
+        db.call(
+            "bot.controls",
+            &json!({"bot":bot,"updates":updates,"revision":db.bot(bot)?["revision"]}),
+        )
+    };
+    bind(json!({"projectId":root}))?;
+    assert!(
+        db.call("project.remove", &json!({"root":root,"revision":1}))
+            .is_err()
+    );
+    let edit = |revision: i64, mut p: V| {
+        p["root"] = json!(root);
+        p["revision"] = json!(revision);
+        db.call("project.environment", &p)
+    };
+    assert!(edit(1, json!({"action":"write","changes":{"PATH":"/bad"}})).is_err());
+    assert!(
+        edit(
+            1,
+            json!({"action":"write","changes":{"HERDR_BOTS_HOME":"/bad"}})
+        )
+        .is_err()
+    );
+    assert!(
+        call_local(
+            db,
+            "project.environment",
+            json!({"root":root,"revision":1,"action":"list"}),
+            Some("session")
+        )
+        .is_err()
+    );
+    let v = edit(
+        1,
+        json!({"action":"write","changes":{"ALPHA":"ordinary-private-1","BETA":"old"}}),
+    )?;
+    assert_eq!(v["project"]["revision"], 2);
+    assert!(!v["project"].to_string().contains("ordinary-private-1"));
+    assert!(
+        !db.call("project.list", &json!({}))?
+            .to_string()
+            .contains("ordinary-private-1")
+    );
+    assert!(edit(1, json!({"action":"write","changes":{"BETA":"stale"}})).is_err());
+    edit(2, json!({"action":"write","changes":{"BETA":"new"}}))?;
+    let v = edit(
+        3,
+        json!({"action":"undo","expected":{"ALPHA":"ordinary-private-1","BETA":"old"},"changes":{"ALPHA":null,"BETA":null}}),
+    )?;
+    assert_eq!(v["envVars"], json!({"BETA":"new"}));
+    edit(4, json!({"action":"declare","name":"DEMO"}))?;
+    assert!(edit(5, json!({"action":"declare","name":"DEMO"})).is_err());
+    assert!(edit(5, json!({"action":"bind","name":"DEMO","hostEnv":" "})).is_err());
+    let missing = format!("TEST_MISSING_{}", uid());
+    let report = edit(
+        5,
+        json!({"action":"bind","name":"DEMO","hostEnv":format!("  {missing}  ")}),
+    )?;
+    assert_eq!(report["secrets"][0]["hostEnv"], missing);
+    assert_eq!(report["secrets"][0]["status"], "resolution-failed");
+    assert!(!report.yes("ready"));
+    assert!(bind(json!({"projectSecretGrants":["UNDECLARED"]})).is_err());
+    let granted = bind(json!({"projectSecretGrants":["DEMO"]}))?;
+    assert_eq!(granted["projectSecretGrants"], json!(["DEMO"]));
+    let home = db.chat(lab.a.s("chat"))?;
+    let plan = projects::environment::session(db, &db.bot(bot)?, &home)?;
+    assert_eq!(plan["set"], json!({"BETA":"new"}));
+    let mut command = std::process::Command::new("unused");
+    command.env("DEMO", "private").env(&missing, "private");
+    projects::environment::apply_session(&mut command, &plan);
+    for key in ["DEMO", missing.as_str()] {
+        assert!(command.get_envs().any(|(k, v)| k == key && v.is_none()));
+    }
+    assert!(
+        command
+            .get_envs()
+            .any(|(k, v)| k == "BETA" && v.is_some_and(|s| s == "new"))
+    );
+    let reopened = Store::open(&db.root)?;
+    let settings = reopened.call(
+        "project.environment",
+        &json!({"root":root,"revision":6,"action":"list"}),
+    )?;
+    assert_eq!(settings["envVars"], json!({"BETA":"new"}));
+    assert_eq!(settings["secrets"], report["secrets"]);
+    drop(reopened);
+    let save = db.call(
+        "project.save",
+        &json!({"root":root,"members":project["members"],"name":"changed","revision":6,"icon":"A"}),
+    )?;
+    assert_eq!(save["id"], project["id"]);
+    assert_eq!(save["members"][0]["id"], project["members"][0]["id"]);
+    assert_eq!(
+        edit(7, json!({"action":"list"}))?["envVars"],
+        json!({"BETA":"new"})
+    );
+    edit(7, json!({"action":"remove","name":"DEMO"}))?;
+    assert_eq!(db.profile(db.bot(bot)?)?["projectSecretGrants"], json!([]));
+    bind(json!({"projectId":null}))?;
+    db.call("project.remove", &json!({"root":root,"revision":8}))?;
+    assert!(Path::new(root).is_dir());
+    let fresh = db.call("project.register", &json!({"root":root}))?;
+    assert_ne!(fresh["project"]["id"], project["id"]);
+    assert_eq!(
+        projects::registered_path(db, fresh["project"].s("id"))?,
+        Some(PathBuf::from(root))
+    );
+    let stale = json!({"root":root,"revision":1,"expectedProject":project["id"]});
+    assert!(db.call("project.remove", &stale).is_err());
+    assert!(edit(1, json!({"action":"list","expectedProject":project["id"]})).is_err());
+    assert!(
+        db.call(
+            "bot.controls",
+            &json!({"bot":bot,"revision":db.bot(bot)?["revision"],
+        "updates":{"projectId":root},"expectedProject":project["id"]})
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn project_folder_selection_and_includes() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let root = db.root.join("group");
+    let first = root.join("alpha");
+    let second = root.join("beta");
+    for path in [&first, &second] {
+        fs::create_dir_all(path)?;
+        workers::git(path, &["init", "-q"])?;
+        workers::git(
+            path,
+            &[
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "commit.gpgSign=false",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "initial",
+            ],
+        )?;
+    }
+    fs::write(
+        second.join("orca.yaml"),
+        "worktree:\n  include:\n    - inside.txt\n    - escape.txt\n    - ../outside\n    - .git/HEAD\n",
+    )?;
+    fs::write(db.root.join("outside"), "not included")?;
+    fs::create_dir(root.join("notes"))?;
+    fs::write(root.join("notes/live.txt"), "shared")?;
+    std::os::unix::fs::symlink(db.root.join("outside"), root.join("root-link"))?;
+    fs::write(second.join("inside.txt"), "inside")?;
+    std::os::unix::fs::symlink(db.root.join("outside"), second.join("escape.txt"))?;
+    let scan = db.call("project.inspect", &json!({"root":root}))?;
+    assert_eq!(scan["nested"], json!([first, second]));
+    let registered = db.call(
+        "project.register",
+        &json!({"root":root,"nested":[first,second,first]}),
+    )?;
+    assert_eq!(
+        registered["project"]["members"].as_array().unwrap().len(),
+        3
+    );
+    let create = |members: V| {
+        db.call(
+            "project.task",
+            &json!({"root":root,"revision":1,"branch":"selected","members":members}),
+        )
+    };
+    for members in [
+        json!([]),
+        json!([{"path":first}]),
+        json!([{"path":root,"live":true}]),
+        json!([{"path":root,"live":true},{"path":second},{"path":second}]),
+    ] {
+        assert!(create(members).is_err());
+    }
+    let task = create(json!([{"path":root,"live":true},{"path":second}]))?;
+    let workspace = Path::new(task.s("path"));
+    assert!(!workspace.join("alpha").exists());
+    assert!(!workspace.join("group").exists());
+    assert!(!workspace.join("outside").exists());
+    assert!(!workspace.join("root-link").exists());
+    assert_eq!(task["linkedRootEntries"], json!(["notes/live.txt"]));
+    fs::write(workspace.join("notes/live.txt"), "updated")?;
+    assert_eq!(fs::read_to_string(root.join("notes/live.txt"))?, "updated");
+    assert!(!workspace.join("beta/escape.txt").exists());
+    assert_eq!(
+        fs::read_to_string(workspace.join("beta/inside.txt"))?,
+        "inside"
+    );
+    assert!(workspace.join(".pod-task-folder.json").is_file());
+    assert!(task["members"][0]["commit"].is_string());
+    fs::write(
+        second.join("orca.yaml"),
+        "worktree:\n  other:\n    include:\n      - inside.txt\n",
+    )?;
+    let another = |branch: &str| {
+        db.call("project.task",&json!({"root":root,"revision":1,"branch":branch,"members":[{"path":root,"live":true},{"path":second}]}))
+    };
+    let task = another("include")?;
+    assert!(!Path::new(task.s("path")).join("beta/inside.txt").exists());
+    let orphans = || -> Result<usize> { Ok(fs::read_dir(db.root.join("tasks"))?.count()) };
+    let before = orphans()?;
+    let fail = second.join(".git/hooks/post-checkout");
+    fs::create_dir_all(fail.parent().unwrap())?;
+    fs::write(&fail, "#!/bin/sh\nexit 1\n")?;
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&fail, fs::Permissions::from_mode(0o700))?;
+    workers::git(
+        &second,
+        &[
+            "config",
+            "core.hooksPath",
+            fail.parent().unwrap().to_str().unwrap(),
+        ],
+    )?;
+    assert!(another("failed-checkout").is_err());
+    fs::remove_file(fail)?;
+    assert_eq!(orphans()?, before);
+    assert!(
+        workers::git(
+            &second,
+            &["rev-parse", "--verify", "refs/heads/failed-checkout"]
+        )
+        .is_err()
+    );
+    db.conn.execute_batch("CREATE TEMP TABLE invalid_task(key INTEGER PRIMARY KEY);
+        CREATE TEMP TABLE task_commit(key INTEGER REFERENCES invalid_task(key) DEFERRABLE INITIALLY DEFERRED);
+        CREATE TEMP TRIGGER reject_commit AFTER INSERT ON task_folders BEGIN INSERT INTO task_commit VALUES(1); END;")?;
+    let failed = another("failed-commit").unwrap_err();
+    assert!(failed.to_string().contains("FOREIGN KEY"), "{failed:#}");
+    db.conn.execute_batch("DROP TRIGGER reject_commit")?;
+    assert_eq!(orphans()?, before);
+    assert!(!db.has(
+        "SELECT 1 FROM task_folders WHERE branch='failed-commit'",
+        []
+    )?);
+    assert!(
+        workers::git(
+            &second,
+            &["rev-parse", "--verify", "refs/heads/failed-commit"]
+        )
+        .is_err()
+    );
+    assert!(workers::git(&second, &["rev-parse", "--verify", "refs/heads/selected"]).is_ok());
+    assert!(create(json!([{"path":root,"live":true},{"path":second}])).is_err());
+    let docs = root.join("docs");
+    let nested = docs.join("excluded");
+    fs::create_dir_all(&nested)?;
+    workers::git(&nested, &["init", "-q"])?;
+    let spec=db.call("project.save",&json!({"root":root,"revision":1,"members":[{"path":root},{"path":first},{"path":docs},{"path":nested}]}))?;
+    let error=db.call("project.task",&json!({"root":root,"revision":spec["revision"],"branch":"overlap","members":[{"path":root,"live":true},{"path":first},{"path":docs,"live":true}]})).unwrap_err();
+    assert!(error.to_string().contains("excluded"));
+    assert_eq!(orphans()?, before);
+    Ok(())
+}
+
+#[test]
+fn project_work_generations_and_forget() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let parent = lab.a.s("chat");
+    let bot = lab.a.s("bot");
+    let post = lab.post(&db.chat(parent)?, "request")?;
+    let item = lab
+        .work(
+            "item.add",
+            json!({"chat":parent,"title":"Task"}),
+            &mut Effects::default(),
+        )?
+        .n("item");
+    let worker = db.new_chat(
+        &db.bot(bot)?,
+        "worker",
+        "worker",
+        &json!({"parent":parent,"item":item}),
+    )?;
+    let dispatch = |state: &str, stamp: i64| -> Result<i64> {
+        db.exec(
+            "INSERT INTO dispatches(item,worker,parent,origin,state,created)
+            VALUES(?,?,?,?,?,?)",
+            params![item, worker, parent, post["id"], state, stamp],
+        )?;
+        Ok(db.conn.last_insert_rowid())
+    };
+    let first = dispatch("reported", 1000)?;
+    let last = dispatch("running", 2000)?;
+    db.exec("UPDATE dispatches SET pull_request=?,branch='old' WHERE id=?",params![
+        json!({"repo":"example/project","branch":"old","number":52,"state":"draft","draft":true}),first])?;
+    assert_eq!(
+        chats::related_pull_requests(db, &db.chat(parent)?, 8)?[0]["number"],
+        52
+    );
+    assert!(chats::related_pull_requests(db, &db.chat(lab.b.s("chat"))?, 8)?.is_empty());
+    assert!(chats::related_pull_requests(db, &db.chat(parent)?, 0)?.is_empty());
+    db.exec(
+        "UPDATE dispatches SET pull_request=NULL WHERE id=?",
+        [first],
+    )?;
+    let list =
+        |active: bool| call_owner(db, "bots.work.list", json!({"botId":bot,"active":active}));
+    let work = list(false)?;
+    assert_eq!(work["items"][0]["id"], last.to_string());
+    assert!(work["items"][0].yes("current"));
+    assert!(!work["items"][1].yes("current"));
+    assert_eq!(work["items"][1]["id"], first.to_string());
+    assert_eq!(list(true)?["items"].as_array().unwrap().len(), 1);
+    db.exec("UPDATE dispatches SET state='stopped' WHERE id=?", [last])?;
+    for _ in 0..2 {
+        let rows = list(false)?;
+        assert_eq!(rows["items"].as_array().unwrap().len(), 1);
+        assert!(!rows["items"][0].yes("current"));
+    }
+    assert!(
+        call_owner(
+            db,
+            "bots.work.list",
+            json!({"callerSessionId":parent,"botId":lab.b["bot"]})
+        )
+        .is_err()
+    );
+    assert!(!call_owner(db, "bots.work.forget", json!({}))?.yes("forgotten"));
+    let forget = || call_owner(db, "bots.work.forget", json!({"callerSessionId":parent}));
+    assert!(forget()?.yes("forgotten"));
+    assert!(!forget()?.yes("forgotten"));
+    assert_eq!(list(false)?["items"], json!([]));
+    assert!(db.has(
+        "SELECT 1 FROM dispatches WHERE state='reported' AND id=?",
+        [first]
+    )?);
+    let reopened = Store::open(&db.root)?;
+    assert_eq!(chats::work(&reopened, bot, false)?["items"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn project_space_transfer_rollback() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let folder = db.root.with_extension("space");
+    fs::create_dir(&folder)?;
+    let result = (|| -> Result<()> {
+        let original = db.new_chat(
+            &db.bot(lab.a.s("bot"))?,
+            "old",
+            "chat",
+            &json!({"cwd":folder}),
+        )?;
+        let first = original.as_str();
+        db.exec(
+            "INSERT INTO workspaces(chat,folder,goal,created,space) VALUES(?,?,'',100,'space1')",
+            params![first, folder],
+        )?;
+        let body = json!({"bot":lab.b["bot"],"folder":folder,"space":"space1","body":"do this",
+            "from":first,"fromStamp":100,
+            "takeOver":{"workspace":{"name":"Space","id":"space1"},"agents":["codex"]}});
+        let take = |args: &V| {
+            db.tx(true, || {
+                rooms::change(db, "chat.take", args, &mut Effects::default())
+            })
+        };
+        let mut stale = body.clone();
+        stale["fromStamp"] = json!(99);
+        assert!(take(&stale).is_err());
+        stale = body.clone();
+        stale["takeOver"]["workspace"]["id"] = json!("changed");
+        assert!(take(&stale).is_err());
+        let queued = db.add(first, "owner", "unfinished", true, &V::Null)?;
+        assert!(take(&body).is_err());
+        db.exec("UPDATE messages SET delivery='sent' WHERE id=?", [queued])?;
+        let moved = take(&body)?;
+        let recipient = moved.s("chat");
+        assert!(db.has(
+            "SELECT 1 FROM takeover_notes WHERE message=? AND has_goal=1",
+            [moved.n("handoff")]
+        )?);
+        workspace::settle(db, &moved, false)?;
+        assert!(!db.has("SELECT 1 FROM chats WHERE id=?", [recipient])?);
+        assert!(db.has(
+            "SELECT 1 FROM workspaces WHERE chat=? AND space='space1' AND created=100",
+            [first]
+        )?);
+        let accepted = take(&body)?;
+        workspace::settle(db, &accepted, true)?;
+        workspace::settle(db, &moved, false)?;
+        assert!(db.has(
+            "SELECT 1 FROM workspaces WHERE chat=? AND previous IS NULL",
+            [accepted.s("chat")]
+        )?);
+        Ok(())
+    })();
+    fs::remove_dir(folder)?;
+    result
+}
+
+#[test]
+fn project_mcp_scoped_switches() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let root = db.root.join("folder");
+    fs::create_dir(&root)?;
+    let registered = db.call("project.register", &json!({"root":root}))?;
+    let project = &registered["project"];
+    let bot = lab.a.s("bot");
+    db.exec(
+        "UPDATE bots SET project=?,host_mcp=1 WHERE id=?",
+        params![root, bot],
+    )?;
+    let mut host = json!({"project":root,"servers":{"docs":{"url":"https://example.invalid/v1","headers":[{"key":"Authorization","value":"project-marker"}]}}});
+    host["confirm"] = db.call("host.tools", &host)?["confirm"].clone();
+    db.call("host.tools", &host)?;
+    let before = db.bot(bot)?.n("tool_epoch");
+    let mut request = json!({"action":"list","root":root,"revision":project["revision"],"expectedProject":project["id"]});
+    let list = db.call("project.mcp", &request)?;
+    assert!(!list.to_string().contains("project-marker"));
+    assert_eq!(list["servers"][0]["detail"], "example.invalid");
+    assert_eq!(list["affected"][0]["id"], bot);
+    request["version"] = list["version"].clone();
+    request["action"] = json!("switch");
+    request["name"] = json!("docs");
+    request["enabled"] = json!(false);
+    let updated = db.call("project.mcp", &request)?;
+    assert_eq!(updated["servers"][0]["enabled"], false);
+    assert_eq!(db.bot(bot)?.n("tool_epoch"), before + 1);
+    assert!(db.call("project.mcp", &request).is_err());
+    assert_eq!(mcp::resolve(db, &db.bot(bot)?)?["docs"]["enabled"], false);
+    assert!(mcp::resolve(db, &db.bot(lab.b.s("bot"))?)?["docs"].is_null());
+    assert!(call_local(db, "project.mcp", request, Some("session")).is_err());
+    Ok(())
+}
+
+#[cfg(unix)]
+fn project_fixture_git(repo: &Path) -> Result<()> {
+    workers::git(repo, &["init", "-q"])?;
+    workers::git(
+        repo,
+        &[
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgSign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "start",
+        ],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn project_skill_filter_survives_relink() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let bot = lab.a.s("bot");
+    let root = db.root.join("workspace");
+    let source = db.root.join("source");
+    fs::create_dir(&root)?;
+    let skill = source.join(".agents/skills/data");
+    fs::create_dir_all(&skill)?;
+    fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: data\ndescription: sample\n---\n",
+    )?;
+    let spec = db.call(
+        "project.save",
+        &json!({"root":root,"members":[{"path":root}],"revision":0,
+        "config":{"disabledSkills":{"data":true}}}),
+    )?;
+    let update = |updates: V| {
+        db.call(
+            "bot.controls",
+            &json!({"bot":bot,"revision":db.bot(bot)?["revision"],"updates":updates}),
+        )
+    };
+    let linked = Path::new(db.bot(bot)?.s("home")).join("skills/data/SKILL.md");
+    update(json!({"skillProjects":[source]}))?;
+    assert!(linked.is_file());
+    update(json!({"projectId":spec["id"]}))?;
+    assert!(!linked.is_file());
+    assert!(call_owner(db, "bots.skillProjects.scan", json!({"botId":bot})).is_err());
+    let scan = call_owner(
+        db,
+        "bots.skillProjects.scan",
+        json!({"botId":bot,"projects":[]}),
+    )?;
+    assert_eq!(scan["projects"][0]["folder"], json!(root));
+    assert_eq!(scan["projects"][1]["folder"], json!(source));
+    assert_eq!(scan["projects"][1]["skills"], json!([]));
+    update(json!({"projectId":null}))?;
+    assert!(linked.is_file());
+    #[cfg(unix)]
+    {
+        let root = db.root.join("parent");
+        let nested = root.join("nested");
+        fs::create_dir_all(&nested)?;
+        for repo in [&root, &nested] {
+            project_fixture_git(repo)?;
+        }
+        let skill = nested.join(".agents/skills/inside");
+        fs::create_dir_all(&skill)?;
+        fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: inside\ndescription: nested-only\n---\n",
+        )?;
+        let spec = db.call(
+            "project.save",
+            &json!({"root":root,"revision":0,"members":[{"path":root},{"path":nested}]}),
+        )?;
+        update(json!({"projectId":spec["id"],"skillProjects":[nested]}))?;
+        let current = db.bot(bot)?;
+        let home = Path::new(current.s("home"));
+        let personal = home.join("skills/manual");
+        fs::create_dir_all(&personal)?;
+        fs::write(
+            personal.join("SKILL.md"),
+            "---\nname: manual\ndescription: local-sample\n---\n",
+        )?;
+        let index = |chat: &str| {
+            context::skills(db, &current, &db.chat(chat)?, home, "codex")
+                .context("missing skill index")
+        };
+        let task = |name: &str, members: V| {
+            db.call(
+                "project.task",
+                &json!({"root":root,"revision":1,"bot":bot,"branch":name,"members":members}),
+            )
+        };
+        let one = task("root-only", json!([{"path":root}]))?;
+        let both = task("include-nested", json!([{"path":root},{"path":nested}]))?;
+        assert!(index(lab.a.s("chat"))?.contains("nested-only"));
+        assert!(!index(one.s("chat"))?.contains("nested-only"));
+        assert!(index(both.s("chat"))?.contains("nested-only"));
+        assert!(index(one.s("chat"))?.contains("local-sample"));
+        assert!(home.join("skills/inside/SKILL.md").is_file());
+        fs::create_dir_all(root.join(".agents/skills"))?;
+        std::os::unix::fs::symlink(&skill, root.join(".agents/skills/alias"))?;
+        assert!(!index(one.s("chat"))?.contains("nested-only"));
+        assert!(index(both.s("chat"))?.contains("nested-only"));
+    }
+    Ok(())
+}
+
+#[test]
+fn project_owner_guards_and_grants() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let id = lab.a.s("bot");
+    let make = |name: &str| -> Result<V> {
+        let root = db.root.join(name);
+        fs::create_dir(&root)?;
+        let spec = db.call("project.register", &json!({"root":root}))?;
+        db.call(
+            "project.environment",
+            &json!({"action":"declare","name":"DEMO","root":root,"revision":1}),
+        )?;
+        Ok(spec["project"].clone())
+    };
+    let a = make("left")?;
+    let b = make("right")?;
+    let origin = servers::identity(db)?;
+    let created = db.call(
+        "bot.save",
+        &json!({"name":"assigned","projectId":a["id"],"project":a["root"],
+        "expectedProject":a["id"],"profileCreate":true,"greet":false}),
+    )?;
+    assert_eq!(db.bot(created.s("bot"))?["project_id"], a["id"]);
+    assert_eq!(
+        catalog::listing(db, &json!({}), &created["bot"])?["bots"][0]["projectId"],
+        a["id"]
+    );
+    let update = |changes: V| {
+        call_owner(
+            db,
+            "bots.update",
+            json!({"botId":id,"expectedVersion":db.bot(id)?["revision"],"expectedRoot":db.root,"expectedEnvironment":origin,"updates":changes}),
+        )
+    };
+    update(json!({"projectId":a["id"],"project":a["root"]}))?;
+    assert_eq!(db.bot(id)?["project_id"], a["id"]);
+    let epoch = db.bot(id)?["tool_epoch"].clone();
+    update(json!({"projectSecretGrants":["DEMO"]}))?;
+    update(json!({"projectId":a["id"]}))?;
+    assert_eq!(db.bot(id)?["tool_epoch"], epoch);
+    let old = db.bot(id)?;
+    assert_eq!(
+        db.profile(old.clone())?["projectSecretGrants"],
+        json!(["DEMO"])
+    );
+    let other = Lab::new()?;
+    let duplicate = other.db.root.join("same-id");
+    fs::create_dir(&duplicate)?;
+    other.db.exec(
+        "INSERT INTO bots(id,name,home,face,color,folder,project,agent,model,created)
+        VALUES(?,'other',?,'A1','#b3dbf4','','','codex','',1)",
+        params![id, duplicate],
+    )?;
+    let before = other.db.bot(id)?;
+    other.db.new_chat(&before, "other", "home", &V::Null)?;
+    for updates in [
+        json!({"name":"wrong"}),
+        json!({"project":b["root"]}),
+        json!({"permissionMode":"ask"}),
+    ] {
+        assert!(
+            call_owner(
+                &other.db,
+                "bots.update",
+                json!({"botId":id,"expectedEnvironment":origin,"updates":updates})
+            )
+            .is_err()
+        );
+        assert!(
+            call_owner(
+                &other.db,
+                "bots.update",
+                json!({"botId":id,"expectedRoot":db.root,"updates":updates})
+            )
+            .is_err()
+        );
+    }
+    assert!(!duplicate.join("SOUL.md").exists());
+    for (key, bad) in [
+        ("expectedEnvironment", json!(servers::identity(&other.db)?)),
+        ("expectedRoot", json!(other.db.root)),
+        ("expectedVersion", json!(old.n("revision") - 1)),
+        ("expectedProject", a["id"].clone()),
+        ("expectedProject", json!(123)),
+    ] {
+        let mut args = json!({"botId":id,"updates":{"project":b["root"],"name":"rejected","permissionMode":"ask"}});
+        args[key] = bad;
+        assert!(call_owner(db, "bots.update", args).is_err());
+    }
+    for bad in [
+        json!({"projectId":b["id"],"project":a["root"]}),
+        json!({"projectId":false}),
+        json!({"project":[]}),
+        json!({"expectedVersion":old["revision"]}),
+        json!({"expectedProject":a["id"]}),
+        json!({"projectId":null,"project":b["root"]}),
+    ] {
+        assert!(update(bad).is_err());
+    }
+    assert_eq!(Store::open(&db.root)?.bot(id)?, old);
+    assert_eq!(Store::open(&other.db.root)?.bot(id)?, before);
+    update(json!({"project":b["root"]}))?;
+    let moved = Store::open(&db.root)?.bot(id)?;
+    assert_eq!(moved["project_id"], b["id"]);
+    assert_eq!(moved.n("tool_epoch"), old.n("tool_epoch") + 1);
+    assert_eq!(db.profile(moved)?["projectSecretGrants"], json!([]));
+    let grant = || {
+        owner_params(
+            db,
+            "bots.update",
+            json!({"botId":id,"updates":{"projectSecretGrants":[" DEMO "],"name":"unexpected"}}),
+        )
+    };
+    let change = |revision: i64, action: &str| {
+        db.call(
+            "project.environment",
+            &json!({"root":b["root"],
+        "expectedProject":b["id"],"revision":revision,"action":action,"name":"DEMO"}),
+        )
+    };
+    let before = db.bot(id)?;
+    let args = grant()?;
+    change(2, "remove")?;
+    assert!(db.call("bots.update", &args).is_err());
+    assert_eq!(db.bot(id)?, before);
+    change(3, "declare")?;
+    assert!(db.call("bots.update", &args).is_err());
+    assert_eq!(db.bot(id)?, before);
+    assert!(update(json!({"projectSecretGrants":[" DEMO ","DEMO"]})).is_err());
+    update(json!({"projectSecretGrants":[" DEMO "]}))?;
+    assert_eq!(
+        db.profile(db.bot(id)?)?["projectSecretGrants"],
+        json!(["DEMO"])
+    );
+    // Existing profiles may still carry a padded name.
+    db.exec("UPDATE bots SET preferences=json_set(preferences,'$.projectSecretGrants',json(?)) WHERE id=?",
+        params![json!([" DEMO "]),id])?;
+    change(4, "remove")?;
+    change(5, "declare")?;
+    let loaded = Store::open(&db.root)?;
+    assert_eq!(
+        loaded.profile(loaded.bot(id)?)?["projectSecretGrants"],
+        json!([])
+    );
+    update(json!({"projectSecretGrants":["DEMO"]}))?;
+    update(json!({"projectId":null}))?;
+    assert_eq!(db.profile(db.bot(id)?)?["projectSecretGrants"], json!([]));
+    assert!(db.bot(id)?["project_id"].is_null());
+    call_owner(
+        db,
+        "bots.update",
+        json!({"botId":id,"updates":{"name":"legacy"}}),
+    )?;
+    assert_eq!(db.bot(id)?["name"], "legacy");
+    Ok(())
+}
+
+#[test]
+fn project_registration_replacement_and_session() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let id = lab.a.s("bot");
+    let root = db.root.join("shared");
+    fs::create_dir(&root)?;
+    let legacy = json!({"name":"legacy","root":root,"revision":1,"members":[{"path":root,"git":false,"name":"shared"}]});
+    db.exec(
+        "INSERT INTO pod_projects(root,revision,data) VALUES(?,1,?)",
+        params![root, legacy],
+    )?;
+    let reopened = Store::open(&db.root)?;
+    let spec = projects::get(&reopened, root.to_str().unwrap())?;
+    assert!(spec["id"].is_string() && spec["members"][0]["id"].is_string());
+    assert_eq!(
+        projects::get(&Store::open(&db.root)?, root.to_str().unwrap())?,
+        spec
+    );
+    let assign = |project: V| {
+        db.call(
+            "bot.controls",
+            &json!({"bot":id,"revision":db.bot(id)?["revision"],"updates":{"projectId":project}}),
+        )
+    };
+    assign(spec["id"].clone())?;
+    db.exec("UPDATE bots SET host_mcp=1 WHERE id=?", [id])?;
+    let task=db.call("project.task",&json!({"root":root,"revision":1,"bot":id,"branch":"before","members":[{"path":root,"live":true}]}))?;
+    let old_chat = db.chat(task.s("chat"))?;
+    let direct = db.chat(&db.new_chat(&db.bot(id)?, "direct", "chat", &json!({"cwd":root}))?)?;
+    assert_eq!(
+        projects::chat_project(db, &db.bot(id)?, &direct)?.as_deref(),
+        root.to_str()
+    );
+    assert_eq!(db.call("project.list", &json!({}))?[0]["taskCount"], 1);
+    let host = |path: V, server: &str| -> Result<()> {
+        let mut cfg =
+            json!({"project":path,"servers":{"docs":{"url":format!("https://{server}.invalid/")}}});
+        cfg["confirm"] = db.call("host.tools", &cfg)?["confirm"].clone();
+        db.call("host.tools", &cfg)?;
+        Ok(())
+    };
+    host(V::Null, "common")?;
+    host(json!(root), "before")?;
+    let tools = |c: &V| mcp::for_chat(db, &db.bot(id)?, c);
+    assert_eq!(tools(&old_chat)?["docs"]["url"], "https://before.invalid/");
+    assign(V::Null)?;
+    assert_eq!(tools(&old_chat)?["docs"]["url"], "https://common.invalid/");
+    assert!(
+        db.call(
+            "project.remove",
+            &json!({"root":root,"revision":1,"expectedTaskCount":0})
+        )
+        .is_err()
+    );
+    db.call(
+        "project.remove",
+        &json!({"root":root,"revision":1,"expectedTaskCount":1}),
+    )?;
+    // A Space can still refer to this path after its project was removed.
+    db.exec(
+        "INSERT INTO settings(name,value) VALUES(?,?)",
+        params![
+            format!("host.mcp/{}", root.display()),
+            json!({"docs":{"url":"https://obsolete.invalid/"}})
+        ],
+    )?;
+    assign(json!(root))?;
+    assert_eq!(
+        tools(&db.chat(lab.a.s("chat"))?)?["docs"]["url"],
+        "https://common.invalid/"
+    );
+    assert!(host(json!(root), "denied").is_err());
+    let counts = || {
+        db.one("SELECT (SELECT count(*) FROM task_folders) AS folders,(SELECT count(*) FROM chats) AS chats",[])
+    };
+    let before = counts()?;
+    let disk_before = fs::read_dir(db.root.join("tasks"))?.count();
+    let blocked = db
+        .call(
+            "project.task",
+            &json!({"root":root,"revision":0,"bot":id,"branch":"orphan",
+        "members":[{"path":root,"live":true}]}),
+        )
+        .unwrap_err();
+    assert!(blocked.to_string().contains("再登録"));
+    assert_eq!(counts()?, before);
+    assert_eq!(fs::read_dir(db.root.join("tasks"))?.count(), disk_before);
+    #[cfg(unix)]
+    {
+        project_fixture_git(&root)?;
+        let blocked = db
+            .call(
+                "project.task",
+                &json!({"root":root,"revision":0,"bot":id,
+            "branch":"orphan","members":[{"path":root}]}),
+            )
+            .unwrap_err();
+        assert!(blocked.to_string().contains("再登録"));
+        assert_eq!(counts()?, before);
+        assert_eq!(fs::read_dir(db.root.join("tasks"))?.count(), disk_before);
+        assert!(workers::git(&root, &["rev-parse", "--verify", "refs/heads/orphan"]).is_err());
+    }
+    let fresh = db.root.join("first-use");
+    fs::create_dir(&fresh)?;
+    assign(json!(fresh))?;
+    host(json!(fresh), "fresh")?;
+    assert_eq!(
+        tools(&db.chat(lab.a.s("chat"))?)?["docs"]["url"],
+        "https://fresh.invalid/"
+    );
+    let valid = db.call(
+        "project.task",
+        &json!({"root":fresh,"revision":0,"bot":id,"branch":"first",
+        "members":[{"path":fresh,"live":true}]}),
+    )?;
+    assert_eq!(
+        projects::chat_project(db, &db.bot(id)?, &db.chat(valid.s("chat"))?)?.as_deref(),
+        fresh.to_str()
+    );
+    assign(V::Null)?;
+    let replacement = db.call("project.register", &json!({"root":root}))?["project"].clone();
+    assert_ne!(replacement["id"], spec["id"]);
+    assert_eq!(replacement["revision"], 1);
+    assert!(
+        db.call("project.remove", &json!({"root":root,"revision":1}))
+            .is_err()
+    );
+    assert!(db.call("project.save", &legacy).is_err());
+    assert!(
+        db.call(
+            "project.environment",
+            &json!({"root":root,"revision":1,"action":"write","changes":{"A":"B"}})
+        )
+        .is_err()
+    );
+    assign(replacement["id"].clone())?;
+    let owner = db.chat(lab.a.s("chat"))?;
+    assert_eq!(tools(&owner)?["docs"]["url"], "https://common.invalid/");
+    host(json!(root), "after")?;
+    assert_eq!(tools(&owner)?["docs"]["url"], "https://after.invalid/");
+    assert_eq!(tools(&direct)?["docs"]["url"], "https://common.invalid/");
+    assert_eq!(projects::chat_project(db, &db.bot(id)?, &direct)?, None);
+    let new_direct = db.chat(&db.new_chat(&db.bot(id)?, "new", "chat", &json!({"cwd":root}))?)?;
+    assert_eq!(tools(&new_direct)?["docs"]["url"], "https://after.invalid/");
+    for kind in ["chat", "worker"] {
+        let mut c = old_chat.clone();
+        c["kind"] = json!(kind);
+        assert_eq!(tools(&c)?["docs"]["url"], "https://common.invalid/");
+        assert!(projects::context(db, &db.bot(id)?, &c)?.is_empty());
+    }
+    assert!(
+        db.call(
+            "chat.new",
+            &json!({"bot":id,"task":task["id"],"title":"old"})
+        )
+        .is_err()
+    );
+    let list = db.call("project.list", &json!({}))?;
+    assert!(
+        list.as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["tasks"] == json!([]))
+    );
+    assert!(
+        Path::new(task.s("path"))
+            .join(".pod-task-folder.json")
+            .is_file()
+    );
+    Ok(())
+}
+
+#[test]
+fn project_other_environment_and_concurrent_undo() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let root = db.root.join("config");
+    fs::create_dir(&root)?;
+    let spec = db.call("project.register", &json!({"root":root}))?["project"].clone();
+    let edit = |rev: i64, mut args: V| {
+        args["root"] = json!(root);
+        args["expectedProject"] = spec["id"].clone();
+        args["revision"] = json!(rev);
+        db.call("project.environment", &args)
+    };
+    edit(1, json!({"action":"declare","name":"DEMO"}))?;
+    edit(
+        2,
+        json!({"action":"bind","name":"DEMO","hostEnv":"TEST_PRIVATE_BINDING"}),
+    )?;
+    edit(
+        3,
+        json!({"action":"write","changes":{"ONE":"one","TWO":"two"}}),
+    )?;
+    edit(4, json!({"action":"write","changes":{"TWO":"new"}}))?;
+    let out = edit(
+        4,
+        json!({"action":"undo","expected":{"ONE":"one","TWO":"two"},"changes":{"ONE":null,"TWO":null}}),
+    )?;
+    assert_eq!(out["envVars"], json!({"TWO":"new"}));
+    let plan =
+        projects::environment::session(db, &db.bot(lab.b.s("bot"))?, &db.chat(lab.b.s("chat"))?)?;
+    assert_eq!(plan["remove"], json!(["TEST_PRIVATE_BINDING"]));
+    assert_eq!(plan["set"], json!({}));
+    Ok(())
+}
+
+#[test]
+fn project_standalone_and_empty_members() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let root = db.root.join("legacy");
+    fs::create_dir(&root)?;
+    db.exec(
+        "INSERT INTO pod_projects(root,revision,data) VALUES(?,1,?)",
+        params![
+            root,
+            json!({"root":root,"revision":1,"name":"Legacy","members":[]})
+        ],
+    )?;
+    let other = Store::open(&db.root)?;
+    let folders = other.call("project.list", &json!({}))?;
+    assert_eq!(folders[0]["members"][0]["path"], json!(root));
+    assert!(folders[0]["members"][0]["id"].is_string());
+    let create = json!({"kind":"standalone","id":"my-record","displayName":"  Team  ","shortCode":"tp","members":[
+        {"id":"a","displayName":"A","repoId":"one","kind":"git"},
+        {"id":"b","displayName":"B","repoId":" one ","kind":"folder"},
+        {"id":"c","displayName":"C","repoId":"two","kind":"git"}
+    ]});
+    let args = json!({"kind":"standalone"});
+    let result = call_owner(db, "project.create", create.clone())?;
+    assert_eq!(result["project"]["sourceRepoIds"], json!(["one", "two"]));
+    assert_eq!(result["project"]["displayName"], "Team");
+    assert_eq!(result["project"]["shortCode"], "TP");
+    assert!(call_owner(db, "project.create", create.clone()).is_err());
+    assert!(
+        call_owner(
+            db,
+            "project.create",
+            json!({"kind":"standalone","displayName":" "})
+        )
+        .is_err()
+    );
+    assert!(call_local(db, "project.create", create, Some("session")).is_err());
+    assert_eq!(db.call("project.list", &json!({}))?, folders);
+    assert_eq!(
+        Store::open(&db.root)?.call("project.list", &args)?,
+        json!([result["project"]])
+    );
+    assert!(
+        call_owner(
+            db,
+            "project.remove",
+            json!({"kind":"standalone","projectId":folders[0]["id"]})
+        )
+        .is_err()
+    );
+    let remove = json!({"kind":"standalone","projectId":"my-record"});
+    assert!(call_owner(db, "project.remove", remove.clone())?.yes("removed"));
+    assert!(!call_owner(db, "project.remove", remove)?.yes("removed"));
+    assert_eq!(
+        Store::open(&db.root)?.call("project.list", &args)?,
+        json!([])
+    );
+    assert_eq!(db.call("project.list", &json!({}))?, folders);
     Ok(())
 }

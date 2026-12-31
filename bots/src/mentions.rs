@@ -106,6 +106,15 @@ pub fn command(text: &str) -> Option<String> {
     Some(after.trim().to_owned())
 }
 
+pub(super) fn strip_markers(body:&str, count:usize)->std::borrow::Cow<'_,str>{
+    static MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[Image #(\d+)\]").unwrap());
+    if count==0{return std::borrow::Cow::Borrowed(body);}
+    MARKER.replace_all(body,|c:&regex::Captures<'_>|{
+        if c[1].parse::<usize>().is_ok_and(|n|n>0 && n<=count){" ".repeat(c[0].len())}
+        else {c[0].to_owned()}
+    })
+}
+
 pub fn reach(body: &str, seats: &[V], reply: bool, images: bool, default: bool) -> Result<Reach> {
     let mut out = Reach::default();
     let plain = prose(body, reply);

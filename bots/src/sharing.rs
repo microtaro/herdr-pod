@@ -404,3 +404,9 @@ pub(super) fn review(_db: &Store, p: &V, preview: &V, time: i64) -> Result<V> {
         "bot":preview["manifest"],"files":list,"flags":warnings,"leftOut":preview["notIncluded"].as_array().cloned().unwrap_or_default(),"avatarDataUrl":avatar}),
     )
 }
+
+// Keep the import command and the share preview on the same line scanner.
+pub(super) fn secret_lines(text: &str) -> std::collections::BTreeSet<usize> {
+    scan::flags(text).iter().filter(|entry| entry["kind"] == "secret")
+        .map(|entry| entry.n("line") as usize).collect()
+}

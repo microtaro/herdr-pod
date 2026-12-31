@@ -10,7 +10,8 @@ static SKIP: LazyLock<Regex> =
 static DATE_IN_WORDS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}：").unwrap());
 static LINE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:[-*]\s+)?(?:(\d{4}-\d{2}-\d{2})(?:\s*[:：–—-]\s*|\s+))?(.*)$").unwrap()
+    Regex::new(r"^(?:[-*]\s+)?(?:([0-9]{4}-[0-9]{2}-[0-9]{2})(?:\s*[:：–—-]\s*|\s+))?(.*)$")
+        .unwrap()
 });
 
 pub fn openers(lines: &[String]) -> Vec<Option<usize>> {
@@ -137,25 +138,27 @@ fn edit(prev: &str, f: &V, new: &str) -> String {
     }
     memorylog::apply_edit(prev, &lines.join(nl))
 }
+// Resolve the same single fact on disk and in the active turn's record.
+pub(super) fn forget_key(request: &str) -> String {
+    let request = request.trim();
+    let wanted = request
+        .strip_prefix(['-', '*'])
+        .filter(|s| s.starts_with(char::is_whitespace))
+        .map_or(request, str::trim_start);
+    if wanted.contains(['\r', '\n', '\u{2028}', '\u{2029}']) {
+        return String::new();
+    }
+    facts(&format!("- {wanted}"))
+        .first()
+        .map(|f| memorylog::key(f.s("text")))
+        .unwrap_or_default()
+}
+
 // Use the same dated entries and line/source checks for edits in a
 // settings draft as for immediate owner actions in the records view.
 fn edited(prev: &str, rows: &[V], op: &str, p: &V) -> Result<Option<String>> {
     let next = if op == "memory.forget" {
-        let request = p.field("fact", 6000)?.trim();
-        // A single request names one fact. A pasted block must not
-        // accidentally delete the fact on the first line of that block.
-        let wanted = request
-            .strip_prefix(['-', '*'])
-            .filter(|s| s.starts_with(char::is_whitespace))
-            .map_or(request, str::trim_start);
-        let key = if wanted.contains(['\r', '\n', '\u{2028}', '\u{2029}']) {
-            String::new()
-        } else {
-            facts(&format!("- {wanted}"))
-                .first()
-                .map(|f| memorylog::key(f.s("text")))
-                .unwrap_or_default()
-        };
+        let key = forget_key(p.field("fact", 6000)?);
         if key.is_empty() {
             prev.to_string()
         } else {
@@ -163,6 +166,11 @@ fn edited(prev: &str, rows: &[V], op: &str, p: &V) -> Result<Option<String>> {
         }
     } else {
         let new = single(p.field("text", 6000)?);
+        ensure!(
+            !new.trim_matches([' ', '-', '*', ':', '：', '–', '—'])
+                .is_empty(),
+            "記憶する内容を指定してください"
+        );
         if p["fact"].is_string() {
             let matches_line = |r: &&V| p["line"].is_null() || p["line"] == r["line"];
             if let Some(f) = rows
@@ -214,7 +222,6 @@ fn edited(prev: &str, rows: &[V], op: &str, p: &V) -> Result<Option<String>> {
 
 pub fn draft(db: &Store, p: &V) -> Result<V> {
     let prev = p["body"].as_str().context("記憶を確認してください")?;
-    ensure!(prev.len() <= 48000, "記憶は 48 KB 以内で入力してください");
     let action = p.s("action");
     let next = match action {
         "parse" => prev.to_string(),
@@ -239,29 +246,43 @@ pub fn draft(db: &Store, p: &V) -> Result<V> {
         }
         _ => bail!("記憶の操作を確認してください"),
     };
-    ensure!(next.len() <= 48000, "記憶は 48 KB 以内で入力してください");
+    ensure!(
+        next.len() <= 48000.max(prev.len()),
+        "記憶は現在の長さか 48 KB の範囲で入力してください"
+    );
     Ok(json!({"body":next,"facts":facts(&next)}))
 }
 
 // Editor operations never submit the rest of the profile. Validate the same
 // version for explicit whole-file saves and for individual fact changes.
 pub fn save_note(db: &Store, p: &V) -> Result<V> {
-    let b = db.bot(p.field("bot", 128)?)?;
+    if p["topic"].is_string() {
+        ensure!(
+            p.s("action") == "replace",
+            "トピックの操作を確認してください"
+        );
+        return memory_files::topic(db, p, true);
+    }
+    let mut b = db.bot(p.field("bot", 128)?)?;
+    homes::check(&b)?;
     let (key, name) = match p.s("file") {
         "SOUL.md" => ("role", "SOUL.md"),
         "MEMORY.md" => ("memory", "MEMORY.md"),
         _ => bail!("ボットの文書を選択してください"),
     };
     let version = format!("{key}Hash");
-    let path = Path::new(b.s("home"));
-    let prev = notes(path, false)?;
+    let prev = memory_files::document(db, p)?;
     ensure!(
-        p["expected"].is_string() && p["expected"] == prev[&version],
-        "{name} が更新されました。開き直してください"
+        p["expected"].is_string() && p["expected"] == prev["hash"],
+        memory_files::Changed
     );
     if p.s("action") == "replace" {
         let text = p["body"].as_str().context("文書を確認してください")?;
+        b[&version] = p["expected"].clone();
         db.update_note(&b, name, text)?;
+        return Ok(
+            json!({"body":text,"hash":hash(text),"facts":if key=="memory"{facts(text)}else{vec![]}}),
+        );
     } else {
         ensure!(key == "memory", "対象は MEMORY.md のみです");
         let op = match p.s("action") {
@@ -283,20 +304,38 @@ pub fn save_note(db: &Store, p: &V) -> Result<V> {
         let r = change(db, op, &args)?;
         ensure!(!r.yes("alreadyInMemory"), "すでに記憶されています");
     }
-    let current = notes(path, false)?;
-    let rows = if key == "memory" {
-        facts(current.s(key))
-    } else {
-        vec![]
-    };
-    Ok(json!({"body":current[key],"hash":current[&version],"facts":rows}))
+    memory_files::document(db, p)
 }
 
 pub fn change(db: &Store, op: &str, p: &V) -> Result<V> {
     change_as(db, op, p, None)
 }
 pub fn change_as(db: &Store, op: &str, p: &V, source: Option<&str>) -> Result<V> {
-    let b = db.profile(db.bot(p.s("bot"))?)?;
+    for attempt in 1..=3 {
+        db.conn.execute_batch("SAVEPOINT edit_memory")?;
+        let result = change_once(db, op, p, source);
+        if result.is_err() {
+            db.conn.execute_batch("ROLLBACK TO edit_memory")?;
+        }
+        db.conn.execute_batch("RELEASE edit_memory")?;
+        if attempt == 3
+            || !result
+                .as_ref()
+                .is_err_and(|err| err.is::<memory_files::Changed>())
+        {
+            return result;
+        }
+    }
+    unreachable!()
+}
+
+fn change_once(db: &Store, op: &str, p: &V, source: Option<&str>) -> Result<V> {
+    let mut b = db.bot(p.field("bot", 128)?)?;
+    homes::check(&b)?;
+    let memory = memory_files::read(&Path::new(b.s("home")).join("MEMORY.md"))?.unwrap_or_default();
+    b["facts"] = json!(facts(&memory));
+    b["memoryHash"] = json!(hash(&memory));
+    b["memory"] = json!(memory);
     let prev = b.s("memory");
     if !p["memoryHash"].is_null() {
         ensure!(
@@ -307,10 +346,10 @@ pub fn change_as(db: &Store, op: &str, p: &V, source: Option<&str>) -> Result<V>
     let next = if op == "memory.undo" {
         memorylog::undo(db, &b, p.n("id"))?
     } else if op == "tidy.undo" {
-        let s = db.one("SELECT revision,id,state FROM suggestions WHERE bot=? AND kind='tidy' ORDER BY id DESC LIMIT 1", [b.s("id")])?;
+        let s = tidy::latest(db, b.s("id"))?;
         ensure!(
             s["revision"].is_i64() && s["revision"] == p["id"],
-            "最後の整理を選んでください"
+            "tidy_up_stale 最後の整理を選んでください"
         );
         if s["state"] == "undone" {
             prev.to_owned()
@@ -323,10 +362,13 @@ pub fn change_as(db: &Store, op: &str, p: &V, source: Option<&str>) -> Result<V>
             // Duplicate lines merged by the tidy-up can share a single fact key.
             // Keep exact formatting only for an untouched document.
             let next = if rev["after_hash"] == b["memoryHash"]
+                && rev.s("body") != memorylog::MASKED
+                && !look::sensitive(rev.s("body"))
                 && rev.yes("undoable")
                 && rev.n("created") >= now() - 90 * 86_400_000
                 && !db.has(
-                    "SELECT 1 FROM revisions WHERE bot=? AND file='MEMORY.md' AND id>?",
+                    "SELECT 1 FROM revisions WHERE bot=? AND file='MEMORY.md' AND id>?
+                     AND coalesce(json_extract(author,'$.kind'),'')!='kept'",
                     params![b["id"], id],
                 )? {
                 rev.s("body").to_owned()
@@ -353,7 +395,9 @@ pub fn change_as(db: &Store, op: &str, p: &V, source: Option<&str>) -> Result<V>
     } else {
         next
     };
-    if next == prev {
+    let forgotten =
+        next == prev && op == "memory.forget" && memorylog::forget_missing(db, &b, p.s("fact"))?;
+    if next == prev && !forgotten {
         return Ok(
             json!({"changed":false,"forgot":false,"undone":false,"tidyUp":if op=="tidy.undo"{tidy::view(db,b.s("id"))?["tidyUp"].take()}else{V::Null}}),
         );
@@ -365,7 +409,9 @@ pub fn change_as(db: &Store, op: &str, p: &V, source: Option<&str>) -> Result<V>
     {
         return Ok(json!({"changed":false,"keptOut":true}));
     }
-    db.update_note(&b, "MEMORY.md", &next)?;
+    if !forgotten {
+        db.update_note(&b, "MEMORY.md", &next)?;
+    }
     let actor = if op.ends_with(".undo") {
         json!({"kind":"undo","of":p.n("id").to_string()})
     } else if p["callerSessionId"].is_string() {

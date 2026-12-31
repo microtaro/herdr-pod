@@ -106,6 +106,27 @@ pub fn check(b: &V) -> Result<()> {
     }
     Ok(())
 }
+
+pub(super) fn seed(home: &Path, name: &str) -> Result<()> {
+    let memory_dir = home.join("memory");
+    ensure!(!memory_dir.is_symlink(), "記憶の保存先を確認してください");
+    fs::create_dir_all(memory_dir)?;
+    let soul = starter(name);
+    for (file, text) in [("SOUL.md", soul.as_str()), ("MEMORY.md", memory::SEED)] {
+        let path = home.join(file);
+        let opened = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path);
+        match opened {
+            Ok(mut file) => file.write_all(text.as_bytes())?,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
 const SETUP_LINE: &str = " の役割、話し方、してはいけないことをここに記入します。";
 
 pub(super) fn starter(name: &str) -> String {

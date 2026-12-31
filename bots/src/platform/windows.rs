@@ -107,12 +107,22 @@ unsafe extern "system" {
     fn TerminateJobObject(job: RawHandle, status: u32) -> i32;
 }
 
-pub(super) fn check_file(file: &fs::File, single_link: bool) -> Result<()> {
+fn file_info(file: &fs::File) -> Result<FileInfo> {
     let mut info = FileInfo::default();
     // Query the actual open file, not a second lookup by name.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return Err(io::Error::last_os_error().into());
     }
+    Ok(info)
+}
+
+pub(super) fn file_identity(file: &fs::File) -> Result<(u64, u64)> {
+    let info = file_info(file)?;
+    Ok((info.volume_serial.into(), (u64::from(info.index[0]) << 32) | u64::from(info.index[1])))
+}
+
+pub(super) fn check_file(file: &fs::File, single_link: bool) -> Result<()> {
+    let info = file_info(file)?;
     ensure!(
         info.attributes & 0x400 == 0 && (!single_link || info.links == 1),
         "リンクは使えません"

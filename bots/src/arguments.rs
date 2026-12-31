@@ -5,7 +5,7 @@ use super::*;
 
 // BotGroupSend uses z.string().uuid(). The UUID parser alone also accepts
 // compact, URN and braced spellings that the wire format does not accept.
-fn message_id(value: &str) -> bool {
+pub(crate) fn message_id(value: &str) -> bool {
     value.len() == 36
         && Uuid::parse_str(value).is_ok_and(|id| {
             matches!(id.as_u128(), 0 | u128::MAX)
@@ -105,6 +105,9 @@ pub(super) fn local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Resu
     if p.is_null() {
         p = json!({});
     }
+    if matches!(op,"orchestration.inbox"|"orchestration.check"|"orchestration.ask"|"orchestration.reply"|"orchestration.send"|"orchestration.requestShow"|"bots.request.outcome") {
+        rooms::verify_origin(db,&p)?;
+    }
     if let Some(o) = p.as_object_mut() {
         o.remove("_checkGeneration");
     }
@@ -125,6 +128,9 @@ pub(super) fn local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Resu
         && let Some(item) = p["item"].as_str()
     {
         p["item"] = json!(item.trim());
+    }
+    if p.s("item").starts_with("i_") && (op.starts_with("bots.items.") || op=="orchestration.send" && p["on"].is_null() && p["onClient"].is_null()) {
+        p["item"]=json!(items::resolve(db,p.s("item"))?);
     }
     // Orca serializes its opaque IDs as strings. SQLite sequence IDs in
     // this store are integers. Leave UUIDs, hashes, names and non-IDs alone.
@@ -173,6 +179,12 @@ pub(super) fn local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Resu
         p["id"] = json!(n);
     }
     if op.starts_with("bots.items.") {
+        rooms::verify_origin(db, &p)?;
+        ensure!(p.get("expectedVersion").is_none_or(|v|v.as_i64().is_some_and(|n|n>0)), "invalid_argument: 版は正整数です");
+        if let Some(revision)=p["expectedVersion"].as_i64() {
+            ensure!(db.has("SELECT 1 FROM items WHERE id=? AND revision=?",params![p["item"],revision])?,"item_changed: 最新の仕事を確認してください");
+        }
+        ensure!(p.get("caller").is_none(),"送信元には会話を指定してください");
         for k in [
             "seenEventId",
             "clearedThrough",
@@ -181,7 +193,10 @@ pub(super) fn local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Resu
             "before",
         ] {
             if let Some(s) = p[k].as_str().and_then(|s| s.strip_prefix('e')) {
+                ensure!(!s.is_empty() && s.bytes().all(|b|b.is_ascii_digit()),"履歴の番号を確認してください");
                 p[k] = json!(s.parse::<i64>()?);
+            } else if !p[k].is_null() {
+                ensure!(p[k].as_i64().is_some_and(|n|n>=0),"履歴の番号を確認してください");
             }
         }
         if let Some(chat_id) = p["chat"].as_str().and_then(|s| s.strip_prefix("chat:")) {
@@ -189,16 +204,21 @@ pub(super) fn local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Resu
         }
         if let Some(sender) = p["callerSessionId"].as_str() {
             let caller = db.chat(chat(db, sender)?.as_str().unwrap_or(""))?;
+            let reading=matches!(op,"bots.items.list"|"bots.items.show");
             ensure!(
-                caller["kind"] != "worker" && !caller.yes("closed"),
+                (reading || caller["kind"] != "worker") && !caller.yes("closed") && caller["bot"].is_string(),
                 "親の会話を選んでください"
             );
             ensure!(
-                p["botId"].is_null() || p["botId"] == caller["bot"],
+                op=="bots.items.list" && caller["kind"]!="worker" || p["botId"].is_null() || p["botId"] == caller["bot"],
                 "送信元の担当が違います"
             );
             p["caller"] = caller["id"].clone();
-            if !op.ends_with(".reassign") {
+            if caller["kind"]=="worker" {
+                p["workerItem"]=caller["item"].clone();
+                ensure!(p["workerItem"].is_i64() && (op=="bots.items.list" || p["item"]==p["workerItem"]),"別の担当の仕事です");
+            }
+            if !op.ends_with(".reassign") && !(op=="bots.items.list" && p["botId"].is_string()) {
                 p["bot"] = caller["bot"].clone();
             }
         }
@@ -246,25 +266,32 @@ pub(super) fn local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Resu
             if let Some(fields) = i.as_object_mut() {
                 for key in ["item", "othersLastEventId"] {
                     if let Some(V::String(s)) = fields.get(key) {
-                        let n = s
-                            .strip_prefix('e')
-                            .unwrap_or(s)
-                            .parse::<i64>()
-                            .context("仕事の番号と履歴を確認してください")?;
+                        let n = if key=="item" {
+                            items::resolve(db,s)?
+                        } else {
+                            let n=s.strip_prefix('e').unwrap_or(s);
+                            ensure!(!n.is_empty() && n.bytes().all(|b|b.is_ascii_digit()), "履歴を確認してください");
+                            n.parse::<i64>()?
+                        };
                         fields.insert(key.into(), json!(n));
                     }
                 }
             }
             if let Some(id) = i.as_str() {
-                *i = json!({"item":id.parse::<i64>().context("仕事の番号を確認してください")?});
+                *i = json!({"item":items::resolve(db,id)?});
             }
         }
+    }
+    if op == "bots.sendRunAgain" && (p.get("sessionId").is_some() || p.get("runId").is_some()) {
+        p.field("botId", 128)?;
+        p.field("sessionId", 256)?;
+        ensure!(!p["runId"].is_null(), "実行 ID を指定してください");
     }
     copy(&mut p, "botId", "bot")?;
     copy(&mut p, "chatId", "chat")?;
     copy(&mut p, "cursor", "before")?;
     copy(&mut p, "expectedVersion", "revision")?;
-    if op.starts_with("bots.") {
+    if op.starts_with("bots.") && op!="bots.suggest" {
         chats::input(db, op, &mut p)?;
     }
     if op.starts_with("bots.tools.") {
@@ -272,6 +299,18 @@ pub(super) fn local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Resu
     }
     if op.starts_with("bots.groups.") {
         copy(&mut p, "groupId", "room")?;
+        if matches!(op, "bots.groups.newThread" | "bots.groups.renameThread") && p.get("groupId").is_some() {
+            let group = p.field("groupId", 128)?;
+            ensure!(db.has("SELECT 1 FROM rooms WHERE id=? AND main IS NULL AND archived=0", [group])?,
+                "グループ本体を指定してください");
+            if op == "bots.groups.renameThread" {
+                let thread = p.field("threadId", 128)?;
+                ensure!(db.has("SELECT 1 FROM rooms WHERE id=? AND main=? AND archived=0", params![thread,group])?,
+                    "このグループのスレッドを指定してください");
+            } else {
+                ensure!(p["threadId"].is_null(), "グループ本体を指定してください");
+            }
+        }
         copy(&mut p, "beforeSequence", "before")?;
         copy(&mut p, "botIds", "members")?;
         if p["replyMode"].is_object() {
@@ -293,6 +332,8 @@ pub(super) fn local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Resu
             p["steer"] = json!(f == "steer");
         }
         if op == "bots.groups.send" && p["groupId"].is_string() {
+            ensure!(db.has("SELECT 1 FROM rooms WHERE id=? AND main IS NULL AND archived=0", [p.s("groupId")])?,
+                "グループ本体を指定してください");
             ensure!(
                 p.n("revision") > 0 && message_id(p.s("messageId")),
                 "版と UUID 形式の送信番号が必要です"
@@ -316,9 +357,10 @@ pub(super) fn local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Resu
             ensure!(p.n("revision") > 0, "版を指定してください");
         }
         if let Some(thread) = p["threadId"].as_str() {
+            ensure!(op != "bots.groups.update", "グループ本体を指定してください");
             ensure!(
                 db.has(
-                    "SELECT 1 FROM rooms WHERE id=? AND coalesce(main,id)=?",
+                    "SELECT 1 FROM rooms WHERE id=? AND main=? AND archived=0",
                     params![thread, p["room"]]
                 )?,
                 "別のグループの会話です"
@@ -339,6 +381,7 @@ pub(super) fn local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Resu
         jobs::normalize(db, op, &mut p)?;
         copy(&mut p, "name", "title")?;
         if let Some(rule) = p["rrule"].as_str() {
+            let rule=rule.trim();
             let recurring = rule.contains('=');
             let expr = if recurring {
                 rule.to_ascii_uppercase()
@@ -377,25 +420,62 @@ pub(super) fn local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Resu
                 );
             }
         }
-        let d = db.one(
+        let d = db.rows(
             "SELECT id FROM dispatches WHERE worker=? ORDER BY id DESC LIMIT 1",
             params![wid],
-        )?;
-        p["dispatch"] = d["id"].clone();
+        )?.pop();
+        if let Some(d)=d {
+            ensure!(p["dispatch"].is_null() || p["dispatch"]==d["id"],"担当の委任が変わりました");
+            p["dispatch"] = d["id"].clone();
+        } else {
+            ensure!(op!="orchestration.workerKeepOpen" && p["dispatch"].is_null(),"対象は Worker ではありません");
+            p["worker"]=wid;
+        }
     }
     if op == "orchestration.workerKeepOpen" {
         ensure!(p["keep"].is_boolean(), "開いたままにするか指定してください");
     }
+    if op.starts_with("orchestration.worker") {
+        rooms::verify_origin(db, &p)?;
+        ensure!(p["on"].is_null() && p["onClient"].is_null(),
+            "remote_owner_actions_unsupported: 実行中のホストで操作してください");
+        if op.starts_with("orchestration.workerDock") {
+            session(db, &mut p, "party")?;
+        }
+        if matches!(op, "orchestration.workerDockStop" | "orchestration.workerDockResult") {
+            p.field("chat", 128)?;
+            ensure!(p["dispatch"].is_i64(), "委任番号を指定してください");
+        }
+        if op == "orchestration.workerStop" && p["dispatch"].is_null() && p["worker"].is_string() {
+            p["dispatch"] = db.one("SELECT id FROM dispatches WHERE worker=? ORDER BY id DESC LIMIT 1",
+                params![p["worker"]])?["id"].clone();
+        }
+    }
     if op.starts_with("orchestration.worker") && p["dispatch"].is_number() {
+        let stopping=matches!(op,"orchestration.workerStop"|"orchestration.workerDockStop"|"orchestration.workerAbandon");
+        if stopping {
+            p["_explicitSettlement"]=json!(!p["settled"].is_null());
+        }
         let d = db.one(
             "SELECT id,worker,settled,parent FROM dispatches WHERE id=?",
             [p.n("dispatch")],
         )?;
+        if op.starts_with("orchestration.workerDock") && p["chat"].is_string() {
+            ensure!(p["chat"] == d["parent"], "別の会話の Worker です");
+        }
         if let Some(party) = p["party"].as_str() {
             ensure!(chat(db, party)? == d["parent"], "別の会話の Worker です");
             p["chat"] = d["parent"].clone();
         }
         for k in ["worker", "id", "settled"] {
+            // A client may be replaying a stop after the original mutation
+            // changed the row. Only a matching saved request may bypass a
+            // stale stamp; the write itself still checks it transactionally.
+            if k=="settled" && stopping && p[k].is_number() && p[k]!=d[k]
+                && let Some(key)=p["requestId"].as_str().or(p["retryRequest"].as_str())
+                && db.has("SELECT 1 FROM mutations WHERE request_id=? AND method=? AND (receipt IS NOT NULL OR EXISTS(SELECT 1 FROM settings WHERE name=?))",params![key,op,format!("worker.close/{}",store::hash(key))])? {
+                continue;
+            }
             ensure!(
                 p[k].is_null() || p[k] == d[k],
                 "Worker の状態が変わりました"
@@ -420,7 +500,13 @@ pub(super) fn local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Resu
                 p["target"] = chat(db, to)?;
             }
         }
-        "orchestration.inbox" | "orchestration.check" => mail::address(db, &mut p, "terminal")?,
+        "orchestration.inbox" | "orchestration.check" => {
+            if op=="orchestration.check" {
+                ensure!(!p.s("terminal").starts_with("dispatch:") && !p.s("terminal").starts_with("run:"),
+                    "受信する本人の端末と dispatch または run を別々に指定してください");
+            }
+            mail::address(db,&mut p,"terminal")?;
+        }
         "orchestration.workerDockAcknowledge" if !p["settlements"].is_null() => {
             session(db, &mut p, "party")?;
             p.field("chat", 128)?;
@@ -430,6 +516,27 @@ pub(super) fn local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Resu
         | "orchestration.workerDockSubscribe"
         | "orchestration.workerApprovalsSubscribe" => session(db, &mut p, "party")?,
         "bots.create" | "bots.update" => {
+            rooms::verify_origin(db, &p)?;
+            if op == "bots.update" && p.get("updates").is_none() && claim.is_none() {
+                // Earlier local note editors returned the entire profile. Never
+                // forward that snapshot to save_bot as a settings replacement.
+                let current = db.profile(db.bot(p.field("bot", 128)?)?)?;
+                ensure!(
+                    current.as_object().unwrap().iter().all(|(k, v)| match k.as_str() {
+                        "role" | "memory" => p[k].is_string(),
+                        _ => p.get(k) == Some(v),
+                    }) && p.as_object().unwrap().keys().all(|k| {
+                        current.get(k).is_some() || matches!(k.as_str(),
+                            "bot" | "botId" | "sharedNames" | "expectedRoot"
+                            | "expectedEnvironment" | "expectedVersion" | "expectedProject")
+                    }),
+                    "設定または記憶が更新されています。開き直してください"
+                );
+                p["updates"] = json!({"role":p["role"],"memory":p["memory"]});
+            }
+            if op == "bots.update" {
+                ensure!(p["updates"].is_object(), "変更する項目を指定してください");
+            }
             p = catalog::input(db, op, p)?;
         }
         "bots.avatar.upload" if p["png"].is_string() => {
@@ -488,14 +595,8 @@ pub(super) fn local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Resu
             copy(&mut p, "nextSessionId", "next")?;
         }
         "bots.groups.renameThread" => copy(&mut p, "title", "name")?,
-        "bots.import.plan" | "bots.import.done" if p["body"].is_null() => {
-            let k = if op.ends_with("plan") { "plan" } else { "done" };
-            session(db, &mut p, "callerSessionId")?;
-            let c = db.chat(p.field("chat", 128)?)?;
-            let card = local::import_card(k, &p[k], c.s("bot"))?;
-            p["body"] = card["text"].clone();
-            p["card"] = card;
-        }
+        "bots.import.plan" | "bots.import.done" =>
+            bail!("本人の実行中の会話から取り込みを依頼してください"),
         "bots.items.owner.reassign" | "bots.items.reassign"
             if !p["assignee"].is_null() || !p["to"].is_null() =>
         {
@@ -510,10 +611,14 @@ pub(super) fn local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Resu
             }
             let dest = if let Some(to) = p["to"].as_str() {
                 let to = to.trim();
+                let raw=to.to_ascii_lowercase();
+                ensure!(!["dispatch:","orca_session_id:","term_","structworker_","ctx_"].iter().any(|prefix|raw.starts_with(prefix)), "invalid_argument: Worker には引き継げません");
                 if to.eq_ignore_ascii_case("owner") {
                     V::Null
                 } else {
                     let key = to.strip_prefix("bot:").unwrap_or(to);
+                    let own = if key.eq_ignore_ascii_case("me") && p["caller"].is_string(){db.chat(p.s("caller"))?}else{V::Null};
+                    let key = own["bot"].as_str().unwrap_or(key);
                     db.one(
                         "SELECT id FROM bots WHERE archived=0 AND (id=?1 OR name=?1)",
                         [key],
@@ -552,7 +657,7 @@ pub(super) fn local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Resu
         }
         "bots.groups.update" if p["groupId"].is_string() => {
             let room = db.one("SELECT * FROM rooms WHERE id=?", [p.s("room")])?;
-            for key in ["name", "mode", "folder"] {
+            for key in ["name", "mode"] {
                 if p[key].is_null() {
                     p[key] = room[key].clone();
                 }
@@ -636,7 +741,7 @@ pub(super) fn local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Resu
                     "SELECT 1 FROM suggestions WHERE id=? AND bot=? AND kind='look'",
                     params![p["id"], p["bot"]]
                 )?,
-                "担当が異なる提案です"
+                "not_found"
             );
         }
         "bots.lookAround.set" => {
@@ -658,14 +763,15 @@ pub(super) fn local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Resu
         "bots.skillProjects.scan" => copy(&mut p, "repoIds", "projects")?,
         "bots.suggest" => {
             p.field("callerSessionId", 256)?;
-            session(db, &mut p, "callerSessionId")?;
-            let src=db.one("SELECT c.bot,m.id FROM chats c JOIN messages m ON c.id=m.chat WHERE c.id=? AND c.kind='home' AND m.delivery='running' AND m.purpose='look'",params![p["chat"]])?;
+            let src=look::source(db,p.s("callerSessionId"))?;
+            ensure!(p["chat"].is_null() || p["chat"]==src["chat"],"別の会話からは提案できません");
             ensure!(
                 (p["bot"].is_null() || p["bot"] == src["bot"])
                     && (p["source"].is_null() || p["source"] == src["id"]),
                 "提案の実行元を確認してください"
             );
             p["source"] = src["id"].clone();
+            p["chat"] = src["chat"].clone();
             p["bot"] = src["bot"].clone();
         }
         "bots.request.outcome" => {
@@ -692,7 +798,10 @@ pub(super) fn local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Resu
             mail::address(db, &mut p, "address")?
         }
         "orchestration.runShow" | "orchestration.runUse" => copy(&mut p, "id", "run")?,
-        "orchestration.runCreate" => copy(&mut p, "objective", "title")?,
+        "orchestration.runCreate" => {
+            if p["objective"].is_string() {p.field("from",300)?;}
+            copy(&mut p,"objective","title")?;
+        }
         "orchestration.coordinatorStart" if p["spec"].is_string() => {
             ensure!(
                 p["run"].is_null(),
@@ -701,6 +810,11 @@ pub(super) fn local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Resu
             p.field("spec", 16000)?;
         }
         "orchestration.gateCreate" => {
+            if !p["question"].is_null() {
+                ensure!(p["task"].is_i64(), "承認を求める仕事を指定してください");
+                p.field("question", 4000)?;
+                if p.s("options").trim().is_empty() { p["options"] = V::Null; }
+            }
             if let Some(raw) = p["options"].as_str() {
                 p["options"] = json!(
                     serde_json::from_str::<Vec<String>>(raw)
@@ -728,6 +842,7 @@ pub(super) fn local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Resu
         "orchestration.taskList" => session(db, &mut p, "callerTerminalHandle")?,
         "orchestration.taskCreate" => {
             session(db, &mut p, "callerTerminalHandle")?;
+            session(db, &mut p, "from")?;
             if p["chat"].is_null() && p["run"].is_number() {
                 p["chat"] =
                     db.one("SELECT chat FROM runs WHERE id=?", params![p["run"]])?["chat"].clone();
@@ -740,6 +855,10 @@ pub(super) fn local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Resu
         }
         "orchestration.taskUpdate" => {
             session(db, &mut p, "callerTerminalHandle")?;
+            session(db, &mut p, "from")?;
+            if p["callerTerminalHandle"].is_null() && p["chat"].is_string() {
+                p["callerTerminalHandle"] = p["chat"].clone();
+            }
             copy(&mut p, "id", "item")?;
             if p["note"].is_string() && p["item"].is_null() {
                 p["item"]=db.one("SELECT item FROM dispatches WHERE (worker=?1 OR recipient=?1) AND state='running' ORDER BY id DESC LIMIT 1",params![p["chat"]])?["item"].clone();
@@ -758,6 +877,34 @@ pub(super) fn local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Resu
             }
         }
         "orchestration.workerStart" => {
+            rooms::verify_origin(db, &p)?;
+            ensure!(p["run"].is_null() || p["run"].as_i64().is_some_and(|id| id>0),
+                "run_not_found: 正しい計画を指定してください");
+            // Keep the original owner item form separate from the RPC task form.
+            if !p["from"].is_null() || !p["spec"].is_null() || !p["task"].is_null() {
+                p.field("from", 300)?;
+                mail::address(db, &mut p, "from")?;
+                ensure!((p["task"].is_i64() && p["spec"].is_null())
+                    || (p["spec"].is_string() && p["task"].is_null()),
+                    "委任する仕事か依頼文の一方を指定してください");
+            }
+            if let Some(spec) = p["spec"].as_str() {
+                // Reserve four 16 KiB preamble chunks inside the slowest transport budget.
+                ensure!(!spec.trim().is_empty() && spec.len() <= 20_000 * 64 - 4 * 16_384,
+                    "依頼文が空か、起動時の入力上限を超えています");
+            }
+            for key in ["model", "effort"] {
+                if !p[key].is_null() {
+                    let value = p.field(key, 512)?;
+                    ensure!(value == value.trim() && !value.is_empty(),
+                        "{key} の前後に空白を含めないでください");
+                }
+            }
+            if !p["terminal"].is_null() { p.field("terminal", 300)?; }
+            if !p["worktree"].is_null() { p.field("worktree", 4096)?; }
+            if !p["retryOf"].is_null() { ensure!(p["retryOf"].is_i64(), "再試行の委任番号を確認してください"); }
+            ensure!(p["reuse"].is_null() && p["request"].is_null() && p["auto"].is_null()
+                && p["workerTask"].is_null(), "起動元の指定を確認してください");
             ensure!(
                 !p["spec"].is_string()
                     || p["item"].is_null() && p["task"].is_null() && p["retryOf"].is_null(),
@@ -787,10 +934,10 @@ pub(super) fn local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Resu
                     "SELECT chat,title,description FROM items WHERE id=?",
                     params![p["item"]],
                 )?;
-                if let Some(sender) = p["from"].as_str() {
-                    let sender = chat(db, sender)?;
-                    let source = db.chat(sender.as_str().unwrap_or(""))?;
-                    ensure!(sender==row["chat"]||source["kind"]=="worker"&&source["item"]==p["item"]||db.has("SELECT 1 FROM runs r JOIN items i ON i.run=r.id WHERE i.id=? AND r.chat=?",params![p["item"],sender])?,"別の会話の仕事です");
+                if p["from"].is_string() {
+                    let sender = &p["chat"];
+                    let source = db.chat(p.s("chat"))?;
+                    ensure!(source["kind"]=="worker"||db.has("SELECT 1 FROM items i LEFT JOIN runs r ON i.run=r.id WHERE i.id=? AND CASE WHEN i.run IS NULL THEN i.chat ELSE r.chat END=?",params![p["item"],sender])?,"別の会話の仕事です");
                 }
                 if p["title"].is_null() {
                     p["title"] = row["title"].clone();
@@ -806,14 +953,36 @@ pub(super) fn local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Resu
         }
         "orchestration.workerApprovalsUnsubscribe" => {
             copy(&mut p, "subscriptionId", "subscription")?;
+            if let Some(id) = p["subscription"].as_u64() {
+                p["subscription"] = json!(id.to_string());
+            }
             p.field("subscription", 150)?;
         }
-        "orchestration.reply" => copy(&mut p, "id", "message")?,
+        "orchestration.reply" => {
+            copy(&mut p, "id", "message")?;
+            mail::address(db,&mut p,"from")?;
+        }
         "orchestration.ask" | "orchestration.send" => {
             if op.ends_with("ask") {
                 copy(&mut p, "question", "body")?;
-            } else if p["from"].is_string() && p["to"].is_string() && p["chat"].is_string() {
-                p["destinationChat"] = p["chat"].take();
+                mail::address(db,&mut p,"from")?;
+            } else {
+                if p["from"].is_string() && p["to"].is_string() && p["chat"].is_string() {
+                    ensure!(p["destinationChat"].is_null(),"宛先の会話が重複しています");
+                    p["destinationChat"] = p["chat"].take();
+                }
+                if !p["on"].is_null() || !p["onClient"].is_null() {
+                    peer::messages::check_fields(&p)?;
+                } else if (!p["from"].is_null() || !p["to"].is_null())
+                    && !matches!(p.s("type"),"worker_done"|"heartbeat") {
+                    p.field("subject",1000).context("invalid_argument: 件名を指定してください")?;
+                }
+                for field in ["to","from","destinationChat","threadId","type","priority","forQuestion","delivery","on","onClient"] {
+                    if !p[field].is_null(){p.field(field,4096)?;}
+                }
+                ensure!(!p.s("to").starts_with("task:") && !p.s("target").starts_with("task:"),"invalid_argument: task は宛先にできません");
+                ensure!(p["destinationChat"].is_null() || p["item"].is_null(),"--item と --chat は併用できません");
+                if p["files"].is_array(){ensure!(p["files"].as_array().unwrap().len()<=30,"添付は30件までです");}
             }
             if p["to"].is_string() {
                 copy(&mut p, "to", "target")?;
@@ -830,6 +999,20 @@ pub(super) fn local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Resu
                 .map(|s| s.parse::<i64>())
                 .collect::<std::result::Result<Vec<_>, _>>()?
         );
+    }
+    if matches!(op, "orchestration.taskCreate" | "orchestration.workerStart") {
+        ensure!(p["parent"].is_null() || p["parent"].as_i64().is_some_and(|id| id>0),
+            "親の仕事番号を確認してください");
+        ensure!(p["deps"].is_null() || p["deps"].as_array().is_some_and(|a|
+            a.iter().all(|v| v.as_i64().is_some_and(|id| id>0))),
+            "先行の仕事番号を配列で指定してください");
+        ensure!(p["workerTask"].is_null() && p["_creator"].is_null() && p["_creatorDispatch"].is_null(),
+            "仕事の作成元は指定できません");
+    }
+    if matches!(op, "orchestration.runCreate" | "orchestration.runUse" | "orchestration.runCurrent" |
+        "orchestration.gateCreate" | "orchestration.gateResolve" | "orchestration.dispatch" |
+        "orchestration.brief" | "orchestration.send" | "orchestration.requestShow" | "orchestration.workerAbandon") {
+        mail::address(db, &mut p, "from")?;
     }
     if op.starts_with("orchestration.") && p["chat"].is_null() {
         mail::address(db, &mut p, "from")?;
@@ -854,7 +1037,7 @@ pub(super) fn local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Resu
                 "SELECT 1 FROM dispatches WHERE worker=? AND item=? AND id=(SELECT max(id) FROM dispatches WHERE worker=?1)",
                 params![id,c["item"]])?, "委任された Worker から質問してください");
         }
-        if op == "orchestration.check" {
+        if matches!(op,"orchestration.check"|"orchestration.ask") {
             p["_checkGeneration"] = json!(hash(c.s("token")));
         }
     }

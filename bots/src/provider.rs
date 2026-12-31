@@ -3,6 +3,7 @@ use super::*;
 mod claude_memory;
 mod droid;
 mod edits;
+mod policy;
 use base64::Engine;
 pub use edits::Edits;
 use std::{
@@ -20,7 +21,17 @@ pub fn validate(a: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
+pub(crate) struct AutoUnavailable;
+impl std::fmt::Display for AutoUnavailable {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result { f.write_str("Auto 権限を使えません") }
+}
+impl std::error::Error for AutoUnavailable {}
+
 pub struct Live {
+    _pi_extension: Option<mcp::launch::PiExtension>,
+    #[cfg(any(windows,test))]
+    tool_relay: Option<mcp::relay::Relay>,
     child: Child,
     stdin: Option<ChildStdin>,
     rx: Receiver<V>,
@@ -32,8 +43,12 @@ pub struct Live {
     pub compacted: bool,
     pub agy_instructions: bool,
     config: V,
+    codex_models: Vec<V>,
+    codex_options: V,
+    codex_tier: String,
     pub idle: u64,
     pub limit: Option<i64>,
+    pub(crate) goal: store::chat_goal::Capture,
     compact_available: Option<bool>,
 }
 #[derive(PartialEq, Eq)]
@@ -43,6 +58,12 @@ pub enum Approval {
     Session,
 }
 pub trait Sink {
+    fn before_start(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn image_data(&self, path: &Path) -> Result<Vec<u8>> {
+        files::verify(path)
+    }
     fn selected_model(&mut self, _model: &str) {}
     fn codex_usage(&mut self, _p: &V, _thread: &str, _turn: &str) {}
     fn claude_usage(&mut self, _frame: &V, _session: &str) {}
@@ -69,14 +90,19 @@ pub trait Sink {
     fn event(&mut self, kind: &str, body: &str) -> Result<()>;
     fn approve(&mut self, description: &str) -> Result<bool>;
     fn answer_written(&mut self, _ok: bool) {}
-    fn ask(&mut self, _questions: &V) -> Result<Option<Vec<String>>> {
+    fn rejection_feedback(&mut self)->Option<String>{None}
+    fn ask(&mut self, _questions: &V) -> Result<Option<Vec<V>>> {
         Ok(None)
     }
+    fn interrupt_requested(&self, _turn:&str) -> Result<bool> { Ok(false) }
+    fn interrupt_result(&mut self, _turn:&str, _state:&str) -> Result<()> { Ok(()) }
     fn follow(&mut self) -> Result<Option<(i64, String)>>;
     fn steered(&mut self, id: i64, ok: bool, prior: &str) -> Result<bool>;
 }
 impl Drop for Live {
     fn drop(&mut self) {
+        #[cfg(any(windows,test))]
+        self.tool_relay.take();
         self.stdin.take();
         for _ in 0..25 {
             if self.child.try_wait().ok().flatten().is_some() {
@@ -100,6 +126,24 @@ pub fn permits(agent: &str, mode: &str) -> bool {
         _ => false,
     }
 }
+pub(super) fn permits_switch(from: &str, to: &str, mode: &str) -> bool {
+    permits(to, mode)
+        && !(from != to
+            && !matches!(from, "pi" | "aug")
+            && matches!(to, "pi" | "aug")
+            && !matches!(mode, "read" | "full-access"))
+}
+pub(super) fn permission_rank(mode: &str) -> usize {
+    match mode {
+        "read" => 0,
+        "ask" => 1,
+        "standard" => 2,
+        "accept-edits" => 3,
+        "auto" => 4,
+        "full-access" => 5,
+        _ => usize::MAX,
+    }
+}
 #[test]
 fn project_cases_codex_policy() {
     assert_eq!(
@@ -110,7 +154,7 @@ fn project_cases_codex_policy() {
     assert_eq!(codex_policy("full-access")["sandbox"], "danger-full-access");
     assert_eq!(codex_policy("read")["approvalPolicy"], "never");
 }
-fn codex_policy(mode: &str) -> V {
+pub(super) fn codex_policy(mode: &str) -> V {
     match mode {
         "ask" => {
             json!({"sandbox":"read-only","approvalPolicy":"on-request","approvalsReviewer":"user"})
@@ -120,9 +164,9 @@ fn codex_policy(mode: &str) -> V {
         }
         "full-access" => json!({"sandbox":"danger-full-access","approvalPolicy":"never"}),
         "read" => json!({"sandbox":"read-only","approvalPolicy":"never"}),
-        _ => {
-            json!({"sandbox":"workspace-write","approvalPolicy":"on-request","approvalsReviewer":"user"})
-        }
+        "own" => json!({}),
+        "standard" => json!({"sandbox":"workspace-write","approvalPolicy":"on-request","approvalsReviewer":"user"}),
+        _ => codex_policy("ask"),
     }
 }
 pub fn settings(c: &V, b: &V, msg: &V) -> V {
@@ -142,10 +186,28 @@ pub fn settings(c: &V, b: &V, msg: &V) -> V {
         }
         ("read", _) | (_, "read") => "read",
         ("ask", _) | (_, "ask") => "ask",
+        (policy, mode) if c["kind"] == "worker" && permits(c.s("agent"),mode)
+            && permission_rank(mode) < permission_rank(policy) => mode,
         ("full-access", mode @ ("standard" | "auto" | "accept-edits")) => mode,
         (default, _) => default,
     };
-    let inherited = if c["agent"] == b["agent"] && c["model"] == b["model"] {
+    let ceiling = c.s("switch_permission");
+    let permission =
+        if c["agent"] != b["agent"] && permission_rank(ceiling) < permission_rank(permission) {
+            ceiling
+        } else {
+            permission
+        };
+    let model = if quiet {
+        if c["agent"] == b["agent"] {
+            b.s("model")
+        } else {
+            ""
+        }
+    } else {
+        c.s("model")
+    };
+    let inherited = if c["agent"] == b["agent"] && b["model"] == model {
         b.s("effort")
     } else {
         ""
@@ -153,7 +215,15 @@ pub fn settings(c: &V, b: &V, msg: &V) -> V {
     let tier =
         if quiet || c["agent"] != "codex" || !matches!(c.s("kind"), "home" | "chat" | "group") {
             &V::Null
-        } else if c["kind"] == "home" || (c["kind"] == "group" && c["agent_effort"].is_null()) {
+        } else if c["kind"] == "home" {
+            if c["service_tier"].is_string() {
+                &c["service_tier"]
+            } else if c["agent"] == b["agent"] && c["model"] == b["model"] {
+                &b["service_tier"]
+            } else {
+                &c["service_tier"]
+            }
+        } else if c["kind"] == "group" && c["agent_effort"].is_null() {
             if c["agent"] == b["agent"] && c["model"] == b["model"] {
                 &b["service_tier"]
             } else {
@@ -162,11 +232,91 @@ pub fn settings(c: &V, b: &V, msg: &V) -> V {
         } else {
             &c["service_tier"]
         };
-    json!({"agent":c["agent"],"bot":c["bot"],"cwd":c["cwd"],"model":c["model"],"serviceTier":tier,"effort":c["agent_effort"].as_str().unwrap_or(inherited),
+    let effort = if quiet {
+        inherited
+    } else {
+        c["agent_effort"].as_str().unwrap_or(inherited)
+    };
+    json!({"agent":c["agent"],"bot":c["bot"],"cwd":c["cwd"],"model":model,"serviceTier":tier,"effort":effort,
  "launchArgs": if quiet {"[]"} else { c.s("launch_arguments") },
  "permission":permission,"toolsEpoch":if permission=="read"{V::Null}else{b["tool_epoch"].clone()},"tools":if permission=="read"{"{}"}else{b.s("tools")},"quiet":quiet,"look":msg["purpose"]=="look"})
 }
+// Retry only a failed process creation. A live child, handshake, timeout or
+// provider reply must never cause an automatic replay of the prompt.
+fn spawn_attempts<T>(
+    mut before: impl FnMut() -> Result<()>,
+    mut spawn: impl FnMut() -> io::Result<T>,
+    mut wait: impl FnMut(Duration),
+) -> Result<T> {
+    let start = Instant::now();
+    let mut first = None;
+    for attempt in 0..5 {
+        if attempt > 0 {
+            wait(Duration::from_millis(100 << (attempt - 1)));
+        }
+        before()?;
+        if start.elapsed() >= Duration::from_secs(600) {
+            break;
+        }
+        match spawn() {
+            Ok(child) => return Ok(child),
+            Err(e) => {
+                let retry = matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted);
+                #[cfg(unix)]
+                let retry = retry || matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE));
+                first.get_or_insert(e);
+                if !retry { break; }
+            }
+        }
+    }
+    Err(first.unwrap_or_else(|| io::ErrorKind::TimedOut.into()).into())
+}
+
+#[test]
+fn queue_spawn_attempts() -> Result<()> {
+    let mut waits = Vec::new();
+    let mut calls = 0;
+    let retry = || -> io::Result<()> {
+        calls += 1;
+        Err(io::Error::new(io::ErrorKind::WouldBlock, calls.to_string()))
+    };
+    let err = spawn_attempts(|| Ok(()), retry, |d| waits.push(d.as_millis())).unwrap_err();
+    assert_eq!(err.to_string(), "1");
+    assert_eq!(calls, 5);
+    assert_eq!(waits, [100, 200, 400, 800]);
+    for kind in [io::ErrorKind::TimedOut, io::ErrorKind::PermissionDenied, io::ErrorKind::NotFound] {
+        assert!(spawn_attempts::<()>(|| Ok(()), || Err(kind.into()), |_| panic!()).is_err());
+    }
+    let mut alive = true;
+    let mut started = 0;
+    let result = spawn_attempts::<()>(
+        || { ensure!(std::mem::take(&mut alive), "stopped"); Ok(()) },
+        || { started += 1; Err(io::ErrorKind::Interrupted.into()) },
+        |_| (),
+    );
+    assert_eq!(result.unwrap_err().to_string(), "stopped");
+    assert_eq!(started, 1);
+    Ok(())
+}
+
+// A continuation has already crossed the write boundary when Claude reports
+// its session. Do not let output from an unverified session claim the receipt.
+pub(crate) fn claude_admission(v:&V,expected:Option<&str>,verified:&mut bool)->Result<bool>{
+    let init=v["type"]=="system" && v["subtype"]=="init";
+    let accepted=init || matches!(v.s("type"),"assistant"|"stream_event") ||
+        v["type"]=="result" && v["is_error"]!=true;
+    if let Some(session)=expected {
+        if init || v["session_id"].is_string(){
+            ensure!(!session.is_empty() && v["session_id"]==session,"続行先のセッションが変わりました");
+        }
+        if init {*verified=true;}
+        ensure!(!accepted || *verified,"Claude の続行先を確認できません");
+    }
+    Ok(accepted)
+}
+
 impl Live {
+    pub(crate) fn applied(&self)->&V { &self.config }
     pub fn pid(&self) -> u32 {
         self.child.id()
     }
@@ -184,14 +334,18 @@ impl Live {
     ) -> Result<Self> {
         let a = config.s("agent");
         validate(a)?;
+        ensure!(!config.yes("look") || matches!(a, "claude" | "codex"),
+            "unsupported: 見回りは Claude または Codex を指定してください");
         let mut cmd = agents::command(a, config["permission"] == "read")?;
         let mut pi_file = String::new();
+        let mut pi_extension = None;
         // Use each CLI's existing login, without inheriting per-request API credentials.
         for k in API_KEYS {
             cmd.env_remove(k);
         }
+        projects::environment::apply_session(&mut cmd, &config["projectEnv"]);
         cmd.env_remove(arguments::SESSION_ENV);
-        if let Some(claim) = config["localCaller"].as_str() {
+        if let Some(claim) = config["localCaller"].as_str().or_else(||config["githubDraft"].as_str()) {
             cmd.env(arguments::SESSION_ENV, claim);
             if let Some(home) = config["callerHome"].as_str() {
                 cmd.env("HERDR_BOTS_HOME", home);
@@ -207,6 +361,9 @@ impl Live {
         } else {
             serde_json::from_str(config.s("tools"))?
         };
+        mcp::for_provider(&config,&mut tools)?;
+        #[cfg(any(windows,test))]
+        let tool_relay = mcp::relay::start(&config, &mut tools, &mut cmd)?;
         for (_, tool) in tools.as_object_mut().context("MCP の形式")?.iter_mut() {
             if let Some(data) = tool.as_object_mut()
                 && data.get("enabled") == Some(&V::Bool(true))
@@ -220,16 +377,7 @@ impl Live {
                     data.insert("http_headers".into(), headers);
                 }
             }
-            if agents::acp(a) && tool["env"].is_object() {
-                tool["env"] = json!(
-                    tool["env"]
-                        .as_object()
-                        .unwrap()
-                        .iter()
-                        .map(|(k, v)| json!({"name":k,"value":v}))
-                        .collect::<Vec<_>>()
-                );
-            }
+
         }
         tools
             .as_object_mut()
@@ -237,12 +385,9 @@ impl Live {
             .retain(|_, v| v["enabled"] != false);
         match a {
             "pi" => {
-                ensure!(
-                    tools == json!({}),
-                    "Pi の RPC は会話別の MCP 設定を受け付けません"
-                );
+                cmd.env_remove("HERDR_POD_PI_SERVERS");
                 if mode == "read" {
-                    cmd.args(["--no-tools", "--no-session", "--no-extensions"]);
+                    cmd.args(["--no-tools", "--no-mcp", "--no-session", "--no-extensions"]);
                 } else {
                     let root = Path::new(config.field("sessionRoot", 4096)?);
                     ensure!(!root.is_symlink(), "会話の保存先がリンクです");
@@ -259,6 +404,7 @@ impl Live {
                     let file = root.join(format!("{pi_file}.jsonl"));
                     ensure!(!file.is_symlink(), "会話ファイルがリンクです");
                     cmd.arg("--session").arg(file);
+                    pi_extension=mcp::launch::pi_extension(root,&tools,&mut cmd)?;
                 }
                 if !model.is_empty() {
                     cmd.args(["--model", model]);
@@ -307,16 +453,31 @@ impl Live {
                     "ask" => Some("default"),
                     "auto" => Some("auto"),
                     "accept-edits" => Some("acceptEdits"),
-                    "full-access" => Some("bypassPermissions"),
+                    "full-access" => {
+                        cmd.arg("--dangerously-skip-permissions");
+                        None
+                    },
                     _ => None,
                 } {
                     cmd.args(["--permission-mode", flag]);
                 }
                 if mode == "read" {
+                    if config.yes("quiet") {
+                        cmd.arg("--no-session-persistence");
+                        cmd.args(["--settings", r#"{"disableAllHooks":true}"#]);
+                    }
+                    if config.yes("look") {
+                        // Only the built-in suggestion sink, with no user MCP servers or shell.
+                        let token=config.field("lookCaller",256)?;
+                        cmd.env(arguments::SESSION_ENV,token).env("HERDR_BOTS_HOME",config.field("callerHome",32768)?);
+                        cmd.arg("--mcp-config").arg(json!({"mcpServers":{"pod_look":
+                            {"command":executable()?,"args":["look-suggest-mcp"]}}}).to_string());
+                        cmd.args(["--allowedTools","mcp__pod_look__suggest"]);
+                    }
                     cmd.args([
                         "--tools",
                         if config.yes("look") {
-                            "Read,Glob,Grep"
+                            "Read,Glob,Grep,LS,TodoWrite,ToolSearch"
                         } else {
                             ""
                         },
@@ -335,18 +496,18 @@ impl Live {
             let argv = serde_json::from_str::<Vec<String>>(config.s("launchArgs"))?;
             cmd.args(argv);
         }
-        let mut child = cmd
-            .current_dir(cwd)
+        cmd.current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .stderr(Stdio::piped());
+        let mut child = spawn_attempts(|| sink.before_start(), || cmd.spawn(), thread::sleep)
             .with_context(|| format!("{a} の起動に失敗しました"))?;
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
+        let private_tools = tools != json!({});
         thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if line.contains("Error:") || line.contains("error:") {
+                if !private_tools && (line.contains("Error:") || line.contains("error:")) {
                     eprintln!("{}", cut(&line, 350))
                 }
             }
@@ -362,6 +523,9 @@ impl Live {
             }
         });
         let mut client = Self {
+            _pi_extension:pi_extension,
+            #[cfg(any(windows,test))]
+            tool_relay,
             stdin: child.stdin.take(),
             child,
             agent: a.into(),
@@ -373,18 +537,24 @@ impl Live {
             seq: 0,
             rx,
             config: config.clone(),
+            codex_models: Vec::new(),
+            codex_options: V::Null,
+            codex_tier: String::new(),
             idle: idle as u64,
             limit: None,
+            goal: Default::default(),
             compact_available: None,
         };
         if a == "codex" {
             client.call(
                 "initialize",
-                json!({"clientInfo":{"name":"herdr_bots","title":"Herdr Bots","version":"0.1.0"},"capabilities":{"experimentalApi":config["fork"].is_object()}}),
+                json!({"clientInfo":{"name":"herdr_bots","title":"Herdr Bots","version":"0.1.0"},"capabilities":{"experimentalApi":config["fork"].is_object() || config["loginServer"].is_string()}}),
                 sink,
             )?;
             client.write(json!({"method":"initialized"}))?;
-            let mut p = codex_policy(mode);
+            let mut p = if config["loginServer"].is_string() {
+                json!({"ephemeral":true,"sandbox":"read-only","approvalPolicy":"never"})
+            } else {codex_policy(mode)};
             p["cwd"] = json!(cwd);
             // Codex needs these again when rebuilding the context on resume.
             if let Some((rules, _)) = launch {
@@ -393,11 +563,15 @@ impl Live {
             if !model.is_empty() {
                 p["model"] = json!(model)
             }
-            if tools != json!({}) {
-                p["config"] = json!({"mcp_servers":tools})
-            }
-            if mode == "read" {
-                p["config"] = json!({"mcp_servers":{},"web_search":"disabled"})
+            if mode == "read" || tools != json!({}) {
+                let effective = client.call("config/read", json!({"cwd":cwd}), sink)?;
+                p["config"] = if let Some(name)=config["loginServer"].as_str() {
+                    mcp::launch::codex_login(name,&tools,&effective)?
+                } else if mode == "read" {
+                    mcp::launch::codex_read_only(&effective,config.yes("look"))?
+                } else {
+                    mcp::launch::codex_tools(&tools, &effective, &config)?
+                };
             }
             let method = if session.is_empty() && config["fork"].is_object() {
                 let point = &config["fork"];
@@ -419,20 +593,28 @@ impl Live {
             };
             let r = client.call(method, p, sink)?;
             client.session = r["thread"].field("id", 300)?.to_owned();
+            if method=="thread/resume" {ensure!(client.session==session,"続行先のセッションが変わりました");}
             sink.selected_model(r.s("model"));
+            let previous=client.config.as_object_mut().and_then(|values|values.remove("previousCodex")).unwrap_or_default();
+            client.codex_options=policy::codex_report(&r,&previous);
+            client.codex_tier = r.s("serviceTier").to_owned();
+            if !effort.is_empty() || config["serviceTier"].is_string() || client.codex_options["effort"].is_string() {
+                // Discover on the same initialized CLI and cwd as this session.
+                // Older servers may lack model/list. Its absence is not a turn failure.
+                client.codex_models = client.codex_catalog(sink)?;
+                if client.codex_models.is_empty() {
+                    client.codex_models = models::cached_codex_rows();
+                }
+            }
         } else if a == "pi" {
             client.session = pi_file;
         } else if agents::acp(a) {
             let capabilities=client.call("initialize", json!({"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"herdr-bots","version":"0.1.0"}}), sink)?;
-            let mut servers = vec![];
-            for (name, value) in tools.as_object().context("MCP の形式")? {
-                let mut s = value.clone();
-                ensure!(s.is_object(), "MCP の形式");
-                s["name"] = json!(name);
-                servers.push(s);
-            }
+            if a == "grok" { client.goal.initialized(&capabilities); }
+            let servers=mcp::launch::acp_servers(a,&tools,&cmd,Path::new(cwd))?;
             let mut p = json!({"cwd":cwd,"mcpServers":servers});
             if session.is_empty() || capabilities["agentCapabilities"]["loadSession"] == false {
+                ensure!(!config.yes("requireSession"),"この Agent では以前の会話を再開できません");
                 // Antigravity persists this with the session. Never append again on load.
                 if a == "agy"
                     && let Some((rules, _)) = launch
@@ -459,6 +641,7 @@ impl Live {
             }
         }
         if !client.session.is_empty() {
+            ensure!(!config.yes("requireSession") || client.session==session,"続行先のセッションが変わりました");
             sink.event("session", &client.session)?;
         }
         Ok(client)
@@ -479,6 +662,37 @@ impl Live {
         self.write(json!({"jsonrpc":"2.0","id":self.seq,"method":method,"params":params}))?;
         Ok(self.seq)
     }
+    fn codex_catalog(&mut self, sink: &mut impl Sink) -> Result<Vec<V>> {
+        let end = Instant::now() + Duration::from_secs(3);
+        let mut rows = Vec::new();
+        let mut cursor = V::Null;
+        while Instant::now() < end && rows.len() < 1024 {
+            let mut params = json!({"limit":100,"includeHidden":false});
+            if cursor.is_string() {
+                params["cursor"] = cursor.clone();
+            }
+            let request = self.request("model/list", params)?;
+            let page = loop {
+                if Instant::now() >= end {
+                    return Ok(models::codex_rows(&json!(rows)));
+                }
+                if let Some(packet) = self.next(sink)?
+                    && packet["id"] == request
+                {
+                    break packet;
+                }
+            };
+            if let Some(entries) = page["result"]["data"].as_array() {
+                rows.extend(entries.iter().take(1024 - rows.len()).cloned());
+            }
+            let next = page["result"]["nextCursor"].clone();
+            if !next.is_string() || next == cursor {
+                break;
+            }
+            cursor = next;
+        }
+        Ok(models::codex_rows(&json!(rows)))
+    }
     fn next(&mut self, sink: &mut impl Sink) -> Result<Option<V>> {
         sink.tick()?;
         let v = match self.rx.recv_timeout(Duration::from_millis(80)) {
@@ -489,6 +703,7 @@ impl Live {
                 self.agent
             ),
         };
+        self.goal.observe(&self.agent, &self.session, &v);
         if v["method"] == "session/update"
             && v["params"]["update"]["sessionUpdate"] == "available_commands_update"
             && let Some(list) = v["params"]["update"]["availableCommands"].as_array()
@@ -508,7 +723,7 @@ impl Live {
         }
         Ok(Some(v))
     }
-    fn call(&mut self, m: &str, p: V, sink: &mut impl Sink) -> Result<V> {
+    pub(crate) fn call(&mut self, m: &str, p: V, sink: &mut impl Sink) -> Result<V> {
         let id = self.request(m, p)?;
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(120) {
@@ -517,6 +732,12 @@ impl Live {
             {
                 if m == "turn/start" && !v["error"].is_null() {
                     sink.refused(false)?;
+                }
+                if m=="thread/start" && self.config["permission"]=="auto" &&
+                    v["error"]["data"]["reason"]=="autoPermissionUnavailable" {
+                    self.stdin.take();
+                    let _=self.child.kill();
+                    if self.child.wait().is_ok(){return Err(AutoUnavailable.into())}
                 }
                 return response(v);
             }
@@ -573,7 +794,7 @@ impl Live {
                 let result = if let Some(values) = answers {
                     let mut map = json!({});
                     for (q, a) in input["questions"].as_array().unwrap().iter().zip(values) {
-                        map[q.s("question")] = json!(a);
+                        if !a.is_null() && a!=json!([]){map[q.s("question")] = a;}
                     }
                     input["answers"] = map;
                     json!({"behavior":"allow","updatedInput":input})
@@ -612,16 +833,25 @@ impl Live {
             {
                 answer["updatedPermissions"] = rules;
             }
-            return self.write(json!({"type":"control_response","response":{"subtype":"success","request_id":v["request_id"],"response":answer}}));
+            if decision==Approval::Deny && let Some(feedback)=sink.rejection_feedback(){
+                answer["message"]=json!(feedback);
+            }
+            return self.write_answer(json!({"type":"control_response","response":{"subtype":"success","request_id":v["request_id"],"response":answer}}),sink);
         }
         let value = match v.s("method") {
+            "item/tool/requestUserInput" if self.config["permission"] == "read" => {
+                return self.write(json!({"jsonrpc":"2.0","id":v["id"],"error":{"code":-32601,
+                    "message":"読み取り専用の実行では入力を要求できません"}}));
+            }
+            "mcpServer/elicitation/request" if self.config["permission"] == "read" =>
+                json!({"action":"decline","content":null,"_meta":null}),
             "item/tool/requestUserInput" => {
                 let mut answers = json!({});
                 if self.config["quiet"] != true
                     && let Some(values) = sink.ask(&inputs["questions"])?
                 {
                     for (q, a) in inputs["questions"].as_array().unwrap().iter().zip(values) {
-                        answers[q.s("id")] = json!({"answers":[a]});
+                        answers[q.s("id")] = json!({"answers":if a.is_array(){a}else if a.is_null(){json!([])}else{json!([a])}});
                     }
                 }
                 json!({"answers":answers})
@@ -797,7 +1027,7 @@ impl Live {
                 "gif" => "image/gif",
                 _ => continue,
             };
-            let data = files::verify(path)?;
+            let data = sink.image_data(path)?;
             if agent == "codex" {
                 parts.push(json!({"type":"localImage","path":path}));
                 continue;
@@ -814,17 +1044,26 @@ impl Live {
         sink.submitting()?;
         match agent.as_str() {
             "codex" => {
-                let mut p = json!({"threadId":sid,"input":parts});
-                if !self.config.s("effort").is_empty() {
-                    p["effort"] = self.config["effort"].clone()
-                }
-                if self.config["serviceTier"].is_string() {
+                let configured_model = self.config.s("model");
+                let row=policy::codex_row(&self.codex_models,configured_model,&self.codex_options);
+                let mut p=policy::codex_turn(self.config.s("permission"),configured_model,row,self.config.s("effort"),&self.codex_options);
+                let applied=json!({"model":p["model"],"effort":p["effort"]});
+                p["threadId"]=json!(sid);
+                p["input"]=json!(parts);
+                if let Some(tier) = self.config["serviceTier"].as_str() {
                     // A per-turn selection must not stick to the underlying thread.
-                    p["serviceTierForTurn"] = self.config["serviceTier"].clone();
+                    p["serviceTierForTurn"] = json!(models::codex_tier(
+                        &self.codex_models,
+                        row,
+                        tier,
+                        &self.codex_tier
+                    ));
                 }
                 let result = self.call("turn/start", p, sink)?;
+                self.codex_options=applied;
                 turn = result["turn"].field("id", 300)?.to_owned();
                 sink.accepted()?;
+                sink.event("appliedCodex",&self.codex_options.to_string())?;
                 sink.event(
                     "checkpoint",
                     &json!({"threadId":sid,"turn":turn}).to_string(),
@@ -842,16 +1081,30 @@ impl Live {
         let mut answer = String::new();
         let mut boundary = false;
         let mut steer = None;
+        let mut interrupt: Option<(u64,Instant)> = None;
+        let mut interrupt_check = Instant::now();
         let mut replay: Option<(String, i64, Instant)> = None;
         let mut claude_ready = false;
+        let mut claude_verified=false;
         let started = Instant::now();
         loop {
             ensure!(
                 !compact || started.elapsed() < Duration::from_secs(600),
                 "{agent} の要約完了を確認できません"
             );
+            if let Some((_, sent)) = interrupt {
+                ensure!(sent.elapsed() < Duration::from_secs(10), "cancelUnconfirmed: 中断の応答を確認できません");
+            } else if agent=="codex" && !compact && steer.is_none()
+                && interrupt_check.elapsed()>=Duration::from_millis(75) {
+                interrupt_check=Instant::now();
+                if sink.interrupt_requested(&turn)? {
+                    let rid=self.request("turn/interrupt",json!({"threadId":sid,"turnId":turn}))?;
+                    interrupt=Some((rid,Instant::now()));
+                }
+            }
             if agent == "codex"
                 && !compact
+                && interrupt.is_none()
                 && steer.is_none()
                 && let Some((mid, body)) = sink.follow()?
             {
@@ -874,17 +1127,15 @@ impl Live {
                 );
             }
             let Some(v) = self.next(sink)? else { continue };
-            if agent == "claude"
-                && v["type"] == "system"
-                && v["subtype"] == "init"
-                && v["session_id"].is_string()
-            {
+            let claude_accepted=agent=="claude" && claude_admission(
+                &v,self.config.yes("requireSession").then_some(sid.as_str()),&mut claude_verified)?;
+            if agent=="claude" && v["type"]=="system" && v["subtype"]=="init" {
+                let session=v.field("session_id",300)?;
+                sink.event("session",session)?;
+                self.session=session.to_owned();
                 sink.selected_model(v.s("model"));
             }
-            if (agent == "claude"
-                && (v["type"] == "system" && v["subtype"] == "init"
-                    || matches!(v.s("type"), "assistant" | "stream_event")
-                    || v["type"] == "result" && v["is_error"] != true))
+            if claude_accepted
                 || (agent == "pi"
                     && (matches!(
                         v.s("type"),
@@ -906,7 +1157,10 @@ impl Live {
                 self.edits.claude(&cwd, &v);
                 self.edits.publish(sink)?;
                 self.compacted |= v["type"] == "system" && v["subtype"] == "compact_boundary";
-                claude_ready |= matches!(v.s("type"), "assistant" | "stream_event");
+                if !claude_ready && matches!(v.s("type"), "assistant" | "stream_event") {
+                    claude_ready=true;
+                    sink.event("claudeReady","ready")?;
+                }
                 if let Some((uuid, id, _)) = &replay
                     && v["type"] == "user"
                     && v.s("uuid") == uuid
@@ -919,6 +1173,14 @@ impl Live {
                     replay = None;
                     continue;
                 }
+            }
+            if let Some((rid,_))=interrupt && v["id"]==rid {
+                if !v["error"].is_null() {
+                    sink.interrupt_result(&turn,"rejected")?;
+                    interrupt=None;
+                }
+                // The RPC reply only acknowledges receipt. Wait for turn/completed.
+                continue;
             }
             if let Some((rid, mid)) = steer
                 && v["id"] == rid
@@ -1012,6 +1274,7 @@ impl Live {
                     if p["turnId"].is_string() && p["turnId"] != turn {
                         continue;
                     }
+                    if v["method"] == "thread/tokenUsage/updated" { self.goal.codex_usage(p); }
                     let item = &p["item"];
                     match v.s("method") {
                         "thread/compacted" => self.compacted = true,
@@ -1036,6 +1299,10 @@ impl Live {
                             sink.event("tool", item["command"].as_str().unwrap_or(item.s("type")))?
                         }
                         "turn/completed" if p["turn"]["id"] == turn => {
+                            if interrupt.is_some() && p["turn"]["status"]=="interrupted" {
+                                sink.interrupt_result(&turn,"confirmed")?;
+                                bail!("本人が応答を中断しました");
+                            }
                             ensure!(
                                 p["turn"]["status"] == "completed",
                                 "Codex {} {}",
@@ -1048,9 +1315,11 @@ impl Live {
                     }
                 }
                 _ => match v.s("type") {
-                    "system" if v["subtype"] == "init" => {
-                        self.session = v.field("session_id", 300)?.to_owned();
-                        sink.event("session", &self.session)?;
+                    "system" if v["subtype"]=="model_refusal_fallback"=>{
+                        if let Some(fallback)=policy::claude_fallback(&v,self.config.s("model")){
+                            sink.event("modelFallback",&fallback.to_string())?;
+                            self.config["model"]=fallback["model"].clone();
+                        }
                     }
                     "system" if v["subtype"] == "compact_boundary" => boundary = true,
                     "stream_event" => delta = v["event"]["delta"].s("text"),

@@ -35,9 +35,10 @@ fn active_mail(t: &Lab) {
         json!({"botId":a["bot"],"newChatId":"side","agent":"claude"}),
     );
     assert_ne!(opened["sessionId"], *from);
+    t.reject("orchestration.send",json!({"from":from,"to":"bot:西","chat":"new","subject":"別件"}));
     let side = t.call(
         "orchestration.send",
-        json!({"from":from,"to":"bot:西","chat":"new","subject":"別件"}),
+        json!({"from":from,"to":"bot:西","chat":"new","type":"question","subject":"別件"}),
     );
     assert_ne!(side["recipientIds"][0], *to);
     t.check_db();

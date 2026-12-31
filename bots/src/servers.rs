@@ -1,6 +1,8 @@
 //! The desktop chooses trusted hc aliases. A remote call cannot configure a third computer.
 use super::*;
+mod admission;
 mod install;
+pub(crate) mod roster;
 
 pub fn identity(db: &Store) -> Result<String> {
     Ok(db
@@ -14,7 +16,7 @@ pub fn listed(db: &Store) -> Result<Vec<V>> {
 }
 
 pub fn lookup(db: &Store, id: &str) -> Result<V> {
-    db.one("SELECT id AS environmentId,machine,core,name,cli,enabled FROM pod_servers WHERE id=? AND enabled=1",[id])
+    db.one("SELECT id AS environmentId,machine,core,name,cli,enabled,created FROM pod_servers WHERE id=? AND enabled=1",[id])
         .context("サーバーが未接続です。Mods 設定のサーバーを確認してください")
 }
 
@@ -39,6 +41,15 @@ fn catalog() -> Result<V> {
     inventory(result["machines"].clone())
 }
 
+// Resolve a manually configured alias without changing the paired server list.
+pub(crate) fn manual_core(machine: &str) -> Result<String> {
+    let machines = catalog()?;
+    let row = machines.as_array().unwrap().iter()
+        .find(|row| row["name"] == machine && row["state"] == "connected")
+        .context("hc の接続先を確認できません。もう一度開いてください")?;
+    Ok(row.field("id", 180)?.to_owned())
+}
+
 fn inventory(mut rows: V) -> Result<V> {
     let machines = rows.as_array_mut().context("hc の接続先を取得できません")?;
     machines.retain(|r| !r.yes("temporary"));
@@ -54,12 +65,15 @@ fn inventory(mut rows: V) -> Result<V> {
     }
     // A custom command can contain private arguments. Keep it off the wire.
     for row in rows.as_array_mut().context("hc の接続先を取得できません")? {
+        if row.yes("via") && let Some(distro)=admission::wsl_target(row.s("target")) {
+            row["distro"] = json!(distro);
+        }
         row.as_object_mut()
             .context("hc の接続情報を確認してください")?
             .retain(|k, _| {
                 matches!(
                     k.as_str(),
-                    "name" | "state" | "host" | "via" | "version" | "id" | "temporary"
+                    "name" | "state" | "host" | "via" | "version" | "id" | "temporary" | "distro"
                 )
             });
     }
@@ -85,6 +99,8 @@ fn reconcile(db: &Store, machines: &V) -> Result<()> {
         // Clear old aliases first, including two machines that have exchanged names.
         for (r,m) in &changes {
             if m.is_none() {
+                roster::forget(db,r.s("id"))?;
+                peer::messages::detach(db,r.s("id"))?;
                 db.exec("DELETE FROM pod_servers WHERE id=? AND core=?",params![r["id"],r["core"]])?;
             } else {
                 db.exec("UPDATE pod_servers SET machine='/'||id WHERE id=? AND core=?",params![r["id"],r["core"]])?;
@@ -131,7 +147,7 @@ fn distribution_name(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
-fn wsl() -> bool {
+pub(crate) fn wsl() -> bool {
     cfg!(target_os = "linux")
         && fs::read_to_string("/proc/sys/kernel/osrelease")
             .is_ok_and(|v| v.to_ascii_lowercase().contains("microsoft"))
@@ -193,15 +209,8 @@ fn add(p: &V) -> Result<V> {
     };
     match p.s("kind") {
         "ssh" => {
-            ensure!(
-                !target.is_empty()
-                    && !target.starts_with('-')
-                    && target
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b"._-:@[]".contains(&c)),
-                "SSH のホスト名か user@host を指定してください"
-            );
-            add(&["machine", "add", target, "--name", name])
+            let target = admission::ssh(target)?;
+            add(&["machine", "add", &target, "--name", name])
         }
         #[cfg(target_os = "linux")]
         "windows" => {
@@ -236,7 +245,14 @@ fn select_machine(db: &Store, p: &V) -> Result<V> {
     let name = p.s("machine");
     ensure!(valid_name(name), "{NAME_HELP}");
 
-    let mut list = synced_catalog(db)?;
+    ensure!(matches!(p.s("kind"),""|"existing"|"ssh"|"windows"|"wsl"), "接続方法を確認してください");
+    let _guard = runtime::lock(db, "server-list")?;
+    let mut list = catalog()?;
+    reconcile(db, &list)?;
+    if p["kind"]=="wsl" {
+        admission::admit(&admission::list_wsl()?, &list, p.field("target",255)?.trim(), p["startIfStopped"]==true)?;
+    }
+    if p["kind"]=="ssh" && !p["aliasRevision"].is_null() {admission::confirm_alias(p)?;}
     let selected = list
         .as_array_mut()
         .unwrap()
@@ -248,7 +264,9 @@ fn select_machine(db: &Store, p: &V) -> Result<V> {
             selected.is_none(),
             "同名の接続があります。「登録済みの hc」から選んでください"
         );
-        add(p)?
+        let added=add(p)?;
+        ensure!(added["name"]==name, "hc の登録名が変わりました。「登録済みの hc」から選んでください");
+        added
     } else {
         selected.context("hc にマシンが登録されていません")?.take()
     };
@@ -262,7 +280,22 @@ fn select_machine(db: &Store, p: &V) -> Result<V> {
     Ok(machine)
 }
 
+// A stale edit, reconnect, removal or installation plan must not revive
+// a server someone else disabled, or overwrite a newer binding.
+fn check_previous(db:&Store,p:&V)->Result<()> {
+    let Some(expected)=p.get("expectedServer") else {return Ok(())};
+    if expected.is_null(){
+        ensure!(!db.has("SELECT 1 FROM pod_servers WHERE machine=? OR core=? OR id=?",params![p["machine"],p["core"],p["environmentId"]])?,
+            "すでに登録されています。最新の一覧から編集してください");
+    }else{
+        ensure!(p["environmentId"].is_string() && listed(db)?.iter().any(|s|s["environmentId"]==p["environmentId"] && s==expected),
+            "登録内容が変わりました。最新の一覧から選び直してください");
+    }
+    Ok(())
+}
+
 fn register(db: &Store, p: &V) -> Result<V> {
+    rooms::verify_origin(db, p)?;
     let cli = p.field("cli", 2048)?.trim();
     let label = p.s("name").trim();
     ensure!(
@@ -272,11 +305,12 @@ fn register(db: &Store, p: &V) -> Result<V> {
     let name = p.s("machine");
     ensure!(valid_name(name), "{NAME_HELP}");
     rpc::machines::validate(&json!({"machine":name,"cli":cli}))?;
+    check_previous(db, p)?;
     let machine = select_machine(db, p)?;
     let name = machine.field("name", 32)?;
     let core = machine.field("id", 180)?;
     let label = if label.is_empty() { name } else { label };
-    let remote=send(&json!({"machine":name,"core":core,"cli":cli}),"peer.identity",json!({}))
+    let remote=send(&json!({"machine":name,"core":core,"cli":cli}),"peer.identity",json!({"withRoot": !p["remoteRoot"].is_null()}))
        .with_context(||format!("hc の {name} に登録済みです。接続状態と相手側の Pod のパスを確認して「登録済みの hc」から再試行してください"))?;
     let id = remote.field("environmentId", 64)?;
     ensure!(
@@ -287,6 +321,8 @@ fn register(db: &Store, p: &V) -> Result<V> {
         p.s("environmentId").is_empty() || p["environmentId"] == id,
         "登録時と違うコンピューターです"
     );
+    ensure!(p["remoteRoot"].is_null() || p["remoteRoot"] == remote["root"],
+        "登録時の保存先が変わっています。接続先を確認してください");
     let _guard = runtime::lock(db, "server-list")?;
     ensure!(
         catalog()?
@@ -296,28 +332,48 @@ fn register(db: &Store, p: &V) -> Result<V> {
             .any(|item| item["name"] == name && item["id"] == core),
         "hc の登録が変更されました。もう一度選択してください"
     );
-    db.tx(true,||{
+    let updated = db.tx(true,||{
+        check_previous(db,p)?;
+        let updated=db.has("SELECT 1 FROM pod_servers WHERE id=?",[id])?;
+        ensure!(p.get("expectedServer")!=Some(&V::Null) || !updated,"すでに登録されています。最新の一覧から編集してください");
         ensure!(!db.has("SELECT 1 FROM pod_servers WHERE machine=? AND id<>?",params![name,id])?,"同名の別の保存先が登録されています");
         ensure!(!db.has("SELECT 1 FROM pod_servers WHERE id=? AND machine<>? AND enabled=1",params![id,name])?,"同じ保存先を二重に表示できません。先に元の接続を外してください");
+        if db.has("SELECT 1 FROM pod_servers WHERE id=? AND (core<>? OR cli<>?)",params![id,core,cli])? {
+            roster::forget(db,id)?;
+            peer::messages::detach(db,id)?;
+        }
         db.exec("INSERT INTO pod_servers(id,machine,core,name,cli,created) VALUES(?,?,?,?,?,?)
            ON CONFLICT(id) DO UPDATE SET enabled=1,machine=excluded.machine,core=excluded.core,name=excluded.name,cli=excluded.cli",
            params![id,name,core,label,cli,now()])?;
         // An unknown result only triggers a receipt check. Never replay a submission.
         db.exec("UPDATE peer_questions SET due=0 WHERE finished IS NULL AND reachable=0 AND json_extract(member,'$.environmentId')=?",[id])?;
-        Ok(())
-    })?;
-    db.signal()?;
-    lookup(db, id)
+        db.exec("UPDATE peer_seats SET member=json_set(member,'$.computer',?) WHERE json_extract(member,'$.environmentId')=?",params![label,id])?;
+        Ok(updated)
+    }).context("接続は確認できましたが、登録内容を保存できませんでした")?;
+    let mut registered = lookup(db, id)?;
+    registered["binding"]=json!(store::hash(&registered.to_string()));
+    registered["updated"] = json!(updated);
+    if let Err(error) = db.signal() {
+        registered["warnings"] = json!([format!("登録済みですが、更新を通知できませんでした。{error:#}")]);
+    }
+    Ok(registered)
 }
 pub fn call(db: &Store, op: &str, p: &V) -> Result<V> {
+    rooms::verify_origin(db,p)?;
     match op {
+        "servers.sshAliases" => admission::ssh_aliases(),
+        "servers.sshImport" => admission::import_alias(db,p),
+        "servers.wslList" => Ok(json!({"distros":admission::list_wsl()?})),
         "servers.list" => {
             let (machines, warning) = match synced_catalog(db) {
                 Ok(rows) => (rows, V::Null),
                 Err(e) => (json!([]), json!(e.to_string())),
             };
+            let servers=listed(db)?;
+            let mut bindings=json!({});
+            for row in &servers {bindings[row.s("environmentId")]=json!(store::hash(&row.to_string()));}
             Ok(
-                json!({"servers":listed(db)?,"machines":machines,"warning":warning,"windows":cfg!(windows),"wsl":wsl()}),
+                json!({"servers":servers,"bindings":bindings,"machines":machines,"warning":warning,"windows":cfg!(windows),"wsl":wsl()}),
             )
         }
         "servers.register" => register(db, p),
@@ -326,21 +382,42 @@ pub fn call(db: &Store, op: &str, p: &V) -> Result<V> {
         "servers.remove" | "servers.disable" => {
             let _guard = runtime::lock(db, "server-list")?;
             let id = p.field("environmentId", 64)?;
+            check_previous(db,p)?;
             let sql = if op == "servers.remove" {
                 "DELETE FROM pod_servers WHERE id=?"
             } else {
                 "UPDATE pod_servers SET enabled=0 WHERE id=?"
             };
-            ensure!(db.exec(sql, [id])? == 1, "登録が見つかりません");
+            db.tx(true,||{
+                check_previous(db,p)?;
+                ensure!(db.exec(sql, [id])? == 1, "登録が見つかりません");
+                roster::forget(db,id)?;
+                if op=="servers.remove" { peer::messages::detach(db,id)?; }
+                Ok(())
+            })?;
             db.signal()?;
             Ok(json!({"ok":true}))
         }
-        "peer.identity" => Ok(
-            json!({"protocol":1,"version":env!("CARGO_PKG_VERSION"),"environmentId":identity(db)?}),
-        ),
-        "peer.roster" => Ok(
-            json!({"bots":db.rows("SELECT b.id AS botId,b.name,c.id AS chatSessionId,b.face AS avatar,b.agent,b.color AS avatarColor,b.outfit AS avatarOutfit FROM bots b JOIN chats c ON b.id=c.bot AND c.kind='home' AND c.closed=0 WHERE b.archived=0",[])?}),
-        ),
+        "peer.identity" => {
+            let mut result = json!({"protocol":1,"version":env!("CARGO_PKG_VERSION"),"environmentId":identity(db)?});
+            if p.yes("withRoot") { result["root"] = json!(db.root); }
+            if p.yes("offer"){result["createProtocol"]=json!(1);}
+            if p["mailRecipient"].is_object(){
+                result["mailProtocol"]=json!(1);
+                result["recipient"]=peer::messages::recipient(db,&p["mailRecipient"])?;
+                result["types"]=peer::messages::capabilities();
+            }
+            Ok(result)
+        }
+        "peer.roster" => {
+            if p["publicRoster"] == true { return roster::public(db); }
+            let mut roster = json!({"questionProtocol":1,"botsEnabled":db.features()?.bots,"bots":db.rows("SELECT b.id AS botId,b.name,c.id AS chatSessionId,b.face AS avatar,b.agent,b.color AS avatarColor,b.outfit AS avatarOutfit FROM bots b LEFT JOIN chats c ON b.id=c.bot AND c.kind='home' AND c.closed=0 WHERE b.archived=0 AND b.id NOT LIKE 'project:%' AND (c.id IS NOT NULL OR ?1)",[p.yes("includeWithoutHome")])?});
+            if p.yes("includeWithoutHome") {
+                roster["root"] = json!(db.root);
+                roster["environmentId"] = json!(identity(db)?);
+            }
+            Ok(roster)
+        }
         _ => bail!("サーバー操作を確認してください"),
     }
 }

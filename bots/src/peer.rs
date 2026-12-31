@@ -2,32 +2,42 @@
 //! The origin only polls receipts after an ambiguous delivery. No automatic resend.
 use super::*;
 mod delivery;
+pub(crate) mod messages;
 mod records;
 pub mod roster;
 mod tasks;
 pub use delivery::start;
+pub(crate) use delivery::sending;
 pub use records::{remote_operation, worker_cards};
 pub use tasks::worker_rows;
 
 pub fn asks(db: &Store, mid: i64) -> Result<Vec<V>> {
+    group_asks(db,mid,false)
+}
+pub(crate) fn context_asks(db: &Store, mid: i64) -> Result<Vec<V>> {
+    group_asks(db,mid,true)
+}
+fn group_asks(db: &Store, mid: i64, context: bool) -> Result<Vec<V>> {
     let mut result = vec![];
     for row in db.rows("SELECT request,member,state,answer,error,stopped,finished,answer_after FROM peer_questions WHERE post=? ORDER BY rowid",[mid])? {
-        let mut ask:V=serde_json::from_str(row.s("member"))?;
+        let mut ask=roster::public(serde_json::from_str(row.s("member"))?);
         ask["requestId"]=row["request"].clone();
         ask["state"]=row["state"].clone();
-        if row["answer_after"].is_number(){
+        if row["state"]=="sent" && row["finished"].is_number() && (row["answer"].is_string() || row["error"].is_string()){
             ask["answeredAt"]=row["finished"].clone();
+        }
+        if row["answer_after"].is_number(){
             ask["answerAfter"]=row["answer_after"].clone();
         }
         if row["answer"].is_string(){
             let body=row.s("answer");
-            let kept=group::pages::head(body,16_000);
+            let kept=if context {group::context::tail(body)} else {group::pages::head(body,16_000)};
             ask["reply"]=json!({"kind":"answer","text":kept});
             if kept.len()!=body.len(){ask["reply"]["truncated"]=json!(true);}
         }
         if row["error"].is_string(){
             ask["error"]=row["error"].clone();
-            if row["state"]=="sent"{ask["reply"]=json!({"kind":"notice"});}
+            if row["state"]=="sent" && row["answer"].is_null(){ask["reply"]=json!({"kind":"notice"});}
         }
         if row.yes("stopped"){ask["stopped"]=json!(true);}
         result.push(ask);
@@ -38,10 +48,27 @@ pub fn asks(db: &Store, mid: i64) -> Result<Vec<V>> {
 pub fn mask(db: &Store, s: &str) -> String {
     // Original files and references to store-local attachments stay on their host.
     static IMAGES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?im)^添付ファイル[ \t]+[^\r\n]*|!\[[^\]]*\]\([^)]*\)|(?:file://)?(?:[a-z]:[\\/]|/)[^\s]*[\\/](?:attachments|chat-attachments|portraits)[\\/][^\s]*").unwrap()
+        // Consume ordinary web links before looking for drives or slashes in
+        // them. Windows drives also occur directly after a label or backtick.
+        regex::Regex::new(concat!(
+            r"(?im)\[Image\]\(orca-image:[^)\r\n]*\)|^添付ファイル[ \t]+[^\r\n]*|!\[[^\]]*\]\([^)]*\)",
+            r"|(?P<url>https?://[^\s\x22\x60<>\\\[!、。：「」『』]+)",
+            r"|(?:(?:file://)?[a-z]:[\\/]|(?P<boundary>^|[\s\x22\x60'(\[：:「『（])(?:file://)?(?:[\\/]|\x7e[\\/]))",
+            r"(?:[^\r\n\x22\x60]*?[\\/]agent-session-attachments[\\/]+[0-9a-f-]{36}[^\s\x22\x60]*",
+            r"|[^\r\n\x22\x60]*?[\\/](?:agent-session-attachments|chat-attachments|attachments|portraits)[\\/][^\r\n\x22\x60]*?\.(?:png|jpe?g|gif|webp)\b)",
+            r"|[^\s\x22\x60]*agent-session-attachments[\\/]+[0-9a-f-]{36}[^\s\x22\x60]*",
+            r"|(?:file://)?(?:[a-z]:[\\/]|/)[^\s\x22\x60]*[\\/](?:attachments|chat-attachments|portraits)[\\/][^\s\x22\x60]*",
+            r"|(?:file://)?(?:[a-z]:[\\/]|/)[^\s\x22\x60]*\.(?:png|jpe?g|gif|webp)\b",
+        )).unwrap()
     });
     IMAGES
-        .replace_all(s, "[image]")
+        .replace_all(s, |matched: &regex::Captures<'_>| {
+            if let Some(url) = matched.name("url") {
+                return url.as_str().to_owned();
+            }
+            let prefix = matched.name("boundary").map_or("", |m| m.as_str());
+            format!("{prefix}[image]")
+        })
         .replace(db.root.to_string_lossy().as_ref(), "[local]")
 }
 
@@ -87,13 +114,21 @@ pub fn reserve(
                 String::new()
             }
         );
-        let envelope = json!({"requestId":request,"origin":servers::identity(db)?,"kind":"question","botId":member["botId"],"chatSessionId":member["chatSessionId"],"body":prompt});
+        let envelope = json!({"requestId":request,"origin":servers::identity(db)?,"kind":"question","homeOnceClosed":true,"expectedRoot":member["binding"]["root"],"expectedEnvironment":member["environmentId"],"botId":member["botId"],"chatSessionId":member["chatSessionId"],"body":prompt});
         db.exec("INSERT INTO peer_questions(request,post,address,member,envelope,state,error,finished) VALUES(?,?,?,?,?,?,?,?)",
             params![request,mid,key,member,envelope,state,error,compact.then(now)])?;
     }
     Ok(())
 }
 
+pub(crate) fn stop_recent(db: &Store, room: &str, bot: &str) -> Result<()> {
+    db.exec("UPDATE peer_questions SET stopped=1,finished=CASE WHEN started IS NULL THEN coalesce(finished,?) ELSE finished END,
+          state=CASE WHEN started IS NULL AND finished IS NULL THEN 'failed' ELSE state END
+          WHERE stopped=0 AND answer IS NULL AND (finished IS NULL OR state='failed') AND post IN
+            (SELECT post FROM room_order WHERE room=? ORDER BY sequence DESC LIMIT 40)
+          AND (?3='' OR address=?3)",params![now(),room,bot])?;
+    Ok(())
+}
 pub fn stop(db: &Store, room: &str, bot: &str) -> Result<()> {
     db.exec("UPDATE peer_questions SET stopped=1,finished=CASE WHEN started IS NULL THEN ? ELSE finished END,
           state=CASE WHEN started IS NULL THEN 'failed' ELSE state END

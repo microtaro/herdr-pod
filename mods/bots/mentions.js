@@ -136,14 +136,33 @@ export function mentionChoices(text, at, bots, recent = []) {
 // An ordinary space could extend "QA" to a different member named "QA bot".
 export const mentionToken = (name) => "@" + name + "\t";
 
+export function groupReplyDraft(botId, draft, members) {
+  const name = members.find((member) => member.id === botId)?.name;
+  if (!name) return draft;
+  const words = draft.trimStart();
+  const first = words.split(/[\r\n]/, 1)[0];
+  const block = /^(?:>|#{1,6}(?:\s|$)|(?:-[ \t]*){3,}$|(?:_[ \t]*){3,}$|(?:\*[ \t]*){3,}$|~{3,}|`{3,}[^`]*$)/;
+  if (block.test(first)) return "@" + name + "\n\n" + words;
+  const names = members.map((member) => fold(member.name));
+  if ([" ", ","].every((separator) => names.some((other) => other.startsWith(fold(name + separator)))))
+    return "@" + name + "\n" + draft;
+  return mentionToken(name) + draft;
+}
+
 export function groupAudience(raw, mode, bots, manual = [], hasFiles = false) {
-  const text = visibleText(raw);
+  const text = visibleText(raw).replace(/\[Image #(\d+)\]/g,(token,index)=>
+    Number(index)>0 && Number(index)<=Number(hasFiles) ? " ".repeat(token.length) : token);
   const members = bots.map((b) => b.id);
   const defaults = mode === "all" ? members : mode === "mention" ? [] : [mode];
   const explicit = new Set();
-  const isCommand = (from) => !hasFiles && /^(?:[\s,:!?，、：！？]*)\/compact(?:\s|$)/i.test(raw.slice(from));
+  const isCommand = (from) => {
+    if (hasFiles) return false;
+    const match = /^([\s,:!?，、：！？]*)\/compact(?:\s|$)/i.exec(raw.slice(from));
+    return !!match && (from!==0 || !match[1].trim()) && !/\n(?: {4}| *\t)/.test(match[1]);
+  };
   let leading = 0;
-  if (!manual.length && !isCommand(0)) {
+  let command = isCommand(0);
+  if (!command) {
     const roster = [...bots, { id: null, name: "everyone" }];
     const beforeName = mentionStarts(text);
     for (let i = text.indexOf("@"); i >= 0; i = text.indexOf("@", i + 1)) {
@@ -173,7 +192,10 @@ export function groupAudience(raw, mode, bots, manual = [], hasFiles = false) {
         width++;
       i += width;
       leading = first ? i + 1 : null;
-      if (first && isCommand(i + 1)) break;
+      if (first && isCommand(i + 1)) {
+        command = true;
+        break;
+      }
     }
   }
   const ids = manual.length ? manual : explicit.size ? [...explicit] : defaults;
@@ -181,6 +203,7 @@ export function groupAudience(raw, mode, bots, manual = [], hasFiles = false) {
   return {
     ids,
     explicit: explicit.size !== 0,
+    ...(command ? { command: true } : {}),
     bot: ids.length === 1 ? bots.find((b) => b.id === ids[0]) : null,
   };
 }

@@ -2,6 +2,14 @@
 //! The transport is process + JSON. The restricted agent mailbox is in turns.rs.
 use super::*;
 
+pub(crate) fn notes_request(method: &str) -> bool {
+    method.starts_with("bots.memory.") || method.starts_with("bots.tidyUp.")
+        || matches!(method, "note.read" | "note.save" | "history" | "memory.draft" | "memory.edit"
+            | "memory.forget" | "memory.undo" | "tidy.undo" | "local.tidy" | "local.look" | "local.policy"
+            | "bots.lookAround.lookNow" | "bots.lookAround.set" | "suggestion.accept" | "suggestion.dismiss"
+            | "bots.suggestions.start" | "bots.suggestions.dismiss" | "suggestion.start" | "bots.upNext.seen" | "local.seen")
+}
+
 pub fn route(db: &Store, op: &str, p: &V) -> Option<Result<V>> {
     if !matches!(
         op.split('.').next(),
@@ -15,7 +23,7 @@ pub fn route(db: &Store, op: &str, p: &V) -> Option<Result<V>> {
         // handlers still exist. The desktop has a separate local scheduler.
         "orchestration.run" | "orchestration.runStop" => {
             return Some(Err(anyhow!(
-                "この計画操作は廃止されています。操作は実行されませんでした"
+                "orchestration_migration_required: reason=command_retired effectsApplied=false requiredContractVersion=1. この計画操作は廃止されています。操作は実行されませんでした。Orca の案内は skills get orchestration --full で確認できます"
             )));
         }
         "bots.templates.suggest" => {
@@ -25,6 +33,7 @@ pub fn route(db: &Store, op: &str, p: &V) -> Option<Result<V>> {
         }
         "bots.createOffer" => "offer.create",
         "bots.offer.answer" => "offer.answer",
+        "bots.links.list" | "bots.links.unlink" => return Some(connectors::accounts(db,op,p)),
         "bots.connection.set" => "connection.set",
         "bots.connectors.link" => "connector.link",
         "bots.connectors.remove" => "connector.remove",
@@ -44,13 +53,19 @@ pub fn route(db: &Store, op: &str, p: &V) -> Option<Result<V>> {
         "bots.chat.reset" if !p["bot"].is_null() => "local.reset",
         "bots.chat.reset" => "chat.reset",
         "bots.chat.open" => "local.home",
-        "bots.chats.close" if p["chatIds"].is_array() => "chat.batch-close",
-        "bots.chats.close" => "chat.close",
+        "bots.chats.close" => {
+            if p["chatIds"].is_null() {
+                args["chatIds"] = json!([p["chat"]]);
+            }
+            "chat.batch-close"
+        },
         "bots.chats.seen" if p["sessionIds"].is_array() => "chat.batch-seen",
         "bots.chats.seen" => "chat.seen",
-        "bots.chats.unseen" if p["chat"].is_null() => return Some(Ok(json!({"unseen":{}}))),
-        "bots.chats.unseen" => "chat.unseen",
-        "bots.chats.search" => "search",
+        "bots.chats.unseen" => return Some(Ok(json!({"unseen":{}}))),
+        "bots.chats.search" => {
+            args["chatSearch"] = json!(true);
+            "search"
+        }
         "bots.session.start" => "local.session",
         "bots.chats.adoptContinuedHome" => "local.adopt",
         "bots.groups.create" => "room.create",
@@ -61,8 +76,8 @@ pub fn route(db: &Store, op: &str, p: &V) -> Option<Result<V>> {
         "bots.groups.reorder" => "order",
         "bots.groups.renameThread" => "local.rename",
         "bots.import.sources" => return Some(grouped_sources(db)),
-        "bots.import.plan" => "local.plan",
-        "bots.import.done" => "local.done",
+        "bots.import.plan" | "bots.import.done" | "local.plan" | "local.done" =>
+            return Some(Err(anyhow!("本人の実行中の会話から取り込みを依頼してください"))),
         "bots.items.chatOpenTarget" => return None,
         _ if op.starts_with("bots.items.") && !op.ends_with(".list") && !op.ends_with(".show") => {
             args["operation"] = json!(op);
@@ -95,6 +110,8 @@ pub fn route(db: &Store, op: &str, p: &V) -> Option<Result<V>> {
         "bots.takeOver" => "chat.take",
         "bots.work.forget" => "local.forget",
         "bots.tools.problems" if p["botId"].is_string() => return Some(mcp::problems(db, p)),
+        "bots.tools.connect" if p.yes("login") => return Some(mcp::codex_login::start(db,p)),
+        "bots.tools.loginStatus" | "bots.tools.cancelLogin" => return Some(mcp::codex_login::status(db,p,op=="bots.tools.cancelLogin")),
         "bots.tools.connect" => "tools.check",
         "bots.tools.cancelProblems" => "tools.cancel",
         "bots.tools.add"
@@ -149,6 +166,7 @@ pub fn route(db: &Store, op: &str, p: &V) -> Option<Result<V>> {
         }
         "orchestration.workerKeepOpen" | "orchestration.workerRetain" => {
             args["keep"] = json!(op.ends_with("Retain") || p["keep"] != false);
+            args["retainOnly"] = json!(op.ends_with("Retain"));
             "worker.keep"
         }
         // Typing or viewing cannot restart a worker or extend its lease.
@@ -162,12 +180,12 @@ pub fn route(db: &Store, op: &str, p: &V) -> Option<Result<V>> {
         | "orchestration.workerApprovalsUnsubscribe" => return Some(queries::subscribe(db, op, p)),
         _ => return None,
     };
-    if op == "automation.rerun" && !args["clientWriteId"].is_null() {
+    if matches!(op,"automation.runNow"|"automation.rerun") && !args["clientWriteId"].is_null() {
         let key = match args.field("clientWriteId", 200) {
             Ok(k) => k,
             Err(e) => return Some(Err(e)),
         };
-        args["requestId"] = json!(format!("automation.rerun/{key}"));
+        args["requestId"] = json!(format!("{op}/{key}"));
         return Some(mail::execute(db, op, action, &mut args));
     }
     if op.starts_with("orchestration.") {
@@ -177,9 +195,18 @@ pub fn route(db: &Store, op: &str, p: &V) -> Option<Result<V>> {
 }
 pub use crate::queries::read;
 pub fn sources(db: &Store) -> Result<V> {
+    ensure!(db.features()?.bots,"この実行先の Bots はオフです");
     let mut result = files::discover()?;
     for s in result["sources"].as_array_mut().unwrap() {
-        s["imported"] = json!(db.rows("SELECT i.bot,b.name,i.created FROM imports i JOIN bots b ON b.id=i.bot WHERE i.folder=?", [s.s("path")])?);
+        s["imported"] = json!(db.rows(
+            "SELECT b.id AS bot,b.name,coalesce(i.created,b.created) AS created
+             FROM bots b LEFT JOIN imports i ON i.bot=b.id AND i.folder=?1
+             WHERE i.bot IS NOT NULL OR (json_valid(b.preferences)
+                AND json_extract(b.preferences,'$.importedFrom.path')=?1
+                AND json_extract(b.preferences,'$.importedFrom.app')=?2)
+             ORDER BY created,b.id",
+            params![s["path"],s.s("app").to_lowercase()],
+        )?);
     }
     Ok(result)
 }
@@ -267,11 +294,12 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
         "local.avatar" => {
             use base64::{Engine, engine::general_purpose::STANDARD};
             let b = db.bot(p.field("bot", 128)?)?;
+            let epoch = Uuid::parse_str(b.s("id"))?.to_string();
+            let generated = !p["pictureRevision"].is_null();
             ensure!(
-                (p["pictureRevision"].is_null() || p["pictureRevision"] == b["avatar_revision"])
-                    && (p["expectedAvatarEpoch"].is_null()
-                        || p["expectedAvatarEpoch"] == Uuid::parse_str(b.s("id"))?.to_string()),
-                "ボットの設定が変わりました"
+                (!generated && p["expectedAvatarEpoch"].is_null())
+                    || (p["pictureRevision"] == b["avatar_revision"] && p["expectedAvatarEpoch"] == epoch),
+                "bot_avatar_changed: ボットの画像が変わりました"
             );
             let data = STANDARD.decode(p.field("png", 2796204)?)?;
             ensure!(
@@ -281,9 +309,13 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
                 "512〜2000ピクセルの正方形の PNG を指定してください"
             );
             let name = files::store_portrait(p, &data)?;
+            let previous = catalog::avatar(&b);
+            let mascot = generated.then_some(previous).filter(|value| value.as_str()
+                .is_some_and(|avatar| avatar.starts_with("mascot:")));
             db.exec(
-                "UPDATE bots SET portrait=?,avatar_png=?,emoji='',avatar_revision=avatar_revision+1,revision=revision+1 WHERE id=?",
-                params![name, p["png"], b["id"]],
+                "UPDATE bots SET portrait=?,avatar_png=?,emoji='',avatar_revision=avatar_revision+1,revision=revision+1,
+                 preferences=json_patch(coalesce(preferences,'{}'),?) WHERE id=?",
+                params![name, p["png"], json!({"generatedOverMascot":mascot}), b["id"]],
             )?;
             store::manifest(&db.bot(b.s("id"))?)?;
             Ok(
@@ -293,6 +325,7 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
         "local.run" | "local.run-stop" | "local.task" | "local.progress" | "local.dispatch"
         | "local.bind" => runs::change(db, op, p, fx),
         "local.acks" => {
+            rooms::verify_origin(db,p)?;
             let entries = p["settlements"]
                 .as_array()
                 .context("報告を指定してください")?;
@@ -300,6 +333,9 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
                 entries.len() <= 1000 && p["ack"].is_boolean(),
                 "報告と既読の指定を確認してください"
             );
+            ensure!(entries.iter().all(|e| e.s("dispatchId").parse::<i64>().is_ok()
+                && e["on"].is_null() && e["onClient"].is_null() && e["remote"].is_null()),
+                "remote_owner_actions_unsupported: 別の実行先の報告が含まれています");
             for entry in entries {
                 let id = entry.field("dispatchId", 32)?.parse::<i64>()?;
                 let stamp = entry.field("settlement", 128)?;
@@ -327,48 +363,57 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
         "local.mail" | "local.reply" | "local.check" | "local.open" => mail::change(db, op, p, fx),
         "local.look" | "local.policy" | "local.tidy" | "local.suggest" | "local.seen"
         | "local.again" => schedule::local_change(db, op, p, fx),
-        "local.plan" | "local.done" => {
-            let c = db.chat(cid)?;
-            ensure!(
-                matches!(c.s("kind"), "chat" | "home")&&!c.yes("closed")&&!db.has("SELECT 1 FROM messages WHERE chat=? AND delivery='running' AND purpose='look'",[cid])?,
-                "個人の会話を指定してください"
-            );
-            let id = db.add(
-                cid,
-                "import",
-                p.field("body", 64000)?,
-                false,
-                &json!({"purpose":op.trim_start_matches("local.")}),
-            )?;
-            if p["card"].is_object() {
-                db.exec(
-                    "UPDATE messages SET card=? WHERE id=?",
-                    params![p["card"], id],
-                )?;
-                return Ok(
-                    json!({"messageId":id,"message":if op.ends_with("plan"){"取り込み計画を表示しました。ここで止めて利用者の選択を待ってください。"}else{"結果を表示しました。休止中の予定は移行元を停止した後で有効にしてください。"},"card":p["card"]}),
-                );
-            }
-            Ok(json!({"message":id}))
-        }
         "local.session" => catalog::session(db, p, fx),
         "local.adopt" => {
             let old = db.chat(cid)?;
             let upstream = p["replacedSessionId"].is_string();
-            let target = p.field("next", 128)?;
             let bot = db.bot(old.s("bot"))?;
-            let eligible=old["kind"]=="home" && !old.yes("closed") && !bot.yes("archived")
-                && db.has("SELECT 1 FROM chats WHERE id=? AND bot=? AND kind='chat' AND closed=0 AND room IS NULL AND cwd=?",
+            let continued;
+            let target = if p.yes("continueHome") {
+                ensure!(!upstream && p["next"].is_null() && old["kind"]=="home" && old["bot"]==p["bot"]
+                    && old["cwd"]==bot["home"] && p["expectedRevision"]==bot["revision"], "元のホームが変更されました");
+                let last = db.one("SELECT max(id) AS id FROM messages WHERE chat=? AND role IN ('owner','agent')",[cid])?;
+                ensure!(last["id"].is_number() && last["id"] == p["expectedLast"], "直近の返答を確認してください");
+                // The branch and its adoption share a write transaction. A
+                // stale source, failed stop or failed copy leaves no spare tab.
+                continued = rooms::change(db, "chat.fork", &json!({"chat":cid,"id":last["id"],
+                    "expectedEnvironment":p["expectedEnvironment"],"expectedRoot":p["expectedRoot"]}), fx)?;
+                continued.field("chat",128)?
+            } else {
+                p.field("next", 128)?
+            };
+            let eligible=old["kind"]=="home" && !old.yes("closed") && !bot.yes("archived") && !bot.yes("paused")
+                && !context::github_chat(db, target)?
+                && (p["bot"].is_null() || p["bot"] == old["bot"])
+                && db.has("SELECT 1 FROM chats WHERE id=? AND bot=? AND kind='chat' AND closed=0 AND room IS NULL AND cwd=? AND tab_hidden=0",
                    params![target,old["bot"],bot["home"]])?;
             if !eligible && upstream {
                 return Ok(json!({"adopted":false}));
             }
             ensure!(eligible, "同じ担当の通常の会話を選んでください");
             let new = db.chat(target)?;
-            chats::replaceable(db, cid)?;
+            if !p.yes("continueHome") && (!upstream && (p["expectedEnvironment"].is_string() || p["expectedRoot"].is_string())
+                || p.get("expectedRevision").is_some() || p.get("expectedAgent").is_some()) {
+                ensure!(p["expectedRevision"] == bot["revision"] && p["expectedAgent"] == new["agent"],
+                    "ボットまたは採用先の Agent が変更されました。もう一度確認してください");
+            }
+            provider::validate(new.s("agent"))?;
+            ensure!(provider::permits_switch(bot.s("agent"),new.s("agent"),bot.s("permission")), "ホームの権限を引き継げません");
+            let previous = provider::settings(&old, &bot, &V::Null);
+            let selected = provider::settings(&new, &bot, &V::Null);
+            let mode = if provider::permission_rank(previous.s("permission")) < provider::permission_rank(selected.s("permission")) {
+                previous.s("permission")
+            } else {
+                selected.s("permission")
+            };
+            if mode != bot.s("permission") {
+                ensure!(provider::permits(new.s("agent"),mode),"以前のホームの権限を引き継げません");
+                db.exec("INSERT OR REPLACE INTO settings(name,value) VALUES('chat.permission/'||?,?)",params![target,mode])?;
+            }
+            let items=chats::replaceable(db, cid)?;
             ensure!(!db.has("SELECT 1 FROM messages WHERE chat=? AND delivery IN ('queued','held','running')", [new.s("id")])?, "作業中の会話です");
             db.exec(
-                "UPDATE chats SET kind='chat',title='以前のホーム' WHERE id=?",
+                "UPDATE chats SET kind='chat',title='以前のホーム',tab_hidden=1 WHERE id=?",
                 [cid],
             )?;
             db.exec(
@@ -376,11 +421,20 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
                 [new.s("id")],
             )?;
             db.exec(
-                "UPDATE bots SET agent=?,model=?,revision=revision+1 WHERE id=?",
-                params![new["agent"], new["model"], old["bot"]],
+                "UPDATE bots SET agent=?1,model=CASE WHEN agent=?1 THEN model ELSE '' END,
+                  effort=CASE WHEN agent=?1 THEN effort ELSE '' END,revision=revision+1 WHERE id=?2",
+                params![new["agent"], old["bot"]],
             )?;
-            chats::hand_over(db, cid, new.s("id"), fx)?;
-            rooms::stop(db, &old, fx)?;
+            if new["agent"] != bot["agent"] {
+                jobs::follow_agent(db,old.s("bot"),new.s("agent"));
+                look::on_switch(db,old.s("bot"),new.s("agent"))?;
+                chats::set_tier(db, &format!("bot.speed/{}",old.s("bot")),new.s("agent"), &V::Null)?;
+            }
+            let actual = provider::settings(&db.chat(target)?, &db.bot(old.s("bot"))?, &V::Null);
+            ensure!(provider::permission_rank(actual.s("permission")) <= provider::permission_rank(mode), "以前のホームの権限を引き継げません");
+            runtime::stop_before_close(db, &old)?;
+            chats::hand_over(db, cid, new.s("id"), &items, fx)?;
+            rooms::finish_close(db, &old, fx)?;
             store::manifest(&db.bot(old.s("bot"))?)?;
             if upstream {
                 Ok(json!({"adopted":true}))
@@ -393,78 +447,85 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
                 "SELECT * FROM chats WHERE bot=? AND kind='home'",
                 [p.s("bot")],
             )?;
+            ensure!(p["expectedChat"].is_null() || c["id"]==p["expectedChat"],"ホームが変更されました");
             Ok(json!({"retried":chats::retry_kickoff(db,c.s("id"),true,fx)?}))
         }
         "local.rename" => {
+            rooms::verify_origin(db, p)?;
+            ensure!(db.features()?.bots, "この実行先の Bots はオフです");
+            ensure!(rooms::active_group_room(db, p.s("room"))?, "グループがありません");
+            let name = rooms::thread_name(p["name"].as_str().context("スレッドに名前を付けてください")?)?;
             ensure!(
                 db.exec(
-                    "UPDATE rooms SET name=?,untitled=0 WHERE main IS NOT NULL AND id=?",
-                    params![p.field("name", 150)?, p["room"]]
+                    "UPDATE rooms SET name=?,untitled=0 WHERE main IS NOT NULL AND id=? AND archived=0
+                     AND (?3 IS NULL OR (main=?3 AND id=?4))",
+                    params![name, p["room"], p["groupId"], p["threadId"]]
                 )? == 1,
                 "スレッドを選んでください"
             );
-            db.exec(
-                "UPDATE chats SET title=? WHERE room=?",
-                params![p["name"], p["room"]],
-            )?;
             let main = db.one("SELECT main FROM rooms WHERE id=?", params![p["room"]])?;
-            Ok(json!({"group":group::profile(db,main.s("main"))?}))
+            let warnings = rooms::sync_group_chat_names(db, main.s("main"))?;
+            Ok(rooms::with_group_warnings(json!({"group":group::profile(db,main.s("main"))?}), warnings))
         }
         "local.forget" => {
-            ensure!(!cid.is_empty(), "作業していた会話を指定してください");
+            if cid.is_empty() { return Ok(json!({"forgotten":false})); }
             let c = db.chat(cid)?;
-            let active=db.has("SELECT 1 FROM messages WHERE chat=? AND id>max(?,coalesce(?,0)) AND role IN ('owner','agent','automation','peer')",params![cid,c["work_since"],c["launch"]])?;
+            ensure!(p["bot"].is_null() || p["bot"]==c["bot"], "別の会話の作業です");
+            if let Some(expected) = p.get("expectedWork") {
+                let entry=db.one("SELECT space,folder,created,handoff FROM workspaces WHERE chat=?", [cid])?;
+                ensure!(["space","folder","created","handoff"].iter().all(|k| entry[*k]==expected[*k]),
+                    "引継ぎ先が変わりました。もう一度確認してください");
+            }
+            let closed=chats::close_work(db,cid,"owner_reset")?;
             let n = db.exec("DELETE FROM workspaces WHERE chat=?", [cid])?;
             db.exec(
                 "UPDATE chats SET work_since=(SELECT coalesce(max(id),0) FROM messages) WHERE id=?",
                 [cid],
             )?;
-            Ok(json!({"forgotten":active||n>0}))
+            Ok(json!({"forgotten":closed>0||n>0}))
         }
         "local.workerStop" | "local.dockStop" => {
-            let c = db.chat(p.s("worker"))?;
-            ensure!(c["kind"] == "worker", "Worker を指定してください");
+            rooms::verify_origin(db,p)?;
+            if p["worker"].is_null() && op == "local.workerStop" {
+                return dock::stop_context(db,p);
+            }
+            let d = dock::result(db,p)?;
             if op == "local.dockStop" {
-                let d = dock::result(db, p)?;
-                if let Some(request) = p["requestId"].as_str()
-                    && db.exec(
-                        "INSERT OR IGNORE INTO dock_stop VALUES(?,?)",
-                        params![d["id"], text(request, 256)?],
-                    )? == 0
-                {
-                    return Ok(
-                        json!({"stopped":true,"replay":true,"alreadySettled":true,"processAction":"none"}),
-                    );
+                ensure!(p["chat"] == d["parent"], "担当の起点が変わりました");
+                if let Some(mid)=p.get("runningMessage"){
+                    ensure!(mid.is_i64() && db.has("SELECT 1 FROM messages WHERE id=? AND chat=? AND delivery='running'",
+                        params![mid,d["worker"]])?,"実行中の依頼が変わりました");
                 }
             }
-            {
-                let settled = db.has(
-                    "SELECT 1 FROM dispatches WHERE worker=? AND ended IS NOT NULL AND id=?",
-                    params![c["id"], p["id"]],
-                )?;
-                if settled && c["address"].is_null() && c["token"].is_null() {
-                    return Ok(
-                        json!({"stopped":true,"alreadySettled":true,"processAction":"none"}),
-                    );
+            let c = db.chat(d.s("worker"))?;
+            if d["ended"].is_number() {
+                // A stop can race a report while the terminal is still in
+                // its grace period. Invalidate stale activity, never kill it.
+                if op=="local.workerStop" && c["address"].is_string() && d["release_at"].is_number() {
+                    db.exec("UPDATE dock_revision SET value=value+1 WHERE id=1",[])?;
                 }
-                dock::stop_tree(db, c.s("id"), fx)?;
-                Ok(
-                    json!({"stopped":true,"dispatchId":p["id"],"alreadySettled":settled,"processAction":if c["address"].is_string(){"closed_agent_terminal"}else{"none"}}),
-                )
+                return Ok(json!({"stopped":true,"alreadySettled":true,"processAction":"none"}));
             }
+            ensure!(c["kind"] == "worker" && c["item"] == d["item"] && c["parent"] == d["parent"],
+                "担当の委任が変わりました");
+            ensure!(!db.has("SELECT 1 FROM dispatches WHERE worker=? AND id>?",params![d["worker"],d["id"]])?,
+                "担当は別の依頼を開始しました");
+            let children = dock::stop_tree(db, c.s("id"), fx)?;
+            Ok(json!({"stopped":true,"dispatchId":d["id"],"alreadySettled":false,
+                "children":children,"processAction":if c["address"].is_string(){"closed_agent_terminal"}else{"none"}}))
         }
         _ => bail!("対象外の操作です"),
     }
 }
 
 fn grouped_sources(db: &Store) -> Result<V> {
-    let mut grouped: Vec<V> = vec![];
-    for entry in sources(db)?["sources"].as_array().unwrap() {
+    let discovered = sources(db)?;
+    let mut grouped = discovered["apps"].as_array().cloned().unwrap_or_default();
+    for entry in discovered["sources"].as_array().unwrap() {
         let app = entry.s("app").to_lowercase();
         let path = Path::new(entry.s("path"));
         let mut bot = entry.clone();
-        bot["id"] = json!(path.file_name().and_then(|x| x.to_str()).unwrap_or("main"));
-        bot["agent"] = bot["id"].clone();
+        bot["id"] = bot["agent"].clone();
         bot["absolutePath"] = json!(path);
         if let Some(i) = entry["imported"].as_array().and_then(|a| a.first()) {
             bot["importedAs"] = json!({"botId":i["bot"],"name":i["name"]});
@@ -479,9 +540,34 @@ fn grouped_sources(db: &Store) -> Result<V> {
     Ok(json!({"sources":grouped}))
 }
 
+// Only invoked after checking a live local CLI caller or the current turn.
+pub(super) fn record_import(db:&Store, actor:&V, kind:&str, record:&V) -> Result<V> {
+    let cid = actor.field("id",128)?;
+    let chat = db.chat(cid)?;
+    db.ready(&chat)?;
+    ensure!(matches!(chat.s("kind"),"home"|"chat") && chat["room"].is_null()
+        && !chat.s("bot").starts_with("project:") && actor["bot"]==chat["bot"]
+        && actor["token"]==chat["token"] && !chat.s("token").is_empty()
+        && !db.has("SELECT 1 FROM messages WHERE chat=? AND delivery='running' AND purpose IN ('look','tidy')",[cid])?,
+        "本人の個別の会話で取り込んでください");
+    let card = import_card(kind,record,chat.s("bot"))?;
+    let id=db.add(cid,"import",card.field("text",64000)?,false,&json!({"purpose":kind}))?;
+    db.exec("UPDATE messages SET card=? WHERE id=?",params![card,id])?;
+    Ok(json!({"messageId":id,"message":if kind=="plan"{"取り込み計画を表示しました。ここで止めて利用者の選択を待ってください。"}else{"結果を表示しました。休止中の予定は移行元を停止した後で有効にしてください。"},"card":card}))
+}
+
 pub fn import_card(kind: &str, record: &V, bot: &str) -> Result<V> {
-    let app = record.field("app", 60)?;
-    let name = record.field("name", 120)?;
+    fn line(value: &V, max: usize) -> Result<&str> {
+        let value = value.as_str().context("取り込みカードに文字列が必要です")?.trim();
+        ensure!(!value.is_empty() && !value.contains('\0') && value.encode_utf16().count() <= max,
+            "取り込みカードの文字数を確認してください（1～{max}）");
+        Ok(value)
+    }
+    ensure!(matches!(kind, "plan" | "done"), "取り込みカードの種類を確認してください");
+    let app = line(&record["app"], 60)?;
+    let name = line(&record["name"], 120)?;
+    // Only the owner's send transaction can add selected to a plan.
+    let mut clean = json!({"app":app,"name":name,"botId":bot});
     let mut body = json!({"kind":"status","presentation":format!("bot-import-{kind}")});
     let mut lines = vec![];
     let key = if kind == "plan" {
@@ -490,15 +576,23 @@ pub fn import_card(kind: &str, record: &V, bot: &str) -> Result<V> {
             .context("計画の項目を指定してください")?;
         ensure!(
             (1..=40).contains(&items.len())
-                && (record["again"].is_null() || record["again"].is_boolean()),
+                && record.get("again").is_none_or(V::is_boolean),
             "計画の項目数を確認してください"
         );
         lines.push(format!("{app} から {name} を取り込む計画"));
-        for item in items {
-            ensure!(
-                matches!(item.s("group"), "comes" | "changed" | "already" | "stays"),
-                "項目の分類を確認してください"
-            );
+        if let Some(again) = record.get("again") {
+            clean["again"] = again.clone();
+        }
+        let mut checked = Vec::new();
+        for (index, item) in items.iter().enumerate() {
+            ensure!(matches!(item.s("group"), "comes" | "changed" | "already" | "stays"),
+                "{}行目の分類を確認してください", index + 1);
+            let mut row = json!({"group":item["group"]});
+            for (key,max) in [("what",120), ("why",240), ("to",80)] {
+                if key == "to" && item.get(key).is_none() { continue; }
+                row[key] = json!(line(&item[key],max).with_context(||format!("{}行目の {key}",index+1))?);
+            }
+            checked.push(row);
         }
         for (group, title) in [
             ("comes", "そのまま取り込む"),
@@ -506,23 +600,24 @@ pub fn import_card(kind: &str, record: &V, bot: &str) -> Result<V> {
             ("already", "取り込み済み"),
             ("stays", "移行元に残す"),
         ] {
-            for (i, row) in items.iter().filter(|r| r["group"] == group).enumerate() {
+            for (i, row) in checked.iter().filter(|r| r["group"] == group).enumerate() {
                 if i == 0 {
                     lines.push(title.into());
                 }
                 let to = if row["to"].is_null() {
                     String::new()
                 } else {
-                    format!(" → {}", row.field("to", 80)?)
+                    format!(" → {}", row.s("to"))
                 };
                 lines.push(format!(
                     "- {}{to}　{}",
-                    row.field("what", 120)?,
-                    row.field("why", 240)?
+                    row.s("what"),
+                    row.s("why")
                 ));
             }
         }
         lines.push("取り込む項目を選び、この会話で返答してください。".into());
+        clean["items"] = json!(checked);
         "botImportPlan"
     } else {
         let created = record["created"]
@@ -539,26 +634,28 @@ pub fn import_card(kind: &str, record: &V, bot: &str) -> Result<V> {
             "取り込んだ件数を確認してください"
         );
         lines.push(format!("{app} から {name} を取り込みました"));
-        for row in created {
+        let mut checked = Vec::new();
+        for (index,row) in created.iter().enumerate() {
             ensure!(
                 matches!(
                     row.s("kind"),
                     "soul" | "memory" | "abilities" | "automations" | "tools" | "other"
                 ),
-                "結果の種別を確認してください"
+                "{}行目の結果の種別を確認してください",index+1
             );
-            let detail = if row["detail"].is_null() {
-                ""
-            } else {
-                row.field("detail", 200)?
-            };
-            lines.push(format!("- {}　{detail}", row.field("what", 80)?));
+            let what = line(&row["what"],80).with_context(||format!("{}行目の what",index+1))?;
+            let mut item = json!({"kind":row["kind"],"what":what});
+            if let Some(detail) = row.get("detail") {
+                item["detail"] = json!(line(detail,200).with_context(||format!("{}行目の detail",index+1))?);
+            }
+            lines.push(format!("- {what}　{}", item.s("detail")));
+            checked.push(item);
         }
+        let rows = stayed.iter().map(|s|line(s,80)).collect::<Result<Vec<_>>>()?;
+        clean["stayed"] = json!(rows);
+        clean["paused"] = json!(count);
+        clean["created"] = json!(checked);
         if !stayed.is_empty() {
-            let rows = stayed
-                .iter()
-                .map(|s| text(s.as_str().unwrap_or(""), 80))
-                .collect::<Result<Vec<_>>>()?;
             lines.push(format!("{app} に残した項目　{}", rows.join("、")));
         }
         if count > 0 {
@@ -569,7 +666,41 @@ pub fn import_card(kind: &str, record: &V, bot: &str) -> Result<V> {
         "botImportDone"
     };
     body["text"] = json!(lines.join("\n"));
-    body[key] = record.clone();
-    body[key]["botId"] = json!(bot);
+    body[key] = clean;
     Ok(body)
+}
+
+// Record the selected indexes on the displayed plan in the owner's send transaction.
+pub(super) fn select_import(db: &Store, chat: &V, p: &V) -> Result<()> {
+    let plan = p["importPlan"].as_i64().context("取り込み計画を確認してください")?;
+    let cid = chat.s("id");
+    let row = db.one(
+        "SELECT card FROM messages WHERE id=?1 AND chat=?2 AND role='import' AND purpose='plan'
+         AND NOT EXISTS (SELECT 1 FROM messages WHERE chat=?2 AND id>?1 AND role='owner')",
+        params![plan, cid],
+    )?;
+    let mut card: V = serde_json::from_str(row.s("card"))?;
+    let data = &mut card["botImportPlan"];
+    ensure!(data["botId"] == chat["bot"] && data["selected"].is_null(),
+        "取り込み計画の宛先か状態が変わりました");
+    let items = data["items"].as_array().context("項目が見つかりません")?;
+    let selected = p["selected"].as_array().context("取り込む項目を指定してください")?;
+    let mut expected = vec![];
+    let mut dropped = vec![];
+    for (index, item) in items.iter().enumerate() {
+        if matches!(item.s("group"), "comes" | "changed") {
+            if selected.contains(&json!(index)) { expected.push(json!(index)); }
+            else { dropped.push(item.s("what")); }
+        }
+    }
+    ensure!(!expected.is_empty() && expected == *selected, "取り込む項目を確認してください");
+    let body = if dropped.is_empty() {
+        "計画どおりすべて取り込んでください。".to_string()
+    } else {
+        format!("選択した項目を取り込んでください。次の項目は除外してください。\n{}", dropped.join("\n"))
+    };
+    ensure!(p["body"] == body, "取り込み対象が変わりました");
+    data["selected"] = json!(expected);
+    db.exec("UPDATE messages SET card=? WHERE id=? AND chat=?", params![card, plan, cid])?;
+    Ok(())
 }

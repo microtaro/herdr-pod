@@ -43,6 +43,9 @@ pub(super) fn iso(ms: i64) -> Result<String> {
 
 pub(crate) fn present(db: &Store, op: &str, p: &V, mut out: V) -> Result<V> {
     match op {
+        "clientWrite.answer" if p["method"] == "bots.create" && out["bot"].is_string() => {
+            return present(db, "bots.create", p, out);
+        }
         "bots.create" | "bots.update" if out["bot"].is_string() => {
             out["botId"] = out["bot"].take();
             out["bot"] = catalog::record(db, &out["botId"])?;
@@ -79,18 +82,6 @@ pub(crate) fn present(db: &Store, op: &str, p: &V, mut out: V) -> Result<V> {
             } else {
                 V::Null
             };
-        }
-        "bots.chats.close" => {
-            let id = out["chats"][0]["chatId"]
-                .as_str()
-                .unwrap_or(p.s("chat"))
-                .to_owned();
-            let chat = db.chat(&id)?;
-            out["bot"] = db.bot(chat.s("bot"))?["name"].take();
-            if out["chats"].is_null() {
-                out["chats"] =
-                    json!([{"chatId":id,"status":"closed","closed":true,"title":chat["title"]}]);
-            }
         }
         "bots.groups.send" if out["message"].is_number() => {
             let mut message = out.clone();

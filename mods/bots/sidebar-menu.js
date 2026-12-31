@@ -1,3 +1,4 @@
+import { groupOwner, groupAvailable, groupWindowScope } from "./remote-members.js";
 import { openFolder } from "./folders.js";
 import { closeOverlay, openOverlay, props, setShared, shared } from "herdr";
 import { nonce } from "./model.js";
@@ -74,7 +75,6 @@ export function openNewMenu(v) {
   v.addToken = id;
   v.menu = false;
   v.health = null;
-  const count = v.data.bots.filter((b) => !b.archived).length;
   openOverlay({
     kind: "popup",
     mod: "bots",
@@ -85,7 +85,8 @@ export function openNewMenu(v) {
       binding: v.host,
       nav: {
         add: id,
-        group: count >= 2 || v.fleet.panels.some((p) => p.host.environmentId),
+        group: groupAvailable(v),
+        scoped: groupWindowScope(v) !== null,
         bots: v.data.features?.bots !== false,
       },
     },
@@ -101,8 +102,9 @@ export function newMenu(v) {
         closeOverlay(String(props().overlay));
       }),
     );
-  const action = (key, name, enabled = true) => {
-    if (!enabled) return menu.child(row().h(32).px(8).child(small(name).truncate()));
+  const action = (key, name, enabled = true, reason = "") => {
+    if (!enabled) return menu.child(col(0).h(32).px(8).justify_center()
+      .child(small(name).truncate()).when(!!reason, (el) => el.child(small(reason).truncate().text_size(10))));
     return menu.child(
       button("add-" + key, clip(name), () => {
         setShared(v.key("newMenu"), { token: v.nav.add, key });
@@ -111,8 +113,10 @@ export function newMenu(v) {
     );
   };
   action("new", "◉　新規ボット", v.nav.bots);
-  action("room", "◎　新規グループチャット", v.nav.bots && v.nav.group);
-  action("folder", "▱　新規フォルダー");
+  if (!v.nav.scoped || v.nav.group)
+    action("room", v.nav.scoped ? "◎　新規グループ" : "◎　新規グループチャット", v.nav.bots && v.nav.group,
+      v.nav.bots ? "一緒に組めるボットが2体必要です" : "この実行先の Bots はオフです");
+  if (!v.nav.scoped) action("folder", "▱　新規フォルダー");
   menu.child(line().my(3));
   action("templates", "▦　テンプレートを見る", v.nav.bots);
   action("package", "↗　共有ファイルから…", v.nav.bots);
@@ -130,11 +134,24 @@ export function receiveNew(v, cx) {
     await c.sleep(0);
     if (!v.active || v.offline || shared(v.key("newMenu"))?.token !== msg.token) return;
     setShared(v.key("newMenu"), null);
+    if (v.roomSaving || v.bindingGroup) return;
     if (msg.key === "hide") skipIntro(v, c);
     else if (msg.key === "folder") openFolder(v, "new");
-    else if (v.rail) v.openPanel(msg.key);
-    else if (msg.key === "room") v.beginGroup();
-    else v.createFrom(msg.key);
+    else if (msg.key === "room") {
+      if (!groupAvailable(v)) {
+        v.error = "一緒に組めるボットが2体必要です";
+        c.notify();
+        return;
+      }
+      const owner = groupOwner(v);
+      const scope = groupWindowScope(v);
+      if (v.rail) owner.openPanel("room", null, 0, scope);
+      else v.switchChat(c, (ctx) => {
+        v.fleet.switchHost(owner, ctx);
+        owner.beginGroup("room.create", scope);
+      });
+    } else if (v.rail) v.openPanel(msg.key);
+    else v.switchChat(c, (ctx) => v.createFrom(msg.key, ctx));
     c.notify();
   });
 }

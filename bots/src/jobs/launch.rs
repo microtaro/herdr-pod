@@ -316,6 +316,8 @@ pub(super) fn target(db: &Store, d: &mut V, input: &mut V) -> Result<()> {
         ensure!(
             d["agentId"].as_str().is_none_or(|s| local(s) == a)
                 && d.s("extraAgentArgs").trim().is_empty()
+                && d.s("agentArgs").trim().is_empty()
+                && d["launchPreferences"]["permissionMode"].is_null()
                 && !d.yes("reuseSession")
                 && ["runContext", "sourceContext", "repo", "workspace"]
                     .into_iter()

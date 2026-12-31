@@ -7,6 +7,26 @@ pub(crate) use bridge::link;
 
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
+#[derive(Debug)]
+pub(super) struct GroupReplyLost(anyhow::Error);
+
+impl std::fmt::Display for GroupReplyLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+impl std::error::Error for GroupReplyLost {}
+
+fn group_reply<T>(request: &V, result: Result<T>) -> Result<T> {
+    if matches!(request.s("method"),"chat.sendChecked"|"chat.sendReferenced"|"chat.queue")
+        || rooms::write_answers::tracks(request.s("method"), &request["params"]) {
+        result.map_err(|error| anyhow!(GroupReplyLost(error)))
+    } else {
+        result
+    }
+}
+
 // A sidebar, a conversation and a settings window often watch the same revision.
 // Share only a concurrent wait. Reads and mutations always make their own calls.
 type Listeners = std::collections::HashMap<String, Vec<(u64, Out)>>;
@@ -36,11 +56,273 @@ fn finish_watch(key: Option<&str>, result: &Result<V>) {
     }
 }
 
+use crate::local::notes_request;
+
+fn check_relay(frame: &V) -> Result<()> {
+    ensure!(!matches!(frame.s("method"),"bots.suggest"|"local.suggest"),"提案は見回りの実行先だけで保存できます");
+    if look::owner_action(frame.s("method")) || matches!(frame.s("method"),"bots.lookAround.set"|"local.policy"){
+        offers::owner(frame)?;
+        let mut params=frame["params"].clone();
+        if matches!(frame.s("method"),"bots.lookAround.set"|"local.policy") && let Some(p)=params.as_object_mut(){
+            p.remove("callerSessionId");
+        }
+        offers::owner(&params)?;
+        params.field("expectedRoot",LIMIT)?;
+        ensure!(frame["destination"]==params.field("expectedEnvironment",128)?,"見回りの実行先を確認してください");
+    }
+    ensure!(frame["method"] != "chat.prepareAttachment", "添付は手元の実行先で操作してください");
+    let method = frame.s("method");
+    offers::frame_owner(frame)?;
+    if restart::method(method) || prompts::method(method) || matches!(method,"approval.answer"|"bots.sendRunAgain"|"local.again") {
+        let p=&frame["params"];
+        offers::owner(frame)?;
+        offers::owner(p)?;
+        p.field("expectedRoot",LIMIT)?;
+        ensure!(frame["destination"]==p.field("expectedEnvironment",128)?,"操作する実行先を確認してください");
+    }
+    if matches!(method, "room.sendImages"|"room.upload"|"room.releaseImages") {
+        let p=&frame["params"];
+        p.field("expectedRoot",4096)?;
+        ensure!(frame["destination"]==p.field("expectedEnvironment",128)? &&
+            ["caller","callerSessionId","localCaller","viewerChat","botToken","agent"].iter().all(|k|p[*k].is_null()),
+            "登録済みのグループの実行先を選んでください");
+    }
+    ensure!(!matches!(method,"bots.createOffer"|"offer.create"|"sidebar.saveView"),"提案元のホストで操作してください");
+    if offers::restricted(method) || method=="bots.offer.checkRuntime" || method=="bots.agentChoices" && frame["params"].yes("podOffer") {
+        offers::owner(frame)?;
+        offers::owner(&frame["params"])?;
+        frame["params"].field("expectedRoot",LIMIT)?;
+        ensure!(frame["destination"]==frame["params"].field("expectedEnvironment",128)?,
+            "登録済みの提案先を確認してください");
+    }
+    if matches!(method,"chat.stageAgent"|"chat.configure"|"bots.offer.answer"|"offer.answer") {
+        offers::owner(frame)?;
+        offers::owner_fields(&frame["params"])?;
+        frame["params"].field("expectedRoot",LIMIT)?;
+        ensure!(frame["destination"]==frame["params"].field("expectedEnvironment",128)?,
+            "会話の実行先を確認してください");
+    }
+    if method=="host.tools" {
+        let p=&frame["params"];
+        p.field("expectedRoot",LIMIT)?;
+        let env=p.field("expectedEnvironment",128)?;
+        ensure!((frame["destination"].is_null() || frame["destination"]==env) &&
+            ["caller","callerSessionId","localCaller","viewerChat","botToken"].iter().all(|k|p[*k].is_null()),
+            "共通接続の実行先を確認してください");
+    }
+    if method.starts_with("bots.tools.") || method=="bots.skillProjects.scan" {
+        let p=&frame["params"];
+        ensure!(!p.yes("login") && !matches!(method,"bots.tools.loginStatus"|"bots.tools.cancelLogin"),
+            "サインインは実行先の所有者が操作してください");
+        ensure!(p["expectedRoot"].is_string() && p["expectedEnvironment"].is_string()
+            && (frame["destination"].is_null() || frame["destination"]==p["expectedEnvironment"])
+            && (p["botId"].is_string() || p["bot"].is_string())
+            && ["caller","callerSessionId","localCaller","viewerChat","botToken"].iter().all(|k| p[*k].is_null()),
+            "接続先と対象のボットを指定してください");
+    }
+    ensure!(!matches!(method,"local.tools"|"tools.check"|"tools.cancel"),"接続先のツール設定から操作してください");
+    ensure!(!(method=="bots.roster" && frame["params"].yes("allComputers")) &&
+        !(matches!(method,"orchestration.send"|"local.mail"|"orchestration.ask") &&
+          (!frame["params"]["on"].is_null() || !frame["params"]["onClient"].is_null())),
+        "別のホストへの再転送はできません");
+    if matches!(method,"orchestration.send"|"local.mail"|"orchestration.ask") {
+        ensure!(["files","images","attachments","uploads"].iter().all(|k| {
+            let field=&frame["params"][*k];
+            field.is_null() || field.as_array().is_some_and(Vec::is_empty)
+        }),"別の実行先のファイルは連絡に添付できません");
+    }
+    if matches!(method,"chat.queue"|"stop"|"message.retry"|"limit.schedule"|"limit.cancel") {
+        let p=&frame["params"];
+        p.field("expectedEnvironment",128)?;
+        p.field("expectedRoot",LIMIT)?;
+        let scoped=p["botId"].is_string() && (p["expectedChat"].is_object() ||
+            method=="stop" && p["workerTurn"].is_object());
+        ensure!((scoped || p["botId"].is_null() && matches!(method,"message.retry"|"limit.schedule"|"limit.cancel"))
+            && (frame["destination"].is_null() || frame["destination"]==p["expectedEnvironment"])
+            && ["callerSessionId","caller","viewerChat","botToken","localCaller"].iter().all(|key|p[*key].is_null()),
+            "送信待ちの会話と実行先を確認してください");
+    }
+    let params=&frame["params"];
+    let ordinary = method.starts_with("peer.") && (params["kind"]=="mail" || params["mailRecipient"].is_object()
+        || params.s("requestId").starts_with("msg_") || params.yes("publicRoster"));
+    ensure!(!matches!(method,"bots.connectors" | "bots.connector.offer" | "connector.reply"),
+        "この実行先の会話から操作してください");
+    if connectors::protected(method) {
+        connectors::check_caller(frame)?;
+        connectors::check_caller(params)?;
+    }
+    if connectors::protected(method) && method!="bots.connectors.inventory" {
+        params.field("expectedRoot",LIMIT)?;
+        params.field("expectedEnvironment",128)?;
+        ensure!(frame["destination"].is_null() || frame["destination"]==params["expectedEnvironment"],
+            "連携の実行先を確認してください");
+    }
+    if ordinary || method=="profile" && params.yes("requesterRoutes")
+        || matches!(method,"bots.request.outcome"|"bots.offer.answer"|"offer.answer"|"bots.github.users"|"bots.github.link") {
+        for fields in [frame,params] {
+            ensure!((fields["agent"].is_null() || fields["agent"]==false) &&
+                ["callerSessionId","caller","viewerChat","botToken","localCaller","shared","teammate","plugin"].iter()
+                    .all(|key|fields[*key].is_null()),"別の実行先では所有者だけが操作できます");
+        }
+        if ordinary {
+            frame.field("destination",128)?;
+            ensure!(params["expectedEnvironment"].is_null() || frame["destination"]==params["expectedEnvironment"],
+                "配信先の実行先を確認してください");
+        }
+    }
+    if matches!(method,"bots.offer.answer"|"offer.answer"){
+        let p = &frame["params"];
+        p.field("expectedEnvironment",128)?;
+        p.field("expectedRoot",LIMIT)?;
+        ensure!(frame["destination"].is_null() || frame["destination"] == p["expectedEnvironment"],
+            "提案元を確認してください");
+    }
+    ensure!(method!="local.items","仕事の内部操作は実行先の本人に限ります");
+    if method.starts_with("bots.items.") || method.starts_with("item.") {
+        let p=&frame["params"];
+        p.field("expectedEnvironment",128)?;
+        p.field("expectedRoot",LIMIT)?;
+        ensure!((frame["destination"].is_null() || frame["destination"]==p["expectedEnvironment"]) &&
+            ["callerSessionId","caller","viewerChat","botToken","workerItem","localCaller","operation"]
+                .iter().all(|k|p[*k].is_null()),"仕事の実行先と送信元を確認してください");
+    }
+    if method.starts_with("automation.") || method.starts_with("job.") || matches!(method,"bots.sendRunAgain"|"local.again") {
+        frame["params"].field("expectedEnvironment",128)?;
+        frame["params"].field("expectedRoot",LIMIT)?;
+    }
+    ensure!(!matches!(method, "bots.chats.close"|"chat.batch-close"|"chat.close"|"chat.reset"|"local.reset"),
+        "会話の閉鎖はボットのある端末で操作してください");
+    if method == "chat.reopen" {
+        let p = &frame["params"];
+        p.field("expectedEnvironment",128)?;
+        p.field("expectedRoot",LIMIT)?;
+        p.field("bot",128)?;
+        p.field("chat",128)?;
+        ensure!(p["callerSessionId"].is_null() && p["viewerChat"].is_null() && p["botToken"].is_null()
+            && (frame["destination"].is_null() || frame["destination"] == p["expectedEnvironment"]),
+            "履歴の実行先を確認してください");
+    }
+    if method == "search" {
+        let p = &frame["params"];
+        p.field("expectedEnvironment",128)?;
+        p.field("expectedRoot",LIMIT)?;
+        ensure!(p["callerSessionId"].is_null() && p["viewerChat"].is_null() && p["botToken"].is_null()
+            && !p.yes("chatSearch") && p["sidebarBotIds"].is_array(),
+            "検索対象のボットを確認してください");
+    }
+    if matches!(method, "bots.chats.open"|"bots.chats.search"|"bots.chats"|"bots.chatTree"|"bots.chat.reset") {
+        let p = &frame["params"];
+        ensure!(p["callerSessionId"].is_null() && p["viewerChat"].is_null() && p["botToken"].is_null()
+            && (p["bot"].is_string() || p["botId"].is_string()), "操作先のボットを指定してください");
+        if method == "bots.chat.reset" {
+            p.field("chat",128)?;
+            p.field("expectedRoot",LIMIT)?;
+            p.field("expectedEnvironment",128)?;
+        }
+    }
+    if notes_request(method) {
+        let p = &frame["params"];
+        p.field("expectedEnvironment",128)?;
+        p.field("expectedRoot",LIMIT)?;
+        ensure!(p["bot"].is_string() || p["botId"].is_string(), "対象のボットを指定してください");
+        ensure!(p["bot"].is_null() || p["botId"].is_null() || p["bot"] == p["botId"], "別のボットが指定されています");
+    }
+    ensure!(
+        frame["localCaller"].is_null()
+            && !matches!(method, "bots.import.plan" | "bots.import.done" | "local.plan"
+                | "local.done" | "bots.asks" | "local.forget"),
+        "この操作は実行先の本人の会話に限ります"
+    );
+    ensure!(
+        method != "import.selection" &&
+        !(matches!(method, "bot.save" | "bots.create") && frame["params"]["importFrom"]["app"] == "export"),
+        "書き出した資料は手元のコンピュータで取り込んでください"
+    );
+    Ok(())
+}
+
+#[derive(Clone)]
+pub(super) struct Probes {
+    id:String,
+    waiting:Arc<Mutex<Option<std::collections::BTreeMap<String,V>>>>,
+}
+impl Probes {
+    pub(super) fn new()->Self {Self{id:uid(), waiting:Arc::new(Mutex::new(Some(Default::default())))}}
+    fn bind(&self,p:&mut V)->Result<Option<String>>{
+        let frame=&mut p["request"];
+        if !matches!(frame.s("method"),"bots.tools.connect"|"bots.tools.problems"|"bots.tools.cancelProblems"){
+            return Ok(None);
+        }
+        let method=frame.s("method").to_owned();
+        let params=frame["params"].as_object_mut().context("診断対象を確認してください")?;
+        params.remove("_probeActor");
+        params.insert("_probeClient".into(),json!(self.id));
+        let mut waiting=self.waiting.lock().unwrap();
+        let rows=waiting.as_mut().context("診断の接続が閉じられました")?;
+        if method=="bots.tools.cancelProblems"{return Ok(None);}
+        let id=uid();
+        let mut cancel=p.clone();
+        cancel["request"]["method"]=json!("bots.tools.cancelProblems");
+        let params=&mut cancel["request"]["params"];
+        let target=params["botId"].as_str().or_else(||params["bot"].as_str()).context("対象を確認してください")?;
+        *params=json!({"expectedEnvironment":params["expectedEnvironment"],"expectedRoot":params["expectedRoot"],
+            "botId":target,"_probeClient":self.id});
+        rows.insert(id.clone(),cancel);
+        Ok(Some(id))
+    }
+    pub(super) fn close(&self){
+        let pending=self.waiting.lock().unwrap().take().unwrap_or_default();
+        if pending.is_empty(){return;}
+        thread::spawn(move ||{
+            for mut p in pending.into_values(){
+                if check_request_target(&mut p).is_ok(){let _=exec_request(&p);}
+            }
+        });
+    }
+}
+
 pub(super) fn dispatch(
     mut job: Job,
     active: Arc<AtomicUsize>,
     routes: Arc<Mutex<Store>>,
+    probes:Probes,
 ) -> Result<()> {
+    if job.local_caller.is_some() {
+        job.out.send(packet(job.id, Err(anyhow!("別ホストの操作は端末の所有者に限ります"))))?;
+        return Ok(());
+    }
+    // A manually selected machine has no registered destination. Validate
+    // its requested scope here, but leave the real frame unbound until the
+    // machine-id probe verifies the environment, database and capabilities.
+    let request=&job.params["request"];
+    let method=request.s("method");
+    let tentative;
+    let inspect=if request["destination"].is_null() && job.method=="machine.callChecked"
+        && (look::owner_action(method) || matches!(method,"bots.lookAround.set"|"local.policy")) {
+        let mut frame=request.clone();
+        frame["destination"]=request["params"]["expectedEnvironment"].clone();
+        tentative=frame;
+        &tentative
+    }else{request};
+    if let Err(error) = check_relay(inspect) {
+        job.out.send(packet(job.id, Err(error)))?;
+        return Ok(());
+    }
+    let request = &job.params["request"];
+    let upload = match request.s("method") {
+        "room.sendImages" => match files::group_upload::register(&request["params"]) {
+            Ok(upload) => Some(upload),
+            Err(error) => {
+                job.out.send(packet(job.id, Err(error)))?;
+                return Ok(());
+            }
+        },
+        "room.releaseImages" => {
+            files::group_upload::interrupt(&request["params"]);
+            None
+        }
+        _ => None,
+    };
     let key = (job.params["request"]["method"] == "machine.watch")
         .then(|| store::hash(&job.params.to_string()));
     if let Some(key) = &key
@@ -61,12 +343,80 @@ pub(super) fn dispatch(
         let result = (|| {
             // Route by the core id recorded during pairing, never an id supplied by a client.
             job.params["core"] = V::Null;
-            if let Some(id) = job.params["request"]["destination"].as_str() {
+            // Every scoped request must use a checked route, including calls from
+            // older clients that still use machine.call. Never downgrade a partial scope.
+            let request=&job.params["request"];
+            let method=request.s("method");
+            let params=&request["params"];
+            let checked = params.get("expectedEnvironment").is_some() || params.get("expectedRoot").is_some()
+                || method.starts_with("project.")
+                || matches!(method, "chat.sendChecked" | "chat.sendReferenced" | "chat.sendGoal" | "chat.useForkRun" | "chat.fork"
+                    | "chat.take" | "bots.github.send" | "bots.update")
+                || method=="clientWrite.answer" && params["method"]=="bot.save";
+            if job.method == "machine.callChecked" {
+                ensure!(checked, "接続先と保存先を指定してください");
+            }
+            let tracked = rooms::write_answers::tracks(
+                job.params["request"].s("method"), &job.params["request"]["params"],
+            );
+            let mut offer_peers=Vec::new();
+            if tracked || !job.params["request"]["destination"].is_null() {
                 let db = routes
                     .lock()
                     .map_err(|_| anyhow!("サーバーの登録を確認できません"))?;
-                let core = servers::verify_route(&db, id, &job.params)?;
-                job.params["core"] = json!(core);
+                if let Some(id) = job.params["request"]["destination"].as_str() {
+                    if let Some(selected)=job.params.get("expectedOfferRoutes") {
+                        offer_peers=proposals::verify_routes(&db,selected)?;
+                        ensure!(selected.as_array().unwrap().iter().any(|s|s["environmentId"]==id),
+                            "提案先の登録を選び直してください");
+                    }
+                    let core = servers::verify_route(&db, id, &job.params)?;
+                    job.params["core"] = json!(core);
+                }
+                if tracked {
+                    let identity = json!([servers::identity(&db)?, db.root, scope()?]);
+                    job.params["request"]["params"]["_groupWriteScope"] = json!(hash(&identity.to_string()));
+                }
+            }
+            if checked {
+                check_offer_peers(&offer_peers,job.params["request"]["destination"].as_str())?;
+                check_request_target(&mut job.params)?;
+                let method=job.params["request"].s("method");
+                if (offers::restricted(method) || matches!(method,"bots.agentChoices"|"chat.stageAgent"|"chat.configure"))
+                    && let Some(id)=job.params["request"]["destination"].as_str() {
+                    let db=routes.lock().map_err(|_|anyhow!("サーバーの登録を確認できません"))?;
+                    ensure!(job.params["core"]==servers::verify_route(&db,id,&job.params)?,"実行先が変わりました");
+                }
+                if let Some(upload) = upload {
+                    ensure!(job.method=="machine.callChecked","登録済みの実行先を開き直してください");
+                    let mut frame=job.params.clone();
+                    frame["request"]["method"]=json!("room.upload");
+                    return files::group_upload::send_registered(upload, |part|{
+                        {
+                            let db=routes.lock().map_err(|_|anyhow!("サーバーの登録を確認できません"))?;
+                            let current=servers::verify_route(&db,part.s("expectedEnvironment"),&frame)?;
+                            ensure!(frame["core"]==current,"送信先の登録が変わりました");
+                        }
+                        frame["request"]["params"]=part;
+                        exec_request(&frame)
+                    });
+                }
+                if let Some(selected)=job.params.get("expectedOfferRoutes") {
+                    let db=routes.lock().map_err(|_|anyhow!("サーバーの登録を確認できません"))?;
+                    proposals::verify_routes(&db,selected)?;
+                }
+                // A cached Agent read only needs the machine-id check. Do not
+                // request new provider discovery or forward this local probe.
+                if job.params["request"]["method"]=="bots.offer.checkRuntime" {
+                    ensure!(job.params["request"]["expectedOfferRuntime"].is_object() &&
+                        job.params["expectedOfferRoutes"].is_array(),"提案の接続先を確認してください");
+                    return Ok(json!(true));
+                }
+                // A cached WSL bridge can outlive a manual alias or a change of root.
+                let probe=probes.bind(&mut job.params)?;
+                let result=exec_request(&job.params);
+                if let Some(id)=probe && let Some(rows)=probes.waiting.lock().unwrap().as_mut(){rows.remove(&id);}
+                return result;
             }
             forward(&job.params)
         })();
@@ -99,13 +449,104 @@ pub(crate) fn validate(p: &V) -> Result<()> {
     Ok(())
 }
 
+fn machine_identity(p:&V)->Result<V>{
+    let probe = Command::new("hc")
+        .args(["exec", "--on", p.field("core", 180)?, "--timeout", "10", p.s("cli"), "machine-id"])
+        .stdin(Stdio::null())
+        .output().context("hc の接続先を確認できません")?;
+    ensure!(probe.status.success(), "接続先の Pod を確認できません");
+    let target: V = serde_json::from_slice(&probe.stdout).context("接続先の Pod を確認できません")?;
+    Ok(target)
+}
+
+// A reservation is written at the source, but its selected destination can
+// have restarted too. These reads run outside the registry mutex and SQL writes.
+pub(crate) fn check_offer_peers(peers:&[V],destination:Option<&str>)->Result<()> {
+    for peer in peers {
+        if destination==peer["environmentId"].as_str(){continue}
+        validate(peer)?;
+        let active=machine_identity(peer)?;
+        ensure!(active["environment"]==peer["environmentId"],"提案先の接続が変更されました");
+        proposals::runtime_matches(&peer["offerRuntime"],&active["offerRuntime"])?;
+    }
+    Ok(())
+}
+
+// Do not pass any message, path or attachment to hc until the selected Pod
+// has identified itself. Pin both calls to the same core, even for hosts.js.
+fn check_request_target(p: &mut V) -> Result<()> {
+    validate(p)?;
+    if p["core"].is_null() {
+        p["core"] = json!(servers::manual_core(p.s("machine"))?);
+    }
+    let request = &p["request"];
+    let params = &request["params"];
+    let expected = params.field("expectedEnvironment", 128)?;
+    let root = params.field("expectedRoot", LIMIT)?;
+    ensure!(request["destination"].is_null() || request["destination"] == expected,
+        "接続先が変更されました。もう一度開いてください");
+    let target=machine_identity(p)?;
+    let runtime=if let Some(routes)=p.get("expectedOfferRoutes"){
+        let selected=routes.as_array().and_then(|rows|rows.iter().find(|row|row["environmentId"]==expected))
+            .context("提案先の登録を確認してください")?;
+        proposals::runtime_matches(&selected["runtime"],&target["offerRuntime"])?;
+        Some(selected["runtime"].clone())
+    }else{None};
+    if request.s("method").starts_with("automation.") || request.s("method").starts_with("job.") || matches!(request.s("method"),"bots.sendRunAgain"|"local.again") {
+        ensure!(target["checkedSchedules"] == true, "実行先の Pod を更新してから予定を開いてください");
+    }
+    ensure!(!(notes_request(request.s("method")) || look::owner_action(request.s("method"))) || target["checkedNotes"] == true,
+        "実行先の Pod を更新してから記憶を開いてください");
+    ensure!(!matches!(request.s("method"),"room.sendImages"|"room.upload") || target.yes("groupUploads"),
+        "画像を送るには接続先の Pod を更新してください");
+    ensure!(!connectors::protected(request.s("method")) || request["method"]=="bots.connectors.inventory" ||
+        target.yes("checkedConnectors"), "実行先の Pod を更新してから連携を開いてください");
+    if request["method"]=="chat.stageAgent" || !params["stagedTarget"].is_null() {
+        ensure!(target["switchProtocol"]==1,"切替先の Pod を更新してください");
+    }
+    if offers::restricted(request.s("method")) || request["method"]=="bots.agentChoices" && params.yes("podOffer"){
+        ensure!(target["offerProtocol"]==1,"作成先の Pod を更新してください");
+    }
+    ensure!(target["checkedChat"] == true,
+        "接続先の Pod を更新してから開き直してください");
+    ensure!(target["environment"] == expected && target["root"] == root,
+        "接続先または保存先が変更されました。もう一度開いてください");
+    p["request"]["destination"] = json!(expected);
+    if let Some(runtime)=runtime{p["request"]["expectedOfferRuntime"]=runtime;}
+    Ok(())
+}
+
+pub(crate) fn send_checked(target:&V,method:&str,params:V)->Result<V>{
+    let mut p=json!({"machine":target["machine"],"core":target["core"],"cli":target["cli"],
+        "request":{"method":method,"params":params,"destination":target["environmentId"]}});
+    check_request_target(&mut p)?;
+    exec_request(&p)
+}
+
+// A rejected probe or a withdrawn reservation has sent no question body.
+// Once exec_request starts, transport errors may instead mean an unknown result.
+pub(crate) fn send_group_question(target:&V,params:V,active:impl FnOnce()->Result<bool>)->Result<V>{
+    let mut p=json!({"machine":target["machine"],"core":target["core"],"cli":target["cli"],
+        "request":{"method":"peer.accept","params":params,"destination":target["environmentId"]}});
+    if let Err(error)=check_request_target(&mut p) {
+        return Ok(json!({"rejected":format!("グループの接続先を確認できません。{error}")}));
+    }
+    if !active()? {return Ok(json!({"rejected":"グループの送信先が変更されたか停止しました"}));}
+    exec_request(&p)
+}
+
 pub(crate) fn forward(p: &V) -> Result<V> {
     validate(p)?;
     if cfg!(windows)
+        && !matches!(p["request"].s("method"),"peer.identity"|"peer.roster")
         && let Some(result) = bridge::try_call(p)
     {
         return result;
     }
+    exec_request(p)
+}
+
+fn exec_request(p: &V) -> Result<V> {
     let machine = p.s("machine");
     let exe = p.s("cli");
     let mut child = Command::new("hc")
@@ -115,7 +556,14 @@ pub(crate) fn forward(p: &V) -> Result<V> {
             p["core"].as_str().unwrap_or(machine),
             "-i",
             "--timeout",
-            "120",
+            match p["request"].s("method") {
+                "agentSession.restartLaunchSettled" => "330",
+                "agentSession.restartContinue"|"agentSession.continueInterrupted" => "900",
+                "peer.identity"|"bots.agentChoices" => "15",
+                "peer.accept" if p["request"]["params"]["kind"]=="mail" => "15",
+                "peer.roster" if p["request"]["params"].yes("publicRoster") => "4",
+                _ => "120",
+            },
             exe,
             "machine-request",
         ])
@@ -125,39 +573,127 @@ pub(crate) fn forward(p: &V) -> Result<V> {
         .spawn()
         .context("hc exec を開始できません")?;
     let write = serde_json::to_writer(child.stdin.take().unwrap(), &p["request"]);
-    let out = child.wait_with_output()?;
-    if !out.status.success() {
+    let out = group_reply(&p["request"], child.wait_with_output().map_err(Into::into))?;
+    write.context("別ホストへ要求を送信できません")?;
+    exec_response(p, out.status.success(), &out.stdout, &out.stderr)
+}
+pub(crate) fn exec_response(p:&V, success:bool, stdout:&[u8], stderr:&[u8]) -> Result<V> {
+    let machine = p.s("machine");
+    if !success {
         // machine-request reports a rejected request on stdout and exits 1.
         // Keep that distinct from hc failing to reach the machine.
-        if let Ok(body) = serde_json::from_slice::<V>(&out.stdout)
+        if let Ok(body) = serde_json::from_slice::<V>(stdout)
             && let Some(message) = body["error"].as_str()
         {
             bail!("{}", cut(message, 1200))
         }
-        bail!(
+        return group_reply(&p["request"], Err(anyhow!(
             "{} に接続できません。{}",
             machine,
-            cut(&String::from_utf8_lossy(&out.stderr), 400)
-        )
+            cut(&String::from_utf8_lossy(stderr), 400)
+        )));
     }
-    write?;
-    let mut body: V = serde_json::from_slice(&out.stdout).context("別ホストの応答を読めません")?;
+    let mut body: V = group_reply(&p["request"],
+        serde_json::from_slice(stdout).context("別ホストの応答を読めません"))?;
     if let Some(message) = body["error"].as_str() {
         bail!("{message}")
     }
-    ensure!(body.get("result").is_some(), "別ホストからの応答が不正です");
-    Ok(body["result"].take())
+    group_reply(&p["request"], body.get_mut("result").map(V::take).context("別ホストからの応答が不正です"))
 }
 
 pub(crate) fn receive(db: &Store) -> Result<V> {
+    let _lifetime = ExecLifetime;
     let frame: V = serde_json::from_reader(io::stdin().take(LIMIT as u64 + 1))?;
     receive_frame(db, frame)
 }
 
-fn receive_frame(db: &Store, mut frame: V) -> Result<V> {
-    let method = frame.field("method", 160)?;
+pub(crate) fn prepare_incoming(db:&Store,frame:&mut V)->Result<()> {
+    check_relay(frame)?;
+    let incoming = frame.s("method").to_owned();
+    let method = incoming.as_str();
+    if connectors::protected(method) && method!="bots.connectors.inventory" {
+        ensure!(frame["destination"]==frame["params"]["expectedEnvironment"],"連携の実行先を確認してください");
+        rooms::verify_origin(db,&frame["params"])?;
+    }
+    if look::owner_action(method) || matches!(method,"bots.lookAround.set"|"local.policy"){
+        rooms::verify_origin(db,&frame["params"])?;
+        if let Some(p)=frame["params"].as_object_mut(){p.remove("callerSessionId");}
+    }
+    if method=="peer.accept" && frame["params"]["kind"]=="question" {
+        frame["params"].field("expectedEnvironment",128)?;
+        frame["params"].field("expectedRoot",LIMIT)?;
+        rooms::verify_origin(db,&frame["params"])?;
+    }
+    ensure!(method!="room.sendImages","ほかのコンピューターの画像は取り込めません");
+    if method.starts_with("bots.groups.") || method.starts_with("room.") {
+        rooms::verify_origin(db,&frame["params"])?;
+        for fields in [&*frame,&frame["params"]] {
+            ensure!((fields["agent"].is_null() || fields["agent"]==false) &&
+                ["agentId","callerSessionId","caller","viewerChat","botToken","localCaller","shared","teammate","plugin"].iter()
+                .all(|key|fields[*key].is_null()),"グループの操作は所有者が行ってください");
+        }
+        if matches!(method,"room.create"|"room.update"|"bots.groups.create"|"bots.groups.update") {
+            ensure!(frame["params"].get("remoteBots").is_none(),
+                "別の実行先のメンバーはグループのあるコンピューターで設定してください");
+        }
+    }
+    if method=="bots.request.outcome" {
+        ensure!(frame["agentId"].is_null() && frame["params"]["agentId"].is_null(),
+            "別の実行先では本人が問い合わせてください");
+    }
+    if frame.s("method").starts_with("bots.tools.") || matches!(frame.s("method"),"bots.skillProjects.scan"|"host.tools") {
+        rooms::verify_origin(db,&frame["params"])?;
+    }
+    if matches!(frame.s("method"),"orchestration.send"|"orchestration.ask"|"local.mail") {
+        ensure!(frame["params"].is_object(),"送信内容を確認してください");
+        frame["params"]["_pairedMail"]=json!(true);
+    }
+    if matches!(frame.s("method"),"chat.queue"|"stop"|"message.retry"|"limit.schedule"|"limit.cancel") {
+        let p=&frame["params"];
+        rooms::verify_origin(db,p)?;
+        let chat=db.chat(p.field("chat",128)?)?;
+        if matches!(chat.s("kind"),"home"|"chat") && chat["room"].is_null() {
+            ensure!(p["botId"]==chat["bot"] && p["expectedChat"].is_object() &&
+                p["expectedChat"]["botRevision"].is_i64() && p["expectedChat"]["effectivePermission"].is_string(),
+                "実行先の会話と権限を確認してください");
+        }
+    }
+    if matches!(frame.s("method"),"orchestration.reply"|"local.reply") {
+        ensure!(frame["params"].is_object(),"返信を確認してください");
+        frame["params"]["_noPeerReply"]=json!(true);
+    }
+    let method=frame.s("method");
+    if method.starts_with("bots.items.") || method.starts_with("item.") {
+        rooms::verify_origin(db,&frame["params"])?;
+        frame["params"]["_pairedItemFiles"]=json!(true);
+    }
+    Ok(())
+}
+fn connect_listener(info:&V)->Result<(TcpStream,BufReader<TcpStream>)>{
+    let mut socket = TcpStream::connect((LOOPBACK, u16::try_from(info.n("port"))?))?;
+    socket.set_nodelay(true)?;
+    socket.set_read_timeout(Some(Duration::from_secs(15)))?;
+    let mut input = BufReader::new(socket.try_clone()?);
+    let mut line = String::new();
+    (&mut input).take(128).read_line(&mut line)?;
+    ensure!(line.trim_end() == info.s("identity"), "接続先が違います");
+    writeln!(socket, "{}", info.s("token"))?;
+    line.clear();
+    (&mut input).take(4096).read_line(&mut line)?;
+    let hello: V = serde_json::from_str(&line)?;
     ensure!(
-        method != "machine.call" && !method.starts_with("servers."),
+        hello.yes("ready") && hello["pid"] == info["pid"],
+        "接続に失敗しました"
+    );
+    Ok((socket,input))
+}
+
+fn receive_frame(db: &Store, mut frame: V) -> Result<V> {
+    let method_name = frame.field("method", 160)?.to_owned();
+    let method = method_name.as_str();
+    prepare_incoming(db,&mut frame)?;
+    ensure!(
+        !matches!(method, "machine.call" | "machine.callChecked") && !method.starts_with("servers."),
         "再転送はできません"
     );
     if !frame["destination"].is_null() && frame["destination"] != servers::identity(db)? {
@@ -165,6 +701,38 @@ fn receive_frame(db: &Store, mut frame: V) -> Result<V> {
             return Ok(json!({"result":{"rejected":"接続先が登録時と異なります"}}));
         }
         bail!("接続先が登録時と異なります");
+    }
+    if method.starts_with("automation.") || method.starts_with("job.") || matches!(method,"bots.sendRunAgain"|"local.again") {
+        let p=&mut frame["params"];
+        rooms::verify_origin(db,p)?;
+        if let Some(params)=p.as_object_mut(){
+            for key in ["callerSessionId","caller","botToken"]{params.remove(key);}
+        }
+    }
+    if notes_request(method) {
+        let p = &mut frame["params"];
+        rooms::verify_origin(db, p)?;
+        let args = p.as_object_mut().context("対象のボットを指定してください")?;
+        for k in ["callerSessionId","botToken","viewerChat","chatId","caller","ownerWords","chat"] {
+            args.remove(k);
+        }
+        if p["bot"].is_null() { p["bot"] = p["botId"].clone(); }
+    }
+    if matches!(method, "bots.work.list" | "bots.work.forget") {
+        let p = &mut frame["params"];
+        rooms::verify_origin(db,p)?;
+        if let Some(params)=p.as_object_mut() {
+            for key in ["callerSessionId","botToken","viewerChat","chatId"] { params.remove(key); }
+        }
+        if method=="bots.work.forget" && p["chat"].is_null() {
+            return Ok(json!({"result":{"forgotten":false}}));
+        }
+        ensure!(p["botId"].is_string() || p["bot"].is_string(),"対象のボットを指定してください");
+        if method=="bots.work.forget" {
+            ensure!(p["expectedEnvironment"].is_string() && p["expectedRoot"].is_string()
+                && p["expectedWork"]["folder"].is_string() && p["expectedWork"]["created"].is_i64(),
+                "実行先と解除する引継ぎを確認してください");
+        }
     }
     if method.starts_with("peer.") {
         ensure!(
@@ -205,6 +773,31 @@ fn receive_frame(db: &Store, mut frame: V) -> Result<V> {
         !method.starts_with("lan."),
         "LAN の依頼は実行先の本人が操作してください"
     );
+    if matches!(method, "room.post" | "bots.groups.send") {
+        ensure!(frame["params"].is_object(), "グループの投稿を確認してください");
+        frame["params"]["_pairedGroupImages"] = json!(true);
+    }
+    let watching_runtime=method=="machine.watch" && frame["params"].yes("watchOfferRuntime");
+    // Authenticated revision watches keep an existing Linux listener alive
+    // instead of letting an idle timeout invalidate a selection every 15 s.
+    // The local WSL bridge already holds that listener's lease.
+    let mut generation=offer_runtime();
+    let tracked=rooms::write_answers::tracks(method,&frame["params"]);
+    let _pin=if generation.is_null() && (watching_runtime || frame.get("expectedOfferRuntime").is_some()){
+        if let Some(info) = listener(db, false)? {
+            generation=info["offerRuntime"].clone();
+            if watching_runtime || tracked { Some(connect_listener(&info)?) } else { None }
+        } else {
+            // A watch only reads the on-disk revision. It must never own a
+            // listener that could vanish underneath a concurrent snapshot.
+            generation=direct_runtime();
+            None
+        }
+    }else{None};
+    if let Some(expected)=frame.get("expectedOfferRuntime")
+        && (cfg!(windows) || tracked || !generation.is_null()) {
+        proposals::runtime_matches(expected,&generation)?;
+    }
     if method == "machine.watch" {
         let since = frame["params"].s("since");
         let dir = db.root.join("updates");
@@ -216,14 +809,22 @@ fn receive_frame(db: &Store, mut frame: V) -> Result<V> {
                 || revision != since
                 || started.elapsed() >= Duration::from_secs(5)
             {
+                if watching_runtime {
+                    return Ok(json!({"result":{"revision":revision,"offerRuntime":generation}}));
+                }
                 return Ok(json!({"result":revision}));
             }
             watch.wait();
         }
     }
+    // Owner group writes keep the receipt beside the room, across hc calls
+    // and listener lifetimes. They have no listener-owned subscriptions.
+    if rooms::write_answers::tracks(method, &frame["params"]) {
+        return Ok(json!({"result":call_owner(db, method, frame["params"].clone())?}));
+    }
     // hc on Windows closes the entire exec job after this command exits.
     // A listener launched here would die with the job and leave a stale rendezvous.
-    if cfg!(windows) {
+    if cfg!(windows) || method.starts_with("bots.tools.") {
         let result = match method {
             "runtime.recovery" => runtime::recover_pending(db, runtime::pending(db)?)?,
             "worker.settings" => workers::set_preferences(db, &frame["params"])?,
@@ -233,21 +834,30 @@ fn receive_frame(db: &Store, mut frame: V) -> Result<V> {
     }
     // Use the same owner checks, recovery and response shaping as the local UI.
     let info = start(db)?;
-    let mut socket = TcpStream::connect((LOOPBACK, u16::try_from(info.n("port"))?))?;
-    socket.set_nodelay(true)?;
-    socket.set_read_timeout(Some(Duration::from_secs(15)))?;
-    let mut input = BufReader::new(socket.try_clone()?);
-    let mut line = String::new();
-    (&mut input).take(128).read_line(&mut line)?;
-    ensure!(line.trim_end() == info.s("identity"), "接続先が違います");
-    writeln!(socket, "{}", info.s("token"))?;
-    line.clear();
-    (&mut input).take(4096).read_line(&mut line)?;
-    let hello: V = serde_json::from_str(&line)?;
-    ensure!(
-        hello.yes("ready") && hello["pid"] == info["pid"],
-        "接続に失敗しました"
-    );
+    if let Some(expected)=frame.get("expectedOfferRuntime"){
+        proposals::runtime_matches(expected,&info["offerRuntime"])?;
+    }
+    request_listener(&info, frame)
+}
+
+pub(crate) fn query_launch(db: &Store, mut params: V) -> Result<V> {
+    rooms::verify_origin(db, &params)?;
+    offers::owner(&params)?;
+    params["expectedEnvironment"] = json!(servers::identity(db)?);
+    params["expectedRoot"] = json!(db.root);
+    let info = listener(db, false)?.context("今回の復旧を確認できません。実行先で Bots を開いてください")?;
+    let reply = request_listener(&info, json!({
+        "method":"agentSession.restartLaunchSettled", "params":params
+    }))?;
+    if let Some(error) = reply["error"].as_str() {
+        bail!("{error}");
+    }
+    reply.get("result").cloned().context("復旧の応答を確認できません")
+}
+
+fn request_listener(info: &V, mut frame: V) -> Result<V> {
+    let (mut socket,mut input)=connect_listener(info)?;
+    let mut line=String::new();
     frame["id"] = json!(1);
     frame["stream"] = json!(false);
     writeln!(socket, "{frame}")?;
@@ -265,6 +875,29 @@ fn receive_frame(db: &Store, mut frame: V) -> Result<V> {
             writeln!(socket, "pong")?;
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn inspect_profile_frame(db:&Store, frame:V)-> Result<V> {
+    receive_frame(db,frame)
+}
+
+#[test]
+fn profile_session_relay_rejected_before_dispatch() -> Result<()> {
+    let path=env::temp_dir().join(uid());
+    let routes=Arc::new(Mutex::new(Store::open(&path)?));
+    let active=Arc::new(AtomicUsize::new(0));
+    for method in ["machine.call","machine.callChecked"] {
+        let (out,rx)=std::sync::mpsc::sync_channel(1);
+        let job=Job{id:1,local_caller:Some("session".into()),method:method.into(),
+            params:json!({"request":{"method":"bot.controls"}}),out};
+        dispatch(job,active.clone(),routes.clone(),Probes::new())?;
+        assert_eq!(active.load(Ordering::Relaxed),0);
+        assert!(rx.try_recv()?.contains("所有者"));
+    }
+    drop(routes);
+    fs::remove_dir_all(path)?;
+    Ok(())
 }
 
 #[test]
@@ -287,5 +920,164 @@ fn peer_hosts_identical_waits_share_once_per_revision() -> Result<()> {
     assert!(!join_watch(&key, &job)?);
     finish_watch(Some(&key), &Err(anyhow!("offline")));
     assert!(rx.try_recv().is_err());
+    Ok(())
+}
+
+#[test]
+fn group_edit_machine_transport_marks_unreadable_replies_for_lookup() -> Result<()> {
+    let tracked = json!({"method":"room.create","params":{"clientWriteId":"write"}});
+    let plain = json!({"method":"room.create","params":{}});
+    for error in [io::ErrorKind::UnexpectedEof, io::ErrorKind::TimedOut, io::ErrorKind::InvalidData] {
+        let marked = group_reply::<V>(&tracked, Err(io::Error::from(error).into()));
+        let body: V = serde_json::from_str(&packet(1, marked))?;
+        assert_eq!(body["errorCode"], "remote_runtime_unavailable");
+        let unmarked = group_reply::<V>(&plain, Err(io::Error::from(error).into()));
+        let body: V = serde_json::from_str(&packet(1, unmarked))?;
+        assert!(body["errorCode"].is_null());
+    }
+    Ok(())
+}
+
+#[test]
+fn chat_reopen_relay_preserves_owner_and_destination() -> Result<()> {
+    let mut frame = json!({"method":"chat.reopen","destination":"host-b","params":{"chat":"same-id",
+        "bot":"bot","expectedEnvironment":"host-b","expectedRoot":"/pod","expectedCreated":12,"expectedKind":"chat"}});
+    check_relay(&frame)?;
+    for method in ["chat.close", "chat.batch-close", "bots.chats.close"] {
+        frame["method"] = json!(method);
+        assert!(check_relay(&frame).is_err());
+    }
+    frame["method"] = json!("chat.reopen");
+    for key in ["expectedEnvironment","expectedRoot","bot","chat"] {
+        let mut missing = frame.clone();
+        missing["params"][key] = V::Null;
+        assert!(check_relay(&missing).is_err());
+    }
+    frame["params"]["callerSessionId"] = json!("same-id");
+    assert!(check_relay(&frame).is_err());
+    frame["params"]["callerSessionId"] = V::Null;
+    frame["destination"] = json!("host-a");
+    assert!(check_relay(&frame).is_err());
+    Ok(())
+}
+
+#[test]
+fn host_relay_owner_and_destination() -> Result<()> {
+    let owner = json!({"method":"bots.offer.answer","agent":false,"destination":"b",
+        "params":{"expectedEnvironment":"b","expectedRoot":"/b","sessionId":"home"}});
+    check_relay(&owner)?;
+    for key in ["agent","callerSessionId","botToken","localCaller","shared","plugin"] {
+        let mut frame=owner.clone();
+        frame["params"][key]=json!(true);
+        assert!(check_relay(&frame).is_err());
+    }
+    let mut changed=owner.clone();
+    changed["destination"]=json!("c");
+    assert!(check_relay(&changed).is_err());
+    check_relay(&json!({"method":"orchestration.send","params":{"files":[]}}))?;
+    check_relay(&json!({"method":"bots.request.outcome","params":{"message":"1"}}))?;
+    for frame in [
+        json!({"method":"orchestration.send","params":{"files":["a"]}}),
+        json!({"method":"local.mail","params":{"images":["b"]}}),
+        json!({"method":"orchestration.ask","params":{"attachments":["c"]}}),
+        json!({"method":"bots.request.outcome","agent":true,"params":{"message":"1"}}),
+        json!({"method":"bots.request.outcome","params":{"callerSessionId":"agent"}}),
+        json!({"method":"profile","agent":true,"params":{"requesterRoutes":true}}),
+        json!({"method":"bots.roster","params":{"allComputers":true}}),
+        json!({"method":"orchestration.send","params":{"on":"next"}}),
+        json!({"method":"orchestration.send","params":{"onClient":"next"}}),
+        json!({"method":"peer.identity","params":{"mailRecipient":{}}}),
+        json!({"method":"peer.accept","destination":"b","params":{"kind":"mail","shared":"other"}}),
+        json!({"method":"peer.status","destination":"b","params":{"requestId":"msg_012345678901","expectedEnvironment":"c"}}),
+    ] {assert!(check_relay(&frame).is_err());}
+    Ok(())
+}
+
+#[test]
+fn queue_machine_route() -> Result<()> {
+    for method in ["chat.sendChecked","chat.sendReferenced","chat.queue"] {
+        let p=json!({"machine":"test","request":{"method":method}});
+        let response=|ok,raw:&[u8]|->Result<V>{Ok(serde_json::from_str(&packet(9,exec_response(&p,ok,raw,b"")))? )};
+        for ok in [true,false] {
+            assert_eq!(response(ok,b"{")?["errorCode"],"remote_runtime_unavailable");
+            assert_eq!(response(ok,b"")?["errorCode"],"remote_runtime_unavailable");
+            let denied=response(ok,br#"{"error":"denied"}"#)?;
+            assert_eq!(denied["error"],"denied");
+            assert!(denied["errorCode"].is_null());
+        }
+        assert_eq!(response(true,br#"{"result":{"message":1}}"#)?["result"]["message"],1);
+    }
+    for method in ["chat.queue","stop","message.retry","limit.schedule","limit.cancel"] {
+        let mut frame=json!({"method":method,"destination":"h1","params":{"botId":"same","expectedChat":{},
+            "expectedRoot":"/h1","expectedEnvironment":"h1"}});
+        check_relay(&frame)?;
+        frame["params"]["expectedEnvironment"]=json!("h2");
+        assert!(check_relay(&frame).is_err());
+        frame["params"]["expectedEnvironment"]=json!("h1");
+        frame["params"]["callerSessionId"]=json!("foreign");
+        assert!(check_relay(&frame).is_err());
+        frame["params"]["callerSessionId"]=V::Null;
+        frame["params"]["expectedRoot"]=V::Null;
+        assert!(check_relay(&frame).is_err());
+    }
+    check_relay(&json!({"method":"stop","params":{"botId":"w","workerTurn":{},"expectedRoot":"/h","expectedEnvironment":"h"}}))?;
+    Ok(())
+}
+
+
+#[test]
+fn tool_route_scopes_follow_connection() -> Result<()> {
+    let one=Probes::new();
+    let two=Probes::new();
+    let mut p=json!({"request":{"method":"bots.tools.problems","destination":"A","params":{
+        "botId":"b","expectedEnvironment":"A","expectedRoot":"root","_probeClient":"forged","_probeActor":"who"}}});
+    check_relay(&p["request"])?;
+    one.bind(&mut p)?;
+    let first=p["request"]["params"]["_probeClient"].clone();
+    assert_ne!(first,"forged");
+    assert!(p["request"]["params"]["_probeActor"].is_null());
+    two.bind(&mut p)?;
+    assert_ne!(p["request"]["params"]["_probeClient"],first);
+    p["request"]["method"]=json!("bots.tools.cancelProblems");
+    one.bind(&mut p)?;
+    assert_eq!(p["request"]["params"]["_probeClient"],first);
+    let first_ended=one.waiting.lock().unwrap().take().unwrap();
+    assert_eq!(first_ended.values().next().unwrap()["request"]["params"]["_probeClient"],first);
+    assert!(one.bind(&mut p).is_err());
+    assert_eq!(two.waiting.lock().unwrap().take().unwrap().len(),1);
+    p["request"]["method"]=json!("host.tools");
+    check_relay(&p["request"])?;
+    p["request"]["destination"]=json!("B");
+    assert!(check_relay(&p["request"]).is_err());
+    assert!(check_relay(&json!({"method":"host.tools","params":{}})).is_err());
+    Ok(())
+}
+
+
+#[test]
+fn connector_owner_boundary() -> Result<()> {
+    for method in ["bots.connection.set","bots.github.reply","bots.github.state","bots.connectors.list","bots.links.unlink"] {
+        let frame=json!({"method":method,"destination":"first","params":{"expectedRoot":"/work","expectedEnvironment":"first"}});
+        check_relay(&frame)?;
+        let mut manual=frame.clone();
+        manual.as_object_mut().unwrap().remove("destination");
+        check_relay(&manual)?;
+        for key in ["expectedRoot","expectedEnvironment"] {
+            let mut incomplete=manual.clone();
+            incomplete["params"].as_object_mut().unwrap().remove(key);
+            assert!(check_relay(&incomplete).is_err());
+        }
+        let mut invalid=frame.clone();
+        invalid["destination"]=json!("second");
+        assert!(check_relay(&invalid).is_err());
+        for key in ["callerSessionId","agent","botToken","shared","plugin","teammate","agentId","phone","pairedDeviceId","shareViewer"] {
+            invalid=frame.clone();
+            invalid["params"][key]=json!("other");
+            assert!(check_relay(&invalid).is_err());
+        }
+    }
+    for name in ["bots.connectors","bots.connector.offer","connector.reply"] {
+        assert!(check_relay(&json!({"method":name})).is_err());
+    }
     Ok(())
 }

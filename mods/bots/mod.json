@@ -13,6 +13,181 @@
       "words": "bots ボット",
       "command": "tab.new",
       "args": { "name": "Bots", "mod": "bots" }
+    },
+    {
+      "title": "ボットかグループを選んでタスクを開始",
+      "words": "bots task chat start タスク 会話 開始",
+      "command": "bots.start-task"
+    },
+    {
+      "title": "現在のチャット内を検索",
+      "words": "bots find in chat 会話内 チャット内 検索",
+      "command": "bots.find-chat"
+    },
+    {
+      "title": "現在のボットと新しい会話を開く",
+      "words": "bots new agent chat 新規 会話",
+      "command": "bots.new-agent"
+    },
+    {
+      "title": "現在のボットと Codex で新しい会話を開く",
+      "words": "bots new agent codex",
+      "command": "bots.new-agent-codex"
+    },
+    {
+      "title": "現在のボットと Claude で新しい会話を開く",
+      "words": "bots new agent claude",
+      "command": "bots.new-agent-claude"
+    },
+    {
+      "title": "現在のボットと Antigravity で新しい会話を開く",
+      "words": "bots new agent agy",
+      "command": "bots.new-agent-agy"
+    },
+    {
+      "title": "閉じた会話タブを再度開く",
+      "words": "bots reopen chat closed 復元 会話",
+      "command": "bots.reopen-chat"
+    },
+    {
+      "title": "Bots の現在行を表示",
+      "words": "reveal current workspace 現在 ボット 作業場所",
+      "command": "bots.sidebar-reveal-current"
+    },
+    {
+      "title": "ボットまたはグループを開く",
+      "words": "bots group search ボット グループ 検索",
+      "command": "bots.sidebar-palette"
+    },
+    {
+      "title": "Bots とプロジェクトの前の項目へ",
+      "words": "previous workspace bots 前 切り替え",
+      "command": "bots.sidebar-previous"
+    },
+    {
+      "title": "Bots とプロジェクトの次の項目へ",
+      "words": "next workspace bots 次 切り替え",
+      "command": "bots.sidebar-next"
+    },
+    {
+      "title": "PR レビュー からボットを作る",
+      "words": "bots template テンプレート Pull request review コーディング",
+      "command": "bots.template-pr-review"
+    },
+    {
+      "title": "バグ調査 からボットを作る",
+      "words": "bots template テンプレート Bug investigation コーディング",
+      "command": "bots.template-bug-investigation"
+    },
+    {
+      "title": "依存関係の更新 からボットを作る",
+      "words": "bots template テンプレート Dependency updates コーディング",
+      "command": "bots.template-dependency-updates"
+    },
+    {
+      "title": "未レビューの Agent の作業 からボットを作る",
+      "words": "bots template テンプレート Unreviewed agent work コーディング",
+      "command": "bots.template-unreviewed-work"
+    },
+    {
+      "title": "ワークスペースの整理 からボットを作る",
+      "words": "bots template テンプレート Workspace cleanup コーディング",
+      "command": "bots.template-workspace-cleanup"
+    },
+    {
+      "title": "セキュリティチェック からボットを作る",
+      "words": "bots template テンプレート Security check コーディング",
+      "command": "bots.template-security-check"
+    },
+    {
+      "title": "リリース準備 からボットを作る",
+      "words": "bots template テンプレート Release readiness リリースと CI",
+      "command": "bots.template-release"
+    },
+    {
+      "title": "リリースノート からボットを作る",
+      "words": "bots template テンプレート Release notes リリースと CI",
+      "command": "bots.template-release-notes"
+    },
+    {
+      "title": "CI の失敗 からボットを作る",
+      "words": "bots template テンプレート CI failures リリースと CI",
+      "command": "bots.template-ci-failures"
+    },
+    {
+      "title": "デプロイ監視 からボットを作る",
+      "words": "bots template テンプレート Deploy watch リリースと CI",
+      "command": "bots.template-deploy-watch"
+    },
+    {
+      "title": "サポートの振り分け からボットを作る",
+      "words": "bots template テンプレート Support triage サポートとトリアージ",
+      "command": "bots.template-support"
+    },
+    {
+      "title": "フィードバックのまとめ からボットを作る",
+      "words": "bots template テンプレート Feedback digest サポートとトリアージ",
+      "command": "bots.template-feedback"
+    },
+    {
+      "title": "バグ報告の受付 からボットを作る",
+      "words": "bots template テンプレート Bug report intake サポートとトリアージ",
+      "command": "bots.template-bug-intake"
+    },
+    {
+      "title": "GitHub Issue の振り分け からボットを作る",
+      "words": "bots template テンプレート GitHub issue triage サポートとトリアージ",
+      "command": "bots.template-issue-triage"
+    },
+    {
+      "title": "プロジェクト週報 からボットを作る",
+      "words": "bots template テンプレート Project briefing 計画とドキュメント",
+      "command": "bots.template-briefing"
+    },
+    {
+      "title": "ドキュメントの更新 からボットを作る",
+      "words": "bots template テンプレート Docs upkeep 計画とドキュメント",
+      "command": "bots.template-docs-upkeep"
+    },
+    {
+      "title": "仕様書の下書き からボットを作る",
+      "words": "bots template テンプレート Spec drafting 計画とドキュメント",
+      "command": "bots.template-spec-drafts"
+    },
+    {
+      "title": "バックログの整理 からボットを作る",
+      "words": "bots template テンプレート Backlog cleanup 計画とドキュメント",
+      "command": "bots.template-backlog-cleanup"
+    },
+    {
+      "title": "インシデント記録 からボットを作る",
+      "words": "bots template テンプレート Incident notes 運用",
+      "command": "bots.template-incident-notes"
+    },
+    {
+      "title": "オンコールの引き継ぎ からボットを作る",
+      "words": "bots template テンプレート On-call handoff 運用",
+      "command": "bots.template-oncall-handoff"
+    },
+    {
+      "title": "未返信の確認 からボットを作る",
+      "words": "bots template テンプレート Replies you owe パーソナルアシスタント",
+      "command": "bots.template-followup"
+    },
+    {
+      "title": "スタンドアップのメモ からボットを作る",
+      "words": "bots template テンプレート Daily standup notes パーソナルアシスタント",
+      "command": "bots.template-standup"
+    },
+    {
+      "title": "メールのまとめ からボットを作る",
+      "words": "bots template テンプレート Email digest パーソナルアシスタント",
+      "command": "bots.template-email-digest"
+    },
+    {
+      "title": "会議の準備 からボットを作る",
+      "words": "bots template テンプレート Meeting prep パーソナルアシスタント",
+      "command": "bots.template-meeting-prep"
     }
   ]
 }

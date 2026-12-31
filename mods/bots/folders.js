@@ -4,9 +4,11 @@ import { nonce } from "./model.js";
 import { image } from "gpui-kit";
 import { avatar, row, col, button, clip, field, fill, icon, small, title, theme, line } from "./ui.js";
 import { groupFace } from "./groups.js";
+import { folderError, folderMembers, chosenMembers } from "./folder-values.js";
 import { hostPath } from "./host.js";
 
 const iconList = [
+  "⧉",
   "▰",
   "◈",
   "◆",
@@ -86,9 +88,11 @@ export function folderBadge(style, size = 20) {
     .rounded(Math.max(4, Math.round(size * 0.25)))
     .overflow_hidden()
     .when(size >= 26, (el) => el.bg(theme().raised));
+  if (content === "⧉") return face.child(icon("layers",size * 0.76).text_color(style?.color || theme().muted));
+  const aspect = photo(content) ? Number(localStorage.getItem("bots.folderAspect." + content)) || 1 : 1;
   return face.child(
     photo(content)
-      ? image("mods/bots/portraits/" + content).size(size)
+      ? image("mods/bots/portraits/" + content).w(Math.min(size,size*aspect)).h(Math.min(size,size/aspect))
       : small(content, style?.color || theme().muted).text_size(
           Math.floor(size * (Array.from(content).length > 1 ? 0.4 : 0.63)),
         ),
@@ -102,26 +106,34 @@ export function openFolder(v, action, name = "", entries) {
     width: 546,
     height: 562,
     props: {
+      host: v.host.key,
+      binding: v.host,
       initialHost: v.host.key,
+      origin: v.nav?.origin || { expectedEnvironment: v.data?.environmentId, expectedRoot: v.data?.root },
       shortcut: "folder",
       folderAction: action,
+      folderSource: v.nav?.folderSource || v.data?.folderStyles?.find((r) => r.name === name),
       folderName: name,
       folderEntries: entries,
+      selectionReceipt: v.nav?.selectionReceipt,
     },
   });
 }
 
-export function beginFolder(v) {
+export function beginFolder(v, cx) {
   const { folderName, folderAction, folderEntries } = props();
   const item = v.data.folderStyles?.find((f) => f.name === folderName);
-  if (folderName && !item) {
+  if (folderName && (!item || props()?.folderSource?.folderId && props().folderSource.folderId !== item.folderId)) {
     v.error = "フォルダーがありません。もう一度開いてください。";
     return;
   }
   v.mode = "folder";
   v.folderEdit = {
     action: folderAction,
+    knownFolders:[...(v.data.folders || [])],
     old: folderName,
+    original: item && { ...item },
+    members: folderMembers(v.data,folderName),
     icon: item?.icon || iconList[0],
     color: item?.color || "",
     tab: photo(item?.icon)
@@ -138,9 +150,26 @@ export function beginFolder(v) {
   v.folderEdit.marker = v.folderEdit.tab === "letter" ? item.icon : "";
   v.inputs.folderMarker.set_value(v.folderEdit.marker);
   v.inputs.folderName.set_value(folderName);
+  v.inputs.folderColor.set_value(item?.color || "");
   v.inputs.folderSearch.set_value("");
   if (["new", "rename"].includes(folderAction)) v.inputs.folderName.focus();
-  else if (folderAction === "add") v.inputs.folderSearch.focus();
+  else if (folderAction === "add") {
+    if (v.data.bots.some((b) => !b.archived && b.folder !== folderName) ||
+        v.data.rooms.some((r) => !r.main && !r.archived && r.folder !== folderName))
+      v.inputs.folderSearch.focus();
+    const draft = v.folderEdit;
+    const origin = props()?.origin;
+    if (origin?.expectedEnvironment && origin.expectedRoot) cx.spawn(async (c) => {
+      try {
+        const result = await v.rpc.call("bots.list", { withoutChats:true,...origin });
+        if (v.folderEdit === draft && !v.closed)
+          draft.purposes = new Map(result.bots.map((b) => [b.id,b.specialty]));
+      } catch (error) {
+        if (!v.closed && v.folderEdit === draft) v.error = String(error);
+      }
+      c.notify();
+    });
+  }
   else v.editorFocus.focus();
 }
 
@@ -155,12 +184,26 @@ function publishStyle(v, d) {
 export function initFolderStyle(v, cx) {
   const d = (v.folderStyle = { ...v.nav.folderStyle });
   v.editorFocus = cx.focus_handle();
-  v.inputs = { folderMarker: InputState.new({ placeholder: "1〜3 文字", value: d.marker }) };
+  v.inputs = { folderMarker: InputState.new({ placeholder: "1〜2 文字", value: d.marker }),
+    folderColor: InputState.new({ placeholder: "#RRGGBB", value: d.color }) };
+  v.inputs.folderColor.on("change", (_,c) => folderColor(v,c));
   v.inputs.folderMarker.on("change", (_, c) => {
     publishStyle(v, d);
     c.notify();
   });
   v.inputs.folderMarker.on("submit", () => closeOverlay(String(props().overlay)));
+}
+
+export function folderColor(v, cx) {
+  const d = v.folderStyle || v.folderEdit;
+  const value = v.inputs.folderColor.value().trim();
+  if (!d) return;
+  d.badColor = value !== "" && !/^#[0-9a-f]{6}$/i.test(value);
+  if (!d.badColor) {
+    d.color = value;
+    publishStyle(v,d);
+  }
+  cx.notify();
 }
 
 function identity(v, d) {
@@ -173,16 +216,13 @@ function identity(v, d) {
 function invalid(v, d, name) {
   if (d.action === "add") return d.entries.length ? "" : "未選択";
   if (d.action === "delete") return "";
-  if (!name) return "名前が必要です。";
-  if (name.length > 150) return "フォルダー名が長すぎます。";
-  const key = name.toLowerCase();
-  if (
-    ["フォルダーなし", "no folder"].includes(key) ||
-    v.data.folders?.some((f) => f !== d.old && f.toLowerCase() === key)
-  )
-    return "この名前はすでに使われています。";
+  const problem = folderError(name,d.knownFolders,d.old);
+  if (problem) return problem;
+  if (d.loading) return "画像を読み込み中…";
+  if (d.badColor) return "色は #RRGGBB で指定してください。";
   const symbol = identity(v, d).icon;
-  if (!symbol || (!photo(symbol) && Array.from(symbol).length > 3)) return "1〜3 文字を入力してください。";
+  if (!symbol || (d.tab === "letter" && Array.from(symbol).length > 2))
+    return "1〜2 文字を入力してください。";
   return "";
 }
 export function submitFolder(v, cx) {
@@ -190,11 +230,20 @@ export function submitFolder(v, cx) {
   const name = v.inputs.folderName.value().trim();
   if (v.busy || invalid(v, d, name)) return;
   const done = () => {
-    setShared(v.key("selectionReset"), Date.now());
+    const receipt = props()?.selectionReceipt;
+    if (receipt) setShared(receipt, "clear");
+    if (["new","add"].includes(d.action)) {
+      setShared(v.key("folderReveal"), { name, ...origin, at:Date.now() });
+    }
     v.dismiss();
   };
+  const origin = props()?.origin || { expectedEnvironment: v.data.environmentId, expectedRoot: v.data.root };
   if (d.action === "add") {
-    v.request(cx, "sidebar.apply", { action: "move", entries: d.entries, folder: d.old }, done);
+    const entries = chosenMembers(v.data,d.entries);
+    if (entries.length !== d.entries.length) { v.error = "メンバーが変更されました。"; return; }
+    v.request(cx, "sidebar.apply", {
+      action: "move", layoutOnly: true, entries, folder: d.old, expectedFolderId:d.original?.folderId, ...origin,
+    }, done);
     return;
   }
   v.request(
@@ -203,8 +252,15 @@ export function submitFolder(v, cx) {
     {
       old: d.old,
       name: d.action === "delete" ? "" : name,
+      folderDialog:true,
+      expectedFolders:["new","rename"].includes(d.action) ? d.knownFolders : undefined,
+      expectedFolderId: d.original?.folderId,
+      expectedMembers: d.action === "delete" ? d.members : undefined,
+      expectedStyle: d.action === "icon" || d.action === "rename" ? d.original : undefined,
       ...identity(v, d),
       entries: d.action === "new" && d.entries.length ? d.entries : undefined,
+      layoutOnly: true,
+      ...origin,
     },
     done,
   );
@@ -239,29 +295,32 @@ export function stylePicker(v, d) {
   }
   box.child(head);
   if (d.tab === "image") {
-    box.child(
-      button(
-        "upload",
-        "画像を選択",
-        (cx) =>
-          cx.spawn(async (c) => {
-            try {
-              if (v.host.machine) throw Error("実行ホスト側で画像を指定してください。");
-              const [path] = (await pickFiles({ prompt: "画像を選択" })) || [];
-              if (path)
-                v.request(c, "portrait", { home: appHome(), path: hostPath(path, v.host) }, (r) => {
-                  d.icon = r.portrait;
-                  publishStyle(v, d);
-                  if (v.nav?.folderStyle) closeOverlay(String(props().overlay));
-                });
-            } catch (e) {
-              v.error = String(e);
-              c.notify();
-            }
-          }),
-        "raised",
-      ),
-    );
+    const load = (cx, paths) => {
+      if (d.loading || v.busy) return;
+      d.loading = true;
+      d.imageError = "";
+      cx.spawn(async (c) => {
+        try {
+          if (v.host.machine) throw Error("実行ホスト側で画像を指定してください。");
+          const [path] = paths || (await pickFiles({prompt:"画像を選択"})) || [];
+          if (!path || v.closed) return;
+          const result = await v.rpc.call("portrait", { home:appHome(), path:hostPath(path,v.host), folderIcon:true });
+          if (v.closed || d.tab !== "image") return;
+          d.icon = result.portrait;
+          localStorage.setItem("bots.folderAspect." + d.icon,String(result.width/result.height));
+          publishStyle(v,d);
+          if (v.nav?.folderStyle) closeOverlay(String(props().overlay));
+        } catch (error) {
+          d.imageError = String(error);
+        } finally {
+          d.loading = false;
+          c.notify();
+        }
+      });
+    };
+    box.child(button("upload",d.loading ? "読み込み中…" : "画像を選択またはドロップ",(cx) => load(cx),"raised")
+      .h(64).on_drop((e,c) => load(c,e.paths)));
+    if (d.imageError) box.child(small(d.imageError,theme().blocked));
   } else {
     box.child(
       row(3)
@@ -273,6 +332,8 @@ export function stylePicker(v, d) {
               small(i ? "●" : "◉", x || theme().muted).text_size(19),
               () => {
                 d.color = x;
+                d.badColor = false;
+                v.inputs.folderColor.set_value(x);
                 publishStyle(v, d);
               },
               d.color === x ? "selected" : "quiet",
@@ -282,6 +343,8 @@ export function stylePicker(v, d) {
           ),
         ),
     );
+    box.child(row(4).child(small("カスタム色")).child(field(v.inputs.folderColor).flex_1().h(28)));
+    if (d.badColor) box.child(small("色は #RRGGBB で指定してください。",theme().blocked));
     if (d.tab === "letter") box.child(field(v.inputs.folderMarker));
     else {
       const symbols = d.tab === "emoji" ? emoji : iconList;
@@ -292,7 +355,8 @@ export function stylePicker(v, d) {
             symbols.map((x, i) =>
               button(
                 "folder-icon-" + i,
-                small(x, d.color || theme().foreground).text_size(17),
+                x === "⧉" ? icon("layers",17).text_color(d.color || theme().foreground) :
+                  small(x, d.color || theme().foreground).text_size(17),
                 () => {
                   d.icon = x;
                   publishStyle(v, d);
@@ -336,7 +400,8 @@ function members(v, d, body) {
   for (const [entry, kind, people] of candidates) {
     const { folder, revision, name, id } = entry;
     const detail = [people?.map((b) => b.name).join("、"), folder].filter(Boolean).join(" · ");
-    if (!(name + " " + detail).toLowerCase().includes(search)) continue;
+    if (![name,detail,v.host.name,kind === "bot" && d.purposes?.get(id)].filter(Boolean)
+      .some((s) => s.toLowerCase().includes(search))) continue;
     hits++;
     const picked = d.entries.some((e) => e.id === id && e.kind === kind);
     const face = people ? groupFace(people, 28) : avatar(entry, 28);

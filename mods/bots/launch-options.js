@@ -1,5 +1,7 @@
 // Kept separate from GPUI so the launch choices can be tested without a window.
-const levels = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
+const agyLevels = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+const levels = [...agyLevels, "ultra", "persistent"];
+const agyLevelSuffix = new RegExp(`^(.+[-:])(${agyLevels.join("|")})$`);
 export const effortName = (id) =>
   ({
     "": "既定",
@@ -31,7 +33,7 @@ export const agentName = (id) =>
 // Antigravity advertises exact ACP model IDs. Never invent a variant or mix
 // a level-specific ID with an independent effort override.
 function agyLevel(id) {
-  return /^(.+[-:])(none|low|medium|high|xhigh|max)$/.exec(id || "");
+  return agyLevelSuffix.exec(id || "");
 }
 
 export function resolvedEffort(agent, rows, model, effort) {
@@ -45,7 +47,7 @@ export function effortLevels(agent, rows, model) {
   if (agent === "agy") {
     const match = agyLevel(model);
     if (!match || !rows.some((r) => r.id === model)) return [];
-    return ["none", ...levels].filter((e) => rows.some((r) => r.id === match[1] + e));
+    return agyLevels.filter((e) => rows.some((r) => r.id === match[1] + e));
   }
   if (!["codex", "claude"].includes(agent)) return [];
   const picked = rows.find((r) => (model ? r.id === model : r.isDefault));
@@ -60,6 +62,17 @@ export function effortLevels(agent, rows, model) {
           : ["low", "medium", "high", "xhigh"];
   const available = levels.filter((k) => choices.includes(k));
   return available;
+}
+
+// Keyboard changes require an advertised model and current effort. The
+// fallback levels used in the picker do not establish shortcut support.
+export function nextEffort(agent, rows, model, level, direction) {
+  const row = rows.find((r) => model ? r.id === model : r.isDefault);
+  if (!row || (agent !== "agy" && !Array.isArray(row.efforts))) return null;
+  const stops = effortLevels(agent, rows, model);
+  const index = stops.indexOf(level);
+  if (index < 0 || stops.length < 2 || Math.abs(direction) !== 1) return null;
+  return stops[index + direction] || null;
 }
 
 export function permissionChoices(agent, readOnly = true) {
@@ -111,6 +124,26 @@ export function modelRows(cache, used = [], current = "") {
   return out;
 }
 
+export function modelTarget(v, key) {
+  if (key === "composerModel" || !key) {
+    const chat = key ? v.composerSetup?.chat : v.chat?.id;
+    if (chat) return { chat };
+  }
+  if (key === "model" && v.mode === "new") return {};
+  if (key === "jobModel") {
+    const bot=v.data.chats.find((chat)=>chat.id===v.automation?.chat)?.bot;
+    return bot ? {bot} : {};
+  }
+  const bot = (key === "model" ? v.profile?.id : null) || v.bot?.id;
+  return bot ? { bot } : {};
+}
+
+export function modelList(v, key, agent) {
+  const entry = v.modelLists?.get(agent);
+  const target = JSON.stringify(modelTarget(v, key));
+  return entry && (entry.target == null || entry.target === target) ? entry : undefined;
+}
+
 export function searchModels(agent, rows, query) {
   const q = query.trim().toLowerCase();
   return q
@@ -119,7 +152,7 @@ export function searchModels(agent, rows, query) {
 }
 
 export function effectiveModel(v, key, agent, id) {
-  return id || (key === "chatModel" && agent === v.bot?.agent && v.bot.model) || "";
+  return id || (key === "chatModel" && !v.chatProviderDefault && agent === v.bot?.agent && v.bot.model) || "";
 }
 
 export function botSetup(v, key) {
@@ -140,24 +173,20 @@ export function chooseSetup(v, key, agent, model, effort) {
   const input = v.inputs[key];
   const changed = previous.agent !== agent;
   let next = model ?? (changed ? "" : input.value().trim());
-  const rows = v.modelLists?.get(agent)?.rows || [];
+  const rows = modelList(v, key, agent)?.rows || [];
   if (agent === "agy" && effort) {
     next = effectiveModel(v, key, agent, next);
-    if (!effortLevels(agent, rows, next).includes(effort)) return;
+    if (!effortLevels(agent, rows, next).includes(effort)) return false;
     next = agyLevel(next)[1] + effort;
   }
   const resetSpeed = changed || next !== input.value().trim();
   const choices = effortLevels(agent, rows, next);
-  const prior = resolvedEffort(agent, rows, effectiveModel(v, key, agent, input.value()), previous.effort);
+  const prior = previous.effort;
+  const selectedModelChanged = next !== input.value().trim();
   const value =
     agent === "agy"
       ? ""
-      : (effort ??
-        (!changed && next && choices.includes(prior)
-          ? prior
-          : next
-            ? resolvedEffort(agent, rows, next, "")
-            : ""));
+      : effort ?? (!changed && (!selectedModelChanged || (next && choices.includes(prior))) ? prior : "");
   if (key === "model") {
     if (resetSpeed) v.serviceTier = null;
     v.hostPick = null;
@@ -173,6 +202,7 @@ export function chooseSetup(v, key, agent, model, effort) {
     v.automation.agent = agent;
     v.automation.effort = value;
   } else if (key === "chatModel") {
+    if (changed || next) v.chatProviderDefault = false;
     v.nextAgent = agent;
     v.chatEffort = value;
     v.chatEffortChosen = !!value || effort === "";
@@ -182,6 +212,16 @@ export function chooseSetup(v, key, agent, model, effort) {
     v.workerEffortChosen = !!value || effort === "";
   }
   if (next !== input.value()) input.set_value(next);
+  return true;
+}
+
+export function chooseEffort(v, key, agent, model, effort, cx) {
+  if (!chooseSetup(v, key, agent, model, effort)) return false;
+  if (key === "composerModel") {
+    // Antigravity encodes this explicit choice as a model ID.
+    saveChoice(v, cx, undefined, agent === "agy" && !!effort);
+  }
+  return true;
 }
 
 export function permissionRows(v) {
@@ -191,12 +231,14 @@ export function permissionRows(v) {
 
 export function composerState(ch, b) {
   const inherit = ch.agent === b.agent && ch.model === b.model;
-  const follows = ch.kind === "home" || (ch.kind === "group" && ch.agent_effort == null);
+  const follows = ch.kind === "group" && ch.agent_effort == null;
   return {
     chat: ch.id,
+    target: ch.staged_target ?? null,
     agent: ch.agent,
     effort: ch.agent_effort ?? (inherit ? b.effort || "" : ""),
-    serviceTier: follows ? (inherit && b.service_tier) || null : ch.service_tier || null,
+    serviceTier: follows ? (inherit && b.service_tier) || null
+      : ch.service_tier || (ch.kind === "home" && inherit && b.service_tier) || null,
     expected: {
       bot: b.id,
       revision: b.revision,
@@ -210,40 +252,152 @@ export function composerState(ch, b) {
 }
 
 export function composerPermission(ch, b) {
-  if (b.permission === "read" || ch.permission_choice === "read") return "read";
-  if (b.permission === "ask" || ch.permission_choice === "ask") return "ask";
-  return (b.permission === "full-access" && ch.permission_choice) || b.permission || "standard";
+  const mode = b.permission === "read" || ch.permission_choice === "read" ? "read"
+    : b.permission === "ask" || ch.permission_choice === "ask" ? "ask"
+    : (b.permission === "full-access" && ch.permission_choice) || b.permission || "standard";
+  if (ch.agent === b.agent || !ch.switch_permission) return mode;
+  const rank = ["read", "ask", "standard", "accept-edits", "auto", "full-access"];
+  const cap = rank.indexOf(ch.switch_permission);
+  return cap >= 0 && cap < rank.indexOf(mode) ? ch.switch_permission : mode;
+}
+
+// A host pick is still a draft. Its original agent, folder and revision must
+// match the chat before a send can apply it.
+export function stagedAgent(ch, b) {
+  if (!ch?.staged_target || ch.switch_permission || ch.pending_agent || !b) return null;
+  try {
+    const pick = JSON.parse(ch.staged_target);
+    const expected = composerState(ch,b).expected;
+    return pick.chat === ch.id && pick.agent && pick.agent !== ch.agent &&
+      pick.cwd === ch.cwd && pick.launch === ch.launch &&
+      Object.keys(expected).every(k=>pick.expected[k]===expected[k]) &&
+      pick.expected.serviceTier===expected.serviceTier ? pick : null;
+  } catch { return null; }
+}
+
+function scope(v,setup) {
+  if (!v.data) return {};
+  const { root, environmentId } = v.data;
+  if (v.closed || v.offline || !root || !environmentId || v.bot?.shareViewer ||
+      v.host?.environmentId && v.host.environmentId!==environmentId ||
+      !setup.room && (v.chat?.id!==setup.chat || v.chat?.bot!==setup.expected.bot ||
+        v.bot?.id!==setup.expected.bot)) return null;
+  return {expectedRoot:root, expectedEnvironment:environmentId};
+}
+
+export function switchAvailable(v) {
+  return !v.data || !v.offline && !v.bot?.shareViewer && v.data.switchProtocol===1;
+}
+
+function resetPick(v,setup) {
+  const b = v.bot || v.profile;
+  if (!v.chat || !b || setup.room || setup.chat!==v.chat.id) return;
+  const pick=stagedAgent({...v.chat,staged_target:setup.target},b);
+  const shown=pick || composerState(v.chat,b);
+  setup.agent=shown.agent;
+  setup.effort=shown.effort;
+  setup.serviceTier=shown.serviceTier;
+  v.inputs.composerModel.set_value?.(pick ? pick.model : v.chat.model || "");
 }
 
 // A model and an effort pick often arrive in quick succession. Serialize
 // them against the last acknowledged revision of this specific chat.
-export function saveChoice(v, cx, permission) {
+export function saveChoice(v, cx, permission, modelPick = false) {
   const setup = v.composerSetup;
   if (!setup || v.cid !== (setup.origin || setup.chat)) return;
-  setup.next = permission
+  const update = permission !== undefined
     ? { permission }
     : {
         agent: setup.agent,
         model: v.inputs.composerModel.value().trim(),
         effort: setup.effort,
-        ...(setup.serviceTier && { serviceTier: setup.serviceTier }),
+        serviceTier: setup.serviceTier || null,
+        adoptModel: modelPick,
       };
+  const origin=scope(v,setup);
+  const switching=update.agent && !setup.room && update.agent!==setup.expected.agent;
+  if (!origin || switching && !switchAvailable(v)) {
+    resetPick(v,setup);
+    v.error=!origin || v.data?.switchProtocol==null ?
+      "Agent の切替先を確認できません。" : "このホストでは Agent を切り替えられません。";
+    return;
+  }
+  const staged=stagedAgent({...v.chat,staged_target:setup.target},v.bot);
+  if (switching && v.chat?.kind==="home" && update.agent!==staged?.agent &&
+      update.agent!==setup.confirmed && !v.skipAgentConfirm?.()) {
+    resetPick(v,setup);
+    v.openModels = null;
+    const rpc=v.rpc, session=rpc.session;
+    const confirm = {
+      message: (v.bot?.name || v.profile?.name || "ボット") + " の Agent を " +
+        agentName(update.agent) + " に切り替えますか？ " +
+        "ホーム、新規の会話、自動実行、グループに反映します。他の会話や Slack スレッドは変わりません。",
+      yes: "切り替える",
+      cancel: "戻る", skip:false,
+      save: (c) => {
+        if (v.composerSetup !== setup || v.cid !== setup.chat || rpc!==v.rpc || session!==rpc.session ||
+            JSON.stringify(scope(v,setup))!==JSON.stringify(origin)) return;
+        if (confirm.skip) v.skipAgentConfirm?.(true);
+        setup.confirmed=update.agent;
+        enqueueChoice(v, c, setup, update);
+      },
+    };
+    v.confirm=confirm;
+    v.editorFocus.focus();
+    return;
+  }
+  enqueueChoice(v, cx, setup, update);
+}
+
+function enqueueChoice(v, cx, setup, update) {
+  const pending = (setup.pending ??= []);
+  const last = pending.at(-1);
+  if (JSON.stringify(last || setup.inFlight)===JSON.stringify(update)) return;
+  if (last && ("permission" in last) === ("permission" in update)) {
+    if (last.adoptModel && last.agent === update.agent && last.model === update.model)
+      update.adoptModel = true;
+    pending.pop();
+  }
+  pending.push(update);
   if (setup.saving) return;
   setup.saving = true;
+  const rpc=v.rpc, session=rpc.session, origin=scope(v,setup);
+  const live=()=>v.rpc===rpc && rpc.session===session && !!origin &&
+    JSON.stringify(scope(v,setup))===JSON.stringify(origin);
   v.error = "";
   cx.spawn(async (c) => {
     try {
-      while (setup.next) {
-        const update = setup.next;
-        setup.next = null;
+      while (pending.length) {
+        const update = pending.shift();
         const target = setup.room ? { room: setup.room, groupRevision: setup.groupRevision } : {};
-        const result = await v.rpc.call("chat.configure", {
-          chat: setup.chat,
-          expected: setup.expected,
-          ...target,
-          ...update,
-        });
-        const { chat, ...expected } = result;
+        if (!live()) throw Error("会話の実行先が変わりました。");
+        setup.inFlight=update;
+        const stage=!!(v.data?.switchProtocol===1 && !setup.room && update.agent &&
+          (update.agent!==setup.expected.agent || setup.target));
+        let result;
+        try {
+          result = await rpc.call(stage?"chat.stageAgent":"chat.configure", {
+            ...origin,
+            expectedTarget:setup.target,
+            chat: setup.chat,
+            expected: setup.expected,
+            ...target,
+            ...update,
+          });
+        } catch (error) {
+          if (stage && pending.length && live()) continue;
+          throw error;
+        }
+        if (!live()) throw Error("会話の実行先が変わりました。");
+        if (stage) {
+          if (result.chat!==setup.chat || result.staged!==null && typeof result.staged!=="string")
+            throw Error("切替先を確認してください。");
+          setup.target=result.staged;
+          if (!result.staged) setup.confirmed=null;
+          if (!pending.length && v.composerSetup===setup) resetPick(v,setup);
+          continue;
+        }
+        const { chat, botLaunch, ...expected } = result;
         if (chat !== setup.chat) throw Error("会話の更新結果を確認してください。");
         setup.expected = expected;
         // The settings panel stays mounted beside Home. Preserve unsaved text.
@@ -258,12 +412,12 @@ export function saveChoice(v, cx, permission) {
         ) {
           Object.assign(profile, {
             revision: expected.revision,
-            agent: update.agent,
-            model: update.model,
-            effort: update.effort,
-            service_tier: expected.serviceTier || null,
+            agent: botLaunch ? botLaunch.agent : update.agent,
+            model: botLaunch ? botLaunch.model : update.model,
+            effort: botLaunch ? botLaunch.effort : update.effort,
+            service_tier: botLaunch ? botLaunch.serviceTier : expected.serviceTier || null,
           });
-          v.inputs.model.set_value(update.model);
+          v.inputs.model.set_value(profile.model);
           v.agent = profile.agent;
           v.effort = profile.effort;
           v.serviceTier = profile.service_tier;
@@ -271,14 +425,18 @@ export function saveChoice(v, cx, permission) {
         }
       }
     } catch (e) {
+      pending.length = 0;
       if (v.composerSetup === setup) {
+        setup.confirmed=null;
+        resetPick(v,setup);
         v.error = String(e);
         v.openModels = null;
         v.composerPermissions = false;
       }
     } finally {
       setup.saving = false;
-      v.reload(c);
+      setup.inFlight = null;
+      if (!v.closed) v.reload(c);
       c.notify();
     }
   });
@@ -291,7 +449,7 @@ export function setupParts(v, key) {
     const label = "●  チャット既定";
     return { agent: "", name: label, level: "", label };
   }
-  const rows = v.modelLists?.get(agent)?.rows || [];
+  const rows = modelList(v, key, agent)?.rows || [];
   const active = effectiveModel(v,key,agent,id);
   const model = rows.find(r => active ? r.id===active : r.isDefault)?.label || active;
   const shown = resolvedEffort(agent, rows, active, effort);

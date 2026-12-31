@@ -22,7 +22,7 @@ pub(super) fn leave(db: &Store, c: &V, row: &V, spec: &V, body: &str, failed: bo
     let meta = json!({
         "runId":row.n("id").to_string(),"automationId":row.n("job").to_string(),
         "automationName":spec["title"],"sessionId":c["id"],"botName":home["name"],
-        "trigger":if spec["days"]=="event"{"event"}else{"schedule"},"outcome":outcome,"at":now()
+        "trigger":if spec["event"].is_object() || spec["days"]=="event"{"event"}else{"schedule"},"outcome":outcome,"at":now()
     });
     let id = db.add(
         home.s("id"),
@@ -38,7 +38,7 @@ pub(super) fn leave(db: &Store, c: &V, row: &V, spec: &V, body: &str, failed: bo
     Ok(())
 }
 pub fn failed(db: &Store, c: &V, m: &V, reason: &str) -> Result<()> {
-    let Some(row)=db.rows("SELECT id,job,spec FROM executions WHERE message=? AND ack_at IS NOT NULL AND status IS NULL",[m.n("id")])?.pop() else{return Ok(())};
+    let Some(row)=result_route(db,c,m,true)? else{return Ok(())};
     let spec: V = serde_json::from_str(row.s("spec"))?;
     if definition(&spec)?["bot"]["runsIn"] == "new" {
         leave(
@@ -62,6 +62,7 @@ pub struct Incoming {
     through: i64,
     after: i64,
     count: i64,
+    already_carried: i64,
 }
 pub fn prepare(db: &Store, c: &V, m: &V) -> Result<Option<Incoming>> {
     if !context::personal_text(c, m) {
@@ -70,14 +71,20 @@ pub fn prepare(db: &Store, c: &V, m: &V) -> Result<Option<Incoming>> {
     let after = c.n("launch");
     let mut rows=db.rows("SELECT n.message,m.body,json_extract(meta,'$.automationName') title,
         json_extract(meta,'$.outcome') outcome, strftime('%H:%M',m.created/1000,'unixepoch','localtime') clock,
-        count(*) OVER() AS total FROM automation_notes n JOIN messages m ON m.id=n.message
-        WHERE n.chat=? AND n.read_with IS NULL AND n.message>? ORDER BY n.message DESC LIMIT 10",
-        params![c["id"],after])?;
+        count(*) OVER() AS total,
+        sum(CASE WHEN n.read_with=?3 THEN 1 ELSE 0 END) OVER() AS carried
+        FROM automation_notes n JOIN messages m ON m.id=n.message
+        WHERE n.chat=?1 AND n.message>?2 AND (n.read_with IS NULL OR n.read_with=?3 OR EXISTS(
+            SELECT 1 FROM timings t JOIN messages carrier ON carrier.id=t.message
+            WHERE t.message=n.read_with AND carrier.chat=n.chat AND t.dispatch_failure='refused'
+        )) ORDER BY n.message DESC LIMIT 10",
+        params![c["id"],after,m["id"]])?;
     let Some(first) = rows.first() else {
         return Ok(None);
     };
     let through = first.n("message");
     let count = first.n("total");
+    let already_carried = first.n("carried");
     rows.reverse();
     let mut lines = rows
         .iter()
@@ -123,13 +130,28 @@ pub fn prepare(db: &Store, c: &V, m: &V) -> Result<Option<Incoming>> {
         through,
         after,
         count,
+        already_carried,
     }))
 }
 impl Incoming {
     pub fn claim(&self, db: &Store, c: &V, mid: i64) -> Result<()> {
-        let n=db.exec("UPDATE automation_notes SET read_with=? WHERE chat=? AND read_with IS NULL AND message>? AND message<=? AND EXISTS(SELECT 1 FROM chats WHERE id=?2 AND coalesce(launch,0)=?3)",
+        let n=db.exec("UPDATE automation_notes AS n SET read_with=?1 WHERE chat=?2 AND message>?3 AND message<=?4
+            AND EXISTS(SELECT 1 FROM chats WHERE id=?2 AND coalesce(launch,0)=?3)
+            AND (read_with IS NULL OR (read_with<>?1 AND EXISTS(
+                SELECT 1 FROM timings t JOIN messages carrier ON carrier.id=t.message
+                WHERE t.message=n.read_with AND carrier.chat=n.chat AND t.dispatch_failure='refused'
+            )))",
             params![mid,c["id"],self.after,self.through])?;
-        ensure!(n as i64 == self.count, "自動実行の結果が変更されました");
+        let read = db.one(
+            "SELECT count(*) AS n FROM automation_notes n JOIN chats c ON c.id=n.chat
+             WHERE n.chat=? AND n.read_with=? AND coalesce(c.launch,0)=?
+             AND n.message>? AND n.message<=?",
+            params![c["id"], mid, self.after, self.after, self.through],
+        )?;
+        ensure!(
+            n as i64 == self.count - self.already_carried && read.n("n") == self.count,
+            "自動実行の結果が変更されました"
+        );
         Ok(())
     }
     pub fn refused(&self, db: &Store, mid: i64) -> Result<()> {

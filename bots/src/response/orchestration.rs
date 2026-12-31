@@ -22,7 +22,7 @@ fn time(v: &V) -> Result<V> {
         None => Ok(v.clone()),
     }
 }
-fn run(row: &mut V) -> Result<()> {
+fn run(db:&Store,row: &mut V) -> Result<()> {
     if !row.is_object() {
         return Ok(());
     }
@@ -36,8 +36,10 @@ fn run(row: &mut V) -> Result<()> {
     row["localId"] = row["id"].clone();
     row["id"] = id(&row["id"]);
     row["objective"] = row["title"].clone();
-    // Pod runs are bound to a chat. A chat ID is not a terminal handle.
-    row["coordinator_handle"] = V::Null;
+    let binding=db.rows("SELECT * FROM run_bindings WHERE run=? AND generation=? AND pane=?",
+        params![row["localId"],row["generation"],row["chat"]])?.pop().unwrap_or_default();
+    row["coordinator_handle"] = binding["handle"].clone();
+    row["coordinator_process_incarnation"]=binding["incarnation"].clone();
     row["consumer_generation"] = row["generation"].clone();
     row["legacy"] = json!(0);
     row["created_at"] = time(&row["created"])?;
@@ -61,8 +63,12 @@ fn gate(row: &mut V) -> Result<()> {
     if row["options"].is_array() {
         row["options"] = json!(row["options"].to_string());
     }
+    let expired=row["status"]=="timeout";
+    if expired { row["answer"]=V::Null; }
     row["resolution"] = row["answer"].clone();
-    row["status"] = json!(if row["answer"].is_null() {
+    row["status"] = json!(if expired {
+        "timeout"
+    } else if row["answer"].is_null() {
         "pending"
     } else {
         "resolved"
@@ -86,14 +92,11 @@ fn task(db: &Store, row: &mut V) -> Result<()> {
     }
     row["parent_id"] = id(&row["parent_task"]);
     row["task_title"] = row["title"].clone();
-    for k in [
-        "created_by_terminal_handle",
-        "created_by_pane_key",
-        "created_by_process_incarnation",
-        "created_by_run_generation",
-    ] {
-        row[k] = V::Null;
-    }
+    let origin=db.rows("SELECT * FROM task_origins WHERE item=?",[key])?.pop().unwrap_or_default();
+    row["created_by_terminal_handle"]=origin["handle"].clone();
+    row["created_by_pane_key"]=origin["pane"].clone();
+    row["created_by_process_incarnation"]=origin["incarnation"].clone();
+    row["created_by_run_generation"]=origin["generation"].clone();
     let events = db.one(
         "SELECT min(created) AS first FROM events WHERE item=?",
         [key],
@@ -147,16 +150,21 @@ pub(super) fn present(db: &Store, op: &str, p: &V, out: &mut V) -> Result<()> {
         "orchestration.runCreate" => {
             let key = out.n("run");
             out["run"] = db.one("SELECT * FROM runs WHERE id=?", [key])?;
-            run(&mut out["run"])?;
+            run(db,&mut out["run"])?;
             out["runId"] = out["run"]["id"].clone();
         }
         "orchestration.runList" => {
             for row in out["runs"].as_array_mut().into_iter().flatten() {
-                run(row)?;
+                run(db,row)?;
             }
         }
         "orchestration.runUse" | "orchestration.runCurrent" | "orchestration.runShow" => {
-            run(&mut out["run"])?
+            run(db,&mut out["run"])?;
+            if op.ends_with("Current") && out["run"].is_object()
+                && db.has("SELECT 1 FROM dispatches d JOIN items i ON d.item=i.id
+                    WHERE i.run=? AND d.worker IS NOT NULL AND d.ended IS NULL",params![out["run"]["localId"]])? {
+                out["next"]=json!("進行中の Worker の状態と報告を workerList で確認できます。");
+            }
         }
         "orchestration.coordinatorStart" | "orchestration.coordinatorStop" => {
             if out["runId"].is_null() {
@@ -264,9 +272,15 @@ pub(super) fn present(db: &Store, op: &str, p: &V, out: &mut V) -> Result<()> {
                 out["next"] = json!("完了時に委任元の会話へ報告が届きます。");
             } else if out["state"] == "outcome_unknown" {
                 out["next"] =
-                    json!("受領が不明です。再送せず、Worker の状態と実行結果を確認してください。");
+                    json!("受領が不明です。再送せず workerShow で状態と実行結果を確認してください。作業を続けない場合は workerAbandon で委任を解除できます。");
             } else if out["state"] == "starting" {
-                out["next"] = json!("起動後に仕事を引き渡します。Worker の状態を確認できます。");
+                out["next"] = json!("起動待ちです。再送せず workerShow で状態を確認してください。");
+            } else if out["state"]=="failed" {
+                out["next"]=json!("workerShow で失敗した段階と作業場所を確認し、同じ仕事には retryOf を指定してください。");
+                if out["lastError"].is_null() { out["lastError"]=d["summary"].clone(); }
+                if out["failedStage"].is_null() {
+                    out["failedStage"]=json!(if matches!(out["setup"].s("state"),"failed"|"spawn_failed") {"setup"} else {"agent_starting"});
+                }
             }
         }
         "orchestration.workerAbandon"
@@ -350,11 +364,15 @@ fn lifecycle(db: &Store, op: &str, p: &V, out: &mut V) -> Result<()> {
             out["alreadySettled"] = json!(false);
         }
         if out["errors"].is_array() {
+            out["stopped"] = json!(false);
             out["state"] = json!("stop_unknown");
             out["processAction"] = json!("none");
             out["lastError"] = out["errors"][0].clone();
         }
     } else {
+        if op.ends_with("Release") && out["errors"].is_array() {
+            out["released"] = json!(false);
+        }
         out["archive"] = if d["ended"].is_null() {
             V::Null
         } else {
@@ -405,7 +423,16 @@ fn start_effects(d: &V, accepted: bool) -> Vec<V> {
     effects
 }
 fn show(db: &Store, p: &V, out: &mut V) -> Result<()> {
-    let d = dispatch(db, p)?;
+    let before = dispatch(db,p)?;
+    let observed = if before["worker"].is_null() {
+        Ok(None)
+    } else {
+        runtime::live_terminal(&db.chat(before.s("worker"))?)
+    };
+    // Observation can outlive a move, restart or new assignment.
+    let d = dispatch(db,p)?;
+    ensure!(["id","worker","parent","token","address","item"].iter().all(|k| before[k]==d[k]),
+        "Worker の接続が変わりました。もう一度取得してください");
     let context = d["worker"].is_null();
     let created = time(&d["created"])?;
     let completed = time(&d["ended"])?;
@@ -415,7 +442,12 @@ fn show(db: &Store, p: &V, out: &mut V) -> Result<()> {
         dock::worker_state(&d)
     };
     let failed = matches!(d.s("state"), "failed" | "abandoned" | "quota");
-    let failure = if state == "start_unknown" && d["state"] == "running" {
+    let facts = serde_json::from_str::<V>(d.s("start_facts")).unwrap_or_default();
+    let failure = if matches!(state,"stop_unknown"|"release_unknown") {
+        facts["closeError"].clone()
+    } else if state=="abandoned" && facts["closeError"].is_string() {
+        json!(format!("{}　{}",facts.s("closeError"),d.s("summary")))
+    } else if state == "start_unknown" && d["state"] == "running" {
         json!(workers::UNCONFIRMED)
     } else if failed || state == "start_unknown" {
         d["summary"].clone()
@@ -427,11 +459,6 @@ fn show(db: &Store, p: &V, out: &mut V) -> Result<()> {
         d["recipient"].clone()
     } else {
         d["address"].clone()
-    };
-    let observed = if context {
-        Ok(None)
-    } else {
-        runtime::live_terminal(&db.chat(d.s("worker"))?)
     };
     let term_status = match &observed {
         Ok(Some(_)) => "live",
@@ -450,7 +477,7 @@ fn show(db: &Store, p: &V, out: &mut V) -> Result<()> {
     out["observation"] = json!({"status":term_status,"exactWorker":exact,"addressable":exact});
     out["dispatch"] = json!({"id":id(&d["id"]),"runId":run_id(&d),"taskId":id(&d["item"]),"task_id":id(&d["item"]),
         "contractVersion":1,"assigneeHandle":assignee,"assigneePaneKey":d["address"],"processIncarnation":null,
-        "capabilityRevokedAt":completed,"retryOfDispatchId":id(&d["retry_of"]),"creatorDispatchId":id(&d["creator"]),"followUpOf":null,
+        "capabilityRevokedAt":completed,"retryOfDispatchId":id(&d["retry_of"]),"creatorDispatchId":id(&d["creator"]),"followUpOf":id(&d["follow_up_of"]),
         "hostScope":{"kind":"local","hostId":"local"},"status":status,"failureCount":d.n("failure_count"),"lastFailure":failure,"terminationReason":fleet::termination(&d),
         "depth":d["depth"],"dispatchedAt":created,"completedAt":completed,"createdAt":created,
         "lastHeartbeatAt":time(&d["last_heartbeat"])?,"progressNote":d["progress_note"],"progressUpdatedAt":time(&d["progress_updated"])?});
@@ -462,6 +489,8 @@ fn show(db: &Store, p: &V, out: &mut V) -> Result<()> {
     let setup = out["setup"]["state"].as_str().unwrap_or("not_applicable");
     let stage = if context {
         "context_only"
+    } else if state == "stop_unknown" {
+        "stop_requested"
     } else if state == "start_unknown" {
         "dispatch_input"
     } else if state == "starting" {
@@ -475,7 +504,6 @@ fn show(db: &Store, p: &V, out: &mut V) -> Result<()> {
     } else {
         "starting"
     };
-    let facts = serde_json::from_str::<V>(d.s("start_facts")).unwrap_or_default();
     let options = if context {
         json!({})
     } else if facts["options"].is_object() {
@@ -532,13 +560,20 @@ fn message(m: &V) -> Result<V> {
     } else {
         id(&m["mail_run"])
     };
-    let mut view = json!({"id":id(&m["id"]),"localId":m["id"],"run_id":run,"from_handle":sender,"to_handle":addr("chat"),
+    let mut view = json!({"id":id(&m["id"]),"localId":m["id"],"run_id":run,"from_handle":sender,"to_handle":if m["mailbox"].is_string(){m.s("mailbox").to_owned()}else{addr("chat")},
         "sequence":m["id"],"delivery_contract":"current_delivery","sender_pane_key":null,
         "whole_offer_operation_id":null,"pointer_enter_pending":0,"pointer_pty_id":null,"pointer_process_incarnation":null,
         "subject":m.s("mail_subject"),"body":m["mail_body"].as_str().unwrap_or(m.s("body")),
         "type":kind,"priority":m["mail_priority"].as_str().unwrap_or("normal"),
         "thread_id":m["mail_thread"],"threadId":m["mail_thread"],"payload":m["mail_payload"],
         "created_at":time(&m["created"])?,"delivered_at":time(&m["finished"])?});
+    if let Some(reply)=m["reply_to"].as_i64().filter(|_|matches!(m.s("role"),"answer"|"failure"|"notice") || m["purpose"]=="peer-reply"){
+        view["reply_to"]=json!(reply.to_string());
+        view["replyTo"]=view["reply_to"].clone();
+    }
+    if m["card"].as_str().and_then(|s|serde_json::from_str::<V>(s).ok()).is_some_and(|c|c.yes("correction")){
+        view["correction"]=json!(true);
+    }
     for key in [
         "options",
         "read",
@@ -565,8 +600,8 @@ fn mailbox(db: &Store, op: &str, out: &mut V) -> Result<()> {
         "orchestration.check"|"orchestration.inbox"=>{
             for m in out["messages"].as_array_mut().into_iter().flatten(){*m=message(m)?;}
         }
-        "orchestration.reply"=>{
-            if let Some(row)=db.rows("SELECT * FROM messages WHERE reply_to=? AND role IN ('answer','failure') ORDER BY id DESC LIMIT 1",params![out["answered"]])?.pop(){
+        "orchestration.reply" if !out["message"].is_object()=>{
+            if let Some(row)=db.rows("SELECT * FROM messages WHERE reply_to=? AND (role IN ('answer','failure') OR role='outgoing' AND purpose='peer-reply') ORDER BY id DESC LIMIT 1",params![out["answered"]])?.pop(){
                 out["message"]=message(&row)?;
             }
         }

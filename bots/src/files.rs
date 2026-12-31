@@ -1,8 +1,17 @@
 //! Only explicit owner operations import files. Keep the original bytes for a delayed delivery.
 use super::*;
+#[cfg(any(windows,test))]
+pub(crate) mod managed_skills;
+mod picture;
+pub(crate) mod group_upload;
 use platform::symlink;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+
+const IMAGE_BYTES: u64 = 10_000_000;
+const MESSAGE_IMAGE_BYTES: usize = 20_000_000;
+const GROUP_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
+const GROUP_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 
 fn image_type(data: &[u8]) -> Result<&'static str> {
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -20,18 +29,32 @@ fn image_type(data: &[u8]) -> Result<&'static str> {
     bail!("PNG・JPEG・WebP・GIF の画像を選んでください")
 }
 fn bytes(path: &Path) -> Result<Vec<u8>> {
+    let limit = if path.parent().and_then(Path::file_name).is_some_and(|name| name == "portraits") {
+        10 * 1024 * 1024
+    } else { IMAGE_BYTES };
     ensure!(
         path.is_absolute()
             && !path.is_symlink()
             && path.is_file()
-            && path.metadata()?.len() <= 10_000_000,
+            && path.metadata()?.len() <= limit,
         "画像のパスまたは容量を確認してください（上限10 MB）"
     );
     let data = fs::read(path)?;
-    ensure!(data.len() <= 10_000_000, "画像が大きすぎます");
+    ensure!(data.len() as u64 <= limit, "画像が大きすぎます");
     Ok(data)
 }
-fn keep(folder: &Path, data: &[u8], portrait: bool) -> Result<PathBuf> {
+fn group_bytes(path: &Path, stored: bool) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let file = platform::read_regular(path, stored)?;
+    let len = file.metadata()?.len();
+    ensure!(len <= GROUP_IMAGE_BYTES, "画像が大きすぎます（上限50 MiB）");
+    let mut data = Vec::with_capacity(len as usize);
+    file.take(GROUP_IMAGE_BYTES + 1).read_to_end(&mut data)?;
+    ensure!(data.len() as u64 == len, "読込中に添付画像の容量が変わりました");
+    Ok(data)
+}
+
+fn keep(folder: &Path, data: &[u8], portrait: bool, group: Option<&Store>) -> Result<PathBuf> {
     let ext = image_type(data)?;
     // Herdr reloads the whole mod if it sees a new asset under mods/.
     // A dot-prefixed, content-addressed file leaves open drafts intact.
@@ -40,13 +63,30 @@ fn keep(folder: &Path, data: &[u8], portrait: bool) -> Result<PathBuf> {
     ensure!(!folder.is_symlink(), "保存先がリンクです");
     fs::create_dir_all(folder)?;
     let dst = folder.join(&name);
-    if !dst.exists() {
+    if let Some(db) = group {
+        use std::io::Write;
+        ensure!(folder.resolved()? == folder, "添付の保存先が変わりました");
+        match fs::OpenOptions::new().write(true).create_new(true).open(&dst) {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(data) {
+                    drop(file);
+                    let _ = fs::remove_file(&dst);
+                    return Err(error.into());
+                }
+                if !db.conn.is_autocommit() {
+                    db.group_files.borrow_mut().push(dst.clone());
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+    } else if !dst.exists() {
         let tmp = folder.join(format!(".{}", uid()));
         fs::write(&tmp, data)?;
         fs::rename(tmp, &dst)?;
     }
     ensure!(
-        !dst.is_symlink() && bytes(&dst)? == data,
+        !dst.is_symlink() && (if group.is_some() { group_bytes(&dst, true)? } else { bytes(&dst)? }) == data,
         "保存済みの画像が変更されています"
     );
     Ok(dst)
@@ -67,13 +107,21 @@ pub fn verify(path: &Path) -> Result<Vec<u8>> {
     );
     Ok(data)
 }
+pub(super) fn is_image_attachment(path: &Path) -> bool {
+    let ext = path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+    matches!(&*ext, "png" | "jpg" | "jpeg" | "webp" | "gif")
+}
+
 pub fn preserve(db: &Store, p: &V) -> Result<V> {
+    preserve_limit(db,p,20)
+}
+pub(crate) fn preserve_limit(db: &Store,p:&V,limit:usize)->Result<V>{
     let mut out = p.clone();
     let Some(files) = p["attachments"].as_array() else {
         ensure!(p["attachments"].is_null(), "添付を確認してください");
         return Ok(out);
     };
-    ensure!(files.len() <= 20, "添付は20件までです");
+    ensure!(files.len() <= limit, "添付は{limit}件までです");
     let mut saved = vec![];
     let mut size = 0;
     for file in files {
@@ -82,22 +130,115 @@ pub fn preserve(db: &Store, p: &V) -> Result<V> {
             path.is_absolute() && path.is_file(),
             "添付先が見つかりません"
         );
-        let ext = path
-            .extension()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_ascii_lowercase();
-        if !matches!(&*ext, "png" | "jpg" | "jpeg" | "webp" | "gif") {
+        if !is_image_attachment(path) {
             continue;
         }
-        let data = bytes(path)?;
+        let folder = db.root.join("attachments");
+        let data = if path.parent() == Some(folder.as_path()) {
+            ensure!(!folder.is_symlink(), "保存先がリンクです");
+            verify(path)?
+        } else {
+            bytes(path)?
+        };
         size += data.len();
-        ensure!(size <= 20000000, "画像は合計20 MBまでです");
-        saved.push(keep(&db.root.join("attachments"), &data, false)?);
+        ensure!(size <= MESSAGE_IMAGE_BYTES, "画像は合計20 MBまでです");
+        saved.push(keep(&db.root.join("attachments"), &data, false, None)?);
     }
     out["attachments"] = json!(saved);
     Ok(out)
 }
+
+fn committed_group_image(folder: &Path, path: &Path) -> Result<()> {
+    let name = path.file_name().and_then(|name| name.to_str()).context("添付先を確認してください")?;
+    ensure!(path.parent() == Some(folder) && folder.join(name) == path
+        && !folder.is_symlink() && folder.resolved()? == folder && path.resolved().ok().as_deref() == Some(path),
+        "保存済みの画像が見つからないか、保存先が変わりました");
+    ensure!(name.split_once('.').is_some_and(|(hash, extension)| hash.len() == 64
+        && hash.bytes().all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
+        && matches!(extension, "png" | "jpg" | "webp" | "gif")), "画像の保存が完了していません");
+    Ok(())
+}
+
+// Another machine cannot ask this host to import an arbitrary local path.
+pub(super) fn check_paired_group_images(db: &Store, params: &V) -> Result<()> {
+    let folder = db.root.join("attachments");
+    for key in ["attachments", "images"] {
+        let Some(images) = params[key].as_array() else { continue };
+        ensure!(images.len() <= 20, "添付は20件までです");
+        for image in images {
+            let path = Path::new(image.as_str().context("添付先を確認してください")?);
+            committed_group_image(&folder, path)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn verify_group(db: &Store, path: &Path) -> Result<Vec<u8>> {
+    committed_group_image(&db.root.join("attachments"), path)?;
+    let data = group_bytes(path, true)?;
+    let name = format!("{:x}.{}", Sha256::digest(&data), image_type(&data)?);
+    ensure!(path.file_name().and_then(|n| n.to_str()) == Some(name.as_str()), "添付画像の内容が一致しません");
+    Ok(data)
+}
+
+pub(super) fn preserve_group(db: &Store, params: &V) -> Result<V> {
+    // The receiving transport sets this restriction. It travels with a
+    // forwarded request until the room has checked for a committed nonce.
+    if params.yes("_pairedGroupImages") {
+        check_paired_group_images(db, params)?;
+    }
+
+    let mut out = params.clone();
+    let Some(files) = params["attachments"].as_array() else {
+        ensure!(params["attachments"].is_null(), "添付を確認してください");
+        return Ok(out);
+    };
+    ensure!(files.len() <= 20, "添付は20件までです");
+    if files.is_empty() { return Ok(out); }
+    let folder = db.root.join("attachments");
+    if folder.try_exists()? {
+        ensure!(!folder.is_symlink() && folder.resolved()? == folder, "添付の保存先が変わりました");
+    }
+    let mut sources = BTreeMap::<&Path, Vec<u8>>::new();
+    let mut order = vec![];
+    let mut total = 0;
+    for value in files {
+        let path = Path::new(value.as_str().context("添付先を確認してください")?);
+        ensure!(path.is_absolute() && value.as_str().is_some_and(|s|s.encode_utf16().count()<=4096),
+            "添付先を確認してください");
+        let stored = path.starts_with(&folder);
+        if stored {
+            committed_group_image(&folder, path)?;
+        } else if !is_image_attachment(path) {
+            ensure!(params["images"].is_null(), "画像ファイルを指定してください");
+            // Existing local CLI callers can include paths to other regular files in the body.
+            ensure!(path.is_file(), "添付先が見つかりません");
+            continue;
+        }
+        let data = match sources.entry(path) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let data = if stored {
+                    verify_group(db, path)?
+                } else {
+                    let data = group_bytes(path, false)?;
+                    image_type(&data)?;
+                    data
+                };
+                entry.insert(data)
+            }
+        };
+        total += data.len();
+        ensure!(total <= GROUP_TOTAL_BYTES, "画像は合計64 MiBまでです");
+        order.push(path);
+    }
+    let saved = sources.iter()
+        .map(|(&path, data)| Ok((path, keep(&folder, data, false, Some(db))?)))
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    out["attachments"] = json!(order.into_iter().map(|path| &saved[path]).collect::<Vec<_>>());
+    Ok(out)
+}
+
 pub fn portraits(p: &V) -> Result<PathBuf> {
     let app = p.field("home", 4096)?;
     let path = if Path::new(app).is_absolute() {
@@ -116,11 +257,13 @@ pub fn portraits(p: &V) -> Result<PathBuf> {
     Ok(folder.join("portraits"))
 }
 pub fn store_portrait(p: &V, data: &[u8]) -> Result<String> {
-    let dst = keep(&portraits(p)?, data, true)?;
+    let dst = keep(&portraits(p)?, data, true, None)?;
     Ok(dst.file_name().unwrap().to_str().context("画像名")?.into())
 }
 pub fn portrait(p: &V) -> Result<V> {
-    let data = bytes(Path::new(p.field("path", 4096)?))?;
+    let path = Path::new(p.field("path", 4096)?);
+    if p.yes("profile") || p.yes("folderIcon") { return picture::prepare(p, path); }
+    let data = bytes(path)?;
     Ok(json!({"portrait":store_portrait(p,&data)?}))
 }
 pub fn valid_portrait(name: &str) -> bool {
@@ -244,7 +387,10 @@ pub fn discover() -> Result<V> {
     Ok(discover_in(
         &home,
         app_path("OPENCLAW_STATE_DIR"),
-        app_path("HERMES_HOME"),
+        app_path("HERMES_HOME").or_else(|| {
+            if !cfg!(windows) { return None; }
+            app_path("LOCALAPPDATA").map(|p| p.join("hermes")).filter(|p| dir(p))
+        }),
     ))
 }
 fn dir(path: &Path) -> bool {
@@ -263,7 +409,7 @@ fn children(root: &Path) -> Vec<String> {
         .filter(|id| !id.starts_with('.') && !id.contains(char::is_control))
         .collect::<Vec<_>>();
     ids.sort();
-    ids.truncate(24);
+
     ids
 }
 fn identity(folder: &Path) -> Option<String> {
@@ -286,19 +432,21 @@ fn identity(folder: &Path) -> Option<String> {
 }
 fn discover_in(home: &Path, claw: Option<PathBuf>, hermes: Option<PathBuf>) -> V {
     let mut result = Vec::new();
-    let mut add = |app: &str, name: &str, path: &Path| {
-        result.push(json!({"app":app,"name":name,"path":path}));
+    let mut roots = Vec::new();
+    let mut add = |app: &str, agent: &str, name: &str, path: &Path| {
+        result.push(json!({"app":app,"agent":agent,"name":name,"path":path}));
     };
     if let Some(root) = claw
         .into_iter()
         .chain([".openclaw", ".clawdbot", ".moltbot"].map(|d| home.join(d)))
         .find(|p| dir(p))
     {
+        roots.push(json!({"app":"openclaw","home":root,"bots":[]}));
         let mut ids = children(&root.join("agents"));
         if ids.is_empty() && dir(&root.join("workspace")) {
             ids.push("main".into());
         }
-        for id in ids {
+        for id in ids.into_iter().take(24) {
             let ws = root.join("workspace");
             let Some(path) = (id == "main")
                 .then(|| ws.clone())
@@ -312,7 +460,12 @@ fn discover_in(home: &Path, claw: Option<PathBuf>, hermes: Option<PathBuf>) -> V
             else {
                 continue;
             };
-            add("OpenClaw", identity(&path).as_deref().unwrap_or(&id), &path);
+            let label = if path == root.join("agents").join(&id) {
+                None
+            } else {
+                identity(&path)
+            }.unwrap_or_else(|| candidate_name(&id));
+            add("OpenClaw", &id, &label, &path);
         }
     }
     let mut h = hermes.unwrap_or_else(|| home.join(".hermes"));
@@ -323,9 +476,10 @@ fn discover_in(home: &Path, claw: Option<PathBuf>, hermes: Option<PathBuf>) -> V
         h.pop();
         h.pop();
     }
+    if dir(&h) { roots.push(json!({"app":"hermes","home":h,"bots":[]})); }
     let profiles = h.join("profiles");
     let mut count = 0;
-    for (name, p) in std::iter::once(("Hermes".to_owned(), h)).chain(
+    for (name, p) in std::iter::once(("default".to_owned(), h.clone())).chain(
         children(&profiles).into_iter().map(|name| {
             let path = profiles.join(&name);
             (name, path)
@@ -336,7 +490,8 @@ fn discover_in(home: &Path, claw: Option<PathBuf>, hermes: Option<PathBuf>) -> V
                 .iter()
                 .any(|n| p.join(n).symlink_metadata().is_ok_and(|m| m.is_file()))
         {
-            add("Hermes", &name, &p);
+            let label = if p == h { "Hermes".to_owned() } else { candidate_name(&name) };
+            add("Hermes", &name, &label, &p);
             count += 1;
             if count == 24 {
                 break;
@@ -344,22 +499,38 @@ fn discover_in(home: &Path, claw: Option<PathBuf>, hermes: Option<PathBuf>) -> V
         }
     }
     let openbot = home.join("OpenBot/Agents");
-    for name in children(&openbot) {
-        let label = name
-            .strip_prefix("agent-")
-            .or_else(|| name.strip_prefix("bot-"))
-            .unwrap_or(&name);
-        add(
-            "OpenBot",
-            if Uuid::parse_str(label).is_ok() {
-                "OpenBot agent"
-            } else {
-                label
-            },
-            &openbot.join(&name),
-        );
+    let data = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support")
+    } else if cfg!(windows) {
+        env::var_os("APPDATA").map(PathBuf::from).filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join("AppData/Roaming"))
+    } else {
+        env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".config"))
+    }.join("OpenBot");
+    if dir(&data) || dir(&openbot) {
+        roots.push(json!({"app":"openbot","home":data,"bots":[]}));
     }
-    json!({"sources":result})
+    for name in children(&openbot).into_iter().take(24) {
+        let id = name.strip_prefix("agent-").or_else(|| name.strip_prefix("bot-")).unwrap_or(&name);
+        let label = if id.as_bytes().get(..14).is_some_and(|part|
+            part.iter().enumerate().all(|(i, b)| if i == 8 || i == 13 { *b == b'-' } else { b.is_ascii_hexdigit() })) {
+            "OpenBot agent".to_owned()
+        } else {
+            candidate_name(id)
+        };
+        add("OpenBot", &name, &label, &openbot.join(&name));
+    }
+    json!({"sources":result,"apps":roots})
+}
+
+fn candidate_name(id: &str) -> String {
+    let words = id.split(['-', '_']).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    let mut chars = words.trim().chars();
+    match chars.next() {
+        Some(c) => format!("{}{}", c.to_uppercase(), chars.as_str()),
+        None => id.to_owned(),
+    }
 }
 
 #[test]
@@ -385,26 +556,90 @@ fn discovery_checks_known_folders_only() -> Result<()> {
     Ok(())
 }
 
+// Never wake another distribution or traverse an arbitrary UNC share to
+// populate the settings picker. A local repository on that host is scanned there.
+pub(super) fn inaccessible_project(key: &str) -> Option<&'static str> {
+    let path = key.replace('\\', "/").to_ascii_lowercase();
+    if path.starts_with("//wsl$/") || path.starts_with("//wsl.localhost/") { return Some("wsl"); }
+    if path.starts_with("ssh://") || path.starts_with("ssh:") { return Some("ssh"); }
+    if path.starts_with("//") { return Some("remote"); }
+    if path.as_bytes().get(1..3) == Some(b":/") {
+        if !cfg!(windows) { return Some("remote"); }
+        if let Err(error)=Path::new(&path[..3]).metadata() {
+            return Some(if error.kind()==io::ErrorKind::NotFound || matches!(error.raw_os_error(),Some(15|21)) {"drive"}else{"unread"});
+        }
+    } else if cfg!(windows) && path.starts_with('/') {
+        return Some("remote");
+    }
+    None
+}
+
 pub fn projects(db: &Store, p: &V) -> Result<V> {
-    let mut projects = vec![];
+    if !p["callerSessionId"].is_null() || !p["_probeActor"].is_null(){
+        let cid=arguments::chat(db,p.field("callerSessionId",300)?)?;
+        let c=db.chat(cid.as_str().context("会話を確認してください")?)?;
+        ensure!(!c.yes("closed") && c["bot"]==p["bot"] && c["room"].is_null() &&
+            matches!(c.s("kind"),"home"|"chat"),"このボットの会話を指定してください");
+    }
+    let mut projects = Vec::<V>::new();
+    let mut selected = Vec::new();
+    let mut registrations = V::Null;
     let mut own = V::Null;
-    let mut dirs = p["projects"].as_array().cloned().unwrap_or_default();
+    let mut dirs = p["projects"].as_array().or_else(||p["repoIds"].as_array()).cloned().unwrap_or_default();
+    ensure!(dirs.len() <= 100, "プロジェクト数を確認してください");
+    let mut disabled=V::Null;
     if let Some(id) = p["bot"].as_str() {
-        let b = db.profile(db.bot(id)?)?;
-        own = own_skills(Path::new(b.s("home")));
-        if p["repoIds"].is_null() && !b.s("project").is_empty() && !dirs.contains(&b["project"]) {
-            dirs.push(b["project"].clone());
+        let b = db.bot(id)?;
+        if !p.yes("projectsOnly") {
+            homes::check(&b)?;
+            own = own_skills(db,&b);
+        }
+        if p.yes("ownOnly") {
+            ensure!(!p.yes("projectsOnly") && dirs.is_empty(), "スキルの範囲を確認してください");
+            return Ok(json!({"projects":[],"own":own}));
+        }
+        let prefs: V = serde_json::from_str(b.s("preferences")).unwrap_or_default();
+        registrations=prefs["skillRegistrations"].clone();
+        selected = prefs["skillProjects"].as_array().cloned().unwrap_or_default();
+        if !p["_probeActor"].is_null() || !p["callerSessionId"].is_null(){
+            let allowed=projects::get(db,b.s("project"))?;
+            let permitted=|path:&V| selected.contains(path) || !b.s("project").is_empty() && (
+                path==&b["project"] || path==&allowed["id"] ||
+                allowed["members"].as_array().into_iter().flatten().any(|m|path==&m["id"] || path==&m["path"]));
+            ensure!(dirs.iter().all(permitted),"選択済みのプロジェクトを指定してください");
+        }
+        if !b.s("project").is_empty() {
+            let spec=projects::get(db,b.s("project"))?;
+            disabled=spec["config"]["disabledSkills"].clone();
+            let mut ordered = vec![];
+            for path in spec["members"].as_array().into_iter().flatten().map(|m| &m["path"])
+                .chain(std::iter::once(&b["project"]))
+                .chain(prefs["skillProjects"].as_array().into_iter().flatten())
+                .chain(dirs.iter()) {
+                if !ordered.contains(path) { ordered.push(path.clone()); }
+            }
+            if !p.yes("projectsOnly") { dirs = ordered; }
+        } else if p["repoIds"].is_null() {
+            for path in prefs["skillProjects"].as_array().into_iter().flatten() {
+                if !dirs.contains(path) { dirs.push(path.clone()); }
+            }
         }
     }
-    ensure!(dirs.len() <= 100, "プロジェクト数を確認してください");
-    for dir in dirs {
+    let mut seen = std::collections::BTreeMap::<PathBuf, usize>::new();
+    for dir in dirs.into_iter().take(100) {
         let key = dir.as_str().context("作業場所を確認してください")?;
-        let path = if Path::new(key).is_absolute() {
-            PathBuf::from(key)
-        } else {
-            let candidate=db.rows("SELECT project FROM bots WHERE id=?1 AND project!='' UNION SELECT folder FROM workspaces WHERE space=?1",[key])?.pop().unwrap_or_default();
-            PathBuf::from(candidate.s("project"))
+        if let Some(status) = inaccessible_project(key) {
+            projects.push(json!({"repoId":key,"name":key,"skillsDir":null,"status":status,"skills":[],"unread":true}));
+            continue;
+        }
+        let Some(path)=catalog::skill_path(db,key,&registrations)? else {
+            projects.push(json!({"repoId":key,"name":key,"skillsDir":null,"status":"missing","skills":[]}));
+            continue;
         };
+        if let Some(status) = path.to_str().and_then(inaccessible_project) {
+            projects.push(json!({"repoId":key,"name":key,"skillsDir":null,"status":status,"skills":[],"unread":true}));
+            continue;
+        }
         if !path.is_dir() {
             projects.push(
                 json!({"repoId":key,"name":key,"skillsDir":null,"status":"missing","skills":[]}),
@@ -412,11 +647,26 @@ pub fn projects(db: &Store, p: &V) -> Result<V> {
             continue;
         }
         let root = path.resolved()?;
-        let (skills_dir, mut skills) = project_skills(&root)?;
+        if let Some(&index) = seen.get(&root) {
+            let row = &mut projects[index];
+            if selected.contains(&dir) && !selected.contains(&row["repoId"]) {
+                row["repoId"] = dir.clone();
+            }
+            let ids = row["repoIds"].as_array_mut().unwrap();
+            if !ids.contains(&dir) { ids.push(dir); }
+            continue;
+        }
+        seen.insert(root.clone(), projects.len());
+        let Ok((skills_dir, mut skills)) = project_skills(&root) else {
+            projects.push(json!({"folder":root,"repoId":key,"repoIds":[key],"name":key,"skillsDir":null,
+                "status":"unread","skills":[],"unread":true}));
+            continue;
+        };
+        skills.retain(|row| disabled[row.s("name")]!=true);
         for row in &mut skills {
             row.as_object_mut().unwrap().remove("folder");
         }
-        projects.push(json!({"folder":root,"name":root.file_name().and_then(|v|v.to_str()).unwrap_or(key),"repoId":key,"status":"local","skillsDir":skills_dir,"skills":skills}));
+        projects.push(json!({"folder":root,"name":root.file_name().and_then(|v|v.to_str()).unwrap_or(key),"repoId":key,"repoIds":[key],"status":"local","skillsDir":skills_dir,"skills":skills}));
     }
     let mut result = json!({"projects":projects});
     if !own.is_null() {
@@ -457,10 +707,6 @@ fn walk_skills(
     }
     for entry in fs::read_dir(root)? {
         let file = entry?;
-        let name = file.file_name();
-        if name.to_string_lossy().starts_with('.') {
-            continue;
-        }
         let path = file.path();
         if path.is_dir() {
             walk_skills(&path, depth + 1, boundary, synced, visited, out)?;
@@ -495,10 +741,14 @@ pub(super) fn project_skills(root: &Path) -> Result<(V, Vec<V>)> {
     }
     Ok((V::Null, vec![]))
 }
-fn declared_skills(dir: &Path) -> Vec<V> {
+fn declared_skills(dir: &Path, home: &Path, own: bool) -> Vec<V> {
     let mut folders = BTreeMap::new();
+    if !dir.resolved().is_ok_and(|path| path.starts_with(home) && (!own || path == dir)) {
+        return vec![];
+    }
     for e in fs::read_dir(dir).into_iter().flatten().flatten() {
         if !e.file_name().to_string_lossy().starts_with('.')
+            && e.path().resolved().is_ok_and(|path| path.starts_with(home) && (!own || path == e.path()))
             && let Some(s) = declared_skill(&e.path())
         {
             folders.insert(s.s("folder").to_owned(), s);
@@ -508,12 +758,17 @@ fn declared_skills(dir: &Path) -> Vec<V> {
     rows.sort_by(|a, b| a.s("name").cmp(b.s("name")));
     rows
 }
-fn own_skills(home: &Path) -> V {
+fn own_skills(_db:&Store,bot:&V) -> V {
+    let home=Path::new(bot.s("home"));
     let dir = home.join("skills");
-    let mut own = declared_skills(&dir);
+    let mut own = declared_skills(&dir, home, true);
     let mut agent_only = Vec::new();
-    for name in ["agents", "claude"] {
-        for row in declared_skills(&home.join(format!(".{name}/skills"))) {
+    for name in ["claude", "agents"] {
+        for row in declared_skills(&home.join(format!(".{name}/skills")), home, false) {
+            #[cfg(any(windows,test))]
+            let row=if name=="agents" {
+                managed_skills::original(&_db.conn,bot,&row,&own).unwrap_or(row)
+            }else{row};
             let found = own
                 .iter_mut()
                 .chain(agent_only.iter_mut())
@@ -543,7 +798,8 @@ fn own_skills(home: &Path) -> V {
     } else {
         dir
     };
-    json!({"skillsDir":display,"skills":own,"agentOnly":agent_only})
+    let missing = !display.is_dir() || !display.resolved().is_ok_and(|path|path.starts_with(home));
+    json!({"skillsDir":display,"skillsDirMissing":missing,"skills":own,"agentOnly":agent_only})
 }
 
 // File tab. The caller supplies components relative to the selected bot on
@@ -611,4 +867,76 @@ pub fn browse(db: &Store, p: &V) -> Result<V> {
         .map(|(file, name)| json!({"name":name, "directory":!file}))
         .collect::<Vec<_>>();
     Ok(json!({"parts":parts,"entries":rows}))
+}
+
+// Keep attachments out of the bot home and the module loader. Non-images
+// are referenced in the original comment, never decoded as inline images.
+pub(super) fn item_document(db:&Store,path:&Path,total:&mut usize)->Result<PathBuf>{
+    use std::io::Read;
+    fn data(path:&Path,limit:usize)->Result<Vec<u8>> {
+        let mut bytes=Vec::new();
+        platform::read_regular(path,true)?.take(limit as u64+1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len()<=limit,"ファイルは合計20 MBまでです");
+        Ok(bytes)
+    }
+    let content=data(path,MESSAGE_IMAGE_BYTES.saturating_sub(*total))?;
+    *total+=content.len();
+    let folder=db.root.join("item-files");
+    ensure!(!folder.is_symlink(),"保存先がリンクです");
+    fs::create_dir_all(&folder)?;
+    ensure!(folder.resolved()?==folder,"保存先を確認してください");
+    let name=path.file_name().and_then(|s|s.to_str()).context("添付ファイル名を確認してください")?;
+    ensure!(!name.chars().any(char::is_control) && !name.contains(['/', '\\', ':']), "添付ファイル名を確認してください");
+    let dest=folder.join(format!("{:x}-{}.bin",Sha256::digest(&content),cut(name,80)));
+    ensure!(!dest.is_symlink(),"保存先がリンクです");
+    if !dest.exists() {
+        let temp=folder.join(format!(".{}",uid()));
+        let mut file=fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        std::io::Write::write_all(&mut file,&content)?;
+        drop(file);
+        fs::rename(&temp,&dest)?;
+    }
+    ensure!(data(&dest,content.len())?==content,"添付ファイルが変更されました");
+    Ok(dest)
+}
+
+// Only the owner's accepted turn can publish this status. It is a local
+// journal entry, never a prompt. A busy turn retries the missing row later.
+pub(super) fn offline_note(db:&Store,b:&V,c:&V)->Result<()> {
+    offline_note_with(db,b,c,inaccessible_project)
+}
+
+pub(super) fn offline_note_with(db:&Store,b:&V,c:&V,status_of:impl Fn(&str)->Option<&'static str>)->Result<()> {
+    if b["id"]!=c["bot"] || c["room"].is_string() || !matches!(c.s("kind"),"home"|"chat") {return Ok(())}
+    let preferences:V=serde_json::from_str(b.s("preferences")).unwrap_or_default();
+    let mut ids=BTreeMap::new();
+    let mut collect=|id:&str| {
+        if let Some(status @ ("drive"|"offline"))=status_of(id) {
+            let name=id.trim_end_matches(['/','\\']).rsplit(['/','\\']).next().unwrap_or("");
+            ids.insert(id.to_owned(),(status,context::inline(name,80)));
+        }
+    };
+    for key in preferences["skillProjects"].as_array().into_iter().flatten().filter_map(V::as_str){
+        collect(key);
+        if let Ok(Some(path))=projects::registered_path(db,key) && let Some(id)=path.to_str(){collect(id);}
+    }
+    if !b.s("project").is_empty() {
+        collect(b.s("project"));
+        if let Ok(spec)=projects::get(db,b.s("project")){
+            for row in spec["members"].as_array().into_iter().flatten(){collect(row.s("path"));}
+        }
+    }
+    if ids.is_empty(){return Ok(())}
+    let signature=hash(&json!(ids.keys().collect::<Vec<_>>()).to_string());
+    let card=json!({"offlineSkills":signature}).to_string();
+    if db.has("SELECT 1 FROM messages WHERE chat=? AND purpose='skill-offline' AND card=?",params![c["id"],card])?{return Ok(())}
+    let mut labels=vec![];
+    for (kind,label) in [("offline","WSL"),("drive","ドライブ")]{
+        let names=ids.values().filter_map(|(status,name)|(*status==kind).then_some(name.as_str())).collect::<Vec<_>>();
+        if !names.is_empty(){labels.push(format!("{label}（{}）",names.join("、")));}
+    }
+    let message=db.add(c.s("id"),"system",&format!("{} に接続できず、一部のスキルを省きました。",labels.join("・")),
+        false,&json!({"purpose":"skill-offline"}))?;
+    db.exec("UPDATE messages SET card=? WHERE id=?",params![card,message])?;
+    Ok(())
 }

@@ -1,3 +1,7 @@
+import { answerText, postingResult } from "./item-list.js";
+import { profileOrigin } from "./profile.js";
+import { groupMessageId } from "./model.js";
+import { row,small } from "./ui.js";
 import { pickFiles } from "herdr";
 import { hostPath } from "./host.js";
 import { commentKey } from "./chat-draft.js";
@@ -25,33 +29,105 @@ export function openComment(v, id) {
   }
 }
 
-export function submitComment(v, cx, item, toChat = false) {
-  if (!item || item.id !== v.item || v.offline || v.busy || v.confirm) return;
-  const key = commentKey(v.host, v.data, item);
-  const input = v.inputs.note;
-  const body = input.value();
-  if (!key || v.comments.key !== key) return;
+export function postKey(v,x) {
+  return JSON.stringify([commentKey(v.host,v.data,x),x.uid]);
+}
+
+export function commentReady(v,x) {
+  const key=commentKey(v.host,v.data,x);
+  const input=v.inputs.note.value();
+  return !!(key && v.comments.key===key && v.active && !v.itemPicking && !v.confirm && !v.itemSaving && !v.offline &&
+    !v.busy && !v.bot.shareViewer && !v.itemPosts.has(postKey(v,x)) && input.length<=8000 &&
+    (input.trim() || v.comments.state.files.length));
+}
+
+function send(v,cx,x,post) {
+  const {key,params,op}=post;
+  const rpc=v.rpc, session=rpc.session;
+  if (post.busy || !v.active || v.offline || v.busy || v.bot.shareViewer || v.item!==x.id ||
+      postKey(v,x)!==key || !profileOrigin(v) || params.expectedRoot!==v.data.root ||
+      params.expectedEnvironment!==v.data.environmentId || post.blocked) return;
+  post.bot=x.bot;
+  post.busy=true;
+  post.error=null;
+  v.itemPosts.set(key,post);
+  v.itemDetailScroll.scroll_to_item(v.itemDetailBottom||0);
+  cx.spawn(async c=>{
+    try {
+      const result=await rpc.call(op,params);
+      if (!postingResult(post,result) && v.itemPosts.get(key)===post) v.itemPosts.delete(key);
+    } catch (e) {
+      postingResult(post,null,String(e));
+    } finally {
+      post.busy=false;
+      if (!v.closed && v.rpc===rpc && rpc.session===session) {v.reload(c);c.notify();}
+    }
+  });
+  return true;
+}
+
+export function pendingComment(v,x,footer) {
+  const key=postKey(v,x), post=v.itemPosts.get(key);
+  if (!post) return;
+  footer.child(small((post.busy?"送信中　":post.saved?"記録済み　":"送信できませんでした　")+String(post.body||"添付ファイル").slice(0,160)));
+  if (post.error) {
+    footer.child(small(post.error));
+    const controls=row(3);
+    if (!(post.blocked || v.offline || v.bot.shareViewer)) controls.child(button("item-post-retry","再試行",cx=>send(v,cx,x,post)));
+    if (post.answer && post.body)
+      controls.child(button("item-post-copy","回答全文をコピー",cx=>cx.write_to_clipboard(post.body)));
+    if (!post.saved && !post.answer && !v.inputs.note.value() && !v.comments.state.files.length)
+      controls.child(button("item-post-draft","下書きに戻す",()=>{
+        if (key!==postKey(v,x) || v.inputs.note.value() || v.comments.state.files.length) return;
+        v.comments.edit(post.body);
+        v.inputs.note.set_value(post.body);
+        v.comments.addFiles(v.comments.key,post.params.files);
+        v.itemPosts.delete(key);
+      }));
+    controls.child(button("discard-post","閉じる",()=>v.itemPosts.delete(key)));
+    footer.child(controls);
+  }
+}
+
+export function submitAnswers(v,cx,x,answers,skipIds,skipRest) {
+  const origin=profileOrigin(v);
+  if (!origin || v.itemPosts.has(postKey(v,x))) return;
+  const caps=v.data.itemCapabilities||[];
+  const params={...origin,item:x.id,uid:x.uid,revision:x.revision,answers,skipRest};
+  const group=v.data.questions.filter(q=>q.item===x.id);
+  const event=group[0]?.event_id;
+  if (!group.length || event && answerText(group,answers).length>8000) return;
+  if (event && group.every(q=>q.event_id===event) && caps.includes("comment-id")) {
+    params.requestId=groupMessageId();
+    params.questionId=event;
+    if (caps.includes("skip")) params.skipIds=skipIds;
+  }
+  const submit=c=>send(v,c,x,{key:postKey(v,x),params,op:"item.answer",answer:true,body:group.map(q=>answers[q.id]).join("\n")});
+  if (skipRest && Object.values(answers).some(s=>!s))
+    v.confirm={message:"空欄の質問は見送り、入力した回答を送りますか？",yes:"送信",save:submit};
+  else submit(cx);
+}
+
+export function submitComment(v,cx,item,toChat=false) {
+  if (!item || item.id!==v.item || !commentReady(v,item)) return;
+  const origin=profileOrigin(v);
+  if (!origin) return;
+  const input=v.inputs.note, body=input.value();
   v.comments.edit(body);
-  const state = v.comments.state;
-  const { files } = state;
-  if (!body.trim() && !files.length) return;
+  const state=v.comments.state, files=[...state.files];
   if (files.length && v.host.machine) {
-    v.error = "このマシンのファイルを別ホストには添付できません。";
+    v.error="このマシンのファイルを別ホストには添付できません。";
     cx.notify();
     return;
   }
-  const params = { item: item.id, revision: item.revision };
-  // Keep recording and forwarding distinct. Only the labelled action may send to a bot.
-  const rich = toChat || files.length > 0;
-  if (rich) Object.assign(params, { files, plain: true });
-  params[toChat ? "text" : "body"] = body;
-  v.request(cx, rich ? "bots.items.owner.comment" : "item.comment", params, () => {
-    try {
-      if (v.comments.sent(key, state) && input.value() === body) input.set_value("");
-    } catch {
-      v.error = "記録しましたが、コメントの下書きを削除できませんでした。";
-    }
-  });
+  const params={...origin,item:item.uid||item.id,botId:item.bot,files,plain:true};
+  if (v.data.itemCapabilities?.includes("comment-id")) params.requestId=groupMessageId();
+  // The record-only action must not forward text to a conversation.
+  params[toChat?"text":"body"]=body;
+  if (!send(v,cx,item,{key:postKey(v,item),params,op:"bots.items.owner.comment",body})) return;
+  try {
+    if (v.comments.sent(v.comments.key,state) && input.value()===body) input.set_value("");
+  } catch {v.error="送信中の下書きを消せませんでした。";}
 }
 
 export function commentFiles(v, item, footer, controls) {
@@ -69,7 +145,8 @@ export function commentFiles(v, item, footer, controls) {
   if (!v.host.machine)
     controls.child(
       button("note-attach", "＋", (cx) => {
-        if (v.busy || v.offline) return;
+        if (v.busy || v.offline || v.itemPicking) return;
+        v.itemPicking=key;
         cx.spawn(async (c) => {
           try {
             const chosen = await pickFiles({ multiple: true, prompt: "コメントに添付" });
@@ -81,6 +158,7 @@ export function commentFiles(v, item, footer, controls) {
           } catch (e) {
             v.error = String(e);
           }
+          finally { if (v.itemPicking===key) v.itemPicking=null; }
           c.notify();
         });
       })

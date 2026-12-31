@@ -138,14 +138,14 @@ pub(super) fn record(
                 .as_array()
                 .is_some_and(|ids| ids.contains(&json!(i)))
         {
+            db.exec(
+                "UPDATE questions SET canceled=1 WHERE id=? AND answer IS NULL",
+                [q.n("id")],
+            )?;
             skipped.push(head(q.s("prompt")));
         }
     }
     if !skipped.is_empty() {
-        db.exec(
-            "UPDATE questions SET canceled=1 WHERE item=? AND event_id=? AND answer IS NULL",
-            params![item, question],
-        )?;
         data["skipped"] = json!(skipped);
     } else if let Some(o) = data.as_object_mut() {
         o.remove("skipped");
@@ -182,7 +182,11 @@ pub(crate) fn form(db: &Store, row: &V, p: &V, qs: &[V], fx: &mut Effects) -> Re
             .trim();
         if value.is_empty() {
             decisions.push(V::Null);
-            if p.yes("skipRest") {
+            if p.yes("skipRest")
+                || p["skipIds"]
+                    .as_array()
+                    .is_some_and(|ids| ids.contains(&q["id"]))
+            {
                 skipped.push(i)
             }
             continue;
@@ -203,7 +207,7 @@ pub(crate) fn form(db: &Store, row: &V, p: &V, qs: &[V], fx: &mut Effects) -> Re
     let eid = post(
         db,
         row,
-        &json!({"body":body,"text":body,"questionId":ask,"skipped":skipped,"decisions":decisions}),
+        &json!({"body":body,"text":body,"questionId":ask,"skipped":skipped,"decisions":decisions,"requestId":p["requestId"]}),
         true,
         "owner",
         fx,

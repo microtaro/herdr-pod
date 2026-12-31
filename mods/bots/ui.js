@@ -52,12 +52,16 @@ export function avatar(bot, sz = 26) {
     .bg(bot.color)
     .overflow_hidden();
   if (bot.emoji) return tile.flex().items_center().justify_center().child(bot.emoji);
-  if (bot.portrait)
-    return tile.child(
-      image("mods/bots/portraits/" + bot.portrait)
-        .w(sz)
-        .h(sz),
-    );
+  if (bot.portrait) {
+    let ratio = 1;
+    try {
+      const stored = Number(localStorage.getItem("bots.portraitAspect." + bot.portrait));
+      if (Number.isFinite(stored) && stored > 0 && stored <= 4096 && stored >= 1 / 4096) ratio = stored;
+    } catch {}
+    const width = Math.max(sz, sz * ratio), height = Math.max(sz, sz / ratio);
+    return tile.relative().child(image("mods/bots/portraits/" + bot.portrait)
+      .absolute().left((sz - width) / 2).top((sz - height) / 2).w(width).h(height));
+  }
   const sheet = outfits[bot.outfit],
     layer = sheet?.layers?.[bot.face];
   function sprite([x, y, w, h], at) {
@@ -103,7 +107,7 @@ export const field = (state, count = 1) =>
     .text_size(13);
 export const form = (name, input, count = 1) =>
   col(4).flex_none().child(small(name)).child(field(input, count));
-export function button(id, content, action, kind = "quiet") {
+export function button(id, content, action, kind = "quiet", receiveClickEvent = false) {
   const t = theme();
   const strong = kind === "primary";
   return row()
@@ -116,8 +120,9 @@ export function button(id, content, action, kind = "quiet") {
     .text_color(strong ? t.solid_foreground : kind === "warn" ? t.blocked : t.foreground)
     .when(kind !== "quiet", (el) => el.bg(strong ? t.solid : kind === "selected" ? t.selected : t.raised))
     .hover((s) => (strong ? s.opacity(0.86) : s.bg(t.hover)))
-    .on_click((_, cx) => {
-      action(cx);
+    .on_click((event, cx) => {
+      if (receiveClickEvent) action(cx, event);
+      else action(cx);
       cx.notify();
     })
     .child(content);

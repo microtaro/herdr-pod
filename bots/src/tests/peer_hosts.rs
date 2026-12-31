@@ -389,7 +389,7 @@ fn retry_resumes_only_the_original_wait_once_the_worker_is_ready() -> Result<()>
         )
     };
     let mut prev = V::Null;
-    for (i, expected) in ["working", "waiting", "working"].into_iter().enumerate() {
+    for (i, expected) in ["working", "waiting", "working", "waiting"].into_iter().enumerate() {
         if i != 0 {
             wait("実行準備を待つ")?;
         }
@@ -408,6 +408,8 @@ fn retry_resumes_only_the_original_wait_once_the_worker_is_ready() -> Result<()>
         }
         if i == 1 {
             wait("別の返事を待つ")?;
+        } else if i == 3 {
+            lab.work("item.assign", json!({"item":item,"bot":null}), &mut fx)?;
         }
         db.exec(
             "UPDATE dispatches SET ready=? WHERE id=?",
@@ -480,6 +482,15 @@ fn mixed_worker_pages_follow_dispatch_time_and_keep_their_bounds() -> Result<()>
 
 #[test]
 fn coordinator_later_answer_is_mail_and_keeps_the_original() -> Result<()> {
+    coordinator_answers(true)
+}
+
+#[test]
+fn later_answer_without_coordinator_generation_is_rejected() -> Result<()> {
+    coordinator_answers(false)
+}
+
+fn coordinator_answers(with_run: bool) -> Result<()> {
     let lab = Lab::new()?;
     let db = &lab.db;
     let (parent, worker) = (lab.a.s("chat"), lab.b.s("chat"));
@@ -495,6 +506,10 @@ fn coordinator_later_answer_is_mail_and_keeps_the_original() -> Result<()> {
         "UPDATE chats SET kind='worker',parent=?,item=? WHERE id=?",
         params![parent, task, worker],
     )?;
+    if with_run {
+        db.exec("INSERT INTO runs(chat,title,created) VALUES(?,'質問',?)", params![parent, now()])?;
+        db.exec("UPDATE items SET run=? WHERE id=?", params![db.last(),task])?;
+    }
     db.exec(
         "INSERT INTO dispatches(worker,item,parent,state) VALUES(?,?,?,'waiting')",
         params![worker, task, parent],
@@ -515,15 +530,27 @@ fn coordinator_later_answer_is_mail_and_keeps_the_original() -> Result<()> {
     };
     assert!(!answer("東", &mut fx)?.yes("duplicate"));
     assert!(answer("東", &mut fx)?.yes("duplicate"));
+    let first=db.one("SELECT first_answer,generation FROM worker_questions WHERE message=?",params![question["message"]])?;
+    assert_eq!(first["generation"].is_number(),with_run);
+    assert!(first["first_answer"].is_number());
+    if !with_run {
+        assert!(answer("西", &mut fx).unwrap_err().to_string().contains("answer_conflict"));
+        assert_eq!(fx.wake.iter().filter(|w| *w == worker).count(), 1);
+        return Ok(());
+    }
     assert!(!answer("西", &mut fx)?.yes("duplicate"));
     assert!(answer("西", &mut fx)?.yes("duplicate"));
-    let status = mail::outcome(db, &question)?;
+    let lookup=json!({"message":question["message"],"chat":worker});
+    let status = mail::outcome(db, &lookup)?;
     assert_eq!(status["answer"], "東");
+    assert_eq!(status["answers"][0]["id"], first["first_answer"]);
+    assert_eq!(status["answers"][0]["body"], "東");
+    assert_eq!(status["answers"][1]["consumed"], 0);
     assert_eq!(status["answers"][1]["body"], "西");
     assert_eq!(status["answers"].as_array().unwrap().len(), 2);
     db.exec(
-        "UPDATE dispatches SET state='reported',release_at=1 WHERE worker=?",
-        [worker],
+        "UPDATE dispatches SET state='reported',ended=?,report_data=?,release_at=1 WHERE worker=?",
+        params![now(),json!({"outcome":"succeeded"}),worker],
     )?;
     assert!(!answer("東", &mut fx)?.yes("duplicate"));
     assert!(db.has(
@@ -536,6 +563,11 @@ fn coordinator_later_answer_is_mail_and_keeps_the_original() -> Result<()> {
     )?;
     assert!(answer("中止後", &mut fx).is_err());
     assert_eq!(fx.wake.iter().filter(|w| *w == worker).count(), 3);
+    let later=mail::outcome(db,&lookup)?;
+    assert_eq!(later["answers"].as_array().unwrap().len(),3);
+    assert_eq!(later["answers"][0]["id"], first["first_answer"]);
+    assert_eq!(later["answers"][2]["body"], "東");
+    assert_eq!(later["answers"][2]["consumed"], 0);
     Ok(())
 }
 
@@ -649,9 +681,14 @@ fn report_keeps_coordinator_follow_up_but_hands_back_helper_mail() -> Result<()>
         [worker],
     )?;
     let p = json!({"subject":"結果","body":"42","payload":json!({"taskId":item.to_string(),"dispatchId":d.n("id").to_string(),"outcome":"succeeded"}).to_string()});
-    db.tx(true, || {
-        lifecycle::record(db, &db.chat(worker)?, &d, "worker_done", &p, &mut fx)
-    })?;
+    let complete = |fx: &mut Effects| db.tx(true, || {
+        lifecycle::record(db, &db.chat(worker)?, &d, "worker_done", &p, fx)
+    });
+    assert!(complete(&mut fx).unwrap_err().to_string().contains("補助 Worker"));
+    assert!(db.has("SELECT 1 FROM messages WHERE id=? AND chat=? AND consumed=1",params![question,worker])?);
+    db.exec("UPDATE dispatches SET state='reported',ended=?,report_data=? WHERE worker=?",
+        params![now(),json!({"outcome":"succeeded"}),helper])?;
+    complete(&mut fx)?;
     let here = |mid: i64, chat: &str| {
         db.has(
             "SELECT 1 FROM messages WHERE id=? AND chat=? AND delivery='queued' AND consumed=0",

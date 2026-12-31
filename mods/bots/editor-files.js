@@ -1,3 +1,5 @@
+import { discoverImports, profileOrigin, rememberSource, sameEditor, sourceName, spareName } from "./profile.js";
+import { ChatDrafts, draftKey } from "./chat-draft.js";
 import { div } from "gpui-kit";
 import { appHome, pickFiles, pickFolder } from "herdr";
 import { openLan } from "./lan.js";
@@ -7,30 +9,151 @@ import { skillSources } from "./projects.js";
 import { page } from "./editor-parts.js";
 import { col, row, title, small, button, card, field, clip, line, theme } from "./ui.js";
 
+function droppedExport(v, paths, cx) {
+  if (v.host.machine || !sameEditor(v)) {
+    v.error = "この実行先にローカルのファイルを持ち込むことはできません。";
+    return;
+  }
+  try {
+    const unique = [...new Set([...v.importPaths, ...paths.map((path) => hostPath(path, v.host))])];
+    if (unique.length > 51) throw Error("フォルダーのほかに追加できる資料は50件までです。");
+    v.importPaths = unique;
+    v.inputs.source.set_value(unique[0] || "");
+    v.importSorting = null;
+    if (unique.length < 2) return;
+    const editor = v.editorOrigin;
+    const origin = profileOrigin(v);
+    if (!origin) return;
+    v.importSorting = unique;
+    cx.spawn(async (c) => {
+      const current = () => sameEditor(v) && v.editorOrigin === editor && !v.importChoice &&
+        v.importSorting === unique && v.editorPage === "import" && v.mode === "new";
+      try {
+        const sorted = await v.rpc.call("import.selection", { ...origin, path: unique[0], files: unique.slice(1) });
+        if (current() && v.inputs.source.value() === unique[0]) {
+          v.importPaths = [sorted.path, ...sorted.files];
+          v.inputs.source.set_value(sorted.path);
+        }
+      } catch (e) { if (current()) v.error = String(e); }
+      finally { if (v.importSorting === unique) v.importSorting = null; if (!v.closed) c.notify(); }
+    });
+  } catch (e) { v.error = String(e); }
+}
+
+export function prepareImport(v, cx) {
+  if (!sameEditor(v) || v.busy || v.importSorting || v.pictureLoading || v.importAgain || v.editorPage !== "import") return;
+  const choice = v.importChoice;
+  const name = v.inputs.name.value().trim();
+  if (!name || name.length > 64) {
+    v.submitted = true;
+    v.inputs.name.focus();
+    cx.notify();
+    return;
+  }
+  try {
+    const reply = v.inputs.oldReply.value();
+    if (reply.length > 200000) throw Error("返信は20万文字以内で入力してください。");
+    if (choice) {
+      if (!v.sources?.includes(choice)) throw Error("候補を選び直してください。");
+      v.importFrom = { app: choice.app.toLowerCase(), path: choice.path, agent: choice.agent, name: choice.name };
+    } else {
+      const typed = v.inputs.source.value().trim();
+      if (!typed) throw Error("取り込み元を指定してください。");
+      const path = hostPath(typed, v.host);
+      if (v.host.machine) throw Error("書き出したファイルは自分のコンピュータで取り込んでください。");
+      const files = v.importPaths.filter((item) => item !== path);
+      v.importFrom = { app: "export", path, name, files, ...(reply.trim() ? { reply } : {}) };
+    }
+    v.commit(cx);
+  } catch (e) { v.error = String(e); }
+  cx.notify();
+}
+
+function updateImport(v, cx, source, bot) {
+  const origin = profileOrigin(v), editor = v.editorOrigin;
+  if (!sameEditor(v) || !origin || !bot || v.busy) return;
+  v.request(cx, "snapshot", { rail: true, ...origin }, (data, c) => {
+    if (!sameEditor(v) || v.editorOrigin !== editor || v.importChoice !== source ||
+      data.environmentId !== origin.expectedEnvironment || data.root !== origin.expectedRoot) return;
+    const chat = data.chats.find((x) => x.bot === bot.id && x.kind === "home" && !x.closed);
+    if (!chat || v.tabs) {
+      v.error = "元のボットのホームを開いてください。";
+      return;
+    }
+    const key = draftKey(v.host, data, chat);
+    const draft = source.app + " の " + source.name + " から新しい内容を取り込んでください。";
+    if (!key || v.drafts.storage.getItem(key) || (v.drafts.key === key &&
+        (v.drafts.state.body || v.drafts.state.reply || v.drafts.state.files.length))) {
+      v.error = "元のホームに下書きがあります。送信または取り消してからやり直してください。";
+      return;
+    }
+    if (v.drafts.key === key) {
+      v.drafts.edit(draft);
+      v.inputs.message.set_value(draft);
+    } else {
+      const drafts = new ChatDrafts(v.drafts.storage);
+      drafts.open(key);
+      drafts.edit(draft);
+    }
+    v.select(c, chat.id);
+  });
+}
+
 export function importFields(v, panel) {
   const i = v.inputs;
   const sharedFile = v.editorPage === "package";
   if (!sharedFile) {
-    panel.child(
-      button("find-profiles", "OpenClaw・Hermes・OpenBot を探す", (cx) =>
-        v.request(cx, "import.sources", {}, (r) => {
-          v.sources = r.sources;
-        }),
-      ),
-    );
-    if (v.sources?.length === 0) panel.child(small("候補がありません。下にパスを指定できます。"));
-    for (const src of v.sources || []) {
-      panel.child(
-        button(
-          "source-" + src.path,
-          src.app + "   " + src.name + (src.imported?.length ? " ・取込済み" : ""),
-          () => {
-            i.source.set_value(src.path);
-            if (!i.name.value().trim()) i.name.set_value(src.name);
-          },
-          i.source.value() === src.path ? "selected" : "quiet",
-        ),
-      );
+    panel.child(button("find-profiles", v.loadingSources ? "取り込み元を検索中…" : "取り込み元を再検索",
+      (c) => { if (!v.loadingSources) discoverImports(v, c); }));
+    if (v.sourceError) panel.child(small("検索できませんでした。書き出した資料から取り込めます。" + v.sourceError));
+    else if (v.sources?.length === 0) panel.child(small("OpenClaw、Hermes、OpenBot にボットが見つかりませんでした。"));
+    const select = (src) => {
+      if (v.importChoice === src || v.busy) return;
+      const change = () => {
+        v.importSorting = null;
+        v.importPaths = [];
+        v.inputs.oldReply.set_value("");
+        v.typedImportName = false;
+        v.importFrom = null;
+        if (src) rememberSource(v, src);
+        else {
+          v.sourceName = "";
+          v.inputs.source.set_value("");
+          v.inputs.name.set_value("");
+          v.importChoice = null;
+          v.importAgain = false;
+        }
+      };
+      if (i.name.value() !== v.sourceName || i.oldReply.value() || v.importPaths.length ||
+          !v.importChoice && i.source.value()) v.confirm = {
+        message: "入力した名前や取り込み元を破棄して切り替えますか？", yes: "破棄", save: change,
+      };
+      else change();
+    };
+    for (const [index, src] of (v.sources || []).entries()) {
+      panel.child(button("source-" + index, clip(src.app + "　" + src.name + (src.imported?.length ? " ・取込済み" : "")),
+        () => select(src), v.importChoice === src ? "selected" : "quiet").tooltip(src.path));
+    }
+    if (v.importChoice) {
+      const src = v.importChoice;
+      panel.child(small(src.path));
+      if (v.importAgain) {
+        const bot = v.data.bots.find((b) => b.id === src.imported[0].bot);
+        if (bot) panel.child(button("update-import", "更新の下書きをホームで開く",
+          (c) => updateImport(v, c, src, bot), "primary"));
+        else panel.child(small("既存のボットが見つからないため更新できません。"));
+        panel.child(button("duplicate-import", "別の名前で新規作成", () => {
+          i.name.set_value(v.sourceName = spareName(src.name, v.data.bots || []));
+          v.importAgain = false;
+          i.name.focus();
+        }));
+      } else panel.child(button("create-import", "取り込んで作成", (c) => prepareImport(v, c), "primary"));
+      panel.child(button("export-import", "書き出したファイルから取り込む", () => select(null)));
+      return;
+    }
+    if (v.host.machine) {
+      panel.child(small("書き出したファイルは自分のコンピュータで取り込んでください。"));
+      return;
     }
     const message =
       "移行用の新しいフォルダーに、役割を SOUL.md、引き継ぐ記憶を MEMORY.md として UTF-8 で保存し、場所を教えてください。秘密情報、認証情報、個人情報を除き、元のファイルは変更せず、外部送信もしないでください。";
@@ -55,19 +178,26 @@ export function importFields(v, panel) {
         ),
     );
     if (v.transferPreview) panel.child(small(message));
-    panel.child(small("② 作成されたフォルダーを指定してください。"));
+    panel.child(card().id("drop-import").child(small("② 作成されたフォルダーと追加の資料をドロップしてください。"))
+      .on_drop((event, c) => { droppedExport(v, event.paths, c); c.notify(); }));
+    for (const [index, path] of v.importPaths.entries())
+      panel.child(row().flex_none().child(clip(path).tooltip(path))
+        .child(button("omit-path-" + index, "×", (cx) => {
+          v.importPaths.splice(index, 1);
+          droppedExport(v, [], cx);
+        })));
     if (!v.host.machine)
       panel.child(
         button(
           "choose-profile",
           "フォルダーを選択…",
           (cx) => {
-            const input = i.source;
+            const editor = v.editorOrigin;
             cx.spawn(async (c) => {
               try {
                 const path = await pickFolder({ prompt: "取り込み元のフォルダーを選択" });
-                if (path && v.mode === "new" && v.editorPage === "import" && v.inputs.source === input)
-                  input.set_value(hostPath(path, v.host));
+                if (path && v.mode === "new" && v.editorPage === "import" &&
+                    !v.importChoice && v.editorOrigin === editor) droppedExport(v, [path], c);
               } catch (e) {
                 v.error = String(e);
               }
@@ -100,7 +230,16 @@ export function importFields(v, panel) {
         ),
       );
   }
-  panel.child(field(i.source)).child(
+  panel.child(field(i.source));
+  if (!sharedFile && i.source.value().trim()) {
+    const suggestion = sourceName(i.source.value());
+    if (suggestion && !v.importSorting && !v.typedImportName && !i.name.value())
+      panel.child(button("suggest-import-name", suggestion + " を名前に使用　Tab", () => i.name.set_value(suggestion)));
+    panel.child(field(i.oldReply, 4)).child(small("返信は専用ホーム内に保管します。認証情報は含めないでください。"))
+      .child(button("create-export", "取り込み計画を依頼して作成", (c) => prepareImport(v, c), "primary"));
+    if (v.importPaths.length > 1 || i.oldReply.value().trim()) return;
+  }
+  panel.child(
     button(
       "read-profile",
       "内容を確認して下書きに取り込む",
@@ -117,12 +256,15 @@ export function importFields(v, panel) {
           v.error = String(e);
           return;
         }
-        v.request(cx, "bots.share.review", { folder, shared: true }, (r) => {
-          if (i.source.value().trim() !== source || v.mode !== "new") return;
+        const session = v.editorOrigin, origin = profileOrigin(v);
+        if (!origin || !sameEditor(v)) return;
+        v.request(cx, "bots.share.review", { folder, shared: true, ...origin }, (r) => {
+          if (v.editorOrigin !== session || !sameEditor(v) || i.source.value().trim() !== source || v.mode !== "new") return;
           if (sharedFile && !r.package) {
             v.error = "このフォルダーは共有ファイルではありません。別のアプリから取り込んでください。";
             return;
           }
+          v.importFrom = null;
           v.importFolder = folder;
           v.importHash = r.importHash;
           v.parts = r.package ? r : null;
@@ -222,16 +364,13 @@ export function shareFields(v, panel) {
 
 export function skillFields(v, panel) {
   const profile = v.profile;
-  panel.child(title("スキル")).child(small(profile.skills.length + " 件"));
-  const list = card().child(clip(profile.name + " が使えるスキル").font_semibold());
-  for (const name of profile.skills) list.child(small(name));
-  if (!profile.skills.length) list.child(small("このボットにはまだスキルがありません。"));
-  panel.child(list);
+  panel.child(title("スキル"));
   skillSources(v, panel, profile);
   if (!profile.project) return;
   function refresh(cx) {
-    v.request(cx, "skills", { bot: profile.id }, (p) => {
-      v.skills = p.skills;
+    if (!sameEditor(v) || !profileOrigin(v)) return;
+    v.request(cx, "skills", { bot: profile.id, ...profileOrigin(v) }, (p) => {
+      if (v.profile === profile && sameEditor(v)) v.skills = p.skills;
     });
   }
   panel.child(button("project-skills", "プロジェクトのスキルを選択", refresh));
@@ -244,6 +383,10 @@ export function skillFields(v, panel) {
           "skill-" + entry.name,
           clip((entry.linked ? "リンクを解除　" : "リンクする　") + entry.name),
           (cx) => {
+            if (!sameEditor(v) || v.host.machine && !entry.linked) {
+              v.error = "この実行先のスキルはリンクできません。";
+              return;
+            }
             v.confirm = {
               message: entry.source + " のリンクを" + (entry.linked ? "解除" : "作成") + "しますか？",
               save: (c) => {
@@ -251,6 +394,7 @@ export function skillFields(v, panel) {
                   c,
                   "skill.link",
                   {
+                    ...profileOrigin(v),
                     bot: profile.id,
                     revision: profile.revision,
                     link: !entry.linked,

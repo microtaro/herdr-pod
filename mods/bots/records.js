@@ -1,3 +1,7 @@
+import { adoptionRequest } from "./chat-list.js";
+import { profileOrigin } from "./profile.js";
+import { confirmWorkerStop, retryWorkerStop, workerOrigin } from "./work-view.js";
+import { noteAction } from "./note-edits.js";
 import { run, spaces } from "herdr";
 import { div } from "gpui-kit";
 import {
@@ -16,12 +20,16 @@ import {
   avatar,
   badge,
 } from "./ui.js";
-import { dateTime, sendAgainTarget } from "./model.js";
+import { canRerun, openRun } from "./automation-history.js";
+import { announceJob } from "./automation-rows.js";
+import { resendState, pendingJob, runJob, scheduleOrigin, sameJob } from "./automation-actions.js";
+import { dateTime, sendAgainTarget, sameMailView } from "./model.js";
 
 function memory(v, pane, d) {
   const bot = v.bot.id,
     i = v.inputs,
     sel = v.editFact;
+  const send = v.recordNotes || noteAction(v, bot);
   const changes = d.changes || [];
   const show = () => {
     v.memoryHistory = !v.memoryHistory;
@@ -35,6 +43,7 @@ function memory(v, pane, d) {
         .child(fill())
         .child(button("back-to-facts", "記憶に戻る", show, "raised")),
     );
+    pane.child(button("settings-history", "設定で履歴を開く", (c) => v.loadEditor(c,"memory-history")));
     if (!changes.length) pane.child(small("変更はまだありません。"));
     for (const entry of changes.slice(index, index + 10)) {
       const names = {
@@ -57,7 +66,7 @@ function memory(v, pane, d) {
               v.confirm = {
                 message: "指定した変更だけを取り消します。後から編集した記憶は残ります。",
                 save: (c) =>
-                  v.request(
+                  send(
                     c,
                     "bots.memory.undo",
                     { botId: bot, id: entry.id, memoryHash: d.memoryHash },
@@ -102,7 +111,8 @@ function memory(v, pane, d) {
     return;
   }
   const edit = (cx, op, extra) =>
-    v.request(cx, op, { bot, memoryHash: d.memoryHash, ...extra }, () => {
+    send(cx, op, { bot, memoryHash: d.memoryHash, ...extra }, (r) => {
+      if (r.alreadyInMemory) v.error = "すでに記憶されています。";
       v.editFact = null;
       i.fact.set_value("");
     });
@@ -135,12 +145,11 @@ function memory(v, pane, d) {
         "undo-fact",
         (tidy ? "直前の整理" : "直前の編集") + "を取り消す　" + dateTime(rev.created),
         (cx) =>
-          v.confirmAction(
-            cx,
-            tidy ? "bots.tidyUp.undo" : "bots.memory.undo",
-            { bot, id: rev.id, memoryHash: d.memoryHash },
-            "直前の状態へ記憶を戻しますか？",
-          ),
+          (v.confirm = {
+            message: "直前の状態へ記憶を戻しますか？",
+            save: (c) => send(c, tidy ? "bots.tidyUp.undo" : "bots.memory.undo",
+              { bot, id: rev.id, memoryHash: d.memoryHash }),
+          }),
       ),
     );
   }
@@ -149,7 +158,7 @@ function memory(v, pane, d) {
   if (t?.setting && v.agentOptions?.find((a) => a.agent === v.bot.agent)?.readOnly !== false) {
     const s = t.setting;
     const change = (cx, patch) =>
-      v.request(cx, "bots.update", { botId: bot, updates: { tidyUp: { ...s, ...patch } } });
+      send(cx, "bots.update", { botId: bot, updates: { tidyUp: patch } });
     const adjust = (cx, n) => {
       const [h, m] = s.at.split(":").map(Number),
         min = (h * 60 + m + n + 1440) % 1440;
@@ -200,13 +209,13 @@ function memory(v, pane, d) {
       .child(title("長期記憶　" + d.facts.length + " 件"))
       .child(fill())
       .child(button("open-profile", "全文と編集履歴", (cx) => v.loadEditor(cx,"memory"), "raised"))
-      .when(v.agentOptions?.find((a) => a.agent === v.bot.agent)?.readOnly !== false, (e) =>
+      .when(!!t?.setting?.on && !t.running && !v.bot.paused && v.agentOptions?.find((a) => a.agent === v.bot.agent)?.readOnly !== false, (e) =>
         e.child(
           button(
             "tidy",
             "整理案を作る",
             (cx) =>
-              v.request(cx, "bots.tidyUp.now", { bot }, () => {
+              send(cx, "bots.tidyUp.now", { bot }, () => {
                 v.mode = "auto";
               }),
             "raised",
@@ -249,7 +258,10 @@ function memory(v, pane, d) {
 }
 function mail(v, pane, d) {
   const chat = v.cid,
-    i = v.inputs;
+    i = v.inputs, origin = v.mailOrigin;
+  const current = () => sameMailView(v, origin, profileOrigin(v));
+  const stale = "接続先または会話が変わりました。「担当間の連絡」を開き直してください。";
+  if (!current()) return pane.child(small(stale));
   const who = (id) => {
     const c = v.data.chats.find((c) => c.id === id);
     return v.data.bots.find((b) => b.id === c?.bot)?.name + " · " + c?.title;
@@ -262,7 +274,7 @@ function mail(v, pane, d) {
       .child(div().child(reply.body))
       .child(
         button("cancel-reply", "返信をやめる", () => {
-          v.replyTo = null;
+          if (current()) v.replyTo = null;
         }),
       );
   else
@@ -275,6 +287,7 @@ function mail(v, pane, d) {
               "to-" + c.chat,
               c.kind === "worker" ? c.title : c.name,
               () => {
+                if (!current()) return;
                 v.setRecipients(
                   v.mailTarget?.includes(c.chat)
                     ? v.mailTarget.filter((id) => id !== c.chat)
@@ -324,11 +337,13 @@ function mail(v, pane, d) {
           "相手のAIを起動せず、相手側の「担当間の連絡」で人が回答します。回答がそろうと依頼元のAIに渡します。",
         ),
       );
-    const post = (cx, cmd) =>
+    const post = (cx, cmd) => {
+      if (!current()) { v.error = stale; return; }
       v.request(
         cx,
         "orchestration." + cmd,
         {
+          ...origin.destination,
           chat,
           message: reply?.id,
           manual: cmd === "ask" && !!v.manualReply,
@@ -338,13 +353,14 @@ function mail(v, pane, d) {
           body: i.mail.value(),
         },
         () => {
-          if (chat !== v.cid) return;
+          if (!current()) return;
           i.mail.set_value("");
           v.manualReply = false;
           v.setRecipients([]);
           v.replyTo = null;
         },
       );
+    };
     box.child(
       reply
         ? button("answer", "回答を送信", (cx) => post(cx, "reply"), "primary")
@@ -361,7 +377,8 @@ function mail(v, pane, d) {
   for (const m of d.messages) {
     const incoming = m.chat === chat;
     const state =
-      { answered: "回答済み", stopped: "停止", failed: "失敗" }[m.outcome] ||
+      m.purpose === "superseded" ? "回答済みの通知" :
+      { answered: "回答済み", stopped: "停止", failed: "失敗", dropped: "打ち切り", unanswered: "回答なし" }[m.outcome] ||
       (m.role === "peer" && m.delivery === "saved"
         ? "手動回答待ち"
         : m.role === "notice"
@@ -381,7 +398,7 @@ function mail(v, pane, d) {
     if (incoming && m.role === "peer" && !m.outcome && ["sent", "saved"].includes(m.delivery))
       line.child(
         button("reply-" + m.id, "回答する", () => {
-          v.replyTo = m;
+          if (current()) v.replyTo = m;
         }),
       );
     pane.child(line);
@@ -401,9 +418,14 @@ function jobs(v, pane, d) {
   );
   if (!d.executions.length) pane.child(small("実行記録がありません。"));
   for (const x of d.executions) {
-    const key = { job: x.job, execution: x.id };
+    const origin = scheduleOrigin(v);
     const ch = v.data.chats.find((c) => c.id === x.chat);
     const job = v.data.jobs.find((j) => j.id === x.job);
+    const manage = (cx,method,prompt) => {
+      if (job && sameJob(v,job,origin))
+        v.confirmAction(cx,method,{job:x.job,execution:x.id,expectedVersion:job.version,
+          ...origin.params},prompt);
+    };
     const project = v.data.projectJobs?.find((p) => p.id === x.chat || p.id === job?.chat);
     const label =
       { pending: "待機中", dispatching: "起動中", dispatched: "実行中" }[x.runStatus] ||
@@ -439,41 +461,39 @@ function jobs(v, pane, d) {
         }),
       );
     actions.child(fill());
+    if (job) actions.child(button("record-run-"+x.id,"実行を開く",cx=>{
+      if(sameJob(v,job,origin)) openRun(v,cx,x.job,x.id);
+    }));
     if (x.runStatus === "dispatched")
       actions.child(
         button(
           "cancel-" + x.id,
           "中止",
-          (cx) => v.confirmAction(cx, "automation.cancelRun", key, "実行の記録を中止しますか？ 会話での作業は続きます。"),
+          (cx) => manage(cx, "automation.cancelRun", "実行の記録を中止しますか？ 会話での作業は続きます。"),
           "warn",
         ),
       );
     else if (!["queued", "running", "held"].includes(x.delivery)) {
-      const target = sendAgainTarget(x);
-      if (x.runCard?.resent) actions.child(small("再送済み"));
-      else if (target)
-        actions.child(
-          button("again-" + x.id, "同じ依頼を再送", (cx) =>
-            v.request(cx, "bots.sendRunAgain", target),
-          ),
-        );
-      actions.child(
-        button(
-          "rerun-" + x.id,
-          "新しく実行",
-          (cx) =>
-            v.confirmAction(cx, "automation.rerun", key, "現在の予定の設定で新たに実行しますか？"),
-          "raised",
-        ),
-      );
+      const again=resendState(v,x,sendAgainTarget(x));
+      if (again?.text) actions.child(small(again.text));
+      else if (again?.send) actions.child(button("again-"+x.id,"同じ依頼を再送",again.send));
+      if (canRerun(job,x)) actions.child(button("rerun-"+x.id,
+        pendingJob(v,job,String(x.id))?"再実行中…":"再実行",()=>{
+          if(!sameJob(v,job,origin) || pendingJob(v,job,String(x.id))) return;
+          v.confirm={message:"現在の設定で再実行しますか？",yes:"再実行",
+            save:c=>runJob(v,c,job,origin,announceJob,String(x.id))};
+        },"raised"));
     }
     pane.child(line.child(actions));
   }
 }
 function workers(v, pane, d) {
+  const book = v.book, parent = v.chat?.parent || v.cid;
+  if (retryWorkerStop(v, parent))
+    pane.child(button("retry-worker-stop", "停止結果を再確認", (cx) => retryWorkerStop(v, parent, cx), "warn"));
   if (!d.dispatches.length) pane.child(small("この会話には Worker の委任記録がありません。"));
   for (const x of d.dispatches) {
-    const key = { id: x.id, worker: x.worker, settled: x.settled };
+    const key = { ...workerOrigin(v), expectedParent: x.parent, id: x.id, worker: x.worker, settled: x.settled };
     const actions = row()
       .child(button("worker-" + x.id, "会話へ", (cx) => v.select(cx, x.worker)))
       .child(fill());
@@ -491,7 +511,9 @@ function workers(v, pane, d) {
         button(
           "stop-" + x.id,
           "停止",
-          (cx) => v.confirmAction(cx, "orchestration.workerDockStop", key, "この Worker を停止しますか？"),
+          () => confirmWorkerStop(v, x, x.title, key,
+            () => v.mode === "records" && v.book === book && v.data.book?.tab === "workers" &&
+              v.data.book?.before === book.before, () => v.data.book?.dispatches || []),
           "warn",
         ),
       );
@@ -523,7 +545,8 @@ function manage(v, pane, d) {
         ),
       ),
   );
-  if (v.chat.kind === "chat" && v.chat.cwd === b.home && !v.chat.closed) {
+  const request = adoptionRequest(v,home);
+  if (request) {
     pane.child(
       button(
         "adopt",
@@ -532,8 +555,9 @@ function manage(v, pane, d) {
           v.confirmAction(
             cx,
             "bots.chats.adoptContinuedHome",
-            { chat: home.id, next: v.cid },
-            "この会話をホームに切り替えますか？ 元のホームは通常の会話として残ります。",
+            request,
+            request.expectedAgent === b.agent ? "この会話をホームに切り替えますか？ 元のホームは通常の会話として残ります。" :
+              "この会話をホームにし、Bot の Agent を " + request.expectedAgent + " に変更しますか？ モデル・推論量・速度の既定は解除されます。",
           ),
         "raised",
       ),
@@ -544,7 +568,11 @@ function manage(v, pane, d) {
       button(
         "greet",
         "初回の紹介を再試行",
-        (cx) => v.request(cx, "bots.kickoff.retry", { bot: b.id }),
+        (cx) => {
+          if (!v.busy && profileOrigin(v) && v.chat?.kind === "home" && b.id === v.bot?.id)
+            v.request(cx, "bots.kickoff.retry", { bot: b.id, expectedChat: v.cid, ...profileOrigin(v) },
+              (r) => { if (!r.retried) v.error = "初回メッセージを再送できません。"; });
+        },
         "raised",
       ),
     );
@@ -564,7 +592,7 @@ function manage(v, pane, d) {
             v.confirmAction(
               cx,
               "bots.work.forget",
-              { chat: w.chat },
+              { chat: w.chat, bot: b.id, expectedWork: { space: w.space, folder: w.folder, created: w.created, handoff: w.handoff }, ...profileOrigin(v) },
               "作業一覧から外しますか？ 会話とファイルは残ります。",
             ),
           ),

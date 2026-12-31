@@ -4,16 +4,31 @@ use std::collections::HashMap;
 
 fn dispatch(l: &V, key: &str) -> V {
     let state = match l.s("worker_state") {
+        _ if l["start_issue"] == "unconfirmed" => "unknown",
         "running" | "waiting" => "working",
-        "reported" => "completed",
-        "quota" | "failed" => "failed",
+        "reported" | "done" => "completed",
+        "quota" => "working",
+        "failed" => "failed",
         "stopped" | "abandoned" | "canceled" => "stopped",
-        "" => "missing",
+        "" if l["latest_dispatch"].is_null() => "missing",
         _ => "unknown",
     };
     let report =
         (!l.s("summary").is_empty()).then(|| json!({"subject":l["name"],"body":l["summary"]}));
-    let mut view = json!({"kind":"dispatch","ref":key,"state":state,"latest":l["summary"],"title":l["title"],"host":"local","startedAt":l["started"],"settledAt":l["ended"],"report":report,"pr":null});
+    let latest = l["latest_dispatch"]
+        .as_i64()
+        .map(|id| id.to_string())
+        .filter(|id| id != key);
+    let mut view = json!({"kind":"dispatch","ref":key,"state":state,"latest":latest,"title":l["title"],"host":"local","startedAt":l["started"],"settledAt":l["ended"],"report":report,"pr":l["pr"]});
+    if l.yes("idle") {
+        view["idle"] = json!(true);
+    }
+    if state == "failed" && l["ready"].is_null() && l["start_issue"].is_string() {
+        view["neverStarted"] = json!(true);
+    }
+    if matches!(state, "stopped" | "unknown" | "failed") {
+        view["reason"] = l["summary"].clone();
+    }
     if !l.s("agent").is_empty() {
         view["agent"] = l["agent"].clone()
     }
@@ -26,12 +41,11 @@ fn link(l: &V) -> V {
     match l.s("kind") {
         "dispatch" => dispatch(l, key("dispatch")),
         "automation" => {
-            json!({"kind":"automation","ref":key("automation"),"name":l["job"],"active":l.yes("enabled")})
+            json!({"kind":"automation","ref":key("automation"),"name":l["job"],"active":l.yes("enabled"),"trigger":l["days"],"nextRunAt":if l.yes("enabled"){&l["next_run"]}else{&V::Null}})
         }
-        "pr" => json!({"kind":"pr","ref":key("pr"),"pr":null}),
-        _ if target.starts_with("https://") || target.starts_with("http://") => {
-            json!({"kind":"url","ref":target})
-        }
+        "pr" => json!({"kind":"pr","ref":key("pr"),"pr":{"state":l["state"],"ref":key("pr")}}),
+        "url" if l["state"] == "open" => json!({"kind":"url","ref":target,"active":true}),
+        "url" => json!({"kind":"url","ref":target}),
         _ => json!({"kind":"file","ref":target}),
     }
 }
@@ -43,13 +57,18 @@ pub(super) fn enrich(db: &Store, items: &mut [V], summary: bool) -> Result<()> {
     }
     let ids = json!(items.iter().map(|i| i.n("id")).collect::<Vec<_>>());
     let mut links = HashMap::<i64, Vec<V>>::new();
-    for l in db.rows("SELECT l.*,d.state AS worker_state,d.created AS started,d.ended,d.summary,c.title,c.agent,s.title AS job,s.enabled FROM links l
-        LEFT JOIN dispatches d ON l.kind='dispatch' AND CAST(d.id AS TEXT)=substr(l.target,10)
+    let github = db.features()?.github;
+    for mut l in db.rows("SELECT l.*,d.state AS worker_state,d.created AS started,d.ended,d.summary,d.start_issue,d.ready,d.pull_request,d.branch,d.worktree,
+        EXISTS(SELECT 1 FROM worker_rest WHERE dispatch=d.id) AS idle,c.title,c.agent,s.title AS job,s.enabled,s.days,s.next_run FROM item_link_activity l
+        LEFT JOIN dispatches d ON d.id=l.latest_dispatch
         LEFT JOIN chats c ON c.id=d.worker
         LEFT JOIN schedules s ON l.kind='automation' AND CAST(s.id AS TEXT)=substr(l.target,12)
         WHERE l.item IN (SELECT value FROM json_each(?)) ORDER BY l.id",params![ids])?{
+        if github && let Some(pr)=super::pr::cached(db,&l) {l["pr"]=pr;}
         links.entry(l.n("item")).or_default().push(link(&l));
     }
+    let peers = db.rows("SELECT DISTINCT item FROM peer_questions WHERE finished IS NULL AND item IN (SELECT value FROM json_each(?))",params![ids])?
+        .into_iter().map(|r|r.n("item")).collect::<HashSet<_>>();
     let mut questions = HashMap::<i64, Vec<V>>::new();
     for q in db.rows("SELECT q.item,q.prompt,q.event_id,q.answer FROM questions q JOIN items i ON i.id=q.item WHERE q.item IN (SELECT value FROM json_each(?)) AND i.state IN ('needs_you','working') AND q.canceled=0 AND (q.event_id=(SELECT max(p.event_id) FROM questions p WHERE p.item=i.id AND p.canceled=0 AND p.answer IS NULL) OR (q.event_id IS NULL AND q.answer IS NULL)) ORDER BY q.id",params![ids])?{
         questions.entry(q.n("item")).or_default().push(q)
@@ -74,7 +93,7 @@ pub(super) fn enrich(db: &Store, items: &mut [V], summary: bool) -> Result<()> {
         };
         let kind = match row.s("chat_kind") {
             "home" => "home",
-            "automation" => "automation",
+            "automation" | "auto" => "automation",
             "seat" | "group" | "thread" => "thread",
             _ => "chat",
         };
@@ -98,8 +117,18 @@ pub(super) fn enrich(db: &Store, items: &mut [V], summary: bool) -> Result<()> {
                 }
             }
         }
+        let state_at = row["state_at"].as_i64().unwrap_or_else(|| row.n("updated"));
+        row.as_object_mut().unwrap().remove("state_at");
+        row["hasActiveWork"] = json!(
+            peers.contains(&id)
+                || row["links"].as_array().unwrap().iter().any(|l| matches!(
+                    l.s("state"),
+                    "working" | "unknown"
+                ) || l.yes("active")
+                    || matches!(l["pr"].s("state"), "open" | "draft"))
+        );
         row["wait"] = if row["state"] == "waiting" && !row.s("reason").is_empty() {
-            json!({"text":row["reason"],"at":row["updated"]})
+            json!({"text":row["reason"],"at":state_at})
         } else {
             V::Null
         };
@@ -108,11 +137,7 @@ pub(super) fn enrich(db: &Store, items: &mut [V], summary: bool) -> Result<()> {
         } else {
             V::Null
         };
-        row["closedAt"] = if closed {
-            row["updated"].clone()
-        } else {
-            V::Null
-        };
+        row["closedAt"] = if closed { json!(state_at) } else { V::Null };
         row["updatedAt"] = row["updated"].clone();
         row["snoozedUntil"] = if row.n("snoozed") > 0 {
             row["snoozed"].clone()

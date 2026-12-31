@@ -137,16 +137,16 @@ pub(super) fn report(row: &V, status: &str) -> V {
     ) {
         return V::Null;
     }
-    if status == "completed"
-        && let Ok(saved) = serde_json::from_str(row.s("usage_record"))
-    {
+    let ended=status=="completed" || (status=="dispatch_failed" && row["status"]!="canceled"
+        && serde_json::from_str::<V>(row.s("spec")).is_ok_and(|s|s["errorCode"]=="agentStoppedOnError"));
+    if ended && let Ok(saved) = serde_json::from_str(row.s("usage_record")) {
         return saved;
     }
     let at = row["canceled_at"]
         .as_i64()
         .or(row["finished"].as_i64())
         .unwrap_or(row.n("created"));
-    unavailable(row.s("usage_agent"), status == "completed", at)
+    unavailable(row.s("usage_agent"), ended && !row["job_title"].is_null(), at)
 }
 
 // The listing never needs prompts, output snapshots or individual provider ids.
@@ -155,8 +155,10 @@ pub(super) fn summaries(db: &Store) -> Result<V> {
     for row in db.rows("WITH recent AS (
       SELECT e.job,e.created,e.rerun_of,e.scheduled_for,e.ack_at,coalesce(e.status,m.delivery) state,
         row_number() OVER (PARTITION BY e.job ORDER BY e.created DESC,e.id DESC) rn,
-        CASE WHEN e.status IS NULL AND m.delivery='sent' THEN e.usage_record END u
-      FROM executions e JOIN messages m ON m.id=e.message WHERE e.job IS NOT NULL)
+        CASE WHEN (e.status IS NULL AND m.delivery='sent') OR (e.status='dispatch_failed'
+          AND json_valid(e.spec) AND json_extract(e.spec,'$.errorCode')='agentStoppedOnError') THEN e.usage_record END u
+      FROM executions e JOIN messages m ON m.id=e.message JOIN schedules s ON s.id=e.job
+        JOIN chats c ON c.id=e.chat JOIN chats target ON target.id=s.chat AND target.bot=c.bot)
       SELECT job, count(*) n, count(CASE WHEN json_extract(u,'$.status')='known' THEN 1 END) known,
         sum(json_extract(u,'$.inputTokens')) input, sum(json_extract(u,'$.outputTokens')) output,
         sum(json_extract(u,'$.cacheReadTokens')+json_extract(u,'$.cacheWriteTokens')) cache,

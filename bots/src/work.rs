@@ -9,7 +9,7 @@ pub(super) fn event(db: &Store, item: i64, actor: &str, kind: &str, body: &str) 
     Ok(db.last())
 }
 fn item(db: &Store, id: i64) -> Result<V> {
-    db.one("SELECT * FROM items WHERE id=?", [id])
+    db.one("SELECT * FROM items WHERE id=? AND id NOT IN (SELECT item FROM item_identity WHERE retired_bot IS NOT NULL)", [id])
 }
 fn version(row: &V, p: &V) -> Result<()> {
     ensure!(
@@ -82,10 +82,10 @@ fn snooze_until(p: &V) -> Result<i64> {
 // An unresolvable link can still refer to active work. Only silence a
 // commentless close once every linked worker and automation is inactive.
 fn has_active_work(db: &Store, id: i64) -> Result<bool> {
-    db.has("SELECT 1 FROM dispatches WHERE item=?1 AND state IN ('running','waiting')
+    db.has("SELECT 1 FROM dispatches WHERE item=?1 AND state IN ('running','waiting','quota')
     UNION ALL SELECT 1 FROM peer_questions WHERE item=?1 AND finished IS NULL
-    UNION ALL SELECT 1 FROM links l WHERE l.item=?1 AND (
-        (l.kind='dispatch' AND NOT EXISTS(SELECT 1 FROM dispatches d WHERE 'dispatch:'||d.id=l.target AND d.state NOT IN ('running','waiting'))) OR
+    UNION ALL SELECT 1 FROM item_link_activity l WHERE l.item=?1 AND (
+        (l.kind='dispatch' AND NOT EXISTS(SELECT 1 FROM dispatches d WHERE d.id=l.latest_dispatch AND d.state IN ('reported','done','failed','stopped','abandoned','canceled'))) OR
         (l.kind='automation' AND NOT EXISTS(SELECT 1 FROM schedules s WHERE 'automation:'||s.id=l.target AND s.enabled=0))
     )", [id])
 }
@@ -114,7 +114,7 @@ pub fn statuses(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
     let reason = if state == "waiting" {
         let note = p.field("note", 800)?.trim();
         ensure!(
-            !note.contains(['\n', '\r']) && note.encode_utf16().count() <= 200,
+            !note.is_empty() && !note.contains(['\n', '\r']) && note.encode_utf16().count() <= 200,
             "待つ理由は1行200文字以内です"
         );
         note
@@ -133,6 +133,11 @@ pub fn statuses(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
             "対象の担当と仕事番号を確認してください"
         );
         version(&row, entry)?;
+        if p.yes("staleOnly"){
+            ensure!(state=="canceled" && items::pr::active(db,Some(id))?.is_empty() && db.has("SELECT 1 FROM item_activity_rows WHERE id=?1 AND state IN ('planned','waiting','working')
+                AND NOT open_work AND stale_days IS NOT NULL AND max(last_active,coalesce(snoozed,0))<=?2-stale_days*86400000",
+                params![id,now()])?,"item_changed: 停滞している仕事を確認してください");
+        }
         let comment = !p.s("comment").trim().is_empty();
         let moved = row["state"] != state || state == "waiting" && row["reason"] != reason;
         if moved && closed(state) {
@@ -163,7 +168,16 @@ pub fn statuses(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
                 } else {
                     !row.yes("personal") && (state != "waiting" || row["state"] != "waiting")
                 };
-        if moved {
+        if moved && row["run"].is_i64() {
+            // A plan keeps its gate checks, scheduler and close housekeeping
+            // even when the change came from a mixed selection.
+            change(db,"item.set",&json!({"item":id,"state":state,"reason":reason,"structuredEvent":true}),None,fx)?;
+            let status_id=db.one("SELECT max(id) AS id FROM events WHERE item=? AND kind='state'",[id])?.n("id");
+            db.exec("UPDATE events SET detail=? WHERE id=?",params![json!({"from":row["state"],"to":state,"note":reason}),status_id])?;
+            db.exec("UPDATE items SET question_event=? WHERE id=?",params![if state=="needs_you"{eid}else{None},id])?;
+            notice_events.push(status_id);
+            eid=Some(status_id);
+        } else if moved {
             if state != "needs_you" || comment {
                 db.exec(
                     "UPDATE questions SET canceled=1 WHERE item=? AND answer IS NULL",
@@ -181,9 +195,6 @@ pub fn statuses(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
                 params![detail, status_id],
             )?;
             db.exec("UPDATE items SET state=?,reason=?,question_event=?,updated=max(updated+1,?),revision=revision+1,checked=0 WHERE id=?",params![state, reason, question, now(), id])?;
-            if let Some(run) = row["run"].as_i64() {
-                advance(db, run, fx)?;
-            }
             notice_events.push(status_id);
             eid = Some(status_id);
         }
@@ -196,7 +207,7 @@ pub fn statuses(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
                 notices.push((chat.into(), vec![id], notice_events));
             }
         }
-        out.push(json!({"uid":id.to_string(),"eventId":eid.map(|e|format!("e{e}")),"woke":woke}));
+        out.push(json!({"uid":items::identifier(db,id)?,"eventId":eid.map(|e|format!("e{e}")),"woke":woke}));
     }
     for (chat, items, events) in notices {
         let ready = db.ready(&db.chat(&chat)?).is_ok();
@@ -224,12 +235,21 @@ pub fn statuses(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
 pub fn marks(db: &Store, p: &V, _fx: &mut Effects) -> Result<V> {
     let bot = &p["bot"];
     let op = p.s("operation");
+    if p["clientKind"]=="mobile" && op.ends_with(".mark") {
+        ensure!(p["marks"].is_object() && p["item"].is_null() && p["items"].is_null(),
+            "モバイルからは一件だけ消去できます");
+    }
     if op.ends_with(".opened") && p["item"].is_null() {
         db.bot(p.s("bot"))?;
         let latest=db.one("SELECT coalesce(max(e.id),0) AS id FROM events e JOIN items i ON e.item=i.id WHERE i.bot=? AND i.personal=0",params![bot])?.n("id");
         let through = p["seenEventId"].as_i64().unwrap_or(latest).min(latest);
         ensure!(through >= 0, "既読にする範囲を確認してください");
-        let n=db.exec("UPDATE items SET seen=updated WHERE bot=? AND personal=0 AND seen<updated AND (SELECT max(e.id) FROM events e WHERE e.item=items.id)<=?",params![bot,through])?;
+        let n=db.exec("UPDATE items SET seen=updated WHERE bot=? AND personal=0 AND seen<updated
+            AND (SELECT max(e.id) FROM events e WHERE e.item=items.id)<=?
+            AND NOT EXISTS(SELECT 1 FROM item_marks m WHERE m.bot=items.bot AND m.item=items.id
+                AND m.unread>0 AND m.unread>items.cleared_event
+                AND NOT EXISTS(SELECT 1 FROM events e WHERE e.item=items.id AND e.actor!='owner' AND e.id>m.unread))",
+            params![bot,through])?;
         let saved = items::marks::cursor(db, bot, through, 0)?;
         return Ok(json!({"seenEventId":saved["seen"],"count":n}));
     }
@@ -238,40 +258,31 @@ pub fn marks(db: &Store, p: &V, _fx: &mut Effects) -> Result<V> {
         return items::marks::write(db, p);
     }
     let mut edits = vec![];
-    if let Some(prune) = p["prune"].as_array() {
-        ensure!(
-            prune.len() <= 500 && bot.is_string(),
-            "整理する項目を確認してください"
-        );
-        for k in prune {
-            let id = k.as_str().context("仕事の番号が違います")?.parse::<i64>()?;
-            db.exec("UPDATE items SET cleared_event=0 WHERE bot=? AND id=? AND cleared_event<(SELECT max(id) FROM events WHERE item=?)",params![bot,id,id])?;
-        }
+    if p["prune"].is_array() || p["clearedThrough"].is_i64() {
+        ensure!(op.ends_with(".mark") && bot.is_string(), "担当と範囲を指定してください");
+        let mut cursor=p.clone();
+        cursor["marks"]=json!({});
+        let result=items::marks::write(db,&cursor)?;
+        if p["item"].is_null() && p["items"].is_null() {return Ok(result);}
     }
     if let Some(items) = p["items"].as_array() {
         edits.extend(items.iter().cloned());
     } else if p["item"].is_i64() {
         edits.push(p.clone());
     }
-    if let Some(n) = p["clearedThrough"].as_i64() {
-        ensure!(
-            op.ends_with(".mark") && bot.is_string() && n >= 0,
-            "担当と範囲を指定してください"
-        );
-        db.exec("UPDATE items SET cleared_event=max(cleared_event,coalesce((SELECT max(e.id) FROM events e WHERE e.item=items.id AND e.id<=?),0)) WHERE bot=? AND personal=0",params![n,bot])?;
-    }
     ensure!(
         (!edits.is_empty() || p["clearedThrough"].is_i64() || p["prune"].is_array())
-            && edits.len() <= 500,
+            && edits.len() <= if op.ends_with(".snooze") {200} else {500},
         "仕事の件数を確認してください"
     );
     let mut seen = HashSet::new();
     let mut outcomes = Vec::new();
+    let mut per_bot = std::collections::BTreeMap::<String,V>::new();
     for entry in &edits {
         let id = entry.n("item");
         let row = item(db, id)?;
         ensure!(
-            seen.insert(id) && (bot.is_null() || (row["bot"] == *bot && !row.yes("personal"))),
+            seen.insert(id) && (bot.is_null() || (row["bot"] == *bot && (op.ends_with(".snooze") || !row.yes("personal")))),
             "担当または仕事の重複を確認してください"
         );
         version(&row, entry)?;
@@ -290,13 +301,16 @@ pub fn marks(db: &Store, p: &V, _fx: &mut Effects) -> Result<V> {
         if op.ends_with(".snooze") {
             ensure!(!closed(row.s("state")), "閉じた仕事は保留できません");
             let until = snooze_until(p)?;
+            if p["items"].is_array() && p.get("until").is_some() {
+                ensure!(entry["othersLastEventId"].as_i64().is_some_and(|n|n>=0 && n<=last),"表示していた履歴を指定してください");
+            }
             if until > 0
                 && let Some(event) = entry["othersLastEventId"].as_i64()
             {
                 ensure!(!db.has("SELECT 1 FROM events WHERE item=? AND actor!='owner' AND kind='state' AND id>?",params![id,event])?,"新しい状態を確認してください");
             }
             let eid = record_snooze(db, id, "owner", until, false)?;
-            outcomes.push(json!({"uid":id.to_string(),"eventId":eid.map(|e|format!("e{e}"))}));
+            outcomes.push(json!({"uid":items::identifier(db,id)?,"eventId":eid.map(|e|format!("e{e}"))}));
             continue;
         }
         let unread = entry.yes("unseen")
@@ -308,8 +322,18 @@ pub fn marks(db: &Store, p: &V, _fx: &mut Effects) -> Result<V> {
             || entry["cleared"]
                 .as_i64()
                 .is_some_and(|n| n > 0 && n >= last);
-        db.exec("UPDATE items SET seen=CASE WHEN ? THEN 0 ELSE updated END,cleared_event=CASE WHEN ? THEN ? WHEN ? THEN 0 ELSE cleared_event END WHERE id=?",
-            params![unread,cleared,last,unread || entry["cleared"]==false,id])?;
+        if !row.yes("personal") && row["bot"].is_string() {
+            ensure!(entry["expectedBot"].is_null() || entry["expectedBot"]==row["bot"],"仕事の担当が変わりました");
+            let writes=per_bot.entry(row.s("bot").to_string()).or_insert_with(||json!({}));
+            let k=if cleared {"cleared"}else if unread {"unread"}else{"seen"};
+            writes[id.to_string()]=json!({(k):last});
+        } else {
+            db.exec("UPDATE items SET seen=CASE WHEN ? AND cleared_event<? THEN 0 ELSE updated END,cleared_event=max(cleared_event,?) WHERE id=?",
+                params![unread,last,if cleared{last}else{0},id])?;
+        }
+    }
+    for (bot,marks) in per_bot {
+        items::marks::write(db,&json!({"bot":bot,"marks":marks}))?;
     }
     if !outcomes.is_empty() {
         return Ok(json!({"count":edits.len(),"items":outcomes}));
@@ -380,7 +404,7 @@ pub(super) fn allowed(db: &Store, row: &V) -> Result<bool> {
         return Ok(false);
     }
     db.has(
-        "SELECT 1 FROM runs WHERE id=?1 AND state='active' AND (EXISTS(SELECT 1 FROM items WHERE id=?2 AND state!='planned') OR concurrency>(SELECT count(*) FROM items WHERE run=?1 AND personal=0 AND state IN ('working','waiting','needs_you'))) AND NOT EXISTS(SELECT 1 FROM gates WHERE run=?1 AND answer IS NULL AND (task IS NULL OR task=?2)) AND NOT EXISTS(SELECT 1 FROM deps d JOIN items i ON i.id=d.requires WHERE d.item=?2 AND i.state!='done')",
+        "SELECT 1 FROM runs WHERE id=?1 AND state='active' AND (EXISTS(SELECT 1 FROM items WHERE id=?2 AND state IN ('working','waiting','needs_you')) OR concurrency>(SELECT count(*) FROM items WHERE run=?1 AND personal=0 AND state IN ('working','waiting','needs_you'))) AND NOT EXISTS(SELECT 1 FROM gates WHERE run=?1 AND answer IS NULL AND (task IS NULL OR task=?2)) AND NOT EXISTS(SELECT 1 FROM deps d JOIN items i ON i.id=d.requires WHERE d.item=?2 AND i.state!='done')",
         params![row["run"], row["id"]],
     )
 }
@@ -462,6 +486,7 @@ fn planning(db: &Store, op: &str, p: &V, actor: Option<&V>, fx: &mut Effects) ->
             ],
         )?;
         let run = db.last();
+        runs::record_binding(db,run,&c)?;
         db.exec(
             "INSERT OR REPLACE INTO settings(name,value) VALUES(?,?)",
             params![format!("run/{}", c.s("id")), run],
@@ -492,7 +517,7 @@ fn planning(db: &Store, op: &str, p: &V, actor: Option<&V>, fx: &mut Effects) ->
         let selected = db.rows("SELECT r.* FROM runs r JOIN settings s ON r.id=CAST(s.value AS INTEGER) WHERE s.name=? AND r.chat=?", params![key, cid])?.pop();
         return Ok(json!({"current":selected,"run":selected}));
     }
-    let run = if op == "gate.resolve" {
+    let run = if matches!(op,"gate.resolve"|"gate.timeout") {
         db.one("SELECT run FROM gates WHERE id=?", [p.n("gate")])?
             .n("run")
     } else {
@@ -507,6 +532,12 @@ fn planning(db: &Store, op: &str, p: &V, actor: Option<&V>, fx: &mut Effects) ->
     }
     match op {
         "gate.create" => {
+            if p["chat"].is_string() { ensure!(p["chat"] == r["chat"], "別の計画の承認です"); }
+            if !p["question"].is_null() {
+                ensure!(!db.has("SELECT 1 FROM dispatches WHERE item=?1 AND worker IS NOT NULL AND state IN ('running','waiting')
+                    UNION ALL SELECT 1 FROM peer_questions WHERE item=?1 AND finished IS NULL",params![p["task"]])?,
+                    "task_not_startable: 委任中の仕事です");
+            }
             ensure!(!matches!(r.s("state"), "done" | "canceled"), "完了済みです");
             if let Some(task) = p["task"].as_i64() {
                 let row = db.one(
@@ -528,7 +559,25 @@ fn planning(db: &Store, op: &str, p: &V, actor: Option<&V>, fx: &mut Effects) ->
             )?;
             return Ok(json!({"gate":db.last()}));
         }
+        "gate.timeout" => {
+            ensure!(p["run"].is_null() || p["run"]==run,"この計画の承認ではありません");
+            ensure!(p["chat"].is_null() || p["chat"]==r["chat"],"別の計画の承認です");
+            let at=now();
+            // Non-empty answers are required. The empty marker closes the
+            // pending view without manufacturing an answer.
+            if db.exec("UPDATE gates SET answer='',resolved=? WHERE id=? AND answer IS NULL",
+                params![at,p["gate"]])?==1 {
+                db.exec("INSERT INTO gate_timeouts(gate,expired) VALUES(?,?)",params![p["gate"],at])?;
+                db.exec("UPDATE items SET state='waiting',reason='承認期限が切れました',updated=?,revision=revision+1
+                    WHERE id=(SELECT task FROM gates WHERE id=?) AND state='planned'",
+                    params![at,p["gate"]])?;
+            }
+            let gate=db.one("SELECT *,CASE WHEN EXISTS(SELECT 1 FROM gate_timeouts t WHERE t.gate=g.id)
+                THEN 'timeout' ELSE 'resolved' END AS status FROM gates g WHERE id=?",params![p["gate"]])?;
+            return Ok(json!({"run":run,"gate":gate}));
+        }
         "gate.resolve" => {
+            ensure!(p["chat"].is_null() || p["chat"] == r["chat"], "別の計画の承認です");
             let body = p.field("answer", 6000)?;
             ensure!(
                 p["run"].is_null() || p["run"] == run,
@@ -542,7 +591,7 @@ fn planning(db: &Store, op: &str, p: &V, actor: Option<&V>, fx: &mut Effects) ->
                 let mut gate=db.one("SELECT *,body AS question,answer AS resolution,'resolved' AS status FROM gates WHERE id=?",[p.n("gate")])?;
                 ensure!(
                     gate["answer"] == body,
-                    "この承認にはすでに別の回答があります"
+                    "answer_conflict: この承認にはすでに別の回答があります"
                 );
                 gate["options"] = serde_json::from_str(gate.s("options"))?;
                 return Ok(json!({"run":run,"gate":gate}));
@@ -630,6 +679,7 @@ fn create(db: &Store, p: &V, actor: Option<&V>, fx: &mut Effects) -> Result<V> {
         db.chat(p.s("chat"))?
     };
     let title = p.field("title", 1000)?;
+    ensure!(p["expectedRoot"].is_null() || title.encode_utf16().count()<=200,"仕事のタイトルは200文字以内です");
     ensure!(
         c["kind"] != "worker" && !c.yes("closed"),
         "親の会話を指定してください"
@@ -646,7 +696,7 @@ fn create(db: &Store, p: &V, actor: Option<&V>, fx: &mut Effects) -> Result<V> {
             [r],
         )?;
         ensure!(
-            actor.is_none() || plan["chat"] == c["id"],
+            actor.is_none() || (plan["chat"] == c["id"] && !p.yes("workerTask") && p["_creator"].is_null()),
             "別の会話の計画です"
         );
     }
@@ -663,6 +713,12 @@ fn create(db: &Store, p: &V, actor: Option<&V>, fx: &mut Effects) -> Result<V> {
     };
     db.exec("INSERT INTO items(bot,chat,title,goal,description,state,updated,run,personal) VALUES(?,?,?,?,?,?,?,?,?)", params![c["bot"], c["id"], title, p.s("goal"), p.s("description"), state, now(), run, personal])?;
     let id = db.last();
+    if run.is_some() {
+        let creator = if p.yes("workerTask") && p["_creator"].is_string() {
+            db.chat(p.s("_creator"))?
+        } else { c.clone() };
+        runs::record_creator(db,id,&creator)?;
+    }
     if let Some(parent) = p["parent"].as_i64() {
         ensure!(
             parent < id && run.is_some() && item(db, parent)?["run"] == p["run"],
@@ -703,7 +759,18 @@ fn create(db: &Store, p: &V, actor: Option<&V>, fx: &mut Effects) -> Result<V> {
     }
     Ok(json!({"item":id}))
 }
+// Injected assignments are stored as owner messages, but never grant
+// automatic approval. Re-read the origin both before and after proposing.
+fn permits_auto(db:&Store,chat:&V,origin:&V)->Result<bool>{
+    db.has("SELECT 1 FROM messages m JOIN chats c ON c.id=m.chat JOIN bots b ON c.bot=b.id
+        WHERE m.id=? AND m.chat=? AND c.kind IN ('home','chat') AND b.delegate=1
+        AND m.role IN ('owner','copy','automation') AND m.purpose IS NOT 'task'
+        AND m.delivery IN ('running','sent') AND c.cwd IN (b.home,b.project)
+        AND NOT EXISTS(SELECT 1 FROM workspaces WHERE chat=c.id)",params![origin,chat])
+}
+
 fn worker(db: &Store, op: &str, p: &V, actor: Option<&V>, fx: &mut Effects) -> Result<V> {
+    rooms::verify_origin(db,p)?;
     let req = if let Some(id) = p["request"].as_i64() {
         ensure!(actor.is_none(), "提案の承認は所有者だけができます");
         let r = db.one("SELECT * FROM requests WHERE id=? AND state='open'", [id])?;
@@ -720,6 +787,8 @@ fn worker(db: &Store, op: &str, p: &V, actor: Option<&V>, fx: &mut Effects) -> R
     let row = item(db, id)?;
     version(&row, p)?;
     if op == "worker.decline" && req.is_object() {
+        ensure!(p["expectedParent"].is_null() || p["expectedParent"]==req["chat"],
+            "委任の提案元が変更されました");
         db.exec(
             "UPDATE requests SET state='declined' WHERE id=?",
             [req.n("id")],
@@ -750,7 +819,13 @@ fn worker(db: &Store, op: &str, p: &V, actor: Option<&V>, fx: &mut Effects) -> R
     } else {
         db.chat(row.s("chat"))?
     };
+    ensure!(p["expectedParent"].is_null() || p["expectedParent"] == parent["id"],
+        "委任元の会話が変更されました");
     let nested = parent["kind"] == "worker";
+    if !nested && row["run"].is_number() && (p.yes("directStart") || req.is_object()) {
+        ensure!(db.has("SELECT 1 FROM runs WHERE id=? AND chat=?",params![row["run"],parent["id"]])?,
+            "この計画の調整役から起動してください");
+    }
     ensure!(
         op == "worker.start"
             && !db.has(
@@ -848,7 +923,7 @@ fn worker(db: &Store, op: &str, p: &V, actor: Option<&V>, fx: &mut Effects) -> R
             ""
         });
     ensure!(
-        !model.starts_with('-') && model.len() <= 160,
+        models::valid_model(model),
         "モデル名を確認してください"
     );
     if let Some(c) = actor {
@@ -868,7 +943,8 @@ fn worker(db: &Store, op: &str, p: &V, actor: Option<&V>, fx: &mut Effects) -> R
             && workspace.is_none()
             && bot.yes("delegate")
             && (c["cwd"] == bot["home"] || c["cwd"] == bot["project"])
-            && matches!(c.s("author"), "owner" | "copy" | "automation");
+            && matches!(c.s("author"), "owner" | "copy" | "automation")
+            && permits_auto(db,&c["id"],&c["origin"])?;
         db.exec("INSERT INTO requests(item,chat,title,body,project,created,auto,origin,agent,model) VALUES(?,?,?,?,?,?,?,?,?,?)", params![id, c["id"], title, body, project, now(), auto, c["origin"], agent, model])?;
         let rid = db.last();
         db.exec(
@@ -894,7 +970,9 @@ fn worker(db: &Store, op: &str, p: &V, actor: Option<&V>, fx: &mut Effects) -> R
             "提案後に担当かプロジェクトが変わりました"
         );
         if p.yes("auto") {
-            ensure!(req.yes("auto") && bot.yes("delegate"), "自動委任はオフです");
+            ensure!(req.yes("auto") && bot.yes("delegate")
+                && permits_auto(db,&req["chat"],&req["origin"])?,
+                "委任元が変わりました。所有者の承認が必要です");
         }
         db.exec(
             "UPDATE requests SET state='accepted' WHERE id=?",
@@ -1018,6 +1096,21 @@ fn guard(db: &Store, id: i64, done: bool) -> Result<()> {
     Ok(())
 }
 pub fn change(db: &Store, op: &str, p: &V, actor: Option<&V>, fx: &mut Effects) -> Result<V> {
+    // A retained Worker chat still has an item number after settlement.
+    // Check the author and assignment in this write, not at turn admission.
+    if let Some(c) = actor.filter(|c| c["kind"]=="worker") {
+        ensure!(c["item"] == p["item"] && db.has(
+            "SELECT 1 FROM chats c JOIN messages m ON m.chat=c.id
+                JOIN dispatches d ON d.worker=c.id AND d.item=c.item AND d.parent=c.parent
+              WHERE c.id=?1 AND c.kind='worker' AND c.closed=0 AND c.bot=?2 AND c.token IS ?3
+                AND c.item=?4 AND m.id=?5 AND m.delivery='running'
+                AND d.id=(SELECT max(id) FROM dispatches WHERE worker=c.id)
+                AND d.ended IS NULL AND d.state IN ('running','waiting')
+                AND json_extract(d.start_facts,'$.closing') IS NULL
+                AND m.id>=coalesce((SELECT message FROM worker_inputs WHERE dispatch=d.id),0)",
+            params![c["id"],c["bot"],c["token"],c["item"],c["origin"]])?,
+            "この仕事の委任は終了したか担当が変わりました");
+    }
     if op.starts_with("run.") || op.starts_with("gate.") {
         return planning(db, op, p, actor, fx);
     }
@@ -1029,6 +1122,18 @@ pub fn change(db: &Store, op: &str, p: &V, actor: Option<&V>, fx: &mut Effects) 
     }
     let id = p.n("item");
     let row = item(db, id)?;
+    ensure!(p["uid"].is_null() || p["uid"] == items::identifier(db,id)?, "item_changed: 仕事が変わりました");
+    if op == "item.answer" && actor.is_none() {
+        if let Some(key)=p["requestId"].as_str()
+            && let Some(done)=db.rows("SELECT id FROM events WHERE item=? AND actor='owner' AND request_key=?",params![id,key])?.pop() {
+            return Ok(json!({"item":id, "eventId":format!("e{}",done.n("id"))}));
+        }
+        if let Some(event)=p.get("questionId") {
+            ensure!(!closed(row.s("state")), "item_closed: 仕事は終了しています");
+            ensure!(event.is_i64() && db.has("SELECT 1 FROM questions WHERE item=? AND event_id=? AND canceled=0 AND answer IS NULL",
+                params![id,event])?, "item_changed: 質問が変わりました。新しい質問を確認してください");
+        }
+    }
     version(&row, p)?;
     let cid = row.s("chat");
     let by = actor.map_or("owner", |c| c.s("id"));
@@ -1069,20 +1174,20 @@ pub fn change(db: &Store, op: &str, p: &V, actor: Option<&V>, fx: &mut Effects) 
         "SELECT * FROM questions WHERE item=? AND answer IS NULL AND canceled=0 ORDER BY id",
         [id],
     )?;
-    ensure!(p.s("reason").len() <= 4000, "理由が長すぎます");
+    ensure!(if p.yes("structuredEvent") { p.s("reason").encode_utf16().count()<=8000 }
+        else {p.s("reason").len()<=4000}, "理由が長すぎます");
     match op {
         "item.seen" => {
-            db.exec(
-                "UPDATE items SET seen=CASE WHEN ? THEN 0 ELSE updated END WHERE id=?",
-                params![p.yes("unseen"), id],
-            )?;
-            return Ok(json!({}));
+            let mut seen=p.clone();
+            seen["operation"]=json!("bots.items.owner.mark");
+            return marks(db,&seen,fx);
         }
         "item.send" => {
             dispatch(db, &row, fx)?;
             return Ok(json!({"item":id}));
         }
         "item.ask" => {
+            ensure!(row["state"]!="planned" || allowed(db,&row)?, "先行の仕事・承認を確認してください");
             ask(db, p, &qs, actor.map_or(cid, |_| by), by)?;
             state = "needs_you";
             reason = p.s("reason");
@@ -1090,7 +1195,10 @@ pub fn change(db: &Store, op: &str, p: &V, actor: Option<&V>, fx: &mut Effects) 
         }
         "item.answer" => {
             if qs.first().is_some_and(|q| q["event_id"].is_i64()) {
-                return items::answers::form(db, &row, p, &qs, fx);
+                let after=db.one("SELECT coalesce(max(id),0) AS id FROM events",[])?.n("id");
+                let answer=items::answers::form(db, &row, p, &qs, fx)?;
+                items::record_action(db,after)?;
+                return Ok(answer);
             }
             answer(db, &row, p, &qs, fx)?;
             state = "working";
@@ -1117,14 +1225,21 @@ pub fn change(db: &Store, op: &str, p: &V, actor: Option<&V>, fx: &mut Effects) 
                 qs.is_empty() || matches!(state, "needs_you" | "canceled"),
                 "先に質問に回答してください"
             );
-            if state == "waiting" {
-                text(reason, 4000)?;
+            // task.status carries an excerpt of the plan result, not
+            // the input from an item's waiting dialog.
+            if op=="item.set" && state == "waiting" {
+                reason=reason.trim();
+                ensure!(!reason.is_empty() && !reason.contains(['\n','\r']) && reason.encode_utf16().count()<=200,
+                    "待つ理由は1行200文字以内です");
             }
-            if op == "item.set" && matches!(state, "working" | "done") && row["state"] == "planned"
+            if op == "item.set" && row["run"].is_i64() && !matches!(state,"canceled"|"planned") &&
+                (row["state"]=="planned" || closed(row.s("state")))
             {
                 ensure!(allowed(db, &row)?, "先行の仕事・承認を確認してください")
             }
             if closed(state) {
+                ensure!(!db.has("SELECT 1 FROM peer_questions WHERE item=? AND finished IS NULL",[id])?,
+                    "別のサーバーで作業中の Worker があります");
                 if actor.is_some() && state == "done" {
                     ensure!(
                         !db.has(
@@ -1134,11 +1249,9 @@ pub fn change(db: &Store, op: &str, p: &V, actor: Option<&V>, fx: &mut Effects) 
                         "実行待ちの予定があります"
                     );
                 }
-                guard(
-                    db,
-                    id,
-                    state == "done" && !(actor.is_none() && p.yes("force") && !reason.is_empty()),
-                )?;
+                if !(actor.is_none() && p.yes("force") && p.yes("structuredEvent") && !reason.trim().is_empty()) {
+                    guard(db,id,state=="done" && !(actor.is_none() && p.yes("force") && !reason.is_empty()))?;
+                }
                 if state == "canceled" {
                     db.exec(
                         "UPDATE questions SET canceled=1 WHERE item=? AND answer IS NULL",
@@ -1165,7 +1278,8 @@ pub fn change(db: &Store, op: &str, p: &V, actor: Option<&V>, fx: &mut Effects) 
         "item.edit" => {
             let title = p.field("title", 1000)?;
             ensure!(
-                p.s("goal").len() <= 6000 && p.s("description").len() <= 16000,
+                (p["uid"].is_null() || title.encode_utf16().count()<=200)
+                    && p.s("goal").encode_utf16().count() <= 2000 && p.s("description").encode_utf16().count() <= 20000,
                 "内容が長すぎます"
             );
             db.exec(
@@ -1178,7 +1292,7 @@ pub fn change(db: &Store, op: &str, p: &V, actor: Option<&V>, fx: &mut Effects) 
             let name = p.field("name", 300)?;
             let target = p.field("target", 2048)?;
             let https = target
-                .strip_prefix("https://")
+                .get(..8).filter(|scheme|scheme.eq_ignore_ascii_case("https://")).map(|_|&target[8..])
                 .and_then(|s| s.split(['/', '?', '#']).next())
                 .is_some_and(|host| {
                     !host.is_empty()
@@ -1189,10 +1303,19 @@ pub fn change(db: &Store, op: &str, p: &V, actor: Option<&V>, fx: &mut Effects) 
                 https || Path::new(target).is_absolute(),
                 "HTTPS の URL または ファイルの絶対パスを指定してください"
             );
-            let pr = https && target.contains("/pull/");
+            let (kind, reference) = items::parse_link(target)?;
+            // Plans also support manually tracked reviews on private hosts.
+            // Keep the actual URL. Only GitHub PR references are refreshed.
+            let manual=kind=="url" && row["run"].is_i64() && regex::Regex::new(
+                r"(?i)^https://[^/?#]+/[^/?#]+/[^/?#]+/pull/[1-9][0-9]*(?:[/?#].*)?$"
+            )?.is_match(target);
+            ensure!(!db.has("SELECT 1 FROM links WHERE item=? AND kind=? AND target=?",
+                params![id,kind,reference])?, "すでに登録されている資料です");
+            ensure!(db.one("SELECT count(*) AS n FROM links WHERE item=?", [id])?.n("n") < 1000,
+                "資料は1000件までです");
             db.exec(
-                "INSERT INTO links(item,name,target,state) VALUES(?,?,?,?)",
-                params![id, name, target, if pr { "open" } else { "" }],
+                "INSERT INTO links(item,name,target,kind,state) VALUES(?,?,?,?,?)",
+                params![id, name, reference, kind, if kind == "pr" || manual { "open" } else { "" }],
             )?;
             event(db, id, by, "link", name)?;
         }
@@ -1238,6 +1361,12 @@ pub fn change(db: &Store, op: &str, p: &V, actor: Option<&V>, fx: &mut Effects) 
                     "宛先の担当を選んでください"
                 );
             }
+            if actor.is_some() {
+                // In turn operations chat is the authenticated source, never
+                // the destination. Resolve the selected bot's current home.
+                let args=json!({"bot":p["bot"],"note":p["note"]});
+                return items::assign::reassign(db,&row,&args,by,fx);
+            }
             return items::assign::reassign(db, &row, p, by, fx);
         }
         _ => bail!("仕事の操作を確認してください"),
@@ -1264,8 +1393,10 @@ pub fn report(
 ) -> Result<()> {
     let id = c.n("item");
     let cid = c.s("id");
+    if dock::closing::pending(db,cid)? || workers::settled_direct(db,c)? {return Ok(());}
     let current = db.one(
-        "SELECT parent,id,item,ready,state,explicit_message FROM dispatches WHERE worker=? AND item=? ORDER BY id DESC LIMIT 1",
+        "SELECT parent,id,item,ready,state,explicit_message,(SELECT run FROM items WHERE id=dispatches.item) AS run
+         FROM dispatches WHERE worker=? AND item=? ORDER BY id DESC LIMIT 1",
         params![cid, id],
     )?;
     let receiver = mail::delivery::receiver(db, &current)?;
@@ -1301,7 +1432,7 @@ pub fn report(
     let pending = !failed && db.has(
         "SELECT 1 FROM questions WHERE origin=?1 AND answer IS NULL AND canceled=0
          UNION ALL SELECT 1 FROM requests WHERE chat=?1 AND state='open'
-         UNION ALL SELECT 1 FROM gates g JOIN dispatches d ON g.requester=d.id WHERE d.worker=?1 AND g.responded IS NULL
+         UNION ALL SELECT 1 FROM gates g JOIN dispatches d ON g.requester=d.id WHERE d.worker=?1 AND g.responded IS NULL AND NOT EXISTS(SELECT 1 FROM gate_timeouts x WHERE x.gate=g.id)
          UNION ALL SELECT 1 FROM messages q WHERE q.source=?1 AND q.role='peer' AND q.purpose='question' AND q.outcome=''
            AND q.id>?2 AND q.delivery IN ('queued','running','sent','saved')
          UNION ALL SELECT 1 FROM messages WHERE chat=?1 AND role IN ('answer','failure') AND id>?2 AND delivery IN ('queued','held')",
@@ -1334,6 +1465,22 @@ pub fn report(
         "UPDATE dispatches SET state=?,start_issue=?,ended=?,summary=?,settled=settled+1,acknowledged=0,release_at=CASE WHEN kept=0 THEN ? END WHERE id=?",
         params![state, issue, if pending || unknown { None } else { Some(now()) }, summary, if pending || issue.is_some() || !workers::auto_release(db)? { None } else { Some(now() + dock::GRACE_MS) }, current["id"]],
     )?;
+    if unknown {
+        workers::mark_unconfirmed(db,current.n("id"))?;
+    }
+    if failed && !unknown && !quota && current["ready"].is_null() && m["purpose"]=="worker" {
+        // Do not overwrite a human decision or a sibling's assignment.
+        db.exec("UPDATE items SET state=CASE WHEN run IS NOT NULL AND EXISTS(
+                SELECT 1 FROM dispatches d WHERE d.id=?4 AND d.item=items.id
+                AND (EXISTS(SELECT 1 FROM runs r WHERE r.id=items.run AND r.chat=d.parent)
+                    OR EXISTS(SELECT 1 FROM task_origins o WHERE o.item=d.item AND o.pane=d.parent
+                        AND json_extract(d.start_facts,'$.creatorDispatchId') IS NOT NULL))
+                AND json_extract(d.start_facts,'$.directStart')=1) THEN 'canceled' ELSE 'waiting' END,
+            reason=?1,revision=revision+1,updated=?2 WHERE id=?3 AND state='working' AND NOT EXISTS(SELECT 1 FROM dispatches d
+                WHERE d.item=items.id AND d.ended IS NULL AND d.state IN ('running','waiting'))
+            AND NOT EXISTS(SELECT 1 FROM questions WHERE item=?3 AND answer IS NULL AND canceled=0)",
+            params![workers::START_FAILED,now(),id,current["id"]])?;
+    }
     if !pending && !quota && !unknown {
         mail::delivery::hand_back(
             db,
@@ -1342,9 +1489,7 @@ pub fn report(
             fx,
         )?;
     }
-    if quota && !db.has("SELECT 1 FROM dispatches d JOIN chats c ON c.id=d.worker WHERE d.item=? AND c.closed=0 AND d.state IN ('running','waiting')", [id])? && db.exec("UPDATE items SET state='waiting',reason='Worker の利用上限',revision=revision+1,updated=?,checked=0 WHERE id=? AND state='working'", params![now(), id])? > 0 {
-        event(db, id, cid, "state", "waiting")?;
-    }
+    items::usage_waits(db, Some(current.n("id")))?;
     event(
         db,
         id,
@@ -1383,6 +1528,11 @@ pub fn report(
         true,
         &json!({"source":cid,"root":m["root"],"reply_to":m["id"],"item":id}),
     )?;
+    if let Some(mailbox) = mail::delivery::report_mailbox(db, &current, false)? {
+        db.exec("UPDATE messages SET mail_run=?1,mailbox=?2,mail_dispatch=?3,
+            mail_sender_dispatch=?3,mail_type='worker_done' WHERE id=?4",
+            params![current["run"],mailbox,current["id"],notice])?;
+    }
     group::inbox::report(db, parent, current.n("id"), notice)?;
     fx.wake.push(parent.into());
     Ok(())

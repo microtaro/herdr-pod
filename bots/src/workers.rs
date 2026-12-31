@@ -4,6 +4,7 @@ use super::*;
 pub(crate) mod rest;
 
 const START_TIMEOUT_MS: i64 = 60_000;
+const BACKGROUND_TIMEOUT_MS: i64 = 600_000;
 
 fn timeout(p: &V) -> Result<i64> {
     if p["timeoutMs"].is_null() {
@@ -13,7 +14,7 @@ fn timeout(p: &V) -> Result<i64> {
         .as_i64()
         .context("起動待ちはミリ秒で指定してください")?;
     ensure!(n <= i32::MAX as i64 - 50_000, "起動待ち時間が長すぎます");
-    Ok(if n > 0 { n } else { START_TIMEOUT_MS })
+    Ok(if n>0 {n} else {START_TIMEOUT_MS})
 }
 
 // A resend keeps the message and dispatch IDs. The startup timeout belongs to
@@ -29,19 +30,52 @@ pub fn retry_launch(db: &Store, c: &V, m: &V) -> Result<()> {
                  start_facts=json_remove(start_facts,'$.terminal','$.unknown','$.options.runtime')
                  WHERE worker=?2 AND item=?3 AND id=(SELECT max(id) FROM dispatches WHERE worker=?2)
                    AND NOT EXISTS (SELECT 1 FROM dispatches next WHERE next.retry_of=dispatches.id)",
-                params![now() + START_TIMEOUT_MS, c["id"], m["item"]],
+                params![now() + BACKGROUND_TIMEOUT_MS, c["id"], m["item"]],
             )? == 1,
         "委任先が変わりました。最新の Worker を確認してください"
     );
+    db.exec("UPDATE items SET state='working',reason='',revision=revision+1,updated=? WHERE id=? AND state IN ('waiting','canceled') AND reason IN (?,?)
+        AND NOT EXISTS(SELECT 1 FROM questions WHERE item=items.id AND answer IS NULL AND canceled=0)",
+        params![now(),c["item"], UNCONFIRMED,START_FAILED])?;
     Ok(())
 }
+// A follow-up in a retained chat is not a new assignment. Pod's older
+// proposal workflow intentionally reuses the assignment for later reports.
+pub(super) fn settled_direct(db: &Store, c: &V) -> Result<bool> {
+    db.has("SELECT 1 FROM dispatches WHERE worker=?1 AND item=?2
+            AND id=(SELECT max(id) FROM dispatches WHERE worker=?1)
+            AND ended IS NOT NULL AND explicit_message IS NOT NULL
+            AND json_extract(start_facts,'$.directStart')=1",
+        params![c["id"],c["item"]])
+}
+
+// A retry may keep the message number and the same hc terminal. Bind
+// confirmation to this delivery as well, without sending its token back.
+pub(super) fn running_turn(db: &Store, c: &V) -> Result<V> {
+    let turn=db.rows("SELECT m.id,t.started FROM messages m JOIN timings t ON t.message=m.id
+        WHERE m.chat=? AND m.delivery='running' AND t.finished IS NULL AND t.started IS NOT NULL
+        ORDER BY m.id DESC LIMIT 1",params![c["id"]])?.pop();
+    let Some(turn)=turn else {return Ok(V::Null)};
+    if c["kind"]!="worker" || !c["token"].is_string() || c.yes("closed") {
+        return Ok(V::Null);
+    }
+    let stamp=store::hash(&json!([c["id"],c["token"],c["address"],c["launch"],c["session"],
+        c["item"],c["parent"],turn["id"],turn["started"]]).to_string());
+    Ok(json!({"chat":c["id"],"message":turn["id"],"generation":stamp}))
+}
+
 pub fn start(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
     timeout(p)?;
+    rooms::verify_origin(db, p)?;
     if p["from"].is_null() && p["spec"].is_null() && p["task"].is_null() {
         return work::change(db, "worker.start", p, None, fx);
     }
     let caller = db.chat(p.field("chat", 128)?)?;
     db.ready(&caller)?;
+    ensure!(p["run"].is_null() || p["run"].is_i64(), "run_not_found");
+    if let Some(mid)=p["_delegationMessage"].as_i64() {
+        ensure!(worker_cli::automatic_message(db,&caller)?==mid, "委任元の発言が変わりました");
+    }
     let mut args = p.clone();
     args["workerTask"] = json!(true);
     let mut created = false;
@@ -54,8 +88,24 @@ pub fn start(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
                 && (run.is_none() || creator["run"] == run.unwrap()),
             "親の計画か Worker の階層を確認してください"
         );
+        ensure!(p["terminal"].is_null() && p["on"].is_null() && creator["run"].is_i64()
+            && creator["ended"].is_null() && creator["start_issue"].is_null() && !caller.yes("stopped"),
+            "補助 Worker は実行中の同じ計画から起動してください");
         run = creator["run"].as_i64();
-        args["parent"] = creator["item"].clone();
+        args["_creatorDispatch"] = creator["id"].clone();
+        if args["parent"].is_null() && p["item"].is_null() {
+            args["parent"] = creator["item"].clone();
+        }
+        if p["item"].is_i64() {
+            // A task's parent is not evidence that this worker ever held its dispatch.
+            ensure!(db.has("SELECT 1 FROM items i JOIN dispatches d ON d.item=i.id
+                WHERE i.id=?1 AND i.run=?2 AND d.id=(SELECT max(id) FROM dispatches WHERE item=i.id)
+                AND d.parent=?3 AND d.worker IS NOT NULL
+                AND coalesce(json_extract(d.start_facts,'$.creatorDispatchId'),
+                    (SELECT max(id) FROM dispatches WHERE worker=?3 AND id<d.id))=?4",
+                params![p["item"], creator["run"], caller["id"], creator["id"]])?,
+                "この Worker の補助作業を指定してください");
+        }
         while owner["kind"] == "worker" {
             owner = db.chat(owner.s("parent"))?;
         }
@@ -74,6 +124,9 @@ pub fn start(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
             );
             rid
         } else {
+            ensure!(caller["kind"] != "worker" && p["parent"].is_null()
+                && p["deps"].as_array().is_none_or(Vec::is_empty),
+                "task_not_found: 対象の仕事がある計画を選んでください");
             created = true;
             work::change(
                 db,
@@ -85,25 +138,42 @@ pub fn start(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
             .n("run")
         };
         run = Some(rid);
-        let input = json!({"chat":owner["id"],"run":rid,"spec":p["spec"],"title":p["title"],"description":p["body"],"parent":args["parent"],"deps":p["deps"],"displayName":p["taskDisplayName"],"workerTask":true});
+        let input = json!({"chat":owner["id"],"_creator":caller["id"],"run":rid,"spec":p["spec"],"title":p["title"],"description":p["body"],"parent":args["parent"],"deps":p["deps"],"displayName":p["taskDisplayName"],"workerTask":true});
         args["item"] = work::change(db, "item.add", &input, None, fx)?["item"].clone();
+        ensure!(db.has("SELECT 1 FROM task_list WHERE id=? AND status='ready'", params![args["item"]])?,
+            "task_not_startable: 先行タスクの完了を待ってください");
     } else {
         let task = db.one("SELECT * FROM task_list WHERE id=?", [args.n("item")])?;
-        ensure!(run.is_none() || p["run"] == task["run"], "計画が違います");
+        ensure!(run.is_none() || run == task["run"].as_i64(), "計画が違います");
+        ensure!(task["bot"] == caller["bot"] && (caller["kind"] == "worker"
+            || (task["run"].is_null() && caller["id"] == task["chat"])
+            || db.has("SELECT 1 FROM runs WHERE id=? AND chat=?", params![task["run"],caller["id"]])?),
+            "委任元の会話が変更されました");
         run = task["run"].as_i64();
         ensure!(
             p["deps"].is_null() && p["parent"].is_null(),
             "既存タスクの依存関係は変更できません"
         );
         ensure!(
-            task["status"] == "ready"
-                || !p["retryOf"].is_null()
-                || (task["run"].is_null() && task["status"] == "dispatched"),
+            (task["status"] == "ready"
+                || (p["retryOf"].is_i64() && matches!(task.s("status"), "failed" | "blocked")))
+                && !db.has("SELECT 1 FROM gates WHERE run=? AND answer IS NULL AND (task IS NULL OR task=?)",
+                    params![task["run"],task["id"]])?
+                && !db.has("SELECT 1 FROM dispatches WHERE item=? AND state IN ('running','waiting')",
+                    params![task["id"]])?,
             "この仕事は開始できません"
         );
     }
+    let mut warning = None;
     if let Some(prior) = p["retryOf"].as_i64() {
-        let prev=db.one("SELECT d.*,c.agent,c.agent_effort,c.model FROM dispatches d JOIN chats c ON c.id=d.worker WHERE d.id=? AND d.item=? AND d.parent=? AND d.state IN ('failed','stopped','abandoned','quota')",params![prior,args["item"],caller["id"]]).context("この仕事で失敗または停止した Worker を選んでください")?;
+        let prev=db.one("SELECT d.*,c.agent,c.agent_effort,c.model,c.cwd FROM dispatches d LEFT JOIN chats c ON c.id=d.worker WHERE d.id=?1 AND d.item=?2
+          AND (d.parent=?3 OR (EXISTS(SELECT 1 FROM items i JOIN runs r ON r.id=i.run
+              WHERE i.id=d.item AND r.chat=?3)
+              AND (d.depth=1 OR (json_extract(d.start_facts,'$.directStart')=1 AND EXISTS(
+                  SELECT 1 FROM dispatches creator WHERE creator.id=json_extract(d.start_facts,'$.creatorDispatchId')
+                    AND creator.item<>d.item)))))
+          AND d.id=(SELECT max(id) FROM dispatches WHERE item=d.item) AND d.ended IS NOT NULL
+          AND (d.state IN ('failed','stopped','abandoned') OR (d.worker IS NULL AND d.state='canceled'))",params![prior,args["item"],caller["id"]]).context("この仕事で失敗または停止した Worker を選んでください")?;
         ensure!(
             !circuit_broken(&prev),
             "この仕事は端末の失敗が3回続いたため停止しました"
@@ -115,15 +185,37 @@ pub fn start(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
             )?,
             "再試行中です"
         );
-        if args["agent"].is_null() {
-            args["agent"] = prev["agent"].clone();
-        }
-        if args["agent"] == prev["agent"] && args["model"].is_null() && args["effort"].is_null() {
-            args["model"] = prev["model"].clone();
-            args["effort"] = prev["agent_effort"].clone();
-        }
-        if args["worktree"].is_null() {
-            args["worktree"] = json!(format!("id:{}", prev.s("worker")));
+        if p["terminal"].is_null() {
+            let facts: V = serde_json::from_str(prev.s("start_facts")).unwrap_or_default();
+            let launch = &facts["options"]["launch"]["effective"];
+            let agent = match launch["agent"].as_str().unwrap_or(prev.s("agent")) {
+                "antigravity" => "agy",
+                other => other,
+            };
+            if args["agent"].is_null() && !agent.is_empty() {
+                args["agent"] = json!(agent);
+            }
+            if args["agent"] == agent && args["model"].is_null() && args["effort"].is_null() {
+                let (model,effort) = if launch.is_object() {
+                    (&launch["model"], &launch["effort"])
+                } else {
+                    (&prev["model"], &prev["agent_effort"])
+                };
+                if models::valid_model(model.as_str().unwrap_or(""))
+                    && models::valid_effort(agent, effort.as_str().unwrap_or("")) {
+                    // An explicitly empty selection must not turn into the parent's new model.
+                    args["model"] = json!(model.as_str().unwrap_or(""));
+                    args["effort"] = json!(effort.as_str().unwrap_or(""));
+                } else {
+                    warning = Some("前回のモデルまたは推論量を利用できないため、既定の設定を使います");
+                }
+            }
+            if args["worktree"].is_null() {
+                ensure!(prev["worker"].is_string() && prev["worktree"].is_string()
+                    && prev["cwd"] == prev["worktree"], "前回の作業先を確認できません。作業先を指定してください");
+                args["worktree"] = json!(format!("id:{}", prev.s("worker")));
+                args["cwd"] = prev["worktree"].clone();
+            }
         }
         db.exec(
             "UPDATE items SET state='planned' WHERE id=? AND state IN ('canceled','waiting')",
@@ -142,6 +234,10 @@ pub fn start(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
         let target = db.chat(id.as_str().unwrap_or(""))?;
         ensure!(target["kind"]=="chat" && target["bot"]==caller["bot"] && id!=caller["id"]&&!target.yes("closed") && !db.has("SELECT 1 FROM messages WHERE chat=? AND delivery IN ('running','queued','held')",params![id])?,"待機中の同じ担当の会話を選んでください");
         ensure!(
+            !context::github_chat(db, target.s("id"))?,
+            "GitHub の会話を Worker に変更できません"
+        );
+        ensure!(
             [
                 "worktree",
                 "agent",
@@ -149,19 +245,33 @@ pub fn start(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
                 "effort",
                 "repo",
                 "baseBranch",
-                "retryOf"
+                "name",
+                "setup"
             ]
             .iter()
             .all(|k| p[k].is_null()),
             "既存端末には起動設定を指定できません"
         );
+        ensure!(!db.has("SELECT 1 FROM dispatches WHERE worker=? AND (ended IS NULL OR kept=1)",
+            params![id])? && !db.has("SELECT 1 FROM approvals WHERE chat=? AND state='open'", params![id])?,
+            "この会話は別の委任または確認に使われています");
+        args["agent"] = target["agent"].clone();
+        args["model"] = target["model"].clone();
         args["reuse"] = id;
         args["worktree"] = json!("current");
     }
     if args["worktree"].is_null() {
         args["worktree"] = json!("current");
     }
+    if !matches!(args.s("worktree"), "new-child" | "new-top-level") {
+        ensure!(p["setup"].is_null() && p["setupSource"].is_null(),
+            "初期化は新しい作業場所を作るときだけ指定できます");
+    }
+    args["directStart"] = json!(true);
     let mut out = work::change(db, "worker.start", &args, None, fx)?;
+    if let Some(warning) = warning {
+        out["warnings"] = json!([warning]);
+    }
     let did = out.n("dispatchId");
     mail::question_link(db, caller.s("id"), did, p["forQuestion"].as_str(), &mut out)?;
     if let Some(rid) = run {
@@ -185,7 +295,8 @@ pub(super) fn process_failed(db: &Store, c: &V, reason: &str) -> Result<()> {
               (SELECT r.invocation FROM scheduled_plans r JOIN items i ON i.run=r.id WHERE i.id=?1)
             END
         WHERE id=(SELECT max(id) FROM dispatches WHERE item=?1)
-          AND worker=?2 AND state='failed' AND process_failed=0 AND explicit_message IS NULL",
+          AND worker=?2 AND state='failed' AND process_failed=0 AND explicit_message IS NULL
+          AND json_extract(start_facts,'$.closing') IS NULL",
         params![c["item"], c["id"], reason],
     )?;
     Ok(())
@@ -357,6 +468,7 @@ pub fn placement(db: &Store, parent: &V, input: &V, p: &V) -> Result<(PathBuf, S
 }
 const DEPTH: &str = "nestedWorkerMaxDepth";
 const RELEASE: &str = "orchestrationWorkerAutoReleaseEnabled";
+pub(super) const APPROVALS: &str = "orchestrationCoordinatorApprovalsEnabled";
 
 fn depth(value: &V) -> Option<i64> {
     value
@@ -373,7 +485,9 @@ pub fn preferences(db: &Store) -> Result<V> {
         .and_then(|v| serde_json::from_str::<V>(v.s("value")).ok())
         .unwrap_or_default();
     Ok(
-        json!({(DEPTH):depth(&raw[DEPTH]).unwrap_or(4),(RELEASE):raw[RELEASE].as_bool().unwrap_or(true)}),
+        json!({(DEPTH):depth(&raw[DEPTH]).unwrap_or(4),
+            (RELEASE):raw[RELEASE].as_bool().unwrap_or(true),
+            (APPROVALS):raw[APPROVALS].as_bool().unwrap_or(false)}),
     )
 }
 pub fn max_depth(db: &Store) -> Result<i64> {
@@ -386,7 +500,12 @@ pub fn auto_release(db: &Store) -> Result<bool> {
 // Only the desktop RPC handles this method. Neither act nor CLI dispatch can raise the limit.
 pub fn set_preferences(db: &Store, p: &V) -> Result<V> {
     let (out, tokens) = db.tx(true, || {
+        rooms::verify_origin(db,p)?;
         let mut settings = preferences(db)?;
+        if let Some(value)=p.get(APPROVALS) {
+            ensure!(value.is_boolean(),"調整役の承認設定を確認してください");
+            settings[APPROVALS]=value.clone();
+        }
         let mut tokens = vec![];
         if let Some(value) = p.get(DEPTH) {
             settings[DEPTH] = json!(depth(value).context("階層は1以上の整数で指定してください")?);
@@ -475,13 +594,26 @@ pub fn launch(db: &Store, parent: &V, bot: &V, input: &V, fx: &mut Effects) -> R
         "初期設定の方法を確認してください"
     );
     let depth = child_depth(db, parent)?;
+    let creator = if parent["kind"] == "worker" {
+        let d = db.one("SELECT id FROM dispatches WHERE worker=? ORDER BY id DESC LIMIT 1",
+            [parent.s("id")])?;
+        ensure!(p["_creatorDispatch"].is_null() || p["_creatorDispatch"] == d["id"],
+            "補助 Worker の依頼元が変更されました");
+        d["id"].clone()
+    } else { V::Null };
     let origin = items::worker_origin(db, p, parent.s("bot"))?;
     let origin_id = origin.as_ref().map(|(id, _)| *id);
     let permission = provider::settings(parent, bot, &V::Null)["permission"].clone();
     ensure!(
-        provider::permits(input.s("agent"), permission.as_str().unwrap_or("")),
+        provider::permits_switch(parent.s("agent"), input.s("agent"), permission.as_str().unwrap_or("")),
         "委任元の権限を維持できる Agent を選んでください"
     );
+    if let Some(reuse) = p["reuse"].as_str() {
+        ensure!(
+            !context::github_chat(db, reuse)?,
+            "GitHub の会話を Worker に変更できません"
+        );
+    }
     let (cwd, branch) = placement(db, parent, input, p)?;
     let cid = if let Some(c) = p["reuse"].as_str() {
         db.exec(
@@ -494,17 +626,19 @@ pub fn launch(db: &Store, parent: &V, bot: &V, input: &V, fx: &mut Effects) -> R
     } else {
         db.new_chat(bot,title,"worker",&json!({"cwd":cwd,"parent":parent["id"],"item":id,"agent":input["agent"],"model":input["model"]}))?
     };
-    if permission != bot["permission"] {
-        let existing = provider::settings(&db.chat(&cid)?, bot, &V::Null);
-        if existing["permission"] != "read"
-            && (existing["permission"] != "ask" || permission == "read")
-        {
-            db.exec(
-                "INSERT OR REPLACE INTO settings(name,value) VALUES(?,?)",
-                params![format!("chat.permission/{cid}"), permission],
-            )?;
-        }
-    }
+    // Freeze the parent's effective ceiling. Later changes to the bot or a
+    // reused chat must not grant more access than the original delegation.
+    let existing = provider::settings(&db.chat(&cid)?, bot, &V::Null);
+    let ceiling = if provider::permission_rank(existing.s("permission"))
+        < provider::permission_rank(permission.as_str().unwrap_or("")) {
+        existing["permission"].clone()
+    } else {
+        permission
+    };
+    db.exec("INSERT OR REPLACE INTO settings(name,value) VALUES(?,?)",
+        params![format!("chat.permission/{cid}"), ceiling])?;
+    ensure!(provider::permission_rank(provider::settings(&db.chat(&cid)?,bot,&V::Null).s("permission"))
+        <= provider::permission_rank(ceiling.as_str().unwrap_or("")), "親の権限を維持できません");
     if !p["effort"].is_null() {
         db.exec(
             "UPDATE chats SET agent_effort=? WHERE id=?",
@@ -520,9 +654,16 @@ pub fn launch(db: &Store, parent: &V, bot: &V, input: &V, fx: &mut Effects) -> R
         &json!({"item":id,"purpose":"worker"}),
     )?;
     let started = now();
+    let readiness_deadline = started + if p.n("timeoutMs")<=0 { BACKGROUND_TIMEOUT_MS } else { timeout };
     db.exec("INSERT INTO dispatches(item,worker,parent,origin,created,state,worktree,branch,base_branch,placement,retry_of,origin_item,question_link,deadline,setup,label,comment,depth,brief,recipient) VALUES(?,?,?,?,?,'running',?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        params![id,cid,parent["id"],input["origin"],started,cwd,branch,p["baseBranch"],p["worktree"].as_str().unwrap_or("new-child"),p["retryOf"],origin_id,V::Null,started+timeout,p["setup"],title,p["comment"],depth,body,cid])?;
+        params![id,cid,parent["id"],input["origin"],started,cwd,branch,p["baseBranch"],p["worktree"].as_str().unwrap_or("new-child"),p["retryOf"],origin_id,V::Null,readiness_deadline,p["setup"],title,p["comment"],depth,body,cid])?;
     let did = db.last();
+    // The older scheduler accumulates failures across reassignments. A
+    // direct launch only inherits the count of an explicit retry.
+    if p.yes("directStart") {
+        db.exec("UPDATE dispatches SET failure_count=coalesce((SELECT failure_count FROM dispatches WHERE id=?),0) WHERE id=?",
+            params![p["retryOf"],did])?;
+    }
     let task=db.one("SELECT d.id,d.item,d.worker,d.parent,d.depth,i.run FROM dispatches d JOIN items i ON i.id=d.item WHERE d.id=?",[did])?;
     let prefix = runs::worker_brief(&task, "", max_depth(db)?);
     let name = if parent["kind"] == "worker" {
@@ -555,10 +696,48 @@ pub fn launch(db: &Store, parent: &V, bot: &V, input: &V, fx: &mut Effects) -> R
         setup::receipt(db, &cid)?
     };
     let options = start_options(p, &db.chat(&cid)?, bot, timeout, !branch.is_empty());
+    let default_project = input.s("project");
+    let prior = if let Some(retry) = p["retryOf"].as_i64() {
+        db.rows(
+            "SELECT c.id FROM dispatches d JOIN chats c ON c.id=d.worker
+             WHERE d.id=? AND d.item=? AND c.bot=? AND d.worktree=?",
+            params![retry, id, bot["id"], cwd],
+        )?
+        .pop()
+    } else {
+        None
+    };
+    let bound_project = if let Some(prior) = prior {
+        projects::worker_project(db, bot, &db.chat(prior.s("id"))?)?.map(PathBuf::from)
+    } else if !branch.is_empty() {
+        let actual = if p["repo"].is_null() {
+            PathBuf::from(default_project)
+        } else {
+            repo_path(db, parent.s("bot"), default_project, repo)?
+        };
+        if !default_project.is_empty()
+            && (actual == Path::new(default_project)
+                || projects::member(db, default_project, actual.to_str().unwrap_or(""))?.is_some())
+        {
+            Some(PathBuf::from(default_project))
+        } else {
+            Some(actual)
+        }
+    } else {
+        let mut scope = parent.clone();
+        scope["cwd"] = json!(cwd);
+        if parent["kind"] == "worker" && scope["cwd"] == parent["cwd"] {
+            projects::worker_project(db, bot, parent)?.map(PathBuf::from)
+        } else {
+            projects::chat_project(db, bot, &scope)?.map(PathBuf::from)
+        }
+    };
+    let registration = bound_project.as_deref().and_then(Path::to_str)
+        .map(|root| projects::get(db, root)).transpose()?.unwrap_or_default();
     db.exec(
         "UPDATE dispatches SET start_facts=? WHERE id=?",
         params![
-            json!({"reused":p["reuse"].is_string(),"setup":setup["state"],"options":options}),
+            json!({"reused":p["reuse"].is_string(),"creatorDispatchId":creator,"permission":ceiling,"directStart":p.yes("directStart"),"requestId":p["_mutation"],"setup":setup["state"],"options":options,"boundProject":bound_project,"boundProjectId":registration["id"]}),
             did
         ],
     )?;
@@ -582,8 +761,57 @@ pub fn launch(db: &Store, parent: &V, bot: &V, input: &V, fx: &mut Effects) -> R
         json!({"chat":cid,"worker":cid,"dispatchId":did,"taskId":id,"message":mid,"setup":setup,"state":"starting","worktree":{"id":cid,"path":cwd,"branch":branch},"mode":options["mode"],"launch":options["launch"],"keepOpen":false,"timeoutMs":timeout}),
     )
 }
+pub(crate) const START_FAILED:&str = "Worker が依頼を受け取る前に起動に失敗しました。";
 pub(crate) const UNCONFIRMED: &str =
     "Worker が依頼を受け取ったか不明です。二重実行を避けるため、再送せず委任先を確認してください。";
+
+pub(crate) fn mark_unconfirmed(db: &Store, did: i64) -> Result<()> {
+    db.exec("UPDATE items SET state='waiting',reason=?1,revision=revision+1,updated=?2
+        WHERE state='working' AND id=(SELECT item FROM dispatches WHERE id=?3)
+        AND NOT EXISTS(SELECT 1 FROM dispatches d WHERE d.item=items.id AND d.id<>?3
+            AND d.state IN ('running','waiting') AND d.ended IS NULL)",
+        params![UNCONFIRMED,now(),did])?;
+    Ok(())
+}
+
+// A final report can prove completion before the provider acknowledges
+// input. A late acknowledgment must not reopen the task or its dependents.
+pub(super) fn accept(db:&Store,c:&V,mid:i64)->Result<bool>{
+    let d=db.one("SELECT d.* FROM dispatches d JOIN worker_inputs i ON d.id=i.dispatch
+        WHERE i.message=?1 AND d.worker=?2 AND d.item=?3 AND json_extract(d.start_facts,'$.closing') IS NULL
+        AND d.id=(SELECT max(id) FROM dispatches WHERE worker=?2)",params![mid,c["id"],c["item"]])?;
+    if d["ended"].is_number() && d["explicit_message"].is_number(){
+        db.exec("UPDATE dispatches SET ready=coalesce(ready,?),start_facts=json_remove(start_facts,'$.launchUnknown')
+            WHERE id=?",params![now(),d["id"]])?;
+        return Ok(false);
+    }
+    ensure!(db.exec("UPDATE dispatches SET ready=?,start_issue=NULL,start_facts=json_remove(start_facts,'$.launchUnknown')
+        WHERE id=? AND state='running' AND ended IS NULL AND ready IS NULL",
+        params![now(),d["id"]])?==1,"Worker の起動状態が変わりました");
+    if d["start_issue"]=="unconfirmed" {
+        db.exec("UPDATE items SET state='working',reason='',revision=revision+1,updated=? WHERE id=?
+            AND state='waiting' AND reason=? AND NOT EXISTS(SELECT 1 FROM questions WHERE item=items.id
+                AND answer IS NULL AND canceled=0)",params![now(),c["item"],UNCONFIRMED])?;
+    }
+    Ok(true)
+}
+
+pub(super) fn launch_unknown(db:&Store,cid:&str)->Result<bool>{
+    Ok(db.has("SELECT 1 FROM dispatches WHERE worker=? AND ready IS NULL AND ended IS NULL
+        AND json_extract(start_facts,'$.launchUnknown')=1",[cid])?)
+}
+
+pub(super) fn uncertain_launch(db:&Store,cid:&str,token:&str)->Result<()> {
+    if db.exec("UPDATE dispatches SET start_issue='unconfirmed',
+        start_facts=json_set(coalesce(start_facts,'{}'),'$.launchUnknown',1,'$.unknown',1)
+        WHERE worker=?1 AND ready IS NULL AND ended IS NULL AND state='running'
+        AND EXISTS(SELECT 1 FROM chats WHERE id=?1 AND token=?2 AND address IS NULL)
+        AND json_extract(start_facts,'$.launchUnknown') IS NULL AND json_extract(start_facts,'$.closing') IS NULL",params![cid,token])?==1 {
+        let d=db.one("SELECT id FROM dispatches WHERE worker=? AND ended IS NULL ORDER BY id DESC LIMIT 1",[cid])?;
+        mark_unconfirmed(db,d.n("id"))?;
+    }
+    Ok(())
+}
 
 pub fn readiness(db: &Store, result: &mut V) -> Result<()> {
     let did = result.n("dispatchId");
@@ -595,6 +823,7 @@ pub fn readiness(db: &Store, result: &mut V) -> Result<()> {
     loop {
         let mut d=db.one("SELECT d.state,d.deadline,d.ready,d.start_issue,d.summary,c.address FROM dispatches d JOIN chats c ON c.id=d.worker WHERE d.id=? AND c.id=?",params![did,id])?;
         if d["ready"].is_number()
+            || d["start_issue"] == "unconfirmed"
             || d["state"] != "running"
             || now() >= d.n("deadline")
             || Instant::now() >= bound
@@ -602,14 +831,20 @@ pub fn readiness(db: &Store, result: &mut V) -> Result<()> {
             if d["ready"].is_null() && d["state"] == "running" {
                 // The provider write was attempted. Only a positive submission
                 // receipt may settle it, even after our RPC stops waiting.
-                db.exec(
+                db.tx(true, || {
+                if db.exec(
                     "UPDATE dispatches SET start_issue='unconfirmed',start_facts=json_set(start_facts,'$.unknown',1)
                      WHERE id=?1 AND worker=?2 AND ready IS NULL AND state='running'
+                     AND json_extract(start_facts,'$.closing') IS NULL
                      AND EXISTS(SELECT 1 FROM messages m JOIN timings t ON m.id=t.message
                      WHERE m.chat=?2 AND m.item=dispatches.item AND m.purpose='worker'
                      AND m.delivery='running' AND t.dispatch_failure='unconfirmed')",
                     params![did, id],
-                )?;
+                )? == 1 {
+                    mark_unconfirmed(db,did)?;
+                }
+                Ok(())
+                })?;
                 d=db.one("SELECT d.state,d.deadline,d.ready,d.start_issue,d.summary,c.address FROM dispatches d JOIN chats c ON c.id=d.worker WHERE d.id=? AND c.id=?",params![did,id])?;
             }
             result["state"] = if d["ready"].is_number() {
@@ -637,6 +872,11 @@ pub fn readiness(db: &Store, result: &mut V) -> Result<()> {
             }
             result["terminal"] = d["address"].clone();
             result["setup"] = setup::receipt(db, &id)?;
+            if d["ready"].is_null() && matches!(result["setup"].s("state"),"failed"|"spawn_failed") {
+                result["failedStage"]=json!("setup");
+            } else if launch_unknown(db,&id)? {
+                result["failedStage"]=json!("agent_starting");
+            }
             return Ok(());
         }
         thread::sleep(

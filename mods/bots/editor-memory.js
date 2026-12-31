@@ -3,46 +3,71 @@ import { icon, row, col, clip, small, button, fill, field, line, theme } from ".
 import { settingBox } from "./editor-parts.js";
 import { dateTime } from "./model.js";
 
-import { memoryLines, saveFact } from "./setting-changes.js";
-import { noteButton, noteChanged } from "./note-tab.js";
+import { memoryLines } from "./setting-changes.js";
+import { openNote, noteButton, noteChanged } from "./note-tab.js";
+import { showHistory, dayName, draftFact, hasWords, findFact, saveNotes, sourceLink } from "./note-edits.js";
 
-function loadChanges(v, cx) {
-  const profile = v.profile;
-  const pending = (v.loadingChanges = {});
-  cx.spawn(async (c) => {
-    try {
-      const r = await v.rpc.call("bots.memory.history", { bot: profile.id });
-      if (v.profile === profile && pending === v.loadingChanges) v.factChanges = r.rows;
-    } catch (e) {
-      if (v.profile === profile && pending === v.loadingChanges) v.error = String(e);
-    } finally {
-      if (v.loadingChanges === pending) v.loadingChanges = null;
-      c.notify();
-    }
-  });
+function change(v, cx, op, params) {
+  if (!v.savingNote) saveNotes(v, cx, noteChanged, () => ({ op, params }));
 }
 
-function change(v, cx, action, params) {
-  saveFact(v, cx, action, params, (c, hash) => {
-    noteChanged(v, v.profile.id, "memory", hash);
-    if (v.memoryHistory) loadChanges(v, c);
-  });
+export function submitFact(v, cx, editing = false, done) {
+  if (v.mode !== "edit" || v.editorPage !== "memory" || v.savingNote) return;
+  if (!hasWords((editing ? v.inputs.editMemory : v.inputs.newFact).value())) {
+    v.error = "記憶する内容を入力してください。";
+    cx.notify();
+    return;
+  }
+  const request = draftFact(v, editing);
+  if (!request && editing) return cancelEdit(v);
+  saveNotes(v, cx, noteChanged, () => request, done);
 }
 
-export function submitFact(v, cx) {
-  const text = v.inputs.newFact.value();
-  if (!text.trim()) return;
-  const edit = v.editLine;
-  change(v, cx, edit ? "edit" : "add", { line: edit?.line, fact: edit?.text, text });
+function cancelEdit(v) {
+  v.editLine = null;
+  v.inputs.editMemory.set_value("");
+  v.editorFocus.focus();
+}
+
+export function memoryEscape(v) {
+  if (v.editorPage !== "memory" || v.memoryHistory || v.savingNote) return false;
+  if (v.editLine && v.noteFocus !== "newFact") { cancelEdit(v); return true; }
+  if (v.noteFocus !== "newFact") return false;
+  const input = v.inputs.newFact, hadText = !!input.value();
+  input.set_value("");
+  input.blur();
+  return hadText;
+}
+
+function startEdit(v, cx, fact) {
+  if (v.savingNote) return;
+  const open = (c) => {
+    v.editLine = fact;
+    v.inputs.editMemory.set_value(fact.text);
+    c.spawn(async (ctx) => {
+      await ctx.sleep(0);
+      if (!v.closed && v.editLine === fact && v.editorPage === "memory") v.inputs.editMemory.focus();
+    });
+  };
+  if (draftFact(v, true)) submitFact(v, cx, true, open);
+  else open(cx);
+}
+
+function editingRow(v) {
+  return col(3).flex_none().p(6)
+    .child(v.savingNote ? small(v.inputs.editMemory.value()) : field(v.inputs.editMemory, 2))
+    .child(row().child(fill()).child(button("cancel-edit", "キャンセル", () => {
+      if (!v.savingNote) cancelEdit(v);
+    })).child(button("save-edit", v.savingNote ? "保存中…" : "保存", (c) => submitFact(v, c, true), "primary")));
 }
 
 function changes(v, panel) {
   const rows = v.factChanges;
-  if (!rows?.length) return panel.child(small(v.loadingChanges ? "読み込み中…" : "変更はまだありません。"));
+  if (!rows?.length) return panel.child(small(v.readingNote.memory ? "読み込み中…" : "変更はまだありません。"));
   let day = "";
   for (const r of rows.slice(0, v.factLimit)) {
     const when = dateTime(r.at),
-      group = when.split(" ")[0];
+      group = dayName(r.at);
     if (day !== group) {
       panel.child(small(group));
       day = group;
@@ -77,7 +102,7 @@ function changes(v, panel) {
                       .flex_1()
                       .truncate(),
                   )
-                  .child(small(when)),
+                  .child(small(when.split(" ")[1])),
               ),
           )
           .child(small(expanded ? "⌄" : "›")),
@@ -99,7 +124,7 @@ function changes(v, panel) {
         card.child(
           row()
             .child(fill())
-            .child(button("undo-" + r.id, "元に戻す", (c) => change(v, c, "undo", { id: Number(r.id) }))),
+            .child(button("undo-" + r.id, "元に戻す", (c) => change(v, c, "bots.memory.undo", { id: r.id }))),
         );
     }
     panel.child(card);
@@ -117,22 +142,8 @@ export function memoryEditor(v, panel) {
     input = v.inputs.newFact,
     state = v.inputs.memory,
     rows = v.factRows;
-  if (v.topic) {
-    const text = v.topic.text;
-    panel.child(
-      row()
-        .child(
-          button("topic-close", "‹", () => {
-            v.topic = null;
-          }),
-        )
-        .child(clip(v.topic.name))
-        .child(small(text.split("\n").filter((s) => s.trim()).length + " 行")),
-    );
-    panel.child(settingBox().p(11).child(div().child(text)));
-    return;
-  }
-  const edit = v.editLine;
+  const edit = findFact(rows, v.editLine);
+  if (v.noteMessage) panel.child(small(v.noteMessage));
   const part = v.memoryHistory;
   panel.child(
     row(2)
@@ -156,10 +167,7 @@ export function memoryEditor(v, panel) {
         button(
           "memory-log",
           "履歴",
-          (cx) => {
-            v.memoryHistory = true;
-            if (!v.factChanges) loadChanges(v, cx);
-          },
+          (cx) => showHistory(v, cx, noteChanged),
           part ? "selected" : "quiet",
         )
           .flex_1()
@@ -184,17 +192,13 @@ export function memoryEditor(v, panel) {
   panel.child(
     row(4)
       .flex_none()
-      .child(field(input).flex_1().min_w(0))
-      .when(!!edit, (el) =>
-        el.child(
-          button("stop-edit", "×", () => {
-            v.editLine = null;
-            input.set_value("");
-          }),
-        ),
-      )
-      .when(!!text, (el) => el.child(button("add-fact", "保存", (c) => submitFact(v, c), "primary"))),
+      .child(v.savingNote ? small(input.value() || "保存中…").flex_1() : field(input).flex_1().min_w(0))
+      .when(!!text && !v.savingNote, (el) => el.child(button("add-fact", "保存", (c) => submitFact(v, c), "primary"))),
   );
+  if (v.editLine && (!edit || rows.indexOf(edit) >= v.factLimit)) {
+    if (!edit) panel.child(small("元の行が見つからないため、新しい記憶として保存します。"));
+    panel.child(editingRow(v));
+  }
   panel.child(
     row(4)
       .px(5)
@@ -209,34 +213,24 @@ export function memoryEditor(v, panel) {
   const box = settingBox();
   for (const [i, f] of rows.slice(0, v.factLimit).entries()) {
     if (i) box.child(line());
-    const cell = col(4).p(8).flex_none().child(div().child(f.text));
-    cell.child(
-      row(3)
-        .child(small([f.date, f.source].filter(Boolean).join(" · ")).truncate().flex_1())
-        .child(
-          button("edit-line-" + i, "編集", () => {
-            v.editLine = f;
-            input.set_value(f.text);
-            input.focus();
-            v.pageScroll.scroll_to_item(0);
-          }).py(2),
-        )
-        .child(
-          button(
-            "forget-" + i,
-            "忘れる",
-            () => {
-              v.confirm = {
-                message: "この内容を記憶から外しますか？",
-                yes: "忘れる",
-                save: (cx) => change(v, cx, "forget", { line: f.line, fact: f.text }),
-              };
-              v.editorFocus.focus();
-            },
-            "warn",
-          ).py(2),
-        ),
-    );
+    if (edit === f) { box.child(editingRow(v)); continue; }
+    const begin = (c) => startEdit(v, c, f);
+    const cell = col(4).p(8).flex_none()
+      .child(div().id("fact-" + i).cursor_pointer().child(f.text).on_click((_, c) => { begin(c); c.notify(); }));
+    const source = sourceLink(f.source);
+    const date = f.date ? Number(f.date.slice(5, 7)) + "月" + Number(f.date.slice(-2)) + "日" : "";
+    const meta = row(3).child(small(date));
+    if (source.text) {
+      const text = small("出典 " + source.text).truncate();
+      meta.child(source.url ? button("source-" + i, text, (c) => c.open_url(source.url)).min_w(0).flex_1()
+        .tooltip(source.url) : text.flex_1());
+    } else meta.child(fill());
+    cell.child(meta
+      .child(button("edit-line-" + i, "編集", begin).py(2))
+      .child(button("forget-" + i, "忘れる", (c) => {
+        const fact = state.value().split(/\r?\n/)[f.line];
+        if (fact) change(v, c, "bots.memory.forget", { fact });
+      }, "warn").py(2)));
     box.child(cell);
   }
   if (rows.length) panel.child(box);
@@ -247,27 +241,15 @@ export function memoryEditor(v, panel) {
       }),
     );
   const files = p.topicFiles || [];
-  if (files.length) {
-    panel.child(small("トピックファイル").font_semibold());
-    for (const name of [
-      ...files.filter((n) => n !== "archive.md"),
-      ...files.filter((n) => n === "archive.md"),
-    ])
-      panel.child(
-        button(
-          "topic-" + name,
-          row()
-            .flex_1()
-            .child(icon("file"))
-            .child(clip(name === "archive.md" ? "アーカイブ" : name))
-            .child(icon("open", 13)),
-          (cx) =>
-            v.request(cx, "home.browse", { bot: p.id, parts: ["memory", name] }, (r) => {
-              if (v.profile !== p || v.editorPage !== "memory" || typeof r.text !== "string") return;
-              v.topic = { name, text: r.text };
-              v.pageScroll.scroll_to_item(0);
-            }),
-        ),
-      );
+  for (const archive of [false,true]) {
+    const names = files.filter((n) => (n === "archive.md") === archive).sort();
+    if (!names.length) continue;
+    panel.child(small(archive ? "アーカイブ" : "トピックファイル").font_semibold());
+    for (const name of names) {
+      const count = p.topicCounts?.[name];
+      panel.child(button("topic-" + name, row().flex_1().child(icon("file"))
+        .child(clip(name)).child(fill()).child(small(typeof count === "number" ? count + " 行" : ""))
+        .child(icon("open", 13)), () => openNote(v, "memory", name)));
+    }
   }
 }

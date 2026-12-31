@@ -10,24 +10,30 @@ import {
   resolvedEffort,
   permissionRows,
   modelRows,
+  modelList,
+  modelTarget,
   searchModels,
   botSetup,
   chooseSetup,
+  chooseEffort,
   setupParts,
   saveChoice,
+  switchAvailable,
 } from "./launch-options.js";
 
 // Per panel (hence per host), per agent. A late answer never selects a model
 // or replaces the list the user is viewing for a different CLI.
 export function discover(v, agent, cx, refresh = false) {
   const cache = (v.modelLists ??= new Map());
-  const prev = cache.get(agent);
+  const key = v.openModels;
+  const scope = modelTarget(v, key);
+  const prev = modelList(v, key, agent);
   if (prev?.loading || (!refresh && prev && Date.now() < prev.until)) return;
-  const entry = { loading: true, rows: prev?.rows || [], note: "", until: 0 };
+  const entry = { target: JSON.stringify(scope), loading: true, rows: prev?.rows || [], note: "", until: 0 };
   cache.set(agent, entry);
   cx.spawn(async (c) => {
     try {
-      const { models, source } = await v.rpc.call("models.list", { agent });
+      const { models, source } = await v.rpc.call("models.list", { agent, ...scope });
       entry.rows = models;
       entry.note =
         source === "cache"
@@ -58,8 +64,9 @@ function syncSlider(v) {
   const agent = (key === "model" && v.mode === "edit" && v.modelBrowse) || picked.agent;
   const id = agent === picked.agent ? v.inputs[key].value().trim() : "";
   const active = effectiveModel(v, key, agent, id);
-  const levels = effortLevels(agent, v.modelLists?.get(agent)?.rows || [], active);
-  const current = resolvedEffort(agent, v.modelLists?.get(agent)?.rows || [], active,
+  const rows = modelList(v, key, agent)?.rows || [];
+  const levels = effortLevels(agent, rows, active);
+  const current = resolvedEffort(agent, rows, active,
     agent === picked.agent ? picked.effort : "");
   const value = levels.indexOf(current);
   const tag = JSON.stringify([key, agent, active, levels, value < 0]);
@@ -78,8 +85,7 @@ function syncSlider(v) {
   state.on("change", (_, c) => c.notify());
   state.on("release", (index, c) => {
     if (key !== v.openModels || state !== v.effortBar?.state || levels[index] === undefined) return;
-    chooseSetup(v, key, agent, id, levels[index]);
-    if (key === "composerModel") saveChoice(v, c);
+    if (!chooseEffort(v, key, agent, id, levels[index], c)) return;
     if (key === "model" && v.mode === "edit") {
       v.modelBrowse = "";
       changeLaunch(v, c);
@@ -181,7 +187,11 @@ export function modelPicker(v, key, fallback = "") {
 export function closeModels(v) {
   if (v.permissionMenu) v.permissionMenu = false;
   else if (v.manualModel) v.manualModel = false;
-  else v.openModels = null;
+  else if (v.openModels==="composerModel") {
+    v.openModels=null;
+    v.composerModelFocus.focus();
+    return;
+  } else v.openModels = null;
   v.editorFocus.focus();
 }
 
@@ -211,6 +221,7 @@ export function permissionOptions(v, detailed) {
         },
         chosen && !detailed ? "selected" : "quiet",
       )
+        .when(detailed && chosen, (el) => el.track_focus(v.profilePermissionFocus))
         .tooltip(detail)
         .py(detailed ? 10 : 7),
     );
@@ -233,7 +244,7 @@ export function modelPopup(v) {
   const composer = key === "composerModel";
   const fixed = composer && v.composerSetup?.room;
   const wide = launch && v.width >= 430;
-  const entry = v.modelLists?.get(agent);
+  const entry = modelList(v, key, agent);
   const id = browsing ? "" : i[key].value().trim();
   const used = v.agentOptions?.find((a) => a.agent === agent)?.models;
   const rows = modelRows(entry, used, id);
@@ -270,7 +281,11 @@ export function modelPopup(v) {
     v.modelCursor = null;
     v.modelScroll.scroll_to_item(0);
     if (editing) v.modelBrowse = a;
-    else chooseSetup(v, key, a);
+    else {
+      const changed = picked.agent !== a;
+      chooseSetup(v, key, a);
+      if (composer && (changed || picked.target && a===picked.expected.agent)) saveChoice(v,cx,undefined,true);
+    }
     v.allModels = v.manualModel = false;
     syncSlider(v);
     discover(v, a, cx);
@@ -312,7 +327,7 @@ export function modelPopup(v) {
       .child(button("models-close", "完了", close).tooltip("選択を閉じる")),
   );
   const left = scroll("agent-rail").gap(1).flex_none().w(34);
-  const options = fixed ? [agent] : v.providers(agent);
+  const options = fixed || composer && !switchAvailable(v) ? [agent] : v.providers(agent);
   for (const a of options) {
     const info = v.agentOptions?.find((x) => x.agent === a);
     const name = agentName(a);
@@ -357,7 +372,9 @@ export function modelPopup(v) {
     return button(name, content, action, selected(highlight));
   };
   const model = (a, r) => {
-    const active = !browsing && a === agent && r.id === id;
+    const providerDefault = !!r.providerDefault;
+    const active = !browsing && a === agent && r.id === id &&
+      (r.id || key !== "chatModel" || providerDefault === !!v.chatProviderDefault);
     const cell = row(3)
       .flex_1()
       .when(!!query && !fixed, (el) => el.child(agentIcon(a, 15)))
@@ -365,13 +382,16 @@ export function modelPopup(v) {
     if (active) cell.child(small("✓", t.accent));
     list.child(
       add(
-        "pick-" + a + "-" + r.id,
+        "pick-" + a + "-" + (providerDefault ? "provider-default" : r.id),
         cell,
         (cx) => {
           v.modelCursor = null;
           if (query) search.set_value("");
-          chooseSetup(v, key, a, r.id);
-          if (composer) saveChoice(v, cx);
+          if (key === "chatModel" && !providerDefault) v.chatProviderDefault = false;
+          chooseSetup(v, key, a, r.id, r.id ? undefined : "");
+          if (providerDefault) v.chatProviderDefault = true;
+          else if (key === "chatModel" && !r.id) v.chatEffortChosen = false;
+          if (composer) saveChoice(v, cx, undefined, true);
           if (editing) {
             v.modelBrowse = "";
             changeLaunch(v, cx);
@@ -393,6 +413,10 @@ export function modelPopup(v) {
       id: "",
       label: !composer && key !== "model" && agent === v.bot?.agent ? "ボットの既定" : "既定のモデル",
     });
+  if (!query && key === "chatModel" && agent === v.bot?.agent &&
+      (v.bot.model || v.bot.effort || v.bot.service_tier)) {
+    model(agent, { id: "", label: "Agent の既定", providerDefault: true });
+  }
   for (const r of filtered.slice(0, query || v.allModels ? undefined : 6)) model(agent, r);
   if (!query && filtered.length > 6 && !v.allModels)
     list.child(
@@ -404,7 +428,7 @@ export function modelPopup(v) {
     let found = filtered.length;
     for (const a of options) {
       if (a === agent) continue;
-      const group = searchModels(a, v.modelLists?.get(a)?.rows || [], query);
+      const group = searchModels(a, modelList(v, key, a)?.rows || [], query);
       for (const r of group) model(a, r);
       found += group.length;
       if (!group.length && searchModels(a, [{ id: a }], query).length) {
@@ -448,8 +472,7 @@ export function modelPopup(v) {
     .when(!fixed && !query, (el) => el.child(left))
     .child(list);
   const setLevel = (level, cx) => {
-    chooseSetup(v, key, agent, id, level);
-    if (composer) saveChoice(v, cx);
+    if (!chooseEffort(v, key, agent, id, level, cx)) return;
     if (editing) {
       v.modelBrowse = "";
       changeLaunch(v, cx);
@@ -517,6 +540,8 @@ export function modelPopup(v) {
           .px(5)
           .tooltip(effortName(e) + (e ? " · " + e : "")),
       );
+    if (requested && agent !== "agy")
+      side.child(button("effort-default", "既定に戻す", (cx) => setLevel("", cx)).h(26).px(5));
     if (toggle) side.child(line()).child(toggle.h(27).px(5));
     group.child(side);
   }
@@ -527,6 +552,8 @@ export function modelPopup(v) {
       for (const e of levels)
         bar.child(button("choose-level-" + e, effortName(e), (cx) => setLevel(e, cx), selected(e === effort)).min_w(0));
     }
+    if (requested && agent !== "agy")
+      bar.child(button("effort-default", "既定に戻す", (cx) => setLevel("", cx)).tooltip("推論レベルを Agent の既定に戻す"));
     if (toggle) bar.child(toggle);
     dialog.child(line()).child(bar);
   }
@@ -541,7 +568,7 @@ export function modelPopup(v) {
             "適用",
             (cx) => {
               chooseSetup(v, key, agent, i.customId.value().trim());
-              if (composer) saveChoice(v, cx);
+              if (composer) saveChoice(v, cx, undefined, true);
               if (editing) {
                 v.modelBrowse = "";
                 changeLaunch(v, cx);

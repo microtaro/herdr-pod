@@ -1,0 +1,193 @@
+//! The terminal supervisor belongs to hc, and may survive a desktop restart.
+//! Only adjudicate its provider child when that exact seat has disappeared.
+use super::*;
+
+pub(super) fn host(db: &Store) -> Result<String> {
+    let machine = if cfg!(windows) {
+        env::var("COMPUTERNAME").unwrap_or_default()
+    } else {
+        fs::read_to_string("/etc/machine-id")
+            .or_else(|_| fs::read_to_string("/proc/sys/kernel/hostname"))
+            .unwrap_or_default()
+    };
+    Ok(store::hash(&format!(
+        "{:?}|{}|{}|{:?}",
+        env::consts::OS,
+        machine,
+        servers::identity(db)?,
+        db.root
+    )))
+}
+
+#[cfg(target_os = "linux")]
+fn identify(pid: u32) -> io::Result<String> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    let fields = stat.rsplit_once(") ").ok_or(io::ErrorKind::InvalidData)?.1;
+    let start = fields
+        .split_whitespace()
+        .nth(19)
+        .ok_or(io::ErrorKind::InvalidData)?;
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+    Ok(format!("{}:{start}", boot.trim()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn identify(_: u32) -> io::Result<String> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+pub(crate) fn bind_turn(db: &Store, c: &V, m: &V, pid: u32, settings: &V) -> Result<()> {
+    let row = db.chat(c.s("id"))?;
+    ensure!(
+        row["token"] == c["token"] && row.n("pid") == i64::from(pid),
+        "プロセスの所有者が変わりました"
+    );
+    let applied = json!({"agent":settings["agent"],"permission":settings["permission"],"model":settings["model"],"effort":settings["effort"],"serviceTier":settings["serviceTier"]});
+    db.exec("INSERT OR REPLACE INTO provider_turns(message,chat,generation,host,pid,started,session,guard,settings)
+        VALUES(?,?,?,?,?,?,?,?,?)",params![m["id"],c["id"],c["token"],host(db)?,pid,identify(pid).ok(),row.s("session"),guard(db,&row)?,applied])?;
+    Ok(())
+}
+
+pub(crate) fn session(db: &Store, c: &V, mid: i64) -> Result<()> {
+    let row = db.chat(c.s("id"))?;
+    db.exec("UPDATE provider_turns SET session=?,guard=? WHERE message=? AND generation=? AND released IS NULL",
+        params![row["session"],guard(db,&row)?,mid,c["token"]])?;
+    Ok(())
+}
+
+pub(crate) fn accepted(db: &Store, c: &V, mid: i64) -> Result<()> {
+    db.exec("UPDATE provider_turns SET accepted=? WHERE message=? AND generation=? AND released IS NULL",params![now(),mid,c["token"]])?;
+    db.exec(
+        "UPDATE restart_attempts SET admitted=? WHERE message=? AND chat=?",
+        params![now(), mid, c["id"]],
+    )?;
+    // An accepted independent turn supersedes the offer. A failed launch
+    // alone must never withdraw it.
+    db.exec(
+        "DELETE FROM restart_offers WHERE chat=? AND message<>? AND revision=1",
+        params![c["id"], mid],
+    )?;
+    Ok(())
+}
+
+fn matches_lease(db: &Store, row: &V) -> Result<bool> {
+    db.has("SELECT 1 FROM provider_turns p JOIN chats c ON c.id=p.chat JOIN messages m ON m.id=p.message
+        WHERE p.message=? AND p.generation=? AND p.pid=? AND p.started IS ? AND p.host=? AND p.released IS NULL
+        AND c.token=p.generation AND c.pid=p.pid AND m.chat=c.id AND m.delivery='running'",
+        params![row["message"],row["generation"],row["pid"],row["started"],row["host"]])
+}
+
+#[cfg(target_os = "linux")]
+fn stop(db: &Store, row: &V) -> Result<bool> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let pid = u32::try_from(row.n("pid"))?;
+    ensure!(
+        pid > 1 && pid != std::process::id(),
+        "プロセスを確認してください"
+    );
+    // A PID can be recycled between probing and signalling. A pidfd stays
+    // bound to the old process even if the numeric PID is subsequently reused.
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if raw < 0 {
+        return Ok(io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH));
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw as i32) };
+    let dead = || {
+        let mut status = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        unsafe { libc::poll(&mut status, 1, 0) > 0 && (status.revents & libc::POLLIN) != 0 }
+    };
+    for (sig, polls) in [(libc::SIGTERM, 24), (libc::SIGKILL, 4)] {
+        if dead() {
+            return Ok(true);
+        }
+        ensure!(matches_lease(db, row)?, "プロセスの所有者が変わりました");
+        let Ok(current) = identify(pid) else {
+            return Ok(dead());
+        };
+        let Some(start) = row["started"].as_str() else {
+            return Ok(false);
+        };
+        if current != start {
+            return Ok(true);
+        }
+        let sent = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                fd.as_raw_fd(),
+                sig,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        };
+        if sent < 0 {
+            return Ok(dead());
+        }
+        for _ in 0..polls {
+            if dead() {
+                return Ok(true);
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+    }
+    Ok(dead())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn stop(_: &Store, _: &V) -> Result<bool> {
+    // Never signal a saved Windows PID. Loss of the native transport
+    // permits releasing this writer, but does not prove its exit.
+    Ok(false)
+}
+
+pub(crate) fn resolve(db: &Store, c: &V) -> Result<()> {
+    if c["token"].is_null() || !matches!(c.s("kind"), "home" | "chat") {
+        return Ok(());
+    }
+    let rows = db.rows(
+        "SELECT p.* FROM provider_turns p JOIN messages m ON m.id=p.message
+        WHERE p.chat=? AND p.released IS NULL AND m.delivery='running'",
+        [c.s("id")],
+    )?;
+    let Some(row) = rows.first() else {
+        return Ok(());
+    };
+    ensure!(
+        rows.len() == 1
+            && row["host"] == host(db)?
+            && row["generation"] == c["token"]
+            && matches_lease(db, row)?,
+        "agent_session_ownership_unknown: 前の実行先の所有者を確認できません"
+    );
+    let exited = stop(db, row)?;
+    ensure!(db.exec("UPDATE provider_turns SET released=?1,exited=CASE WHEN ?2 THEN ?1 END
+        WHERE message=?3 AND generation=?4 AND released IS NULL AND EXISTS(
+        SELECT 1 FROM chats c WHERE c.id=provider_turns.chat AND c.pid=provider_turns.pid AND c.token=?4)",
+        params![now(),exited,row["message"],row["generation"]])?==1,"プロセスの所有者が変わりました");
+    Ok(())
+}
+
+pub(crate) fn capture(db: &Store, c: &V, m: &V) -> Result<()> {
+    if !matches!(c.s("kind"), "chat" | "home")
+        || !c["room"].is_null()
+        || c.s("session").is_empty()
+        || m["role"] != "owner"
+        || m.yes("manual_stop")
+        || m.n("id") <= c.n("stopped")
+        || m["item"].is_number()
+        || !matches!(m.s("purpose"), "" | "retry" | "continuation")
+        || store::chat_goal::guarded(m)
+    {
+        return Ok(());
+    }
+    db.exec("INSERT OR REPLACE INTO restart_offers(chat,message,marker,recorded,uncertain,waiting)
+        SELECT p.chat,p.message,?,?,p.exited IS NULL,EXISTS(SELECT 1 FROM approvals a WHERE a.message=p.message AND a.state='open')
+        FROM provider_turns p WHERE p.message=? AND p.chat=? AND p.generation=? AND p.accepted IS NOT NULL
+        AND p.session=? AND p.guard=? AND p.host=? AND p.released IS NOT NULL AND NOT EXISTS (SELECT 1 FROM restart_offers newer WHERE newer.chat=p.chat AND newer.revision<>1) AND NOT EXISTS
+        (SELECT 1 FROM provider_turns other WHERE other.chat=p.chat AND other.message<>p.message AND other.accepted>=p.accepted)",
+        params![uid(),now(),m["id"],c["id"],c["token"],c["session"],guard(db,c)?,host(db)?])?;
+    Ok(())
+}

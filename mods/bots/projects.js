@@ -1,35 +1,31 @@
+import { profileOrigin, sameEditor, skillSelection, skillRows, skillFolder, skillSourcesForHost, scanSkills } from "./profile.js";
+import { environment } from "./project-environment.js";
+import { projectFieldChange, taskSelection, matchesTaskSelection, selectedMembers, toggleRepository, currentProject as current, flushFields, leaveProject, projectInfo } from "./project-values.js";
 import { InputState } from "gpui-base";
 import { spaces, pickFolder } from "herdr";
 import { hostPath } from "./host.js";
 import { changeControl } from "./setting-changes.js";
 import { button, card, clip, col, field, fill, form, row, small, theme, title } from "./ui.js";
 
+export {leaveProject, projectInfo};
 const leaf = (path) => path.split(/[\\/]/).filter(Boolean).pop() || path;
 const input = (placeholder, value = "") => InputState.new({ placeholder, value });
 export function projectChoices(v) {
-  const choices = (v.data.projects || []).map((p) => ({ folder: p.root, id: p.root, name: p.name }));
+  const projects=v.data.projects || [];
+  const choices=projects.filter((p)=>!p.hiddenAt).map((p)=>({folder:p.root,id:p.id||p.root,name:p.name,icon:p.icon,badgeColor:p.badgeColor}));
   for (const s of spaces())
-    if (v.matchesSpace(s) && s.folder && !choices.some((x) => x.folder === s.folder)) choices.push(s);
-  return choices;
+    if (v.matchesSpace(s) && s.folder && !projects.some((p)=>p.root===s.folder) && !choices.some((x) => x.folder === s.folder)) choices.push(s);
+  return choices.sort((a,b)=>a.name.localeCompare(b.name));
 }
 function allSources(v) {
   const paths = projectChoices(v).map((s) => s.folder);
   for (const p of v.data.projects || []) for (const m of p.members) paths.push(m.path);
   return [...new Set(paths)];
 }
-export function projectInfo(v, root) {
-  return (
-    (v.data.projects || []).find((p) => p.root === root) || {
-      name: leaf(root),
-      root,
-      revision: 0,
-      members: [{ path: root, name: leaf(root) }],
-    }
-  );
-}
 export function projectHome(v, body, b) {
   if (!b.project) return;
-  const p = projectInfo(v, b.project);
+  const p = v.data.projects?.find((x)=>x.root===b.project);
+  if (!p) return;
   const box = col(4).mt(10).child(small("プロジェクト").font_semibold());
   box.child(
     row(3)
@@ -56,8 +52,14 @@ export function projectHome(v, body, b) {
     const list = card().gap(4);
     list.child(title(p.name)).child(small("リンクされたプロジェクト")).child(small("リポジトリ"));
     const names = row(4).flex_wrap();
-    for (const m of p.members) names.child(small(m.name).tooltip(m.path).px(4).bg(theme().raised).rounded(4));
+    for (const m of p.members.slice(0,4)) names.child(small(m.name).tooltip(m.path).px(4).bg(theme().raised).rounded(4));
+    if (p.members.length>4) names.child(small("＋"+(p.members.length-4)));
     list.child(names);
+    const vars=p.config?.environmentNames || [];
+    const secrets=Object.keys(p.config?.secretDeclarations || {});
+    list.child(small("環境変数　"+(vars.slice(0,5).join("、")||"なし")+(vars.length>5 ? " ＋"+(vars.length-5) : "")));
+    list.child(small("シークレット　"+(secrets.length ? (b.projectGrantCount||0)+" / "+secrets.length+" 許可" : "なし")));
+    if (p.instructionsPath) list.child(small("指示　"+p.instructionsPath));
     list.child(button("bot-manage-project", "ボット設定で管理", (c) => v.loadEditor(c, "project")));
     list.child(
       button("open-project-settings", "プロジェクト設定を開く", (c) => v.loadEditor(c, "repositories")),
@@ -67,198 +69,352 @@ export function projectHome(v, body, b) {
         button("task-" + t.id, t.branch, (c) => {
           const chat = v.data.chats.find((x) => x.cwd === t.path && x.bot === b.id && x.kind === "chat");
           if (chat) v.select(c, chat.id);
-          else
-            v.request(c, "chat.new", { bot: b.id, title: t.branch, task: t.id }, (r, cx) =>
-              v.select(cx, r.chat),
-            );
+          else if (profileOrigin(v)) v.requestOpenChat(c, "chat.new", { ...profileOrigin(v), bot: b.id,
+            title: t.branch, task: t.id, expectedProject:p.id });
         }).tooltip(t.path),
       );
     box.child(list);
   }
   body.child(box);
 }
-export function prepareProject(v) {
-  const root = v.inputs.project.value();
+export function projectGrants(v,body) {
+  const link=v.data.projects?.find((p)=>p.root===v.inputs.project.value());
+  if (!link || link.root!==v.profile?.project) return;
+  const grants=v.profile.projectSecretGrants || [];
+  const names=Object.keys(link.config?.secretDeclarations || {});
+  if (names.length) body.child(small("シークレットの許可（常駐実行には渡りません。単発実行は未対応です）"));
+  names.forEach((name,n)=>{
+    const on=grants.includes(name);
+    body.child(button("grant-project-"+n,(on ? "☑ " : "☐ ")+name,(c)=>{
+      if (v.controlQueue.saving || !sameEditor(v) || v.profile?.project!==link.root) return;
+      changeControl(v,c,{projectSecretGrants:on ? grants.filter((k)=>k!==name) : [...grants,name]});
+    }));
+  });
+}
+
+function save(v,cx,d,members,options={},all=false) {
+  if (!current(v,d) || v.busy || d.environment?.pending || d.mcp?.pending || d.conflicts?.length) return;
+  if (d.saving) {
+    d.afterSave=(c)=>save(v,c,d,members.map((m)=>projectInfo(v,d.root).members.find((x)=>x.path===m.path)||m),options,all);
+    return;
+  }
+  const origin=profileOrigin(v);
+  if (!origin) {v.error="接続先を確認してください。"; return;}
+  const p=projectInfo(v,d.root);
+  if (p.revision!==d.revision || p.id!==d.id) {v.error="設定を読み直してください。"; return;}
+  const rows=members.map((m)=>{
+    const n=p.members.findIndex((x)=>x.path===m.path);
+    return n<0 ? m : {...m,defaultRemote:d.rows[n].remote.value().trim(),baseBranch:d.rows[n].base.value().trim()};
+  });
+  const data={...origin,root:d.root,expectedProject:d.id,revision:d.revision,name:p.name,members,...options};
+  if (all) Object.assign(data,{name:d.name.value().trim(),instructionsPath:d.instructions.value().trim(),
+    icon:d.icon.value().trim()||null,badgeColor:d.color||null,members:rows});
+  v.request(cx,"project.save",data,(result)=>{
+    if (!current(v,d)) return;
+    const latest=projectInfo(v,d.root);
+    if (latest.revision>result.revision || result.root!==d.root && latest.revision) return;
+    v.data.projects=[...(v.data.projects || []).filter((x)=>x.root!==d.root && x.root!==result.root),
+      {...result,tasks:p.tasks,taskCount:p.taskCount}];
+    if (v.popup==="project-admission") v.projectAdmission.root=result.root;
+    else if (result.root!==d.root) v.inputs.project.set_value(result.root);
+    const sameRows=result.members.length===d.rows.length && result.members.every((m,n)=>m.path===p.members[n]?.path);
+    if (sameRows) {
+      d.revision=result.revision;
+      d.id=result.id;
+      d.baseline=result;
+      for (const field of d.fields) {
+        if (field.key!=="name") field.id=result.members.find((m)=>m.path===field.path)?.id;
+      }
+      d.add=false;
+      if (options.hiddenAt) d.undoHide=options.hiddenAt;
+    } else {
+      v.projectDraft=null;
+      prepareProject(v,result.root);
+    }
+  });
+}
+
+export function prepareProject(v, root=v.inputs.project.value()) {
   if (!root) return;
-  const p = projectInfo(v, root);
-  if (!v.projectDraft || v.projectDraft.root !== p.root || v.projectDraft.revision !== p.revision) {
-    v.projectDraft = {
-      root: p.root,
-      revision: p.revision,
-      name: input("プロジェクト名", p.name),
-      instructions: input("例　AGENTS.md", p.instructionsPath || ""),
-      path: input("実行先の絶対パス"),
-      branch: input("ブランチ名"),
-      rows: p.members.map((m) => ({
-        selected: true,
-        remote: input("origin", m.defaultRemote || ""),
-        base: input("デフォルト", m.baseBranch || ""),
-      })),
+  const p=projectInfo(v,root);
+  const prev=v.projectDraft;
+  if (prev && prev.root===root && prev.id===p.id && prev.revision===p.revision && prev.editor===v.editorOrigin) return;
+  const d=v.projectDraft={
+    root:p.root, id:p.id, revision:p.revision, editor:v.editorOrigin, mode:v.mode,
+    name:input("プロジェクト名",p.name), instructions:input("例　AGENTS.md",p.instructionsPath || ""),
+    icon:input("文字または絵文字",p.icon||""),color:p.badgeColor,
+    path:input("実行先の絶対パス"), branch:input("ブランチ名"),
+    baseline:p, fields:[], pending:new Set(), conflicts:[],
+    task:prev?.root===root && prev.id===p.id && prev.editor===v.editorOrigin ? prev.task : null,
+    createRow:(m)=>({selected:true,remote:input("origin",m.defaultRemote||""),
+      base:input("デフォルト",m.baseBranch||"")}),
+  };
+  const bind=(field)=>{
+    d.fields.push(field);
+    const autosave=(_,cx)=>{
+      if (!current(v,d) || !d.fields.includes(field) || d.conflicts.length) return;
+      const latest=projectInfo(v,d.root);
+      if (!d.saving && latest.revision===d.revision && latest.id===d.id && !projectFieldChange(latest,field)) return;
+      d.pending.add(field);
+      flushFields(v,d,cx);
     };
+    field.state.on("submit",autosave);
+    field.state.on("blur",autosave);
+  };
+  d.bindRow=({path,id},row)=>{
+    bind({path,id,key:"defaultRemote",state:row.remote});
+    bind({path,id,key:"baseBranch",state:row.base});
+  };
+  bind({key:"name",state:d.name});
+  d.rows=p.members.map(d.createRow);
+  d.rows.forEach((row,i)=>d.bindRow(p.members[i],row));
+}
+
+function draft(v,p,body) {
+  const d=v.projectDraft;
+  if (d?.root===p.root && d.id===p.id && d.editor===v.editorOrigin &&
+      (d.revision===p.revision || d.environment?.undo || d.environment?.entry || d.saving)) return d;
+  body.child(button("reload-project","設定が変更されました。読み直す",()=>prepareProject(v,p.root)));
+  return null;
+}
+
+function projectServers(v, body, d) {
+  const fetch = (cx, change) => {
+    const origin=profileOrigin(v);
+    if (!current(v,d) || !origin || v.busy || d.mcp?.pending) return;
+    const state=d.mcp={pending:true, rpc:v.rpc};
+    const params={ ...origin, root:d.root, expectedProject:d.id, revision:d.revision, action:"list", ...change };
+    cx.spawn(async (c)=>{
+      try {
+        const response=await state.rpc.call("project.mcp",params);
+        if (!current(v,d) || d.mcp!==state || state.rpc!==v.rpc) return;
+        state.result=response;
+        if (change) {
+          state.notice=change.name+(change.enabled ? " をオンにしました。" : " をオフにしました。");
+          v.reload(c);
+        }
+      } catch(error) {
+        if (current(v,d) && d.mcp===state) state.error=String(error);
+      } finally {
+        state.pending=false;
+        if (!v.closed) c.notify();
+      }
+    });
+  };
+  const state=d.mcp;
+  body.child(button("project-mcp", "MCP サーバー"+(state ? "  ⌄" : "  ›"), (cx)=>{
+    if (!state) fetch(cx);
+    else if (!state.pending) d.mcp=null;
+  }));
+  if (!state) return;
+  const panel=card().child(small(v.host.name+"　·　このプロジェクトの接続"));
+  body.child(panel);
+  if (state.pending) {panel.child(small("更新中…"));return;}
+  panel.child(button("mcp-refresh",state.error?"再試行":"再読み込み",(cx)=>fetch(cx)));
+  if (state.error) panel.child(small(state.error,theme().blocked));
+  if (state.notice) panel.child(small(state.notice));
+  if (!state.result) return;
+  const {servers,version,affected}=state.result;
+  if (!servers.length) panel.child(small("プロジェクト用の接続は未登録です。ボット別の接続は「ツール」で確認できます。"));
+  else panel.child(small("共通の接続を許可したボットに反映します。個別の設定が優先されます。"));
+  for (const [i,server] of servers.entries()) {
+    const {name,detail,enabled}=server;
+    panel.child(row().child(clip(name+"　"+detail)).child(fill()).child(
+      button("project-server-"+i,enabled?"オン":"オフ",()=>{
+        state.confirm=server;
+      },enabled?"selected":"quiet")));
+    if (state.confirm===server) {
+      const who=affected.map((b)=>b.name).join("、") || "現在なし";
+      panel.child(small(name+(enabled?" をオフ":" をオン")+"にしますか？　対象　"+who))
+        .child(row().child(button("project-server-back","戻る",()=>{state.confirm=null;}))
+          .child(button("project-server-save","変更する",(c)=>{
+            if (d.mcp===state) fetch(c,{action:"switch",version,name,enabled:!enabled});
+          },"primary")));
+    }
   }
 }
 
-function draft(v, p, body) {
-  const d = v.projectDraft;
-  if (d?.root === p.root && d.revision === p.revision) return d;
-  body.child(button("reload-project", "設定が変更されました。読み直す", () => prepareProject(v)));
-  return null;
-}
-export function repositories(v, body, page) {
-  const root = v.inputs.project.value();
+export function repositories(v,body,page,root=v.inputs.project.value()) {
   if (!root) return;
-  const p = projectInfo(v, root),
-    d = draft(v, p, body);
+  const latest=projectInfo(v,root),d=draft(v,latest,body);
   if (!d) return;
-  function save(cx, members) {
-    members = members.map((m) => {
-      const n = p.members.indexOf(m);
-      return n < 0
-        ? m
-        : { ...m, defaultRemote: d.rows[n].remote.value().trim(), baseBranch: d.rows[n].base.value().trim() };
-    });
-    v.request(
-      cx,
-      "project.save",
-      {
-        root,
-        revision: p.revision,
-        name: d.name.value().trim(),
-        instructionsPath: d.instructions.value().trim(),
-        members,
-      },
-      (result) => {
-        v.data.projects = [
-          ...(v.data.projects || []).filter((x) => x.root !== root),
-          { ...result, tasks: p.tasks },
-        ];
-        prepareProject(v);
-      },
-    );
+  // While Undo is available a newer snapshot can contain different rows.
+  const p=d.revision===latest.revision ? latest : d.baseline;
+  if (d.conflicts.length) {
+    body.child(small("別の画面で同じ項目が変更されました。入力を確認してください。",theme().blocked));
+    for (const [i,conflict] of d.conflicts.entries()) {
+      const {label,state,removed,latest:value}=conflict;
+      const notice=card().child(small(label+(removed ? "（解除済み）" : "　保存済み　"+(value || "既定"))));
+      if (removed) notice.child(field(state));
+      const accept=()=>{d.conflicts=d.conflicts.filter((x)=>x!==conflict); v.error="";};
+      const actions=row().child(button("project-restore-"+i,removed ? "入力を破棄" : "保存済みに戻す",()=>{
+        if (!removed && state) state.set_value(value);
+        else if (!removed) d.color=value;
+        accept();
+      }));
+      if (!removed) actions.child(button("project-keep-"+i,"入力を残す",accept));
+      body.child(notice.child(actions));
+    }
   }
-  const add = (c, path) => save(c, [...p.members, { path }]);
-  const header = row(4)
-    .child(title("リポジトリとフォルダー"))
-    .child(small(String(p.members.length)))
-    .child(fill());
-  body.child(
-    header.child(
-      button(
-        "member-add",
-        "＋ 追加",
-        () => {
-          d.add = !d.add;
-        },
-        "raised",
-      ),
-    ),
-  );
+  const append=(c,paths)=>{
+    if (!current(v,d)) return;
+    const seen=new Set(p.members.map((m)=>m.path));
+    const additions=[];
+    for (const path of paths) {
+      if (!path || seen.has(path)) continue;
+      seen.add(path);
+      const linked=v.data.projects.find((x)=>x.root===path);
+      const name=linked?.name;
+      const collision=name && [...p.members,...additions].some((x)=>x.name?.toLowerCase()===name.toLowerCase());
+      additions.push({path,...(!collision && name && !/[\\/:*?"<>|]/.test(name) ? {name} : {})});
+    }
+    if (additions.length) save(v,c,d,[...p.members,...additions]);
+    else d.note="新しい追加先はありません。";
+  };
+  const header=row().child(title("リポジトリとフォルダー")).child(small(String(p.members.length))).child(fill());
+  body.child(header.child(button("member-add","＋ 追加",()=>{if (!v.busy) d.add=!d.add;},"raised")));
   body.child(small("次の作業で使う場所を選べます。作成済みの作業フォルダーは維持されます。"));
   if (d.add) {
-    const menu = card();
-    if (!v.host.machine)
-      menu.child(
-        button("member-disk", "ディスクからリポジトリまたはフォルダーを追加", (cx) => {
-          cx.spawn(async (c) => {
-            try {
-              const dir = await pickFolder({ prompt: "リポジトリまたはフォルダーを追加" });
-              if (dir && v.projectDraft === d) add(c, hostPath(dir, v.host));
-            } catch (e) {
-              v.error = String(e);
-            }
-            c.notify();
-          });
-        }),
-      );
-    menu.child(
-      button("member-existing", "既存のリポジトリをリンク  ›", () => {
-        d.existing = !d.existing;
-      }),
-    );
-    if (d.existing) {
-      const paths = allSources(v).filter((path) => !p.members.some((m) => m.path === path));
-      if (!paths.length) menu.child(small("ほかの登録済みリポジトリはありません。"));
-      paths.forEach((path, n) =>
-        menu.child(button("member-link-" + n, leaf(path), (cx) => add(cx, path)).tooltip(path)),
-      );
+    const menu=card();
+    if (!v.host.machine) {
+      menu.child(button("member-disk","ディスクからリポジトリまたはフォルダーを追加",(cx)=>{
+        const ticket=d.ticket={};
+        cx.spawn(async (c)=>{
+          try {
+            const dir=await pickFolder({prompt:"リポジトリまたはフォルダーを追加"});
+            if (dir && d.ticket===ticket && d.add && current(v,d)) append(c,[hostPath(dir,v.host)]);
+          } catch (e) {if (current(v,d)) v.error=String(e);}
+          c.notify();
+        });
+      }));
+      if (p.members[0].git===false) menu.child(button("member-scan","フォルダー内を検索",(cx)=>{
+        if (!current(v,d) || !profileOrigin(v)) return;
+        v.request(cx,"project.inspect",{root,...profileOrigin(v)},(r,c)=>{
+          if (!current(v,d) || !d.add || r.root!==root) return;
+          c.spawn(async (next)=>{await next.sleep(0);append(next,r.nested);next.notify();});
+        });
+      }));
     }
-    menu.child(
-      row(4)
-        .child(field(d.path).flex_1())
-        .child(button("member-by-path", "追加", (cx) => add(cx, d.path.value().trim()))),
-    );
+    menu.child(small("GitHub リポジトリを接続（未対応）"));
+    const paths=allSources(v).filter((path)=>!p.members.some((m)=>m.path===path));
+    if (paths.length) menu.child(button("member-existing","既存のリポジトリをリンク  ›",()=>{d.existing=!d.existing;}));
+    if (d.existing) paths.forEach((path,n)=>menu.child(
+      button("member-link-"+n,projectInfo(v,path).name,(cx)=>append(cx,[path])).tooltip(path)));
+    menu.child(row().child(field(d.path).flex_1())
+      .child(button("member-by-path","追加",(cx)=>append(cx,[d.path.value().trim()]))));
     body.child(menu);
   }
-  p.members.forEach((m, n) => {
-    const r = row(5)
-      .child(clip(m.name).font_semibold())
-      .child(small(m.git === false ? "フォルダー" : m.git ? "Git" : ""))
-      .child(fill());
-    if (n === 0) r.child(small("初期", theme().accent));
-    else
-      r.child(
-        button("unlink-" + n, "解除", (cx) =>
-          save(
-            cx,
-            p.members.filter((x) => x !== m),
-          ),
-        ).tooltip("このプロジェクトから外す"),
-      );
-    const el = card().gap(4).child(r).child(clip(m.path).tooltip(m.path));
-    if (m.git !== false)
-      el.child(
-        row(6)
-          .child(small("リモート"))
-          .child(field(d.rows[n].remote).flex_1())
-          .child(small("ベースブランチ"))
-          .child(field(d.rows[n].base).flex_1()),
-      );
-    body.child(el);
+  if (d.note) body.child(small(d.note));
+  if (d.saving) body.child(small("保存中…"));
+  else if (d.pending.size) body.child(row()
+    .child(button("retry-project","保存を再試行",(c)=>flushFields(v,d,c)))
+    .child(button("cancel-field","編集を取り消す",()=>{
+      for (const field of d.pending) {
+        const m=p.members.find((x)=>x.path===field.path);
+        field.state.set_value(field.key==="name" ? p.name : m?.[field.key]||"");
+      }
+      d.pending.clear(); d.afterSave=null; v.error="";
+    })));
+  const cards=col().id("project-cards").max_h(330).overflow_y_scrollbar();
+  p.members.forEach((m,n)=>{
+    const r=row(5).child(clip(m.name).font_semibold()).child(small(m.git===false?"フォルダー":m.git?"Git":"")).child(fill());
+    if (!n) r.child(small("初期",theme().accent));
+    else r.child(button("unlink-"+n,"解除",(cx)=>save(v,cx,d,p.members.filter((x)=>m.id ? x.id!==m.id : x.path!==m.path)))
+      .tooltip("このプロジェクトから外す"));
+    const el=card().gap(4).child(r).child(clip(m.path).tooltip(m.path));
+    if (m.git!==false) el.child(row(6).child(small("リモート")).child(field(d.rows[n].remote).flex_1())
+      .child(small("ベースブランチ")).child(field(d.rows[n].base).flex_1()));
+    cards.child(el);
   });
-  body
-    .child(form("プロジェクト名", d.name))
-    .child(form("指示ファイル（初期リポジトリ内の相対パス、任意）", d.instructions));
-  body.child(
-    row()
-      .child(button("save-project", "設定を保存", (cx) => save(cx, p.members)))
-      .child(fill())
-      .child(button("open-task", "ワークツリーを作成する", () => page(v, "task"), "primary")),
-  );
+  body.child(cards);
+  body.child(form("プロジェクト名",d.name)).child(form("指示ファイル（初期リポジトリ内の相対パス、任意）",d.instructions));
+  const colors=row(4).flex_wrap();
+  ["#3b82f6","#e06a8a","#54b594","#9c83dc","#dc8a49"].forEach((color,n)=>{
+    colors.child(button("badge-"+n,small(d.color===color?"◉":"●",color),()=>{d.color=color;}));
+  });
+  body.child(row().child(field(d.icon).flex_1()).child(button("clear-icon","リセット",()=>d.icon.set_value("")))).child(colors);
+  const actions=row().flex_wrap().child(button("save-project","設定を保存",(cx)=>save(v,cx,d,p.members,{},true),"primary"));
+  if (page) actions.child(button("open-task","ワークツリーを作成する",(c)=>{if (!leaveProject(v,c,()=>page(v,"task"))) page(v,"task");}));
+  body.child(actions);
+  if (p.revision) {
+    if (!d.conflicts.length) environment(v,body,d);
+    projectServers(v,body,d);
+    body.child(button("project-hidden",p.hiddenAt ? (d.undoHide===p.hiddenAt ? "元に戻す" : "候補に表示") : "候補から隠す",
+      (cx)=>save(v,cx,d,p.members,{hiddenAt:p.hiddenAt ? null : Date.now()})));
+    if (d.removing) {
+      body.child(small(v.host.name+" の登録だけを削除します。ファイルと作業場所（"+(p.taskCount ?? p.tasks?.length ?? 0)+" 件）は残ります。"));
+      body.child(row().child(button("project-cancel-remove","戻る",()=>{d.removing=false;}))
+        .child(button("project-confirm-remove","登録を削除",(cx)=>{
+          if (!current(v,d) || !profileOrigin(v) || d.environment?.pending || d.mcp?.pending || d.saving ||
+              d.revision!==latest.revision || d.id!==latest.id || d.conflicts.length) return;
+          v.request(cx,"project.remove",{root,expectedProject:p.id,revision:p.revision,expectedTaskCount:p.taskCount,...profileOrigin(v)},()=>{
+            if (!current(v,d)) return;
+            v.data.projects=v.data.projects.filter((x)=>x.root!==root);
+            v.projectDraft=null;
+            if (v.popup==="project-admission") v.projectAdmission.root="";
+            if (v.mode==="new" && v.inputs.project.value()===root) {
+              v.inputs.project.set_value(""); v.projectChoice=null;
+            }
+          });
+        },"warn")));
+    } else body.child(button("project-remove","プロジェクトを削除…",()=>{d.removing=true;},"warn"));
+  }
 }
 export function taskForm(v, body) {
   const root = v.inputs.project.value();
   if (!root) return;
-  const p = projectInfo(v, root),
-    d = draft(v, p, body);
-  if (!d) return;
+  const p=projectInfo(v,root), d=v.projectDraft;
+  if (!d || d.root!==root || d.id!==p.id || d.editor!==v.editorOrigin) {
+    body.child(small("登録が変更されました。プロジェクトを選び直してください。"));
+    return;
+  }
+  const base=(value)=>input("デフォルト",value);
+  const task=d.task ??= taskSelection(d.baseline,base);
+  const active=()=>sameEditor(v) && v.projectDraft===d && v.editorOrigin===d.editor &&
+    v.mode===d.mode && v.editorPage==="task" && v.inputs.project.value()===root && d.task===task;
+  const currentTask=()=>active() && matchesTaskSelection(task,projectInfo(v,root));
+  // Environment Undo may keep the settings draft alive across revisions.
+  // Neither stale controls nor a pending live-folder confirmation can submit it.
+  if (!matchesTaskSelection(task,p)) {
+    body.child(small("設定が変わりました。追加された Git は選択されません。"));
+    body.child(button("reload-task-members","作業先を選び直す",()=>{
+      if (!active()) return;
+      const latest=projectInfo(v,root);
+      if (latest.id!==d.id) return;
+      d.task=taskSelection(latest,base,task);
+      d.collapsed=false;
+    }));
+    return;
+  }
+  const {rows}=task;
   body.child(
     row(10)
       .child(col(4).flex_1().child(small("プロジェクト")).child(clip(p.name)))
       .child(col(4).flex_1().child(small("実行先")).child(clip(v.host.name))),
   );
   body.child(form("名前", d.branch));
-  const selected = d.rows.filter((r) => r.selected).length;
-  body.child(
-    button(
-      "task-members",
-      "リポジトリ　" + selected + " / " + p.members.length + (d.collapsed ? "  ›" : "  ⌄"),
-      () => {
-        d.collapsed = !d.collapsed;
-      },
-    ),
-  );
-  if (!d.collapsed)
-    p.members.forEach((m, n) => {
-      const state = d.rows[n];
-      const r = row(5).child(
-        button("task-select-" + n, (state.selected ? "☑ " : "☐ ") + m.name + (n ? "" : "　初期"), () => {
-          if (n) state.selected = !state.selected;
-        }),
-      );
-      if (state.selected && m.git !== false) r.child(field(state.base).flex_1());
+  const git=p.members.filter((m)=>m.git);
+  const count=p.members.filter((m,n)=>m.git && rows[n].selected).length;
+  const overrides=p.members.filter((m,n)=>m.git && rows[n].selected && rows[n].base.value().trim()!==(m.baseBranch||"")).length;
+  if (git.length && (p.members.length>1 || !count)) {
+    const label=git.length>1 ? "リポジトリ　"+count+" / "+git.length : "ベースブランチ　"+count;
+    body.child(button("task-members",label+(overrides ? "　変更 "+overrides : git.length===1 ? "　既定" : "")+(d.collapsed?" ›":" ⌄"),
+      ()=>{d.collapsed=!d.collapsed;}));
+    if (!d.collapsed) p.members.forEach((m,n)=>{
+      if (!m.git) return;
+      const state=rows[n];
+      const r=row(5).child(button("task-select-"+n,(state.selected?"☑ ":"☐ ")+m.name+(n?"":"　初期"),
+        ()=>{if (currentTask()) toggleRepository(p.members,rows,n);}));
+      if (state.selected) r.child(field(state.base).flex_1());
+      else r.child(small("対象外"));
       body.child(r);
-      if (m.git === false) body.child(small("元のフォルダーを直接編集します。"));
     });
+  }
+  if (p.members.some((m)=>m.git===false)) body.child(small("通常フォルダーの共有ファイルは元の場所に反映されます。"));
+  if (git.length && (!count || p.members[0].git && !rows[0].selected)) {
+    body.child(small(p.members[0].git ? "初期リポジトリを選んでください。" : "Git を1件以上選んでください。"));
+    return;
+  }
   body.child(small("Agent（任意）"));
   const agents = row(4).flex_wrap();
   for (const { agent, installed } of v.agentOptions || []) {
@@ -281,37 +437,39 @@ export function taskForm(v, body) {
       "make-task",
       "作成",
       (cx) => {
-        const members = p.members.flatMap((m, n) =>
-          d.rows[n].selected
-            ? [{ path: m.path, baseBranch: d.rows[n].base.value(), live: m.git === false }]
-            : [],
-        );
-        const run = (c) =>
-          v.request(
+        if (!currentTask() || !profileOrigin(v)) return;
+        const members=selectedMembers(p.members,rows);
+        const origin=profileOrigin(v);
+        const run = (c) => currentTask() &&
+          v.requestOpenChat(
             c,
             "project.task",
             {
               root,
               revision: p.revision,
+              expectedProject: p.id,
               branch: d.branch.value().trim(),
               previewLive: true,
+              ...origin,
               members,
               agent: d.agent,
               bot: v.profile.id,
             },
-            (r, a) => {
-              if (r.confirmLive) {
-                v.confirm = {
-                  message: "通常フォルダーへの変更は元の場所にも反映されます。作成しますか？\n" + r.path,
-                  save: (next) => {
-                    members.find((m) => m.path === r.path).live = true;
-                    run(next);
-                  },
-                };
-                return;
-              }
-              v.projectDraft = null;
-              v.select(a, r.chat);
+            {
+              onResult(r) {
+                if (!currentTask()) return;
+                if (r.confirmLive) {
+                  v.confirm = {
+                    message: "通常フォルダーへの変更は元の場所にも反映されます。作成しますか？\n" + r.path,
+                    save: (next) => {
+                      members.find((m) => m.path === r.path).live = true;
+                      run(next);
+                    },
+                  };
+                  return;
+                }
+                v.projectDraft = null;
+              },
             },
           );
         if (members.some((m) => m.live))
@@ -325,49 +483,97 @@ export function taskForm(v, body) {
     ),
   );
 }
+export function loadSkills(v, cx) {
+  v.inputs.projectSearch.set_value("");
+  const chosen = v.skillLinks || v.profile.skillProjects || [];
+  scanSkills(v, cx, skillSourcesForHost(v.data.projects || [], projectChoices(v), chosen));
+}
+
+const unavailable = {
+  missing: "プロジェクトが見つかりません", remote: "別のホスト", ssh: "SSH 接続先",
+  wsl: "WSL の状態を確認できません", drive: "ドライブに接続できません", unread: "読み取れません",
+};
+
+function skillGroup(v, panel, scan, source, name, index, unlink) {
+  const id = "skill-group-" + index;
+  if (!scan.rows.has(id)) scan.rows.set(id, { open: false, all: false });
+  const item = scan.rows.get(id);
+  const { shown, search, toggle, total } = skillRows(source, item.query?.value(), item.all);
+  const reason = unavailable[source.status];
+  const label = name + "　" + (reason || (total ? total + " 件" : "スキルなし"));
+  const head = row().child(button(id, clip(label), () => { item.open = !item.open; }).flex_1().tooltip(label));
+  if (unlink) head.child(button(id+"-unlink","解除",unlink));
+  panel.child(head);
+  if (!item.open) return;
+  const box = card();
+  if (search) {
+    if (!item.query) {
+      item.query = input("スキルを検索");
+      item.query.on("change", (_, cx) => cx.notify());
+    }
+    box.child(field(item.query));
+  }
+  if (!shown.length) box.child(small(reason || (total ? "一致するスキルはありません。" : "スキルはありません。")));
+  for (const skill of shown) {
+    box.child(row().child(clip(skill.name)).child(small(skill.label || "")));
+    box.child(small(skill.description || ""));
+  }
+  if (toggle) box.child(button(id+"-more", item.all ? "一部を表示" : "残り " + (total-5) + " 件を表示", () => {
+    item.all = !item.all;
+  }));
+  const path=skillFolder(source);
+  if (path) box.child(small(path));
+  panel.child(box);
+}
 export function skillSources(v, panel, profile) {
   const chosen = v.skillLinks || profile.skillProjects || [];
+  const scan = v.skillScan;
   const query = v.inputs.projectSearch;
-  const scan = (cx) => {
-    const paths = [...new Set([...chosen, ...allSources(v)])].slice(0, 100);
-    v.request(cx, "bots.skillProjects.scan", { botId: profile.id, repoIds: paths }, (r) => {
-      if (v.profile === profile) v.skillSources = r.projects;
-    });
-  };
-  const label = row()
-    .child(
-      button("skill-sources", "＋ プロジェクトをリンク", (cx) => {
-        if (v.skillSources) v.skillSources = null;
-        else {
-          query.set_value("");
-          scan(cx);
-        }
-      }),
-    )
-    .child(fill())
-    .child(button("skill-refresh", "↻", scan).tooltip("再読み込み"));
-  panel.child(label);
-  if (v.skillSources) {
-    const box = card().child(field(query));
-    const q = query.value().trim().toLowerCase();
-    for (const [n, m] of v.skillSources.entries()) {
-      const key = m.repoId,
-        active = chosen.includes(key);
-      if (!(m.name + " " + key).toLowerCase().includes(q)) continue;
-      const text =
-        (active ? "☑ " : "☐ ") +
-        m.name +
-        "　" +
-        (m.status === "missing" ? "接続できません" : m.skills.length + " 件");
-      box.child(
-        button("skill-source-" + n, text, (c) => {
-          if (!active && m.status === "missing") return;
-          v.skillLinks = active ? chosen.filter((s) => s !== key) : [...chosen, key];
-          changeControl(v, c, { skillProjects: v.skillLinks });
-        }).tooltip(key),
-      );
-    }
-    panel.child(box);
+  if (!scan || scan.profile !== profile || scan.agent !== v.agent) {
+    panel.child(small("読み込み中…").id("skills-loading").on_size_change((_, cx) => loadSkills(v, cx)));
+    return;
   }
-  for (const path of chosen) panel.child(clip("✓  " + leaf(path)).tooltip(path));
+  const save = (c, source) => {
+    if (v.profile !== profile || !sameEditor(v) || v.skillScan !== scan || v.editorPage !== "skills") return;
+    const {next} = skillSelection(source, v.skillLinks || profile.skillProjects || [], v.host.machine);
+    if (!next) return;
+    v.skillLinks = next;
+    changeControl(v, c, { skillProjects: next });
+  };
+  if (scan.own === undefined) panel.child(small("自身のスキルを読み込み中…"));
+  else if (scan.own) skillGroup(v, panel, scan, scan.own, profile.name + " 自身のスキル", "own");
+  if (scan.error) panel.child(small(scan.error, theme().blocked));
+  if (!scan.projects) panel.child(small("プロジェクトを読み込み中…"));
+  else {
+    const seen = new Set();
+    for (const key of chosen) {
+      const source = scan.projects.find((s) => s.repoId === key || s.repoIds?.includes(key))
+        || {repoId:key,name:leaf(key),status:"missing"};
+      if (seen.has(source)) continue;
+      seen.add(source);
+      skillGroup(v,panel,scan,source,source.name,source.repoId,(cx)=>save(cx,source));
+    }
+  }
+  panel.child(row().child(button("skill-sources", "＋ プロジェクトをリンク", () => {
+    scan.picking = !scan.picking;
+    query.set_value("");
+    if (scan.picking) query.focus();
+    else query.blur();
+  })).child(fill()).child(small(chosen.length+" / 20"))
+    .child(button("skill-refresh","↻",(cx)=>loadSkills(v,cx)).tooltip("再読み込み")));
+  if (!scan.picking) return;
+  const box = card().child(field(query));
+  const q = query.value().trim().toLowerCase();
+  let count = 0;
+  for (const [n,m] of (scan.projects || []).entries()) {
+    if (![m.name,m.repoId,m.folder,...(m.repoIds || [])].join(" ").toLowerCase().includes(q)) continue;
+    count++;
+    const { active, next } = skillSelection(m, chosen, v.host.machine);
+    const description = unavailable[m.status] || (m.skills.length ? m.skills.length+" 件" : "スキルなし");
+    const text = (active ? "☑ " : "☐ ")+m.name+"　"+description+(!next ? "　選択不可" : "");
+    box.child(button("skill-source-"+n,text,(c)=>save(c,m)).tooltip(m.repoId));
+  }
+  if (!count) box.child(small(!scan.projects ? "読み込み中…" : !scan.projects.length ?
+    "候補がありません。" : "検索に一致するプロジェクトはありません。"));
+  panel.child(box);
 }

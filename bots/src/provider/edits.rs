@@ -90,6 +90,19 @@ impl Edits {
     pub fn any(&self) -> bool {
         !self.paths.is_empty()
     }
+    pub(crate) fn memory_notes(&self,home:&Path)->Vec<String> {
+        let dir=home.join("memory");
+        if dir.is_symlink() {return vec![];}
+        let dir=path_key(&dir);
+        let mut notes:Vec<_>=self.paths.iter()
+            .filter(|path|path.parent()==Some(dir.as_path()))
+            .filter_map(|path|path.file_name()?.to_str())
+            .filter(|name|name.ends_with(".md") && !name.chars().any(char::is_control))
+            .map(|name|memorylog::snapshot(name).to_owned()).collect();
+        notes.sort_unstable();
+        notes.truncate(64);
+        notes
+    }
     pub fn contains(&self, path: &Path) -> bool {
         self.paths.contains(&path_key(path))
     }

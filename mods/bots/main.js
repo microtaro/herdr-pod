@@ -1,5 +1,34 @@
-import { withReply, audienceForDraft } from "./reply.js";
+import { denial, ownerScope } from "./restart.js";
+import { watchOffers } from "./offer-card.js";
+import { route as offerRoute, valid as offerValid, transferOffer, saveOffer } from "./offer-state.js";
+import { afterComposition, composing } from "./compose-edit.js";
+import { goalError, goalObjective } from "./chat-goal.js";
+import { initReader, watchReader, closeReader, receiveRows, readerKey, openFind } from "./transcript-reader.js";
+import { refreshQueueFocus } from "./queue-view.js";
+import { closeEdit, finishQueue, beginSubmission, queueAgent, queueFor } from "./queue-model.js";
+import { changeCompose, newCompose, publishDraft, watchComposer, nativeSubmit, bindComposer, cancelQueue } from "./composer-input.js";
+import { references, bytes, primary, selection } from "./compose-model.js";
+import { attachmentReason } from "./compose-files.js";
+import { wireTime, timeKey } from "./automation-time.js";
+import { historyKey, refreshHistory } from "./automation-history.js";
+import { armSchedule, runScheduled } from "./automation-clock.js";
+import { appendHere, refreshCard, stillHere } from "./automation-actions.js";
+import { folderColor } from "./folders.js";
+import { taskView, openTask } from "./start-task-view.js";
+import { admissionDialog } from "./project-admission.js";
+import { leaveProject } from "./projects.js";
+import { transferDialog, resumeTransfer } from "./project-transfer.js";
+import { environmentKey } from "./project-environment.js";
+import { canCreate, createProfile, creationFields, cycleFace, discoverImports, enteredHome, importNameChanged, openTemplates, paletteTemplate, profileOrigin,
+  sameEditor, sourceName, templateKey, unsentBotDraft } from "./profile.js";
+import { changeControl, finishName, flushPicture, queuePicture } from "./setting-changes.js";
+import { prepareImport } from "./editor-files.js";
+import { withReply, audienceForDraft, groupPostFields, addressedQuestion } from "./reply.js";
+import { cancelConfirmation, confirmationKey } from "./confirmation.js";
 import { ChatDrafts, draftKey } from "./chat-draft.js";
+import { composerReceivesText, individualSendOrigin, sideQuestion, submitChatDraft } from "./transcript-actions.js";
+import { openedRange, remember as saveOpenItem, remembered, panelKey, itemRows, visibleItems } from "./item-list.js";
+import { resetItems, openItem } from "./item-actions.js";
 import { openComment, submitComment } from "./item-comment.js";
 import { appearanceStep, chatActions, chatShortcuts } from "./chat-appearance.js";
 import { resizeChat } from "./appearance-menu.js";
@@ -11,16 +40,22 @@ import {
   mentionChanged,
   mentionKeyUp,
 } from "./group-mentions.js";
-import { notifications, lanNotice, lanContact } from "./notifications.js";
+import { notifications, lanNotice, lanContact, questionTarget } from "./notifications.js";
 import { openLan } from "./lan.js";
-import { renameFolderPin, pinState } from "./pins.js";
 import { automations } from "./automations.js";
 import { endSchedule, commitSchedule } from "./automation-editor.js";
 import { rightFrame } from "./panel-tabs.js";
+import { chatTabKey, chatTabCommand } from "./chat-tabs.js";
+import { clearChatSearch, panelClosed, chatScope, replacementHome, orderedTabs } from "./chat-list.js";
 import { configuredHosts } from "./fleet.js";
-import { refreshMachines } from "./servers.js";
-import { remoteKey } from "./remote-members.js";
+import { loadHostChoices, hostPinned, refreshOnReturn } from "./host-creation.js";
+import { distroChanged } from "./server-admission.js";
+import { refreshMachines, receiveServer } from "./servers.js";
+import { groupAvailable, groupOrigin, groupWindowScope, reconcileRegisteredGroupPicks, remoteKey } from "./remote-members.js";
 import { groupDialog, groupKey, groupMembers } from "./groups.js";
+import { discardGroupImages, postGroupImages, groupImageProblem, confirmGroupOpen, retryGroupOpen } from "./group-write.js";
+import { finishThreadRename } from "./thread-tabs.js";
+import { groupHomeChat } from "./group-pick.js";
 import { View } from "gpui-kit";
 import { h_flex, InputState, TextareaState, ScrollHandle } from "gpui-base";
 import {
@@ -45,29 +80,51 @@ import {
 import { kept, remember } from "./fleet.js";
 import { executionHosts, openRuntime } from "./host.js";
 import { WorkerSubscriptions } from "./rpc.js";
-import { colors, faces, nonce, groupMessageId, GroupTranscripts } from "./model.js";
+import { colors, faces, nonce, groupMessageId, GroupTranscripts, readBoundGroupReplies, groupTranscriptPage,
+  joinGroupTranscript, warningText, watchRequests, sameMailView, showConversationPanel, syncPostFocus } from "./model.js";
 import { col, row, fill, small, button, theme } from "./ui.js";
-import { editor, editorLayer, editorChanges, editorGuard, editorShortcut, startEditor, closeEditor } from "./editor.js";
+import { editor, editorLayer, editorChanges, editorGuard, editorShortcut, startEditor, closeEditor, openTidyReview } from "./editor.js";
 import { page, popup, modal } from "./editor-parts.js";
 import { closeModels, modelPopup, discover } from "./model-picker.js";
 import { permissionRows } from "./launch-options.js";
-import { menu, windowBar } from "./selection.js";
-import { sidebar, embedded } from "./sidebar.js";
-import { receiveNew, newMenu } from "./sidebar-menu.js";
-import { hiddenHosts, initOptions, windowChats } from "./sidebar-options.js";
+import { updateFolderPins, menu, windowBar } from "./selection.js";
+import { sidebar, embedded, receiveSidebarEffects, sidebarCommand, sidebarFrontKey, sidebarIntent, sidebarOpenEffect, sidebarOpened } from "./sidebar.js";
+import { SidebarPicker } from "./sidebar-picker.js";
+import { pendingWindowChat, revealWindowState, windowChatScope, windowCreatedChat, windowOriginMatches, windowViewAvailable } from "./sidebar-reveal.js";
+import { openNewMenu, receiveNew, newMenu } from "./sidebar-menu.js";
+import { hiddenHosts, initOptions } from "./sidebar-options.js";
 import { inbox, conversation, newChat, lastIndex, revealPost } from "./conversation.js";
-import { answerRevision } from "./room-timeline.js";
+import { answerRevision, displayedAnswers } from "./room-timeline.js";
+import { GroupAnswers, GroupTurnDetails, groupTurnScope } from "./group-turn-state.js";
 import { work } from "./work.js";
-import { github, openGitHub, refreshInbox } from "./github.js";
+import { searchPeople } from "./ask-people.js";
+import { github, openGitHub, refreshInbox, resumeGitHub, githubPill } from "./github.js";
 import { connectors, openConnectors } from "./connectors.js";
 import { modSettings, loadSettings } from "./bot-settings.js";
 import { migrateDisplay } from "./display.js";
 import { records } from "./records.js";
-import { loadDocument, renderDocument, watchNotes } from "./note-tab.js";
-import { submitFact } from "./editor-memory.js";
+import { loadDocument, renderDocument, watchNotes, saveSoul, noteChanged, leaveNotes } from "./note-tab.js";
+import { submitFact, memoryEscape } from "./editor-memory.js";
+import { noteAction, saveFocus, saveOnClose } from "./note-edits.js";
+import {
+  acknowledgeSidebarWindow, botDestination, setSidebarChatFold, sidebarFloatTarget, sidebarFoldEntries,
+  sidebarFrontChat, sidebarHeldChat, sidebarKey, sidebarParentDestination, sidebarRequestCurrent,
+  sidebarScope, sidebarVisitAllowed, sidebarVisitKey, sidebarWindowProbe, sidebarWindowProbeCurrent,
+  sidebarWindowsInProbe, windowDestinations,
+} from "./sidebar-nav.js";
+
+const sidebarFloat = "bots.sidebarFloat";
+const sidebarHeld = "bots.sidebarHeld";
+const sidebarChatFolds = "bots.sidebarChatFolds";
 
 export default class Bots extends View {
   init(_, cx) {
+    if (props()?.sidebarPicker) {
+      this.sidebarPicker = new SidebarPicker(props().sidebarPicker, props().overlay, cx);
+      return;
+    }
+    this.sidebarOwner = nonce();
+    this.pane = props()?.pane;
     migrateDisplay(cx);
     const all = executionHosts();
     const fixed = props()?.host;
@@ -81,11 +138,15 @@ export default class Bots extends View {
     if (!checking() && !props()?.rail && !props()?.nav && (!this.settings || props()?.shortcut === "room"))
       cx.bind_keys([{ keystroke: "tab", action: "pod_accept_group_name", context: "PodGroupName" }]);
     if (!props()?.rail && !props()?.nav && !this.settings && !props()?.document) {
-      cx.bind_keys(chatShortcuts.map(([keystroke, action]) => ({ keystroke, action, context: "PodChat" })));
+      if (!checking()) bindComposer(cx);
+      cx.bind_keys(chatShortcuts.map(([chord, action]) => ({
+        keystroke:window()?.platform==="macos"?chord.replace("ctrl-","cmd-"):chord, action, context:"PodChat"
+      })));
     }
     if (this.settings) {
       this.folded = new Set();
-      this.serverMenu = !!props()?.addServer;
+      this.selectMachine = props()?.selectMachine;
+      this.serverMenu = !!props()?.addServer && !this.selectMachine;
       this.shortcut = props()?.shortcut;
       this.shortcutId = props()?.botId;
       this.lanContact = props()?.lanContact;
@@ -101,9 +162,48 @@ export default class Bots extends View {
     for (const p of this.panels) p.init(cx);
     const local = this.panels.find((p) => p.host.primary);
     if (local && !checking() && !props()?.nav && !props()?.document && !this.settings) {
-      cx.spawn(async () => {
+      cx.spawn(async (c) => {
         while (!local.closed) {
-          const peer = lanContact(await nextCommand());
+          const command = await nextCommand();
+          if (command === "find-chat" && !local.closed && this.pane && focused()?.pane===this.pane &&
+              this.active?.ready && !this.active.rail && !this.active.confirm && !this.active.room &&
+              this.active.mode==="home" && this.active.groupTranscriptVisible()) {
+            openFind(this.active,c);
+            continue;
+          }
+          if (command === "start-task" && !local.closed && !this.active?.rail && this.pane &&
+              focused()?.pane === this.pane && this.active?.ready && this.active.mode === "home" &&
+              !this.active.confirm && !this.active.tabs && this.active.data.features?.bots !== false) {
+            this.active.switchChat(c, () => openTask(this.active));
+            c.notify();
+            continue;
+          }
+          if (!local.closed && !this.active?.rail && this.pane && focused()?.pane === this.pane &&
+              chatTabCommand(this.active, command, c)) continue;
+          if (!local.closed && command.startsWith("sidebar-")) sidebarCommand(this.active, command, c);
+          if (command.startsWith("template-")) {
+            const v = this.active, templateId = paletteTemplate(command);
+            if (!templateId || !v || v.closed || v.offline || !v.ready || v.tabs || v.confirm ||
+                v.data.features?.bots === false || !profileOrigin(v) ||
+                !v.rail && (embedded() || focused()?.pane !== this.pane)) continue;
+            if (v.rail) v.openPanel("templates", null, 0, null, null, templateId);
+            else v.switchChat(c, (ctx) => v.createFrom("templates", ctx, templateId));
+            c.notify();
+            continue;
+          }
+          if (!local.closed && command.startsWith("question-") && !this.settings && !this.active?.tabs) {
+            const targets=this.panels.filter(v=>!v.closed && v.ready && !v.offline && profileOrigin(v) &&
+              questionTarget(v.data,command,v.host.key,shared("bots.questionRoutes")||{}));
+            if (targets.length!==1) continue;
+            const v=targets[0], {chat}=questionTarget(v.data,command,v.host.key,shared("bots.questionRoutes")||{});
+            const prev=shared("bots.questionOpen");
+            if (prev?.command===command && Date.now()-prev.at<500) continue;
+            setShared("bots.questionOpen",{command,at:Date.now()});
+            v.openPanel("home",chat.id,0,null,null,null,null,command);
+            c.notify();
+            continue;
+          }
+          const peer = lanContact(command);
           if (peer && !local.closed) {
             // If both a tab and the sidebar receive the command, open one dialog.
             const key = local.key("lanOpen");
@@ -119,6 +219,7 @@ export default class Bots extends View {
   syncServers(rows, cx) {
     if (this.fixed || !Array.isArray(rows)) return;
     const previous = this.panels;
+    const previousHostBindings = previous.map((panel) => ({ ...panel.host }));
     const added = [];
     this.panels = configuredHosts(this.defaults, rows).map((host) => {
       const found = previous.find((p) => p.host.key === host.key);
@@ -131,7 +232,11 @@ export default class Bots extends View {
       added.push(panel);
       return panel;
     });
-    for (const old of previous) if (!this.panels.includes(old)) old.close();
+    for (const old of previous) {
+      if (!this.panels.includes(old)) old.close();
+      else if (old.mode === "room" && old.groupPickOrigins)
+        old.members = reconcileRegisteredGroupPicks(old.members, old.groupPickOrigins, previousHostBindings, rows);
+    }
     const requested = this.panels.find((p) => p.host.key === this.waitingHost);
     this.waitingHost = null;
     if (requested || !this.panels.includes(this.active)) this.active = requested || this.panels[0];
@@ -141,11 +246,18 @@ export default class Bots extends View {
     this.waitingHost = null;
     const prev = this.active;
     if (prev !== panel) {
+      if (prev.editQueue) closeEdit(prev,true);
+      prev.drafts?.flush();
+      prev.groupEarlier = null;
+      prev.groupTurns.cancelPending();
       prev.workerUpdates?.close();
       prev.workerUpdates = null;
       panel.width = prev.width;
       panel.height = prev.height;
       panel.inputs.find.set_value(prev.inputs.find.value());
+      panel.findOpen = prev.findOpen;
+      panel.botsFolded = prev.botsFolded;
+      panel.projectsFolded = prev.projectsFolded;
       this.active = panel;
       localStorage.setItem("activeHost", panel.host.key);
       if (panel.dock) panel.watchWorkers(cx);
@@ -153,6 +265,8 @@ export default class Bots extends View {
   }
   activate(panel, cx, id = null) {
     if (!panel || panel.offline || !panel.ready) return;
+    if (this.active.roomSaving || this.active.bindingGroup) return;
+    this.active.cancelSidebarOpen();
     this.switchHost(panel, cx);
     if (!this.fixed && !this.settings && !panel.rail && !panel.tabs && embedded()) {
       setShared("bots.railHost", { key: panel.host.key, change: nonce() });
@@ -165,11 +279,22 @@ export default class Bots extends View {
     cx.notify();
   }
   async close() {
+    if (this.sidebarPicker) return this.sidebarPicker.close();
+    this.chatTabsSignature = null;
+    const visible = { ...shared("bots.visibleChatTabs") };
+    delete visible[this.sidebarOwner];
+    setShared("bots.visibleChatTabs",visible);
+    if (this.pane && shared(sidebarFrontKey(this.pane))?.owner === this.sidebarOwner)
+      setShared(sidebarFrontKey(this.pane), null);
     const draft = this.panels.some((p) => p.drafts?.key || p.comments?.key);
+    await Promise.all(this.panels.filter((p) => p.mode === "edit")
+      .map((p) => saveOnClose(p, noteChanged).catch(() => {})));
+    await Promise.all(this.panels.map(finishQueue));
     for (const p of this.panels) p.close();
     if (draft) await localStorage.flush();
   }
   render(cx) {
+    if (this.sidebarPicker) return this.sidebarPicker.render();
     if (!checking() && !this.fixed && this.panels[0]?.ready) {
       const key = JSON.stringify(machines().map((m) => m.name).filter(Boolean).sort());
       if (this.machineNames !== key && !this.refreshing && !this.savingServer) {
@@ -178,6 +303,14 @@ export default class Bots extends View {
       }
     }
     if (!this.active) return small("このウィンドウのホストは設定から外れました。");
+    const requiredHost = props()?.requiredHost;
+    if (requiredHost && this.active.host.key !== requiredHost)
+      return small(this.waitingHost ? "実行先に接続しています。" : "このウィンドウのホストは設定から外れました。");
+    const origin = props()?.origin;
+    if (origin && this.active.ready &&
+        (origin.expectedEnvironment && origin.expectedEnvironment !== this.active.data.environmentId ||
+         origin.expectedRoot && origin.expectedRoot !== this.active.data.root))
+      return small("保存先が変更されました。もう一度開いてください。");
     // The sidebar has its own view. Follow an explicit choice once, without
     // opening a tab or replacing a deliberately hidden host on the next repaint.
     if (this.active.rail && !this.fixed) {
@@ -187,13 +320,53 @@ export default class Bots extends View {
         if (panel?.ready || !panel || panel.offline) {
           this.railChange = request.change;
           if (panel?.ready && panel !== this.active && !panel.offline && !hiddenHosts(this.active).has(request.key)) {
+            panel.inputs.find.set_value(this.active.inputs.find.value());
+            panel.findOpen = this.active.findOpen;
+            panel.botsFolded = this.active.botsFolded;
             this.active = panel;
           }
         }
       }
     }
     if (this.settings) return this.active.mode === "settings" ? modSettings(this) : this.active.render(cx);
-    return this.active.render(cx);
+    if (this.pane && !this.active.rail && !this.active.nav && !this.active.document && !checking()) {
+      const key = sidebarFrontKey(this.pane);
+      const pane = panes().find((entry) => entry.pane === this.pane);
+      const focus = focused();
+      if (pane && pane.tab === focus?.tab) {
+        const next = { owner: this.sidebarOwner, tab: pane.tab, space: focus.space, chat: this.active.sidebarFront() };
+        const signature = JSON.stringify(next);
+        if (signature !== this.sidebarFrontSignature) {
+          this.sidebarFrontSignature = signature;
+          cx.spawn(async (c) => {
+            await c.sleep(0);
+            if (!this.active?.closed && this.sidebarFrontSignature === signature && focused()?.tab === next.tab)
+              setShared(key, next);
+          });
+        }
+      }
+    }
+    if (this.sidebarList) this.sidebarList.viewport = null;
+    const panel = this.active;
+    if (!checking() && !panel.rail && !panel.nav && !panel.document) {
+      const scope = panel.mode === "home" && !panel.offline && chatScope(panel);
+      const record = scope ? { scope, tabs:orderedTabs(panel).map((t) => t.id) } : null;
+      const signature = JSON.stringify(record);
+      if (this.chatTabsSignature !== signature) {
+        this.chatTabsSignature = signature;
+        cx.spawn(async (c) => {
+          await c.sleep(0);
+          if (this.chatTabsSignature !== signature || panel.closed) return;
+          const windows = { ...shared("bots.visibleChatTabs") };
+          if (record) windows[this.sidebarOwner] = record;
+          else delete windows[this.sidebarOwner];
+          setShared("bots.visibleChatTabs",windows);
+        });
+      }
+    }
+    const content = this.active.render(cx);
+    if (!this.active.document) receiveSidebarEffects(this.active, cx);
+    return content;
   }
 }
 
@@ -203,8 +376,17 @@ class Panel {
   constructor(fleet, host) {
     this.fleet = fleet;
     this.host = host;
-    this.cacheKey = "roster:" + host.key;
-    this.savedRows = kept(localStorage.getItem(this.cacheKey));
+    this.cacheKey = this.key("sidebarRoster");
+    this.savedRows = kept(localStorage.getItem("roster:" + host.key));
+    this.savedEnvironment = host.environmentId;
+    this.readSidebarRoster();
+  }
+  readSidebarRoster() {
+    const saved = shared(this.cacheKey);
+    if (saved && (!this.host.environmentId || saved.environmentId === this.host.environmentId)) {
+      this.savedRows = kept(saved.rows);
+      this.savedEnvironment = saved.environmentId;
+    }
   }
   get active() {
     return this.fleet.active === this;
@@ -220,14 +402,34 @@ class Panel {
       return;
     }
     this.tabs = props()?.tabs;
+    this.sideFocus = this.tabs ? props()?.sideFocus : null;
+    this.groupOpenOrigin = this.tabs ? props()?.groupOpenOrigin : null;
     if (this.tabs && !checking()) {
       this.windowKey = nonce();
-      windowChats(this, true);
+      this.windowOrigin = props()?.origin || this.groupOpenOrigin?.origin || this.legacyWindowOrigin(props()?.binding);
     }
     this.rail = !!props()?.rail;
     this.editorFocus = cx.focus_handle();
+    this.connectorBackFocus = cx.focus_handle();
+    this.connectorRowFocus = cx.focus_handle();
+    this.confirmFocus = cx.focus_handle();
+    this.scheduleFocus = cx.focus_handle();
+    this.jobRowFocus = Array.from({length:8},()=>cx.focus_handle());
+    this.scheduleScroll = ScrollHandle.new();
+    this.workerDockFocus = cx.focus_handle();
+    this.replySourceFocus = cx.focus_handle();
     this.postFocus = new Map();
     this.snoozeFocus = cx.focus_handle();
+    this.itemListFocus = cx.focus_handle();
+    this.itemSearchFocus = cx.focus_handle();
+    this.itemScroll = ScrollHandle.new();
+    this.itemDetailScroll=ScrollHandle.new();
+    this.itemFilters = new Map();
+    this.itemMemory = new Map();
+    this.itemSkipped = new Set();
+    this.itemPosts = new Map();
+    this.questionFocus = new Map();
+    resetItems(this);
     this.healthFocus = cx.focus_handle();
     this.width = 1100;
     this.height = 720;
@@ -241,15 +443,31 @@ class Panel {
     this.deps = [];
     this.fold = Object.create(null);
     this.foldBots = Object.create(null);
+    this.sidebarLine = new Map();
+    this.sidebarFoldChanges = new Map();
+    this.sidebarFoldAllChange = 0;
+    this.sidebarOlder = new Map();
+    this.sidebarPages = new Map();
+    this.sidebarHolds = new Map();
+    this.sidebarChatFocus = new Map();
+    this.sidebarTreeFocus = cx.focus_handle();
+    this.sidebarFindFocus = cx.focus_handle();
     initOptions(this);
     this.foldItems = Object.create(null);
     this.openedItemGroups = new Set();
     this.members = [];
     this.answers = {};
     this.prompts = {};
+    this.groupTurns = new GroupTurnDetails();
+    this.groupAnswers = new GroupAnswers();
     this.alternatives = new Map();
     const warnDraft = (message) => { this.error = message; };
-    this.drafts = new ChatDrafts(localStorage, warnDraft);
+    this.drafts = new ChatDrafts(localStorage, warnDraft, publishDraft);
+    initReader(this,cx);
+    this.confirmCancelFocus=cx.focus_handle();
+    this.composeFocus = cx.focus_handle();
+    this.composerModelFocus = cx.focus_handle();
+    this.attachmentFocus = Array.from({length:20}, () => cx.focus_handle());
     this.comments = new ChatDrafts(localStorage, warnDraft);
     this.transcripts = new GroupTranscripts();
     /** @type {Record<string, import("gpui-base").InputState | import("gpui-base").TextareaState>} */
@@ -260,13 +478,32 @@ class Panel {
     this.mentionScroll = ScrollHandle.new();
     this.modelScroll = ScrollHandle.new();
     this.tabSearchScroll = ScrollHandle.new();
+    this.chatTreeScroll = ScrollHandle.new();
+    this.chatHitScroll = ScrollHandle.new();
+    this.panelSettingsFocus = cx.focus_handle();
+    this.agentListFocus = cx.focus_handle();
     this.navScroll = ScrollHandle.new();
+    this.projectScroll = ScrollHandle.new();
+    this.faceScroll = ScrollHandle.new();
     this.settingsScroll = ScrollHandle.new();
+    this.tidyDone = cx.focus_handle();
+    this.templateScroll = ScrollHandle.new();
+    this.profilePermissionFocus = cx.focus_handle();
+    this.profileRows = new Map(["agent","permission","host","role","memory","people","skills","tools","sharing"]
+      .map((key) => [key, cx.focus_handle()]));
+    this.skipAgentConfirm = (skip) => {
+      if (skip !== undefined) localStorage.setItem(this.key("skipAgentConfirm"), skip ? "1" : "0");
+      return localStorage.getItem(this.key("skipAgentConfirm")) === "1";
+    };
+    this.skipAccessConfirm = () => localStorage.getItem(this.key("skipAccessConfirm")) === "1";
     this.pageScroll = ScrollHandle.new();
     this.data = { bots: [], chats: [], items: [], questions: [], jobs: [], rooms: [] };
     const labels = {
       name: "名前",
       role: "このボットの役割と実行内容",
+      watches: "監視対象",
+      does: "担当すること",
+      reports: "報告先",
       memory: "共有する長期記憶",
       model: "モデル ID を手入力",
       composerModel: "モデル ID",
@@ -278,6 +515,7 @@ class Panel {
       customPath: "絶対パス",
       hex: "#b3dbf4",
       newFact: "＋ 新しく覚えておくこと…",
+      editMemory: "覚えておくこと",
       lookFocus: "確認したいこと（任意）",
       tidyAt: "03:00",
       chatSearch: "チャットとワーカーを検索",
@@ -287,7 +525,7 @@ class Panel {
       folder: "一覧のフォルダー名",
       project: "プロジェクトの絶対パス（任意）",
       template: "テンプレートを検索",
-      message: "何でも聞いてください",
+      message: "何でも聞いてください（@ または /）",
       groupMessage: "グループに送信、@ でメンション",
       peerAnswer: "Worker への回答",
       title: "名前",
@@ -299,12 +537,16 @@ class Panel {
       serverSession: "既定のセッション",
       serverCli: "接続先での herdr-bots のパス",
       task: "仕事の名前",
+      taskText: "最初のメッセージを入力…",
+      taskQuery: "ボットとグループを検索…",
       goal: "完了の条件",
       filter: "仕事を検索",
       folderName: "フォルダー名",
-      folderMarker: "1〜3 文字",
+      folderMarker: "1〜2 文字",
+      folderColor: "#RRGGBB",
       folderSearch: "ボットとグループチャットを検索",
       source: "取り込み元の絶対パス",
+      oldReply: "移行元のボットの返信（任意）",
       sharePurpose: "このボットの用途（200文字まで）",
       shareNote: "受け取る人への使い方（任意）",
       find: "検索",
@@ -315,6 +557,7 @@ class Panel {
       jobSearch: "オートメーションを検索",
       jobTarget: "ボットとプロジェクトを検索…",
       jobModel: "モデル ID",
+      jobPlace: "送信先",
       jobCheck: "コマンド",
       jobTimeout: "60",
       jobBranch: "ブランチ名",
@@ -322,6 +565,8 @@ class Panel {
       job: "オートメーションの名前",
       prompt: "依頼内容",
       at: "09:00",
+      jobHour: "時",
+      jobMinute: "分",
       idle: "30",
       tools: "MCP サーバーの設定（JSON）",
       timezone: "実行環境の時刻を使用",
@@ -336,6 +581,7 @@ class Panel {
       chatModel: "モデル ID を手入力",
       takeover: "引き継ぐ内容",
       rename: "新しい会話名",
+      threadName: "新しい会話名",
       personal: "自分の仕事を追加",
       fact: "記憶を1行で入力",
       focus: "探したい仕事や重視すること",
@@ -343,7 +589,8 @@ class Panel {
       toolName: "接続名",
       toolSource: "コマンドまたは環境変数名",
       toolConfig: "値を入力",
-      connectorSearch: "連携先を検索",
+      connectorSearch: "アプリを検索",
+      connectorHost: "gitlab.com",
       ghRepo: "owner/repo",
       ghTaskRepo: "owner/repo",
       ghProject: "owner/projects/番号",
@@ -351,6 +598,7 @@ class Panel {
       ghUser: "GitHub のユーザー名",
       ghHandle: "呼び名（例 mina）",
       ghLink: "https://github.com/owner/repo/issues/123",
+      ghBotQuery: "ホスト・ボット名で検索",
       ghNote: "ボットへのメモ（任意）",
       ghReply: "GitHub に投稿する返信",
       linkName: "資料名",
@@ -367,8 +615,11 @@ class Panel {
       const type = [
         "role",
         "memory",
+        "editMemory",
+        "oldReply",
         "message",
         "groupMessage",
+        "taskText",
         "lanBody",
         "lanPrompt",
         "goal",
@@ -390,13 +641,17 @@ class Panel {
       const input = type.new({ placeholder, value: k === "at" ? "09:00" : "" });
       if (
         [
+          "source",
+          "oldReply",
           "folderName",
           "folderMarker",
           "folderSearch",
+          "taskQuery",
+          "taskText",
           "template",
           "find",
           "filter",
-          "jobSearch",
+          "jobSearch", "job", "prompt", "at", "timezone", "jobPlace", "jobCheck", "jobTimeout", "jobArgs", "jobBranch",
           "jobTarget",
           "jobModel",
           "model",
@@ -405,6 +660,8 @@ class Panel {
           "connectorSearch",
           "ghQuery",
           "ghHandle",
+          "serverTarget",
+          "serverDistro",
           "chatSearch",
           "fileSearch",
           "projectSearch",
@@ -414,8 +671,12 @@ class Panel {
           "title",
           "name",
           "role",
+          "watches",
+          "does",
+          "reports",
           "memory",
           "newFact",
+          "editMemory",
           "idle",
           "lookFocus",
           "tidyAt",
@@ -423,13 +684,96 @@ class Panel {
           "project",
         ].includes(k)
       )
-        input.on("change", (_, c) => c.notify());
-      if (k === "groupSearch") input.on("focus", () => { this.groupFilterUsed = true; });
-      if (k === "newFact")
-        input.on("submit", (event, c) => {
-          if (!event.shift && !this.confirm && !this.popup) submitFact(this, c);
+        input.on("change", (_, c) => {
+          if (k === "serverDistro") distroChanged(this.fleet.serverEditor, input.value());
+          if (k === "name" && this.mode === "new") {
+            if (this.editorPage === "import") importNameChanged(this, input.value());
+            if (this.takenName !== input.value().trim()) this.takenName = null;
+          }
+          c.notify();
         });
+      if (k === "ghUser") input.on("change", (_, c) => searchPeople(this, c));
+      if (k === "folderColor") input.on("change", (_, c) => folderColor(this,c));
+      if (k==="jobHour" || k==="jobMinute") wireTime(this,k,input);
+      if (k === "job") {
+        input.on("focus", () => { this.scheduleTitleFocused = true; });
+        input.on("blur", () => { this.scheduleTitleFocused = false; });
+      }
+      if (k === "chatSearch") {
+        input.on("focus", () => { this.chatSearchFocused = true; });
+        input.on("blur", () => { this.chatSearchFocused = false; });
+      }
+      if (k === "template") {
+        input.on("focus", () => { this.templateTyping = true; });
+        input.on("blur", () => { this.templateTyping = false; });
+        input.on("submit", (event, c) => {
+          if (!event.shift && !this.confirm && this.mode === "templates") {
+            templateKey(this, "enter", false);
+            c.notify();
+          }
+        });
+      }
+      if (k === "name") {
+        input.on("focus", () => {
+          this.profileNameFocus = true;
+          if (this.mode === "edit" && this.profile && this.renamingProfile !== this.profile) {
+            this.renamingProfile = this.profile;
+            input.set_selected_range({ start: 0, end: input.value().length });
+          }
+        });
+        input.on("blur", (_, c) => {
+          this.profileNameFocus = false;
+          if (this.mode === "edit") finishName(this, c);
+        });
+        input.on("submit", (event, c) => {
+          if (event.shift || this.confirm || this.popup || this.openModels) return;
+          if (this.mode === "edit" && this.renamingProfile) {
+            finishName(this, c);
+            this.editorFocus.focus();
+          } else if (this.mode === "new" && this.editorPage === "import" && !this.importAgain)
+            prepareImport(this, c);
+        });
+      }
+      if (k === "groupSearch") {
+        input.on("focus", () => { this.groupFilterUsed = this.groupSearchFocused = true; });
+        input.on("blur", () => { this.groupSearchFocused = false; });
+      }
+      if (k === "find") {
+        input.on("focus", () => { this.findFocused = true; });
+        input.on("blur", () => { this.findFocused = false; });
+      }
+      if (k === "threadName") {
+        input.on("submit", (_, c) => finishThreadRename(this, c, true, true));
+        input.on("blur", (_, c) => finishThreadRename(this, c, true));
+      }
+      if (k === "groupName") input.on("submit", (event, c) => {
+        if (!event.shift && this.mode === "room" && !this.confirm) groupKey(this, "enter", c);
+      });
+      if (k === "newFact" || k === "editMemory") {
+        input.on("focus", () => { this.noteFocus = k; });
+        input.on("blur", () => { if (this.noteFocus === k) this.noteFocus = ""; });
+        input.on("submit", (event, c) => {
+          if (!event.shift && !this.confirm && !this.popup) submitFact(this, c, k === "editMemory");
+        });
+      }
+      if (k === "role") {
+        input.on("focus", () => { this.noteFocus = k; });
+        input.on("blur", (_, c) => {
+          if (this.noteFocus === k) this.noteFocus = "";
+          if (!this.soulConflict && !this.confirm && !this.popup) saveSoul(this, c);
+        });
+      }
+      if (k === "lookFocus") {
+        input.on("submit", (event) => { if (!event.shift && !composing(event)) input.blur(); });
+        input.on("blur", (_, c) => saveFocus(this, c));
+      }
+      if (k === "composerModel") {
+        input.on("focus",()=>{this.composerModelEditing=true;});
+        input.on("blur",()=>{this.composerModelEditing=false;});
+      }
       if (k === "modelSearch" || k === "roomModelSearch") {
+        input.on("focus",()=>{this.modelSearchEditing=k;});
+        input.on("blur",()=>{if(this.modelSearchEditing===k)this.modelSearchEditing=null;});
         input.on("change", (_, c) => {
           this.modelCursor = null;
           this.modelScroll.scroll_to_item(0);
@@ -442,6 +786,13 @@ class Panel {
           this.tabSearchScroll.scroll_to_item(0);
           c.notify();
         });
+      if (k === "filter") {
+        input.on("focus",()=>{this.itemSearchEditing=true;});
+        input.on("blur",()=>{this.itemSearchEditing=false;});
+        input.on("submit",(_,c)=>{
+          if (this.searchItems && !this.item && input.value().trim()) openItem(this,c,itemRows(this,visibleItems(this))[0]);
+        });
+      }
       if (k === "note") {
         input.on("change", (_, cx) => {
           try {
@@ -458,8 +809,27 @@ class Panel {
       }
       if (k === "message" || k === "groupMessage") {
         input.set_auto_grow(1, 10);
-        input.on("change", (_, c) => {
-          if (input === this.inputs.message) this.saveDraft();
+        if (k === "message") {
+          input.on("focus", (_,c) => {
+            this.singleFocused=true;
+            if (this.compose) this.compose.focus=true;
+            c.notify();
+          });
+          input.on("blur", () => {
+            this.singleFocused=false;
+            if (this.compose) this.compose.focus=this.compose.held=this.compose.spent=this.compose.alternate=false;
+            this.drafts.flush();
+          });
+          input.on("paste_other", (_,c)=>{
+            if (input === this.inputs.message) {
+              this.error="画像やファイルは＋またはドロップで追加してください。";
+              c.notify();
+            }
+          });
+        }
+        input.on("change", (event, c) => {
+          if (input === this.inputs.message && k === "message") changeCompose(this,event,c);
+          else if (input === this.inputs.message) this.saveDraft();
           if (k === "groupMessage" && input === this.inputs.message) mentionChanged(this, input);
           this.ignoreMention = null;
           this.mentionIndex = 0;
@@ -469,6 +839,8 @@ class Panel {
           if (input !== this.inputs.message || this.threadMenu || this.replyPopup ||
             this.composerPermissions || this.composerMore || this.showAppearance)
             return;
+          if (k === "message" && ["home","chat"].includes(this.chat?.kind))
+            return nativeSubmit(this,event,c);
           if (k === "groupMessage" && this.pendingMention?.key === "enter") return;
           if (!event.shift && k === "groupMessage" && activeMention(this)) {
             selectMention(this);
@@ -506,82 +878,35 @@ class Panel {
       this.reload(cx);
       return;
     }
+    if (this.tabs && !this.windowOrigin?.expectedRoot) {
+      this.windowUnavailable = "元の保存先を確認できません。主画面から開き直してください。";
+      return;
+    }
     this.connect(cx);
     this.showRecovery(cx);
     this.toEnd = true;
-    this.cid =
-      this.tabs?.[0]?.chat ||
+    this.cid = this.tabs ? null :
       shared(this.key("selected")) ||
       localStorage.getItem(this.key("selected")) ||
       (this.host.primary ? localStorage.getItem("selected") : null);
     this.reload(cx);
     this.periodic = cx.timer.every(20000, (c) => {
-      this.armSchedule(c);
-      this.runScheduled(c);
-      if (this.data.items.some((x) => x.snoozed)) c.notify();
+      armSchedule(this, c);
+      runScheduled(this, c);
+      if (this.sidebarProbeSignature || this.data.items.some((x) => x.snoozed)) c.notify();
     });
   }
-  armSchedule(c) {
-    if (this.rail || this.fleet.settings) return;
-    const now = Date.now();
-    let when = 0;
-    const flags = this.data.features;
-    const scheduled = flags?.bots !== false && flags?.automations !== false;
-    for (const job of scheduled ? this.data.jobs : []) {
-      if (!job.enabled || job.days === "event") continue;
-      const at = job.deadline || job.wake_at;
-      if (at > now && at <= now + 60000 && (!when || at < when)) when = at;
-    }
-    if (when === this.scheduledAt) return;
-    this.scheduleTask?.cancel();
-    this.scheduleTask = null;
-    this.scheduledAt = when;
-    // The ordinary periodic check also handles a sleeping PC or a moved clock.
-    if (when)
-      this.scheduleTask = c.timer.after(Math.max(1, when - now + 5), (a) => {
-        this.scheduledAt = 0;
-        this.scheduleTask = null;
-        this.runScheduled(a);
-      });
+  legacyWindowOrigin(binding) {
+    if (!binding?.environmentId || binding.key !== this.host.key || binding.environmentId !== this.host.environmentId)
+      return null;
+    const raw = shared(this.key("sidebarScope")) || localStorage.getItem(this.key("sidebarScope"));
+    try {
+      const [key, root, environment] = JSON.parse(raw);
+      if (key === binding.key && root && environment === binding.environmentId)
+        return { expectedRoot: root, expectedEnvironment: environment };
+    } catch {}
+    return null;
   }
-  runScheduled(c) {
-    const flags = this.data.features;
-    if (flags?.bots === false) return;
-    const github = flags?.github !== false && this.data.github?.connected;
-    if (!github && flags?.automations === false) return;
-    if (
-      !this.rail &&
-      (github ||
-        this.data.bots.some((b) => b.auto_tidy && !b.paused && !b.archived) ||
-        this.data.chats.some((c) => c.resume_at) ||
-        this.data.jobs.some((j) => j.enabled && j.days !== "event") ||
-        this.data.items.some((x) => x.state === "waiting" && !x.checked)) &&
-      !this.ticking
-    ) {
-      this.ticking = true;
-      c.spawn(async (a) => {
-        try {
-          const timer = this.data.timer;
-          if (
-            timer &&
-            this.terms?.some(
-              (t) =>
-                t.address === timer.address && t.state === "live" && t.labels?.bots_timer === timer.token,
-            )
-          )
-            return;
-          const r = await this.rpc.call("tick");
-          if (r.errors?.length) this.error = r.errors.join("\n");
-        } catch (e) {
-          this.error = String(e);
-        } finally {
-          this.ticking = false;
-          a.notify();
-        }
-      });
-    }
-  }
-
   providers(selected) {
     return (
       this.agentOptions
@@ -644,9 +969,12 @@ class Panel {
         this.reload(c, revision !== null);
       },
       (c, error) => {
+        this.groupTurns.cancelPending();
         this.workerUpdates?.close();
         this.workerUpdates = null;
         this.offline = true;
+        this.itemLinkExpanded=false;
+        this.itemWorkerHover=this.itemPreviewFile=null;
         this.disconnectError = "Bots に再接続します。" + String(error);
         this.error = this.disconnectError;
         c.notify();
@@ -656,9 +984,28 @@ class Panel {
     );
   }
 
+  armWorkerClock(cx) {
+    if (this.workerClock || this.closed || this.rail || this.offline || !this.active || !this.chat) return;
+    const now = Date.now();
+    const ticking = this.dock || this.active && this.mode==="home" && this.chat?.running &&
+      this.data.composerGoal?.chat===this.cid && this.data.composerGoal.goal?.status==="active" ||
+      this.data.dispatches?.some((d) => d.worker === this.cid && d.release_at > now) ||
+      this.data.approvals?.some((a) => a.expiresAt > now && (a.chat === this.cid ||
+        this.data.chats?.some((c) => c.id === a.chat && c.parent === this.cid)));
+    if (!ticking) return;
+    this.workerClock = cx.timer.after(1000, (ctx) => {
+      this.workerClock = null;
+      if (!this.active || this.closed) return;
+      ctx.notify();
+      this.armWorkerClock(ctx);
+    });
+  }
+
   watchWorkers(cx) {
+    this.armWorkerClock(cx);
     this.workerUpdates?.close();
     this.workerUpdates = null;
+    if (this.workerPress) this.workerPress.invalid = true;
     if (!this.dock || !this.chat || !this.rpc) return;
     const parent = this.chat.parent || this.cid;
     cx.spawn(async (c) => {
@@ -671,6 +1018,7 @@ class Panel {
           this.error = String(e);
           c.notify();
         },
+        { expectedEnvironment: this.data.environmentId, expectedRoot: this.data.root },
       );
       this.workerUpdates = updates;
       await updates.start();
@@ -680,26 +1028,81 @@ class Panel {
   close() {
     if (this.drafts?.key) this.saveDraft();
     if (this.comments?.key) openComment(this, null);
+    closeReader(this);
+    this.chatFind?.release();
+    this.railQuery?.release();
+    this.railFocus?.release();
+    this.confirmCancelFocus?.release();
+    this.composeFocus?.release();
+    this.composerModelFocus?.release();
+    if (this.editQueue) closeEdit(this,true);
+    for (const handle of this.queueFocus?.values() || []) handle.release();
+    for (const state of this.offers?.values() || []) state.release();
+    this.offers?.clear();
+    for (const handle of this.attachmentFocus || []) handle.release();
     this.snoozeCalendar?.release();
+    this.itemListFocus?.release();
+    this.itemSearchFocus?.release();
+    this.itemScroll?.release();
+    this.itemDetailScroll?.release();
+    for (const answer of Object.values(this.answers||{})) answer.release();
+    for (const focus of this.questionFocus?.values()||[]) focus.release();
+    this.confirmFocus?.release();
+    this.scheduleFocus?.release();
+    for (const handle of this.jobRowFocus || []) handle.release();
+    this.scheduleScroll?.release();
+    this.workerDockFocus?.release();
+    this.replySourceFocus?.release();
+    for (const handle of this.sidebarChatFocus?.values() || []) handle?.release();
+    this.sidebarChatFocus?.clear();
+    this.sidebarFindFocus?.release();
+    this.projectScroll?.release();
+    this.templateScroll?.release();
+    this.chatTreeScroll?.release();
+    this.chatHitScroll?.release();
+    this.panelSettingsFocus?.release();
+    this.agentListFocus?.release();
+    this.profilePermissionFocus?.release();
+    this.noteEditor?.release();
+    this.tidyDone?.release();
+    for (const handle of this.profileRows?.values() || []) handle.release();
+    this.faceScroll?.release();
+    discardGroupImages(this);
     this.closed = true;
+    this.groupTurns.cancelPending();
     this.seq++;
     this.scheduleTask?.cancel();
     this.periodic?.cancel();
+    this.workerClock?.cancel();
     this.workerUpdates?.close();
-    this.rpc?.close();
-    windowChats(this, false);
+    if (this.queueReleases?.size) finishQueue(this).then(()=>this.rpc?.close());
+    else this.rpc?.close();
+    if (this.windowSizeKey && shared(this.windowSizeKey)!=null) setShared(this.windowSizeKey,null);
+    if (this.windowKey && this.sidebarPublished) {
+      const windows = { ...shared(this.key("sidebarWindows")) };
+      delete windows[this.windowKey];
+      setShared(this.key("sidebarWindows"), windows);
+    }
   }
 
   reload(cx, changed = false) {
     if (this.nav || this.closed) return;
     if (this.fleet.settings) return loadSettings(this, cx);
+    if (this.tabs && !this.windowOrigin?.expectedRoot) {
+      this.windowUnavailable = "元の保存先を確認できません。主画面から開き直してください。";
+      cx.notify();
+      return;
+    }
     // Render the first result during a stream, then fetch the latest revision once.
     // A change of chat, item or page must still bypass the previous request.
     const compact = this.rail || !this.active;
+    const deferHistory = !compact && !!this.room && !this.groupTranscriptVisible();
     const key = JSON.stringify([
       compact,
+      deferHistory,
       this.cid,
       this.item,
+      this.itemHistoryLimit,
       this.page,
       this.mode,
       this.book,
@@ -713,56 +1116,191 @@ class Panel {
     this.loadingKey = key;
     this.reloadPending = false;
     const seq = ++this.seq;
+    const navigation = this.navigationStamp;
     cx.spawn(async (c) => {
       try {
         const since =
           changed && this.loadedKey === key && (this.rail || this.mode === "home")
             ? this.data.revision
             : undefined;
-        const update = await this.rpc.call("snapshot", {
+        const history = this.groupHistory;
+        const roomReplies = !compact && !this.page && this.room && history?.start ? {
+          room: this.room.id, root: this.data.root, environment: this.data.environmentId,
+          revision: history.revision, start: history.start, last: history.messages.at(-1)?.roomSequence,
+          after: history.replyCursor,
+        } : undefined;
+        const snapshot = await this.rpc.call("snapshot", {
+          ...(this.groupOpenOrigin && this.groupOpenOrigin.chat === this.cid ? this.groupOpenOrigin.origin : {}),
+          ...this.windowOrigin,
           since,
-          chat: compact ? undefined : this.cid,
+          chat: compact || deferHistory ? undefined : this.cid,
           persona: !compact,
           rail: compact,
           activity:
             this.mode === "activity" ? { latest: true, before: this.activityPage, limit: 24 } : undefined,
           item: this.item,
+          itemHistoryLimit: this.itemHistoryLimit || 50,
           roomPage: true,
+          roomReplies,
           before: this.page,
           book: this.mode === "records" ? this.book : undefined,
           editor: !compact && (!this.agentOptions || this.mode === "edit" || this.mode === "new"),
         });
         if (this.seq !== seq) return;
+        const update = await this.readGroupReplies(snapshot, this.cid, () => this.seq === seq &&
+          !this.closed && this.groupTranscriptVisible());
+        if (this.seq !== seq) return;
+        if (!update) {
+          if (this.groupTranscriptVisible()) this.error = "返信の読込中に会話が変わりました。もう一度読み込んでください。";
+          else this.groupHistoryDeferred = true;
+          return;
+        }
         const was = this.chat,
           old = this.data;
         this.loadedKey = key;
         const data = this.transcripts.merge(old, update);
-        this.data = data;
-        const posts = new Set((data.messages || []).filter(m => m.role === "owner" || m.role === "agent").map(m => m.id));
-        for (const [id, handle] of this.postFocus) {
-          if (!posts.has(id)) {
-            handle.release();
-            this.postFocus.delete(id);
+        if (this.tabs) {
+          if (!windowOriginMatches(this.windowOrigin, data)) {
+            this.pendingWindowOpen = null;
+            this.windowUnavailable = "元の保存先を確認できません。主画面から開き直してください。";
+            c.notify();
+            return;
+          }
+          // Only discard tabs for rooms that existed on this binding before
+          // the refresh. Never close unrelated or newly restored claims.
+          if (!compact && !update.changedRooms && Array.isArray(update.rooms) && old?.rooms?.length) {
+            const gone=new Set(old.rooms.filter(r=>!r.archived && !data.rooms.some(n=>n.id===r.id && !n.archived)).map(r=>r.id));
+            if (gone.size) {
+              const previous=this.tabs;
+              this.tabs=previous.filter(tab=>!gone.has(old.chats.find(ch=>ch.id===tab.chat)?.room));
+              if (previous.length && !this.tabs.length && this.fleet.overlayId) {
+                closeOverlay(String(this.fleet.overlayId));
+                return;
+              }
+            }
+          }
+          const owned = windowChatScope(data, this.tabs);
+          const pending = this.pendingWindowOpen;
+          if (pending && seq >= pending.seq) {
+            this.pendingWindowOpen = null;
+            const target = !this.confirm && this.active && (!pending.valid || pending.valid()) && pendingWindowChat(pending, {
+              mode: this.mode, scope: sidebarScope(this.host, data), id: this.cid, stamp: this.navigationStamp, now: Date.now(),
+            }, data, this.tabs, owned);
+            if (target) {
+              this.data = data;
+              this.windowUnavailable = null;
+              this.offline = false;
+              this.select(c, target.chat, target.item);
+              return;
+            }
+          }
+          if (!owned.history.has(this.cid)) this.windowHistoryChat = null;
+          if (!windowViewAvailable(owned, this.cid, this.windowHistoryChat)) {
+            const next = owned.initial[0];
+            this.data = { ...data, messages: [], events: [], links: [] };
+            this.ready = true;
+            this.offline = false;
+            this.cid = next || null;
+            this.groupEarlier = null;
+            this.groupHistoryDeferred = false;
+            this.groupReadyChat = this.groupHistory = null;
+            syncPostFocus(this, c);
+            this.restoreDraft();
+            this.item = null;
+            this.itemOpening=this.itemHistoryFailed=this.restoreItemLater=false;
+            this.itemWalk = null;
+            openComment(this, null);
+            this.publishSidebarWindow();
+            this.windowUnavailable = next ? null : "このウィンドウの会話を開けません。";
+            if (next) this.reload(c);
+            c.notify();
+            return;
+          }
+          this.windowUnavailable = null;
+        }
+        if (!compact) {
+          const selected = data.chats.find((chat) => chat.id === this.cid);
+          const room = selected && !selected.closed && data.rooms.find((entry) => entry.id === selected.room);
+          if (room && (deferHistory || !this.groupTranscriptVisible())) {
+            this.groupHistoryDeferred = deferHistory || !this.groupTranscriptVisible();
+            const previous = groupTranscriptPage({ ...data, messages: [] }, room);
+            const retained = previous?.scope === this.groupHistory?.scope &&
+              previous?.members === this.groupHistory?.members && previous?.revision === this.groupHistory?.revision;
+            data.messages = retained ? this.groupHistory?.messages ?? [] : [];
+            if (!retained) this.groupReadyChat = this.groupHistory = null;
+          } else if (room && Array.isArray(update.messages)) {
+            this.groupHistoryDeferred = false;
+            this.groupReadyChat = this.cid;
+            this.groupHistory = this.transcripts.accept(data, room, this.page, this.groupHistory);
+            confirmGroupOpen(this,data);
+          } else if (!room) {
+            this.groupHistoryDeferred = false;
+            this.groupReadyChat = this.groupHistory = null;
           }
         }
-        for (const id of posts) if (!this.postFocus.has(id)) this.postFocus.set(id, c.focus_handle());
-        if (!posts.has(this.messageMenu)) this.messageMenu = null;
-        if (!posts.has(this.messageHover)) this.messageHover = null;
+        if (update.workerHostNow) this.workerClockOffset = update.workerHostNow - Date.now();
+        if (!compact && Array.isArray(update.messages)) {
+          receiveRows(this,data,true);
+          if (this.rewinding?.awaiting && !this.page && this.rewinding.key===this.drafts.key &&
+              data.environmentId===this.data.environmentId && data.root===this.data.root &&
+              data.chats.some((row)=>row.id===this.cid) && !data.messages.some((m)=>m.id===this.rewinding.id)) {
+            this.rewindStates?.delete(this.rewinding.key);
+            this.rewinding=null;
+          }
+        }
+        this.data = data;
+        if (!compact && Array.isArray(update.messages)) refreshQueueFocus(this,c);
+        if (this.item && !compact && (!data.items.some(x=>x.id===this.item && (!this.openedItemUid || x.uid===this.openedItemUid)) ||
+            old.environmentId && (old.environmentId!==data.environmentId || old.root!==data.root))) {
+          openComment(this,null);
+          this.item=null;
+          this.itemOpening=this.itemHistoryFailed=false;
+          this.itemWalk=this.openedItemUid=null;
+          data.events=[];
+          data.links=[];
+          this.restoreItemLater=true;
+        }
+        this.readSidebarFolds();
+        this.publishSidebarWindow();
+        const replacement = !compact && this.mode === "home" && !this.confirm && !this.item && !this.pendingSidebar &&
+          this.navigationStamp === navigation && replacementHome(old,data,this.cid);
+        if (replacement) {
+          this.offline = false;
+          this.select(c,replacement.id,null,{automatic:true,chats:true});
+          return;
+        }
+        if (this.sidebarChatFocus.size) {
+          const known = new Set(data.chats.flatMap((chat) => [chat.id, JSON.stringify(["chatList",chat.id])]));
+          for (const [id, handle] of this.sidebarChatFocus) {
+            if (!known.has(id)) {
+              handle?.release();
+              this.sidebarChatFocus.delete(id);
+            }
+          }
+        }
+        syncPostFocus(this, c);
         if (this.host.primary) this.fleet.syncServers(update.servers, c);
         // Restored tabs can receive their first group snapshot without select().
         if (!this.rail && !this.fleet.settings && this.chat) this.restoreDraft();
         if (this.item) openComment(this, this.item);
         data.separateCore = !this.host.primary && !this.host.machine;
         this.offline = false;
-        if (this.fleet.panels.length > 1) {
-          const cache = remember(data);
-          if (cache !== this.lastCache) {
-            this.lastCache = cache;
-            this.savedRows = kept(cache);
-            try {
-              localStorage.setItem(this.cacheKey, cache);
-            } catch {}
-          }
+        if (!compact) refreshHistory(this,c);
+        if (this.pendingSidebar) {
+          const pending = this.pendingSidebar;
+          c.spawn(async (ctx) => {
+            await ctx.sleep(0);
+            if (this.pendingSidebar === pending) this.resumeSidebarOpen(ctx, pending);
+          });
+        }
+        const cache = remember(data);
+        const saved = shared(this.cacheKey);
+        if (cache !== this.lastCache || this.savedEnvironment !== data.environmentId) {
+          this.lastCache = cache;
+          this.savedRows = kept(cache);
+          this.savedEnvironment = data.environmentId;
+          if (data.environmentId && (saved?.rows !== cache || saved.environmentId !== data.environmentId))
+            setShared(this.cacheKey, { rows: cache, environmentId: data.environmentId });
         }
         if (this.host.primary && !this.nav && !this.fleet.settings && data.lan?.latest) {
           const key = this.key("lanSeen");
@@ -772,13 +1310,18 @@ class Panel {
             setShared(key, data.lan.latest.seq);
           }
         }
-        if (!this.tabs && !this.fleet.settings && this.ready && (this.rail || !embedded()))
-          for (const n of notifications(old, data)) notify(n);
+        if (!this.tabs && !this.fleet.settings && this.ready && (this.rail || !embedded())) {
+          const routes={...shared("bots.questionRoutes")};
+          const notices=notifications(old,data,this.host.key,routes);
+          if (notices.some(n=>n.action)) setShared("bots.questionRoutes",routes);
+          for (const n of notices) notify(n);
+        }
         if (!this.active) {
           this.ready = true;
           c.notify();
           return;
         }
+        resumeGitHub(this,c);
         if (data.features?.github !== false && this.mode === "github" && this.github?.page === "inbox")
           refreshInbox(this, c);
         if (update.changedRooms && !update.messages) {
@@ -786,21 +1329,31 @@ class Panel {
           c.notify();
           return;
         }
-        if (!this.rail && !this.chat?.closed && !this.reloadPending)
-          this.transcripts.remember(data, this.room, this.page);
-        this.armSchedule(c);
-        if (data.choices) this.agentOptions = data.choices.agents;
+        armSchedule(this, c);
+        if (data.choices) {
+          this.agentOptions = data.choices.agents;
+          if (this.awaitingName && this.awaitingName === this.editorOrigin) {
+            this.awaitingName = null;
+            if (this.mode === "new" && !this.template && !this.fromOffer && !this.editorPage && !this.popup &&
+                this.editorFocus.is_focused() && sameEditor(this)) {
+              this.inputs.name.focus();
+              this.inputs.name.set_selected_range({ start: 0, end: this.inputs.name.value().length });
+            }
+          }
+        }
         if (!compact && !this.fleet.settings && this.chat && !this.modelLists?.has(this.chat.agent) &&
             ["codex", "claude"].includes(this.chat.agent)) discover(this, this.chat.agent, c);
         if (this.mode === "new" && this.chooseDefault && data.choices) {
           this.agent = this.defaultAgent = data.choices.defaultAgent || this.agent;
           this.chooseDefault = false;
         }
+        const prompts=[...data.approvals,...(data.groupQuestions||[])];
         for (const id of Object.keys(this.prompts))
-          if (!data.approvals.some((a) => a.id === id)) {
+          if (!prompts.some((a) => a.id === id)) {
             for (const input of this.prompts[id]) input.release();
             delete this.prompts[id];
           }
+        this.groupAnswers.prune(groupTurnScope(this), prompts);
         for (const [id, input] of this.alternatives) {
           if (data.approvals.some((a) => a.id === id)) continue;
           input.release();
@@ -808,7 +1361,8 @@ class Panel {
         }
         if (!this.rail && !this.fleet.settings)
           for (const a of data.approvals) {
-            if (a.questions || a.chat !== this.cid || this.room || this.alternatives.has(a.id)) continue;
+            if (a.questions || a.personOnly || a.chat !== this.cid || this.room || this.alternatives.has(a.id)) continue;
+            const origin=ownerScope(this), seat=data.chats.find(c=>c.id===a.chat);
             const input = InputState.new({ placeholder: "または別の指示を入力…" });
             input.on("focus", () => { this.activeAlternative = a.id; });
             input.on("blur", () => {
@@ -816,15 +1370,20 @@ class Panel {
             });
             input.on("change", (_, cx) => cx.notify());
             input.on("submit", (_, cx) => {
-              if (input.value().trim() && this.cid === a.chat && this.alternatives.get(a.id) === input)
+              if (origin?.current() && !this.busy && seat && input.value().trim() && this.cid === a.chat && this.alternatives.get(a.id) === input)
                 this.request(cx, "approval.answer", {
-                  id: a.id, chat: a.chat, allow: false, alternative: input.value(),
+                  id:a.id,expectedRevision:1,kind:"approval",
+                  ...(seat.kind==="worker"?{expectedParent:seat.parent,dispatch:data.dispatches?.find(d=>
+                    d.worker===seat.id && d.parent===seat.parent && d.item===seat.item && !d.ended)?.id}:{}),
+                  ...denial(seat,a,input.value()),
+                  expectedChat: a.chat, expectedCreated: a.created, expectedMessage: a.message,
+                  expectedEnvironment: data.environmentId, expectedRoot: data.root,
                 });
             });
             this.alternatives.set(a.id, input);
           }
         if (!this.rail)
-          for (const a of data.approvals)
+          for (const a of prompts)
             if (a.questions && !this.prompts[a.id]) {
               this.prompts[a.id] = JSON.parse(a.questions).map(() =>
                 InputState.new({ placeholder: "回答を入力" }),
@@ -837,19 +1396,37 @@ class Panel {
           !this.tabs &&
           (this.rail || !embedded()) &&
           !this.confirm &&
-          !["new", "edit"].includes(this.mode) &&
+          !["new", "edit", "room"].includes(this.mode) && !this.roomSaving && !this.bindingGroup &&
           this.claimKey !== data.open.key &&
+          !this.sidebarRequestedChat &&
+          !sidebarRequestCurrent(this.pendingSidebar, shared(sidebarIntent), this.sidebarScope, Date.now()) &&
           data.chats.some((a) => a.id === data.open.chat && !a.closed)
         ) {
           this.claimKey = data.open.key;
+          const intent = shared(sidebarIntent);
           const result = await this.rpc.call("focus.claim", data.open);
-          if (result.claimed) {
+          if (this.seq !== seq) return;
+          if (result.claimed && this.active && intent === shared(sidebarIntent) &&
+              this.mode !== "room" && !this.roomSaving && !this.bindingGroup) {
             if (this.rail) this.openPanel("home", data.open.chat);
             else this.select(c, data.open.chat);
             return;
           }
         }
+        if (!this.chat && this.pendingSidebarVisit?.id === this.cid) {
+          // Never pick another bot while a just-created conversation is being read.
+          if (!sidebarVisitAllowed(this.pendingSidebarVisit, this.sidebarScope, this.cid, this.navigationStamp))
+            this.pendingSidebarVisit = null;
+          this.ready = true;
+          c.notify();
+          return;
+        }
         if (!this.chat || this.bot?.archived || (this.chat.room && (!this.room || this.chat.closed))) {
+          if (this.mode === "room" || this.roomSaving || this.bindingGroup) {
+            this.ready = true;
+            c.notify();
+            return;
+          }
           const b = data.bots.find((b) => !b.archived);
           const home = data.chats.find((ch) => ch.bot === b?.id && ch.kind === "home");
           if (home) {
@@ -858,7 +1435,7 @@ class Panel {
             if (
               this.rail ||
               this.fleet.settings ||
-              ["new", "templates", "auto", "github", "connectors"].includes(this.mode)
+              ["new", "templates", "auto", "github", "connectors", "taskStart"].includes(this.mode)
             ) {
               this.cid = home.id;
               this.ready = true;
@@ -866,17 +1443,29 @@ class Panel {
               c.notify();
               return;
             }
-            this.select(c, home.id);
+            this.select(c, home.id, null, { automatic: true });
             return;
           }
           this.cid = null;
           if (!this.rail && !this.fleet.settings) this.restoreDraft();
         }
-        if (!this.ready && this.restoreItem()) {
+        if ((!this.ready || this.restoreItemLater) && !compact && this.restoreItem()) {
           this.reload(c);
           return;
         }
+        const firstView = !this.ready;
         this.ready = true;
+        if (firstView && !this.rail && !this.tabs && !this.fleet.settings) runScheduled(this, c);
+        if (this.scheduleCard && stillHere(this,this.scheduleCard.origin)) {
+          const message=data.messages?.find((m)=>m.id===this.scheduleCard.message && m.card?.automationSaved);
+          if (message) refreshCard(this,c,message);
+          else this.scheduleCard=null;
+        }
+        enteredHome(this, c);
+        const pendingVisit = this.pendingSidebarVisit;
+        this.pendingSidebarVisit = null;
+        if (pendingVisit ? sidebarVisitAllowed(pendingVisit, this.sidebarScope, this.cid, shared(sidebarIntent)) :
+            firstView && !this.rail && !this.fleet.settings) this.rememberSidebarVisit();
         if (
           !this.rail &&
           !this.tabs &&
@@ -890,7 +1479,8 @@ class Panel {
         if (
           last &&
           shared(this.key("unread")) !== this.cid &&
-          !this.page &&
+          (!this.page || this.room) &&
+          (!this.room || (groupOrigin(this) && this.groupTranscriptVisible() && !this.groupHistoryDeferred)) &&
           visible &&
           (this.opening || (window()?.active && props()?.pane && props()?.pane === focused()?.pane)) &&
           data.chats.some(
@@ -901,24 +1491,79 @@ class Panel {
           )
         ) {
           try {
-            await this.rpc.call("chat.seen", { chat: this.cid, seen: last.id });
+            const read=this.room ? {...groupOrigin(this),room:this.room.id,answersSeen:displayedAnswers(data.messages),
+              answersOnly:!!this.page} : {};
+            if (!read.answersOnly || read.answersSeen.length)
+              await this.rpc.call("chat.seen", { chat: this.cid, seen: last.id, ...profileOrigin(this), ...this.windowOrigin,...read });
           } catch (e) {
-            this.error = String(e);
+            if (this.room) this.error = String(e);
           }
           if (this.seq !== seq) return;
         }
         this.opening = false;
+        this.armWorkerClock(c);
+        if (this.item && !compact) {
+          this.itemOpening=false;
+          this.itemHistoryFailed=false;
+          if (!this.openedItemUid) this.rememberItem(this.item);
+        }
+        const answerScope=JSON.stringify([this.host.key,data.environmentId,data.root]);
+        if (this.answerScope!==answerScope) {
+          for (const answer of Object.values(this.answers)) answer.release();
+          for (const focus of this.questionFocus.values()) focus.release();
+          this.questionFocus.clear();
+          this.itemSkipped.clear();
+          this.answerEditing=this.answerChoice=null;
+          this.answers={};
+          this.answerScope=answerScope;
+        }
         for (const q of data.questions)
-          if (!this.answers[q.id]) this.answers[q.id] = InputState.new({ placeholder: "自分の言葉で回答" });
+          if (!this.answers[q.id]) {
+            const text = this.answers[q.id] = InputState.new({ placeholder: "自分の言葉で回答" });
+            text.on("change",(_,ctx)=>{if(text.value().trim()) this.itemSkipped.delete(q.id);ctx.notify();});
+            text.on("focus",()=>{this.answerEditing=q.id;});
+            text.on("blur",()=>{if(this.answerEditing===q.id)this.answerEditing=null;});
+            this.questionFocus.set(q.id,c.focus_handle());
+          }
         for (const key of Object.keys(this.answers))
           if (!data.questions.some((q) => String(q.id) === key)) {
+            this.itemSkipped.delete(Number(key));
+            this.questionFocus.get(Number(key))?.release();
+            this.questionFocus.delete(Number(key));
             this.answers[key].release();
             delete this.answers[key];
           }
         if (this.revealQuestion) {
           const q = this.revealQuestion;
           this.revealQuestion = null;
-          if (this.cid === q.chat && this.page === q.page) revealPost(this, q.id);
+          if (this.cid === q.chat && this.page === q.page &&
+              !revealPost(this, q.id, q.options && { ...q.options, cx: c }) && q.options?.current())
+            this.replyTarget = { ...this.replyTarget, draft: this.drafts.key, id: q.id, available: false };
+        }
+        const question = !this.room && !compact && this.active && visible && profileOrigin(this) &&
+          !this.bot?.shareViewer && !this.confirm && !this.popup && !this.openModels &&
+          data.approvals.find(a=>a.chat===this.cid && a.questions && this.prompts[a.id]?.length);
+        if (question && this.focusedApproval!==this.prompts[question.id]) {
+          const inputs=this.prompts[question.id], rpc=this.rpc;
+          this.focusedApproval=inputs;
+          c.spawn(async ctx=>{
+            await ctx.sleep(0);
+            if (!this.closed && this.active && this.rpc===rpc && this.cid===question.chat &&
+                this.mode==="home" && !this.confirm && !this.popup && !this.openModels &&
+                this.prompts[question.id]===inputs && this.groupTranscriptVisible()) inputs[0].focus();
+          });
+        } else if (!question) this.focusedApproval=null;
+        if (!question && this.sideFocus && !compact && data.messages) {
+          const goal = this.sideFocus;
+          this.sideFocus = null;
+          c.spawn(async (ctx) => {
+            await ctx.sleep(0);
+            const at = focused();
+            if (!this.closed && this.active && this.cid === goal.chat && this.mode === "home" &&
+                this.navigationStamp === goal.stamp && Date.now() <= goal.until &&
+                at?.space === goal.space && at?.tab === goal.tab &&
+                (!props()?.pane || props().pane === at.pane)) this.inputs.message.focus();
+          });
         }
         if (
           data.messages?.length &&
@@ -930,49 +1575,185 @@ class Panel {
             data.streams.length)
         ) {
           if (
-            this.toEnd ||
-            this.scroll.offset().y + this.scroll.viewport_size().height >=
-              this.scroll.content_size().height - 2
+            this.toEnd || (this.reader ? this.reader.follow :
+              this.scroll.offset().y + this.scroll.viewport_size().height >= this.scroll.content_size().height - 2)
           ) {
-            if (!this.page) this.scroll.scroll_to_item(lastIndex(this));
+            if (!this.page) {
+              if (this.reader) this.reader.follow=this.reader.programmatic=true;
+              this.scroll.scroll_to_item(lastIndex(this));
+            }
           }
           this.toEnd = false;
         }
       } catch (e) {
-        if (seq === this.seq) this.error = String(e);
+        if (seq === this.seq) {
+          this.error = String(e);
+          if (this.itemOpening) {
+            this.itemOpening=false;
+            this.itemHistoryFailed=true;
+          }
+        }
       } finally {
         if (seq === this.seq) {
           this.loadingKey = null;
           if (this.reloadPending) this.reload(c, this.pendingChange);
+          c.notify();
         }
       }
-      c.notify();
     });
   }
 
-  request(cx, op, params, after) {
+  groupTranscriptVisible() {
+    const sideEditor = this.width >= 708 && !this.fleet.settings &&
+      (this.mode === "edit" || (this.mode === "connectors" && !this.connectors?.add));
+    const narrow = this.width < (this.tabs || embedded() ? 610 : 780);
+    if (!this.active || this.rail || this.confirm || (this.mode !== "home" && !sideEditor) ||
+        window()?.visible === false || (narrow && this.panel !== 1)) return false;
+    if (this.tabs || !props()?.pane) return true;
+    const pane = panes().find((entry) => entry.pane === props().pane);
+    return !pane || spaces().some((space) => space.active && space.tabs.some((tab) => tab.active && tab.id === pane.tab));
+  }
+
+  canUseComposer() {
+    return composerReceivesText(this, this.groupTranscriptVisible());
+  }
+
+  readGroupReplies(snapshot, chat, current) {
+    return readBoundGroupReplies(snapshot, chat, this.data,
+      (request) => this.rpc.call("snapshot", request), current);
+  }
+
+  loadGroupEarlier(cx, target = null, revealOptions) {
+    if (this.groupEarlier) {
+      if (target !== null) {
+        this.groupEarlier.target = target;
+        this.groupEarlier.revealOptions = revealOptions;
+        this.groupEarlier.automatic = true;
+      }
+      return;
+    }
+    const origin = groupOrigin(this);
+    if (!origin || this.offline || !this.room || !this.groupHistory?.earlier || this.page) return;
+    const task = { target, revealOptions, automatic: target !== null, chat: this.cid, room: this.room.id };
+    const current = () => this.groupEarlier === task && !this.closed && !this.offline &&
+      this.groupTranscriptVisible() && this.cid === task.chat &&
+      this.room?.id === task.room && !this.page && this.data.root === origin.expectedRoot &&
+      this.data.environmentId === origin.expectedEnvironment;
+    this.groupEarlier = task;
+    this.toEnd = false;
+    cx.spawn(async (c) => {
+      try {
+        while (current() && this.groupHistory?.earlier) {
+          const before = this.groupHistory.earlier;
+          const offset = this.scroll.offset().y;
+          const snapshot = await this.rpc.call("snapshot", { ...origin, ...this.windowOrigin,
+            chat: task.chat, room: task.room, before, roomEarlier: true });
+          if (!current() || snapshot.before !== before) return;
+          const data = await this.readGroupReplies(snapshot, task.chat, current);
+          if (!data || !current()) return;
+          if (this.scroll.offset().y !== offset) this.cancelGroupHistorySearch();
+          const previous = this.groupHistory;
+          const page = groupTranscriptPage(data, data.rooms.find((entry) => entry.id === task.room));
+          const merged = joinGroupTranscript(previous, page, before);
+          if (!merged || merged === previous) return;
+          this.groupHistory = merged;
+          this.data.messages = merged.messages;
+          syncPostFocus(this, c);
+          this.transcripts.remember(this.data, this.room, 0, merged);
+          if (task.target === null) {
+            if (!task.automatic) {
+              const anchor = previous.messages.find((row) => row.role !== "agent") || previous.messages[0];
+              if (anchor) revealPost(this, anchor.id);
+            }
+            return;
+          }
+          if (revealPost(this, task.target, task.revealOptions && { ...task.revealOptions, cx: c })) return;
+          c.notify();
+          await c.sleep(0);
+          if (task.target === null) return;
+        }
+        if (current() && task.target !== null && task.revealOptions?.current())
+          this.replyTarget = { ...this.replyTarget, draft: this.drafts.key, id: task.target, available: false };
+      } catch (error) {
+        if (current()) this.error = String(error);
+      } finally {
+        if (this.groupEarlier === task) this.groupEarlier = null;
+        c.notify();
+      }
+    });
+  }
+
+  cancelGroupHistorySearch() {
+    if (this.groupEarlier) this.groupEarlier.target = null;
+  }
+
+  request(cx, op, params, after, finish) {
     if (this.offline) {
+      finish?.();
       this.error = "オフラインです。接続が戻ってから操作してください。";
       return;
     }
-    if (this.busy) return;
+    if (this.busy) { finish?.(); return; }
+    if (op.startsWith("item.") || op.startsWith("bots.items.")) {
+      const origin=profileOrigin(this);
+      if (!origin || this.bot?.shareViewer || params.expectedRoot && params.expectedRoot!==origin.expectedRoot ||
+          params.expectedEnvironment && params.expectedEnvironment!==origin.expectedEnvironment) {
+        this.error="仕事の操作先を確認してください。"; return;
+      }
+      params={...origin,...params};
+    }
+    const sending = op==="chat.sendChecked" || op==="chat.sendReferenced" || op==="chat.sendGoal" || op==="chat.queue" ? this.drafts.key : null;
+    const mailOrigin = this.mode === "records" && ["orchestration.ask", "orchestration.send", "orchestration.reply"].includes(op)
+      ? this.mailOrigin : null;
+    const mailCurrent = () => !mailOrigin || sameMailView(this, mailOrigin, profileOrigin(this));
+    const submission=beginSubmission(this,op,params);
     this.busy = true;
+    const posting = op === "room.post" ? params.room : null;
+    const fork = op === "chat.fork" && Number.isSafeInteger(params.id) ?
+      { chat: params.chat, id: params.id, scope: this.sidebarScope } : null;
+    if (fork) this.forkingPost = fork;
+    if (posting) this.pendingGroupPost = posting;
     this.error = "";
     cx.spawn(async (c) => {
       try {
-        const r = await this.rpc.call(op, params);
-        if (r.errors?.length) this.error = "記録済み・配送を確認してください。" + r.errors.join("\n");
+        if (!mailCurrent()) return;
+        const r = posting && this.host.machine && params.attachments?.length
+          ? await postGroupImages(this,params,c)
+          : submission ? await submission.send() : op === "bot.save" && params.profileCreate
+          ? await createProfile(this.rpc, params, c) : await this.rpc.call(op, params);
+        if (!mailCurrent() || submission && !r) return;
+        const closedGroup = op === "room.delete" || (op === "bots.groups.delete" && params.confirm);
+        if (closedGroup && (r.warnings?.length || r.errors?.length)) {
+          const notes = [...(r.warnings || []), ...(r.errors || []).map((error) => "停止・後処理を確認してください。" + error)];
+          notify({ title: op === "room.delete" ? "グループを閉じました" : "グループを削除しました",
+            body: notes.join("\n"), level: "warning" });
+        }
+        const current = !sending || this.drafts.key===sending && this.active && !this.closed;
+        if (current && r.errors?.length) this.error = "記録済み・配送を確認してください。" + r.errors.join("\n");
         if (op === "folder.save" && params.old && params.old !== params.name)
-          setShared(
-            this.key("pins"),
-            renameFolderPin(pinState(shared(this.key("pins"))), params.old, params.name),
-          );
+          updateFolderPins(this, params.old, params.name);
+        if (op==="room.stop" && r.results?.some(item=>item.ok===false || item.stopped===false))
+          this.error="停止できなかった担当があります。グループの状態を確認してください。";
         if (after) after(r, c);
+        if (current && r.warnings?.length) {
+          const stopping = op === "orchestration.workerDockStop" && (!r.stopped ||
+            r.children?.some((child) => !child.stopped && child.state !== "terminal_kept_open"));
+          this.error = (stopping && this.error ? this.error + "\n" : "") + r.warnings.map(warningText).join("\n");
+        }
         if (this.removingGroup && (op === "room.delete" || (op === "bots.groups.delete" && params.confirm)))
           this.dismiss();
       } catch (e) {
-        this.error = String(e);
+        if (!mailCurrent()) return;
+        if (op === "bot.save" && this.mode === "new" && String(e).includes("bot_name_taken") &&
+            params.name === this.inputs.name.value().trim()) {
+          this.takenName = params.name;
+          this.inputs.name.focus();
+        } else if (!sending || this.drafts.key===sending && this.active) this.error = String(e);
       } finally {
+        finish?.();
+        if (op === "bots.kickoff.retry") this.retrySpinner = this.retrySetup = null;
+        if (posting) this.pendingGroupPost = null;
+        if (fork && this.forkingPost === fork) this.forkingPost = null;
         this.busy = false;
         this.reload(c);
         c.notify();
@@ -980,8 +1761,61 @@ class Panel {
     });
   }
 
+  expandGroupTurn(cx, row) {
+    const scope = groupTurnScope(this);
+    const room = this.room;
+    const rpc = this.rpc;
+    const origin = groupOrigin(this);
+    if (!scope || !origin || !room || this.offline) return;
+    const params = { ...origin, groupId: room.main || room.id,
+      threadId: room.main ? room.id : undefined, operationId: row.turnId };
+    const current = () => !this.closed && this.active && this.rpc === rpc && groupTurnScope(this) === scope;
+    cx.spawn((c) => this.groupTurns.toggle(scope, row,
+      (read) => rpc.call("bots.groups.turnRows", params, undefined, read), current,
+      () => c.notify(), (error) => { this.error = String(error); }));
+  }
+
+  answerGroupQuestion(cx, approval, allow, answers) {
+    const room = this.room;
+    const scope = groupTurnScope(this);
+    const origin = groupOrigin(this);
+    if (this.offline || !scope || !origin || !this.active || !(approval.asyncQuestion ? this.data.groupQuestions : this.data.approvals)?.includes(approval) ||
+        this.groupAnswers.holds(scope, approval)) return;
+    const rpc = this.rpc;
+    const answer = this.groupAnswers.begin(scope, approval);
+    const current = () => !this.closed && this.active && this.rpc === rpc && groupTurnScope(this) === scope;
+    cx.spawn(async (c) => {
+      try {
+        let result;
+        if (approval.asyncQuestion) {
+          if (!current() || !allow) throw Error("グループを開き直してください。");
+          const body=addressedQuestion(approval,room,groupMembers(this),answers[0]);
+          const posted=await rpc.call("room.post",{...origin,room:room.id,groupId:room.main||room.id,
+            threadId:room.main ? room.id : undefined,revision:room.revision,nonce:groupMessageId(),body,
+            answerQuestion:{sessionId:answer.chat,promptKey:approval.promptKey}});
+          const turn=posted.turns?.find(t=>t.sessionId===answer.chat && t.operationId);
+          if (turn) result={approvalId:approval.id,
+            groupAnswer:{chat:answer.chat,message:answer.message,operationId:turn.operationId}};
+        } else result = await rpc.call("approval.answer", { ...origin, id: approval.id, allow, answers,
+          groupAnswer: { room: room.id, chat: answer.chat, message: answer.message } });
+        if (this.groupAnswers.settle(answer, result) === false && current())
+          this.error = "対象の応答への回答を確認できませんでした。";
+      } catch (error) {
+        if (this.groupAnswers.settle(answer, null) === false && current()) this.error = String(error);
+      } finally {
+        if (current()) this.reload(c);
+        c.notify();
+      }
+    });
+    cx.notify();
+  }
+
   checkTool(cx, profile, name) {
+    const origin = profileOrigin(this);
+    if (!origin || this.checkingTool || !sameEditor(this) || this.profile !== profile) return;
+    const editor = this.editorOrigin, rpc = this.rpc;
     const active = {
+      ...origin,
       botId: profile.id,
       revision: profile.revision,
       ...(name ? { name } : {}),
@@ -989,10 +1823,12 @@ class Panel {
     };
     this.checkingTool = active;
     this.checkResult = null;
+    const current = () => this.checkingTool === active && this.profile === profile &&
+      this.editorOrigin === editor && this.editorPage === "tools" && sameEditor(this) && active.revision === profile.revision;
     cx.spawn(async (c) => {
       try {
-        const r = await this.rpc.call(name ? "bots.tools.connect" : "bots.tools.problems", active);
-        if (this.profile !== profile) return;
+        const r = await rpc.call(name ? "bots.tools.connect" : "bots.tools.problems", active);
+        if (!current() || r.revision != null && r.revision !== profile.revision) return;
         if (!name) {
           const problems = Object.entries(r.problems || {});
           this.checkResult =
@@ -1013,19 +1849,20 @@ class Panel {
           (r.tools.join("、") || "公開ツールなし") +
           (r.more ? " …" : "");
       } catch (e) {
-        this.checkResult = String(e);
+        if (current()) this.checkResult = String(e);
       } finally {
-        this.checkingTool = null;
+        if (this.checkingTool === active) this.checkingTool = null;
         c.notify();
       }
     });
   }
   cancelTool(cx) {
     const current = this.checkingTool;
-    if (current)
+    const rpc = this.rpc;
+    if (current && sameEditor(this) && current.expectedEnvironment === profileOrigin(this)?.expectedEnvironment)
       cx.spawn(async (c) => {
         try {
-          await this.rpc.call("bots.tools.cancelProblems", current);
+          await rpc.call("bots.tools.cancelProblems", current);
         } catch (e) {
           this.error = String(e);
         }
@@ -1079,6 +1916,11 @@ class Panel {
     this.editorFocus.focus();
     this.panel = 1;
     this.book = { tab, job, before };
+    this.mailOrigin = tab === "mail" ? {
+      book: this.book, chat: this.cid, rpc: this.rpc, session: this.rpc.session,
+      host: this.host?.key, destination: profileOrigin(this),
+    } : null;
+    this.recordNotes = tab === "memory" ? noteAction(this, this.bot?.id) : null;
     this.memoryHistory = false;
     this.memoryHistoryPage = 0;
     this.editFact = null;
@@ -1089,7 +1931,33 @@ class Panel {
     this.reload(cx);
   }
   removeRecords(cx, op, params) {
+    const deleting = op === "bots.delete", mode = this.mode, rpc = this.rpc;
+    const profile = mode === "edit" ? this.profile : this.bot;
+    const origin = profileOrigin(this);
+    const current = () => !!profile && this.mode === mode && profile.id === params.botId &&
+      (mode === "edit" ? this.profile === profile && sameEditor(this) : this.bot?.id === params.botId) &&
+      this.rpc === rpc && origin && JSON.stringify(profileOrigin(this)) === JSON.stringify(origin);
+    if (deleting) {
+      if (!current()) { this.error = "削除先を確認してください。"; return; }
+      params = { ...params, ...origin };
+    }
     this.request(cx, op, params, (r) => {
+      const protectedDraft = () => {
+        if (!deleting) return false;
+        if (!current()) return true;
+        try {
+          if (!Array.isArray(r.draftChats) || !Array.isArray(r.draftItems)) {
+            this.error = "実行先を更新してから下書きを確認してください。";
+            return true;
+          }
+          const pending=[...this.itemPosts.values()].some(post=>post.bot===profile.id &&
+            post.params.expectedRoot===this.data.root && post.params.expectedEnvironment===this.data.environmentId);
+          if (!pending && !unsentBotDraft(this, profile.id, r.draftChats, r.draftItems)) return false;
+          this.error = "未送信の下書きがあります。送信または取り消してから削除してください。";
+        } catch { this.error = "下書きを確認できないため削除を中止しました。"; }
+        return true;
+      };
+      if (protectedDraft()) return;
       const heading = {
         bot: r.name + " を削除",
         group: r.name + " を削除",
@@ -1101,7 +1969,7 @@ class Panel {
         r.scope === "bot"
           ? (r.deleteFolder
               ? "専用ホームは trash に退避します。"
-              : "専用ホームとファイルは元の場所に残ります。") + " グループの過去の発言は残ります。"
+              : "SOUL.md と MEMORY.md を含む専用ホームは " + (r.home || profile.home) + " に残ります。") + " グループの過去の発言と仕事の履歴は残り、未終了の仕事は中止します。"
           : r.scope === "group"
             ? "配下のスレッドも対象です。"
             : "ボット、通常の会話、記憶は残ります。";
@@ -1125,16 +1993,33 @@ class Panel {
           " 件\n\n" +
           note +
           " 作業フォルダーは残ります。削除を実行しますか？",
-        save: (c) =>
+        save: (c) => !protectedDraft() &&
           this.request(c, op, { ...params, confirm: r.confirm }, (result) => {
+            if (deleting && !current()) return;
+            if (deleting && mode === "edit") this.dismiss();
             this.book = null;
             this.mode = this.fleet.settings ? "settings" : "home";
             this.item = null;
+            this.itemOpening=this.itemHistoryFailed=this.restoreItemLater=false;
             this.options = false;
             this.page = 0;
             if (result.backup) this.savedBackup = result.backup;
+            const warnings = [...(result.warnings || []), ...(result.errors || [])];
+            if (warnings.length) this.error = warnings.join("\n");
           }),
       };
+    });
+  }
+  cancelConfirmation(cx) {
+    const restore=this.confirm?.restoreFocus;
+    if (!cancelConfirmation(this) || this.rail) return;
+    const mode = this.mode;
+    cx.spawn(async (c) => {
+      await c.sleep(0);
+      if (!this.closed && !this.confirm && this.active && this.mode === mode) {
+        if (restore) restore();
+        else this.editorFocus.focus();
+      }
     });
   }
   confirmAction(cx, op, params, message) {
@@ -1142,7 +2027,481 @@ class Panel {
     this.editorFocus.focus();
   }
 
-  openPanel(mode, id = this.cid, before = 0) {
+  get sidebarScope() {
+    return sidebarScope(this.host, this.data);
+  }
+  readSidebarFolds() {
+    const scope = this.sidebarScope || shared(this.key("sidebarScope")) || localStorage.getItem(this.key("sidebarScope"));
+    if (!scope) return;
+    this.readSidebarChatFolds();
+    const key = this.key("botFolds:" + scope);
+    const raw = shared(key);
+    if (this.sidebarFoldScope !== scope) {
+      this.sidebarFoldScope = scope;
+      this.sidebarFoldRaw = undefined;
+      if (this.sidebarScope && shared(this.key("sidebarScope")) !== scope)
+        setShared(this.key("sidebarScope"), scope);
+      this.sidebarLine.clear();
+      this.sidebarFoldChanges.clear();
+      this.sidebarOlder.clear();
+      this.sidebarPages.clear();
+      this.sidebarHolds.clear();
+      for (const handle of this.sidebarChatFocus.values()) handle?.release();
+      this.sidebarChatFocus.clear();
+    }
+    if (raw !== this.sidebarFoldRaw) {
+      this.sidebarFoldRaw = raw;
+      this.foldBots = Object.assign(Object.create(null), raw || this.readLegacySidebarValue(key));
+    }
+  }
+  rememberSidebarLine(id, line, onlyUnderBot) {
+    this.sidebarLine.set(id, { line, onlyUnderBot });
+  }
+  setSidebarBotFold(id, folded) {
+    const scope = this.sidebarScope;
+    if (!scope) return;
+    const key = this.key("botFolds:" + scope);
+    const previous = Object.assign(Object.create(null), shared(key) || this.readLegacySidebarValue(key));
+    if (folded) previous[id] = this.foldBots[id] = true;
+    else {
+      delete previous[id];
+      delete this.foldBots[id];
+    }
+    this.sidebarFoldChanges.set(id, (this.sidebarFoldChanges.get(id) || 0) + 1);
+    setShared(key, previous);
+  }
+  expandSidebarBots() {
+    const scope = this.sidebarScope || shared(this.key("sidebarScope")) || localStorage.getItem(this.key("sidebarScope"));
+    if (scope) setShared(this.key("botFolds:" + scope), {});
+    this.sidebarFoldAllChange++;
+    this.foldBots = Object.create(null);
+  }
+  observeSidebarLine(cx, bot, line, onlyUnderBot) {
+    const observed = this.sidebarLine.get(bot);
+    if (observed?.line === line && observed.onlyUnderBot === onlyUnderBot) return;
+    const next = { line, onlyUnderBot };
+    this.sidebarLine.set(bot, next);
+    if (!cx || !onlyUnderBot || !line || !this.foldBots[bot]) return;
+    const scope = this.sidebarScope;
+    const change = this.sidebarFoldChanges.get(bot);
+    const bulk = this.sidebarFoldAllChange;
+    cx.spawn(async (c) => {
+      await c.sleep(0);
+      if (this.closed || scope !== this.sidebarScope || this.sidebarLine.get(bot) !== next ||
+          change !== this.sidebarFoldChanges.get(bot) || bulk !== this.sidebarFoldAllChange || !this.foldBots[bot]) return;
+      this.setSidebarBotFold(bot, false);
+      c.notify();
+    });
+  }
+  readLegacySidebarValue(key) {
+    try {
+      return JSON.parse(localStorage.getItem(key));
+    } catch {}
+    return null;
+  }
+  sidebarFocusFor(cx, id) {
+    if (!this.sidebarChatFocus.has(id)) this.sidebarChatFocus.set(id, null);
+    if (this.sidebarChatFocus.get(id) || this.sidebarFocusing) return this.sidebarChatFocus.get(id);
+    this.sidebarFocusing = true;
+    cx.spawn(async (c) => {
+      await c.sleep(0);
+      this.sidebarFocusing = false;
+      if (this.closed) return;
+      for (const [chat, handle] of this.sidebarChatFocus)
+        if (!handle) this.sidebarChatFocus.set(chat, c.focus_handle());
+      c.notify();
+    });
+    return null;
+  }
+  readSidebarChatFolds() {
+    const entries = shared(sidebarChatFolds);
+    if (!this.sidebarChatFolds || entries !== this.sidebarChatFoldsRaw) {
+      this.sidebarChatFoldsRaw = entries;
+      this.sidebarChatFolds = new Map(sidebarFoldEntries(entries ?? this.readLegacySidebarValue(sidebarChatFolds)));
+    }
+  }
+  sidebarChatOpen(bot, chat) {
+    return this.sidebarChatFolds?.get(sidebarKey(this.sidebarScope, bot, chat)) === true;
+  }
+  toggleSidebarChat(bot, chat) {
+    this.setSidebarChatOpen(bot, chat, !this.sidebarChatOpen(bot, chat));
+  }
+  setSidebarChatOpen(bot, chat, open) {
+    const scope = this.sidebarScope;
+    if (!scope) return;
+    this.readSidebarChatFolds();
+    if (open === this.sidebarChatOpen(bot, chat)) return;
+    const key = sidebarKey(scope, bot, chat);
+    setShared(sidebarChatFolds, setSidebarChatFold([...this.sidebarChatFolds], key, open));
+  }
+  sidebarVisit(kind, id) {
+    const key = sidebarVisitKey(this.sidebarScope, kind, id);
+    return key && (shared(key) ?? localStorage.getItem("sidebarVisit:" + sidebarKey(this.sidebarScope, kind, id)));
+  }
+  rememberSidebarVisit() {
+    const chat = this.chat;
+    if (!chat || chat.closed || this.bot?.archived) return;
+    const room = this.room;
+    const kind = room ? "room" : "bot";
+    const key = sidebarVisitKey(this.sidebarScope, kind, room ? room.main || room.id : chat.bot);
+    if (key && !this.tabs) {
+      const value = room?.id || chat.id;
+      if (shared(key) !== value) setShared(key, value);
+    }
+    const focusKey = sidebarVisitKey(this.sidebarScope, "focus", chat.id);
+    if (focusKey) setShared(focusKey, Date.now());
+    this.publishSidebarWindow();
+  }
+  sidebarFront() {
+    const chat = this.chat;
+    if (!chat || !this.bot || this.bot.archived || this.mode !== "home" || !this.sidebarScope) return null;
+    const room = this.parentRoom;
+    return { host: this.host.key, scope: this.sidebarScope, kind: room ? "room" : "bot",
+      id: room?.id || chat.bot, chat: chat.id, closed: !!chat.closed };
+  }
+  observeSidebarFocus(cx) {
+    const pane = props()?.pane;
+    const front = pane && !this.rail && !this.tabs && !this.nav && !this.fleet.settings &&
+      this.mode === "home" && window()?.active && focused()?.pane === pane && this.chat ? this.chat.id : null;
+    const observed = front ? sidebarKey(this.sidebarScope, front) : null;
+    if (observed === this.sidebarFocused) return;
+    this.sidebarFocused = observed;
+    if (!observed) return;
+    cx.spawn(async (c) => {
+      await c.sleep(0);
+      if (!this.closed && this.active && this.sidebarFocused === observed && this.cid === front &&
+          window()?.active && focused()?.pane === pane) {
+        this.rememberSidebarVisit();
+        c.notify();
+      }
+    });
+  }
+  liveSidebarWindowChats(cx) {
+    const scope = this.sidebarScope;
+    const windows = shared(this.key("sidebarWindows")) || {};
+    const probe = sidebarWindowProbe(windows, scope, this.windowKey);
+    this.sidebarProbeSignature = probe.windows.length ? probe.signature : null;
+    if (!this.sidebarProbeSignature) return [];
+    this.sidebarProbeReader ||= nonce();
+    const key = this.key("sidebarWindowProbes");
+    const current = shared(key)?.[this.sidebarProbeReader];
+    const now = Date.now();
+    if (!this.sidebarProbing && (current?.signature !== probe.signature || !sidebarWindowProbeCurrent(current, now, 25000))) {
+      this.sidebarProbing = true;
+      cx.spawn(async (c) => {
+        await c.sleep(0);
+        this.sidebarProbing = false;
+        if (this.closed || probe.signature !== this.sidebarProbeSignature) return;
+        const at = Date.now();
+        const active = Object.fromEntries(Object.entries(shared(key) || {}).filter(([, entry]) =>
+          sidebarWindowProbeCurrent(entry, at),
+        ));
+        const previous = active[this.sidebarProbeReader];
+        const live = previous?.signature === probe.signature ? previous.live : {};
+        setShared(key, { ...active, [this.sidebarProbeReader]: { ...probe, at, live } });
+        c.notify();
+      });
+    }
+    return sidebarWindowsInProbe(windows, probe, current, now);
+  }
+  sidebarRevealOwnership(cx, owns, until) {
+    this.sidebarRevealOwnerUntil = until;
+    const live = this.liveSidebarWindowChats(cx);
+    const registered = Object.entries(shared(this.key("sidebarWindows")) || {}).flatMap(([id, entry]) =>
+      id !== this.windowKey && entry.scope === this.sidebarScope && Array.isArray(entry.tabs) ? entry.tabs : []);
+    return revealWindowState(live, registered, owns, Date.now(), until);
+  }
+  acknowledgeSidebarWindowProbe(cx) {
+    if (!this.windowKey || !this.sidebarPublished || this.offline || this.sidebarAcknowledging) return;
+    const key = this.key("sidebarWindowProbes");
+    const update = () => {
+      const probes = { ...shared(key) };
+      let changed = false;
+      const now = Date.now();
+      for (const [id, probe] of Object.entries(probes)) {
+        const next = acknowledgeSidebarWindow(probe, this.windowKey, this.sidebarScope, now);
+        if (probe !== next) {
+          changed = true;
+          probes[id] = next;
+        }
+      }
+      return changed ? probes : null;
+    };
+    if (!update()) return;
+    this.sidebarAcknowledging = true;
+    cx.spawn(async (c) => {
+      await c.sleep(0);
+      this.sidebarAcknowledging = false;
+      if (this.closed || this.offline) return;
+      const probes = update();
+      if (probes) setShared(key, probes);
+    });
+  }
+  publishSidebarWindow() {
+    if (!this.windowKey || !this.sidebarScope) return;
+    const key = this.key("sidebarWindows");
+    const tabs = [...windowChatScope(this.data, this.tabs).allowed];
+    const value = { scope: this.sidebarScope, tabs, front: tabs.includes(this.cid) ? this.cid : null };
+    const state = JSON.stringify(value);
+    if (state === this.sidebarPublished) return;
+    this.sidebarPublished = state;
+    setShared(key, { ...shared(key), [this.windowKey]: value });
+  }
+  get navigationStamp() {
+    return shared(sidebarIntent);
+  }
+  cancelSidebarOpen() {
+    // Keep each completed choice distinguishable from all earlier choices.
+    const stamp = nonce();
+    setShared(sidebarIntent, stamp);
+    if (shared(sidebarHeld)) setShared(sidebarHeld, null);
+    return stamp;
+  }
+  revisitHome(cx) {
+    if (this.chat?.kind !== "home" || this.homeOpening === this.homeVisit && this.homeVisit) return;
+    this.homeVisit = null;
+    enteredHome(this,cx);
+  }
+  requestOpenChat(cx, op, params, options) {
+    if (this.busy || this.offline || (op === "chat.fork" && this.sidePlacement)) return;
+    const pending = this.pendingWindowOpen;
+    if (pending && Date.now() - pending.at <= 20000 && pending.mode === this.mode &&
+        sidebarVisitAllowed(pending, this.sidebarScope, this.cid, this.navigationStamp)) return;
+    this.request(cx, op, { ...params, ...this.windowOrigin }, this.openReturnedChat(options));
+  }
+  openReturnedChat({ item = null, resultKey = "chat", onResult, valid } = {}) {
+    const scope = this.sidebarScope;
+    const origin = this.cid;
+    const mode = this.mode;
+    const stamp = this.cancelSidebarOpen();
+    return (r, c) => {
+      if (this.closed || !this.active || this.confirm || this.mode !== mode || (valid && !valid()) ||
+          this.sidebarScope !== scope || this.cid !== origin || this.navigationStamp !== stamp) return;
+      onResult?.(r, c);
+      const target = r[resultKey];
+      if (typeof target !== "string" || this.confirm) return;
+      if (!this.tabs || windowCreatedChat(this.data, this.tabs, origin, target, item))
+        this.select(c, target, item);
+      else {
+        this.pendingWindowOpen = { scope, id: origin, stamp, target, item, valid, mode, seq: this.seq + 1, at: Date.now() };
+        this.reload(c);
+      }
+    };
+  }
+  openSidebarRow(cx, kind, row, _home, effect = sidebarOpenEffect(this, kind, row.id)) {
+    const scope = this.sidebarScope || shared(this.key("sidebarScope")) || localStorage.getItem(this.key("sidebarScope"));
+    if (!scope || row.id.startsWith("cached:")) return;
+    const parent = { kind, id: row.id };
+    if (this.ready && !this.offline) {
+      if (kind==="room" && row.empty && groupOrigin(this)) {
+        return openOverlay({kind:"window",mod:"bots",width:665,height:634,
+          props:{requiredHost:this.host.key,initialHost:this.host.key,origin:groupOrigin(this),shortcut:"room",editRoom:row.id}});
+      }
+      const focusedPane = focused();
+      const pane = panes().find((item) => item.pane === focusedPane?.pane && item.mod === "bots");
+      const front = this.tabs ? this.cid :
+        sidebarFrontChat(focusedPane, pane, this.active && this.mode === "home", this.cid);
+      const chat = this.sidebarParentChat(parent, this.data, front);
+      if (chat) return this.openSidebarChat(cx, chat.id, "home", parent, null, focusedPane, effect);
+      if (kind === "room" || this.tabs) return this.cancelSidebarOpen();
+    }
+    if (kind !== "bot") return;
+    const token = this.cancelSidebarOpen();
+    this.pendingSidebar = { token, scope, at: Date.now(), bot: row.id, space: focused()?.space, effect };
+    if (this.ready && !this.offline) this.reload(cx);
+  }
+  sidebarParentChat(parent, data, front = this.active && this.mode === "home" ? this.cid : null,
+                    tabs = this.tabs && windowChatScope(data, this.tabs).allowed,
+                    floating = false) {
+    const remembered = this.sidebarVisit(parent.kind, parent.id);
+    const closed = parent.kind === "room" && shared(this.key("closed-threads"));
+    const last = Array.isArray(closed) && closed.includes(remembered) ? null : remembered;
+    return sidebarParentDestination(data, parent, last, front, tabs, floating);
+  }
+  resumeSidebarOpen(cx, request) {
+    if (!sidebarRequestCurrent(request, shared(sidebarIntent), this.sidebarScope, Date.now()) ||
+        request.space !== focused()?.space) {
+      this.pendingSidebar = null;
+      return;
+    }
+    if (!this.ready || this.offline) return;
+    const row = this.data.bots.find((bot) => bot.id === request.bot && !bot.archived);
+    const chat = row && botDestination(this.data, row.id, this.sidebarVisit("bot", row.id));
+    if (!chat) return;
+    this.pendingSidebar = null;
+    this.openSidebarChat(cx, chat.id, "home", { kind: "bot", id: row.id }, request);
+  }
+  get sidebarRequestedChat() {
+    return sidebarHeldChat([shared(sidebarHeld), shared("bots.open")?.navigation, shared(sidebarFloat)],
+      this.sidebarScope, this.navigationStamp, Date.now());
+  }
+  openSidebarChat(cx, id, mode = "home", parent = null, pending = null, front = focused(), effect = pending?.effect,
+                  { allowMain = false, groupHome = null } = {}) {
+    const chat = this.data.chats.find((row) => row.id === id);
+    const scope = this.sidebarScope;
+    if (!this.ready || this.offline || !chat || !scope) return false;
+    const token = pending?.token || this.cancelSidebarOpen();
+    const req = { token, scope, id, parent, mode, effect, front: front && { pane: front.pane, tab: front.tab },
+      closed: !!chat.closed, at: pending?.at ?? Date.now(), allowMain, groupHome };
+    const destinations = mode === "home" && windowDestinations(shared(this.key("sidebarWindows")), scope,
+      (front, tabs) => parent ? this.sidebarParentChat(parent, this.data, front, tabs, true) :
+        tabs.has(id) ? chat : null,
+      this.windowKey);
+    if (!destinations || !Object.keys(destinations).length) {
+      this.routeSidebarOpen(cx, req);
+      return true;
+    }
+    const space = focused()?.space;
+    setShared(sidebarFloat, { ...req, destinations });
+    cx.spawn(async (c) => {
+      await c.sleep(600);
+      if (shared(sidebarFloat)?.token !== token) return;
+      setShared(sidebarFloat, null);
+      if (!this.closed && focused()?.space === space &&
+          sidebarRequestCurrent(req, shared(sidebarIntent), this.sidebarScope, Date.now()))
+        this.routeSidebarOpen(c, req);
+      c.notify();
+    });
+    return true;
+  }
+  routeSidebarOpen(cx, request) {
+    if (this.rail || (request.allowMain && this.tabs && !windowChatScope(this.data, this.tabs).allowed.has(request.id)))
+      return this.openPanel(request.mode, request.id, 0, null, request);
+    const target = panes().find((pane) => pane.pane === props()?.pane);
+    this.finishSidebarOpen(cx, { ...request, target });
+  }
+  finishSidebarOpen(cx, req) {
+    const previous = this.fleet.active;
+    const current = () => !this.offline && !this.closed && this.fleet.active === previous &&
+      sidebarRequestCurrent(req, shared(sidebarIntent), this.sidebarScope, Date.now());
+    const front = this.tabs || req.floating ? this.cid :
+      sidebarFrontChat(req.front, req.target, previous === this && this.mode === "home", this.cid);
+    const resolve = (data) => {
+      if (req.groupHome) return groupHomeChat(data, req.groupHome);
+      const row = req.parent ? this.sidebarParentChat(req.parent, data, front, undefined, !!req.floating) :
+        data.chats.find((chat) => chat.id === req.id);
+      return row && (!row.closed || req.closed) && !data.bots.find((bot) => bot.id === row.bot)?.archived
+        ? row : null;
+    };
+    const initial = current() && resolve(this.data);
+    if (!initial && req.allowMain && current()) this.error = "このチャットを開けませんでした。";
+    if (!initial || previous.roomSaving || previous.bindingGroup) return;
+    const release = () => {
+      if (shared(sidebarHeld)?.token === req.token) setShared(sidebarHeld, null);
+    };
+    const apply = (c, data) => {
+      if (!current() || previous.roomSaving || previous.bindingGroup ||
+          sidebarScope(this.host, data) !== req.scope) return;
+      const next = resolve(data);
+      if (!next || (req.groupHome && !groupHomeChat(this.data, req.groupHome)) ||
+          (req.allowMain && this.tabs && !windowChatScope(data, this.tabs).allowed.has(next.id))) {
+        if (req.allowMain) this.error = "このチャットを開けませんでした。";
+        return;
+      }
+      const same = previous === this && this.mode === "home" && this.cid === next.id;
+      this.fleet.switchHost(this, c);
+      if (embedded() && !this.tabs) setShared("bots.railHost", { key: this.host.key, change: nonce() });
+      if (!same || req.mode === "chat") this.select(c, next.id, null, { restored: !!req.parent, chats: !!req.effect?.chats });
+      else {
+        this.panel = 1;
+        this.toEnd = true;
+        this.rememberSidebarVisit();
+        if (next.kind === "home") this.revisitHome(c);
+        this.sidebarFlash = req.token;
+        c.spawn(async (ctx) => {
+          await ctx.sleep(350);
+          if (this.sidebarFlash === req.token) this.sidebarFlash = null;
+          ctx.notify();
+        });
+        if (this.page) {
+          this.page = 0;
+          this.reload(c);
+        } else this.scroll.scroll_to_item(lastIndex(this));
+      }
+      const draft = req.effect?.draft;
+      if (draft && draft.bot === next.bot && draft.chat === next.id && next.kind === "home" &&
+          !next.closed && this.cid === next.id && this.drafts.key === draftKey(this.host,this.data,next) &&
+          typeof draft.id === "string" && this.lastHomeDraft !== draft.id) {
+        try {
+          const key = "bots.homeDraft." + draft.id;
+          const source = JSON.parse(localStorage.getItem(key) || "null");
+          if (source?.key === this.drafts.key && typeof source.text === "string" && source.text &&
+              Date.now() < source.until) {
+            this.lastHomeDraft = draft.id;
+            afterComposition(this,()=>{
+              if (this.drafts.key!==source.key || this.closed || this.lastHomeDraft!==draft.id) return;
+              const previousText = this.inputs.message.value();
+              const text = previousText ? previousText + "\n" + source.text : source.text;
+              this.drafts.edit(text);
+              this.inputs.message.set_value(text);
+              if (!this.drafts.dirty) {
+                localStorage.removeItem(key);
+                setShared("bots.homeDraftReceipt",draft.id);
+              }
+            });
+          }
+        } catch { this.error = "下書きをこの端末に保存できません。"; }
+      }
+      if (req.effect?.before) {
+        this.page = req.effect.before;
+        this.reload(c);
+      }
+      if (req.effect) {
+        const pane = req.target?.pane && req.target.tab ? req.target : focused();
+        const space = pane?.space || spaces().find((item) => item.tabs.some((tab) => tab.id === pane?.tab))?.id;
+        setShared(sidebarOpened, { ...req.effect, draft:undefined, scope: req.scope, stamp: shared(sidebarIntent), at: Date.now(),
+          floating: !!req.floating, pane: pane?.pane && space && sidebarKey(space, pane.tab, pane.pane) });
+      }
+      if (req.mode === "chat") this.beginChat();
+      else if (!next.closed && !req.effect?.search) {
+        const stamp = shared(sidebarIntent);
+        c.spawn(async (ctx) => {
+          await ctx.sleep(0);
+          if (this.active && this.cid === next.id && this.mode === "home" && !this.confirm &&
+              stamp === shared(sidebarIntent))
+            this.inputs.message.focus();
+        });
+      }
+      c.notify();
+    };
+    let immediate = true;
+    const finish = (c) => {
+      if ((immediate || !req.parent) && !req.effect?.before && !req.allowMain) {
+        try { apply(c, this.data); } finally { release(); }
+        return;
+      }
+      if (!current()) return release();
+      c.spawn(async (ctx) => {
+        try {
+          const data = await this.rpc.call("snapshot", { rail: true, expectedEnvironment: this.data.environmentId,
+            expectedRoot: this.data.root, chat: req.effect?.searchHit ? req.id : undefined, searchHit: req.effect?.searchHit });
+          if (req.effect?.searchHit && data.verifiedSearchHit !== req.effect.searchHit.id) {
+            if (current()) this.error = "検索結果の発言は開けません。";
+            return;
+          }
+          apply(ctx, data);
+        } catch (e) {
+          if (current()) this.error = String(e);
+        } finally {
+          release();
+        }
+        ctx.notify();
+      });
+    };
+    editorGuard(previous, cx, finish);
+    if (previous.confirm?.save === finish) {
+      previous.confirm.onCancel = release;
+      setShared(sidebarHeld, { id: initial.id, scope: req.scope, token: req.token, at: req.at });
+      cx.spawn(async (c) => {
+        await c.sleep(Math.max(0, req.at + 20001 - Date.now()));
+        release();
+        c.notify();
+      });
+    }
+    immediate = false;
+    cx.notify();
+  }
+  openPanel(mode, id = this.cid, before = 0, groupScope = null, navigation = null, templateId = null, scheduleDraft = null, question = null) {
     const space = spaces().find((s) => s.active);
     if (!space) {
       if (this.rail && ["github", "auto", "room", "new", "templates", "import", "package"].includes(mode)) {
@@ -1153,36 +2512,62 @@ class Panel {
           mod: "bots",
           width: 760,
           height: 620,
-          props: { initialHost: this.host.key, shortcut: mode },
+          props: { initialHost: this.host.key, shortcut: mode, groupScope, templateId,
+            ...(["new","templates","import","package","auto"].includes(mode) ? { profileOrigin: profileOrigin(this) } : {}),
+            ...(mode === "room" ? { requiredHost: this.host.key, origin: groupOrigin(this) } : {}) },
         });
         return;
       }
       this.error = "先に Herdr のプロジェクトを開いてください。";
       return;
     }
-    const target = panes().find((p) => p.mod === "bots" && space.tabs.some((t) => t.id === p.tab));
+    const location = focused();
+    const candidates = panes().filter((p) => p.mod === "bots" && space.tabs.some((t) => t.id === p.tab));
+    const target = candidates.find((p) => p.pane === location?.pane) || candidates[0];
     this.health = null;
     this.menu = false;
-    if (id) this.cid = id;
+    if (!navigation && id && !scheduleDraft && !this.tabs) this.cid = id;
+    const stamp = navigation?.token || this.cancelSidebarOpen();
     setShared("bots.open", {
       host: this.host.key,
       mode,
       id,
       before,
+      templateId,
+      scheduleDraft,
+      question,
+      profileOrigin: !navigation && ["new","templates","import","package","home","auto"].includes(mode)
+        ? profileOrigin(this) : undefined,
+      groupScope,
+      navigation,
+      stamp,
       at: Date.now(),
       space: space.id,
       pane: target?.pane,
     });
-    if (target) run("tab.select", { id: target.tab });
-    else run("tab.new", { name: "Bots", mod: "bots" });
+    if (target) {
+      run("tab.select", { id: target.tab });
+      if (navigation) run("pane.focus", { pane: target.pane });
+    } else run("tab.new", { name: "Bots", mod: "bots" });
     if (this.fleet.settings) closeOverlay(String(this.fleet.overlayId));
   }
   receive(cx) {
-    const req =
-      /** @type {{at:number,mode:string,host?:string,id?:string,pane?:string,space:string,before?:number}|null} */ (
-        shared("bots.open")
-      );
-    if (!this.active || !req || Date.now() - req.at > 20000) return;
+    if (this.tabs) {
+      const request = shared(sidebarFloat);
+      const tabs = [...windowChatScope(this.data, this.tabs).allowed].map((chat) => ({ chat }));
+      const id = sidebarFloatTarget(request, this.windowKey, tabs, this.cid,
+        this.sidebarScope, this.navigationStamp, Date.now());
+      if (!id || !this.ready || this.offline) return;
+      setShared(sidebarFloat, null);
+      this.finishSidebarOpen(cx, { ...request, id, floating: true });
+      return;
+    }
+    const req = shared("bots.open");
+    if (!this.active || !req) return;
+    if (Date.now() - req.at > 20000 || req.stamp !== shared(sidebarIntent)) {
+      setShared("bots.open", null);
+      return;
+    }
     const focus = focused();
     if (!focus || focus.space !== req.space || (req.pane && req.pane !== focus.pane)) return;
     if (props()?.pane && focus.pane !== props().pane) return;
@@ -1190,15 +2575,35 @@ class Panel {
     // Only the focused tab consumes the sidebar request. Switch here, after
     // rendering, so the destination doesn't drop the pending open action.
     const dest = req.host ? this.fleet.panels.find((p) => p.host.key === req.host) : this;
-    if (!dest?.ready || dest.offline || req.at === dest.handled) return;
-    this.fleet.switchHost(dest, cx);
-    dest.handled = req.at;
-    localStorage.setItem("activeHost", dest.host.key);
+    const requestKey = req.navigation?.token || req.at;
+    if (!dest?.ready || dest.offline || requestKey === dest.handled) return;
+    dest.handled = requestKey;
     setShared("bots.open", null);
-    editorGuard(dest, cx, (ctx) => dest.openRequest(ctx, req));
+    if (this.roomSaving || this.bindingGroup) return;
+    if (req.profileOrigin && JSON.stringify(profileOrigin(dest)) !== JSON.stringify(req.profileOrigin)) {
+      this.error = "実行先が変更されました。もう一度開いてください。";
+      cx.notify();
+      return;
+    }
+    if (req.navigation) dest.finishSidebarOpen(cx, { ...req.navigation, mode: req.mode,
+      target: { pane: focus.pane, tab: focus.tab } });
+    else {
+      this.fleet.switchHost(dest, cx);
+      localStorage.setItem("activeHost", dest.host.key);
+      editorGuard(dest, cx, (ctx) => {
+        if (req.stamp === shared(sidebarIntent)) dest.openRequest(ctx, req);
+      });
+    }
     cx.notify();
   }
   openRequest(c, req) {
+    if (req.question) {
+      const target=questionTarget(this.data,req.question,this.host.key,shared("bots.questionRoutes")||{});
+      if (target?.chat.id===req.id) this.select(c,req.id,target.item.id);
+      else this.error="質問が変更されています。最新の仕事を確認してください。";
+      c.notify();
+      return;
+    }
     if (req.id) {
       this.select(c, req.id);
       if (req.before) {
@@ -1206,14 +2611,15 @@ class Panel {
         this.reload(c);
       }
     }
+    if (req.scheduleDraft && req.profileOrigin && req.mode === "home") appendHere(this,req.id,req.scheduleDraft.bot,req.scheduleDraft.text);
     if (req.mode === "connectors") {
       openConnectors(this, c);
     } else if (req.mode === "github") {
       openGitHub(this, c);
     } else if (["new", "templates", "import", "package"].includes(req.mode)) {
-      this.createFrom(req.mode);
+      this.createFrom(req.mode, c, req.templateId);
       this.reload(c);
-    } else if (req.mode === "room") this.beginGroup();
+    } else if (req.mode === "room") this.beginGroup("room.create", req.groupScope);
     else if (req.mode === "chat") this.beginChat();
     else if (req.mode === "records" && req.id) this.openRecords(c, "memory");
     else if (req.mode !== "home") {
@@ -1243,7 +2649,12 @@ class Panel {
     const key = draftKey(this.host, this.data, this.chat);
     const input = this.chat?.room ? this.inputs.groupMessage : this.singleMessage;
     if (this.drafts.key === key && input === this.inputs.message) return;
+    discardGroupImages(this);
+    this.groupImageSources=null;
     this.inputs.message = input;
+    if (this.rewinding) this.rewinding.hidden=true;
+    this.rewinding=this.rewindStates?.get(key) || null;
+    newCompose(this,key);
     try {
       input.set_value(this.drafts.open(key));
     } catch {
@@ -1251,14 +2662,39 @@ class Panel {
       this.error = "下書きを復元できません。";
     }
   }
-  select(cx, id, item = null) {
+  select(cx, id, item = null, { automatic = false, restored = false, chats = false } = {}) {
     if (this.rail || this.fleet.settings) return this.openPanel("home", id);
+    if (this.tabs) {
+      const owned = windowChatScope(this.data, this.tabs);
+      const history = !automatic && !restored && owned.history.has(id) ? id : null;
+      if (!windowViewAvailable(owned, id, history) &&
+          !(this.groupOpenOrigin?.chat === id && this.tabs.some((tab) => tab.chat === id))) return;
+      this.windowHistoryChat = history;
+    }
+    if (this.threadRename) finishThreadRename(this, cx, !automatic);
+    if (this.groupOpenOrigin && this.groupOpenOrigin.chat !== id) this.groupOpenOrigin = null;
+    const stamp = !automatic && this.active ? this.cancelSidebarOpen() : shared(sidebarIntent);
     const row = this.data?.chats?.find((ch) => ch.id === id);
-    if (row?.tab_hidden && !row.closed && !this.offline && !this.tabs) {
-      const rpc = this.rpc;
+    const keepChats = chats && !this.room && this.bot?.id === row?.bot && this.sideTab === "chats";
+    this.chatActions = this.chatTabMenu = "";
+    this.pendingSidebarVisit = !row && !automatic && this.active ? { id, scope: this.sidebarScope, stamp } : null;
+    if (this.pendingSidebarVisit) {
+      const pending = this.pendingSidebarVisit;
+      cx.spawn(async (c) => {
+        await c.sleep(20000);
+        if (this.closed || this.pendingSidebarVisit !== pending) return;
+        this.pendingSidebarVisit = null;
+        if (sidebarVisitAllowed(pending, this.sidebarScope, this.cid, this.navigationStamp))
+          this.error = "開く会話を取得できませんでした。";
+        c.notify();
+      });
+    }
+    if (!restored && row?.tab_hidden && !row.closed && !this.offline && !this.tabs) {
+      const rpc = this.rpc, origin = profileOrigin(this);
       cx.spawn(async (c) => {
         try {
-          await rpc.call("chat.tab", { chat: id, visible: true });
+          if (!origin || rpc !== this.rpc || this.closed) return;
+          await rpc.call("chat.tab", { chat: id, bot: row.bot, visible: true, ...origin });
           if (this.rpc === rpc) this.reload(c);
         } catch (e) {
           if (this.rpc === rpc) this.error = String(e);
@@ -1269,6 +2705,7 @@ class Panel {
     this.composerMore = this.showAppearance = false;
     this.composerPermissions = false;
     if (id !== this.cid) {
+      this.sidebarFlash = null;
       this.composerSetup = null;
       this.foldedRequest = this.showApproval = this.workerQuestion = null;
     }
@@ -1281,7 +2718,16 @@ class Panel {
     if (!this.tabs && shared(this.key("selected")) !== id) setShared(this.key("selected"), id);
     const i = this.inputs;
     this.saveDraft();
+    closeReader(this);
+    this.groupEarlier = null;
+    this.groupHistoryDeferred = false;
+    this.homeVisit = null;
     this.cid = id;
+    this.hiddenTabs?.delete(chatScope(this) + id);
+    if (this.tabs && row?.kind === "chat" && !row.closed && chatScope(this)) {
+      this.localTabs ||= new Set();
+      this.localTabs.add(chatScope(this)+id);
+    }
     this.itemWalk = null;
     this.threadMenu = "";
     if (this.room?.main) this.showThread(this.room.id);
@@ -1291,6 +2737,7 @@ class Panel {
     this.nextAgent = "";
     this.replyPopup = "";
     this.chatEffort = "";
+    this.chatProviderDefault = false;
     this.chatEffortChosen = false;
     this.inputs.groupSearch.set_value("");
     this.popup = "";
@@ -1305,12 +2752,15 @@ class Panel {
     this.inputs.chatModel.set_value("");
     this.autoPage = "list";
     this.jobStatus = "all";
-    this.focusJob = this.automation = null;
+    this.focusJob = this.automation = this.jobFilter = this.jobExecution = this.jobRead = this.scheduleCard = null;
+    this.runHistory=this.runDetail=this.selectedRun=this.jobOrder=this.jobMenu=this.orphanRename=null;
     this.inputs.jobSearch.set_value("");
     this.runId = this.data.runs?.find((r) => r.chat === id && r.selected)?.id || null;
     this.planChat = null;
-    this.fullTurn = null;
+    this.groupTurns.cancelPending();
     this.dock = false;
+    this.workerHeld = this.workerHover = this.workerDetail = this.workerStopAttempt = null;
+    this.past = false;
     this.watchWorkers(cx);
     this.past = false;
     this.report = null;
@@ -1322,11 +2772,23 @@ class Panel {
     this.opening = true;
     this.adding = false;
     this.item = item;
+    this.itemReturn=null;
+    this.openedItemUid=null;
+    this.itemOpening=!!item;
+    this.itemHistoryFailed=false;
+    this.itemWorkerHover=this.itemPreviewFile=null;
+    this.itemLinkExpanded=false;
     this.options = false;
-    this.sideTab = "home";
-    this.searchItems = this.groupAll = false;
+    this.sideTab = keepChats ? "chats" : "home";
+    this.searchItems = false;
+    this.itemHistoryLimit = 50;
+    this.openedItemPanel = null;
+    resetItems(this);
     this.browse = this.connectors = null;
-    this.inputs.chatSearch.set_value("");
+    if (!keepChats) {
+      this.chatList = null;
+      this.inputs.chatSearch.set_value("");
+    }
     this.picker = "";
     this.moveRoom = false;
     this.mode = "home";
@@ -1341,7 +2803,10 @@ class Panel {
     this.restoreDraft();
     openComment(this, this.item);
     for (const key of ["filter", "task", "goal", "spec", "worker", "reason"]) i[key].set_value("");
-    this.data.messages = this.chat?.closed ? [] : this.transcripts.read(this.data, this.room);
+    const history = this.chat?.closed ? null : this.transcripts.lookup(this.data, this.room);
+    this.groupReadyChat = history ? id : null;
+    this.groupHistory = Array.isArray(history) ? null : history;
+    this.data.messages = history?.messages ?? history ?? [];
     this.data.events = [];
     this.data.links = [];
     this.toEnd = true;
@@ -1350,41 +2815,85 @@ class Panel {
       cx.notify();
     }
     if (!this.tabs) localStorage.setItem(this.key("selected"), id);
+    if (this.active) this.rememberSidebarVisit();
     this.reload(cx);
   }
 
-  get itemKey() {
-    const scope = this.room ? "group/" + this.room.id : "bot/" + this.bot?.id;
-    return this.key("lastItem/" + scope);
+  get itemKey() { return panelKey(this); }
+
+  itemsShown(cx) {
+    // Mark only through the rendered snapshot, once per visible Bot list.
+    const key=this.itemKey, origin=profileOrigin(this), rpc=this.rpc, session=rpc.session;
+    const visible=()=>!this.closed && this.active && this.ready && !this.rail && !this.fleet.settings && !this.tabs &&
+      !this.room && !this.item && this.mode==="home" && (this.sideTab||"home")==="home" && !this.offline &&
+      window()?.active && props()?.pane && focused()?.pane===props().pane && this.itemKey===key &&
+      rpc===this.rpc && session===rpc.session && !this.bot?.shareViewer;
+    if (!key || !origin || !visible()) return;
+    const botId=this.bot?.id, through=openedRange(this,key,botId);
+    if (!through) return;
+    cx.spawn(async c=>{
+      await c.sleep(0);
+      if (!visible() || this.openedItemPanel!==key) {
+        if (this.openedItemPanel===key) this.openedItemPanel=null;
+        return;
+      }
+      try { await rpc.call("bots.items.owner.opened",{...origin,botId,seenEventId:"e"+through}); }
+      catch (err) {if (visible()) {this.error=String(err);c.notify();}}
+    });
   }
 
   rememberItem(id) {
-    if (!this.bot || this.rail) return;
-    if (id) localStorage.setItem(this.itemKey, String(id));
-    else localStorage.removeItem(this.itemKey);
+    const key=this.itemKey;
+    if (!key || this.rail) return;
+    const x=id && this.data.items.find(x=>x.id===id);
+    if (id ? !x?.uid : !this.openedItemUid) return;
+    this.itemMemory.delete(key);
+    if (x?.uid) this.itemMemory.set(key,x.uid);
+    if (this.itemMemory.size>64) this.itemMemory.delete(this.itemMemory.keys().next().value);
+    try { saveOpenItem(localStorage,key,x?.uid || null,id ? undefined : this.openedItemUid); }
+    catch { this.error="開いた仕事を保存できません。"; }
+    this.openedItemUid=x?.uid;
+    this.restoreItemLater=false;
   }
 
   restoreItem() {
     if (this.rail || !this.bot || this.item || this.mode !== "home") return false;
-    const id = Number(localStorage.getItem(this.itemKey));
-    if (!id) return false;
-    const target = this.data.items.find((x) => x.id === id);
-    const belongs =
-      target &&
-      (this.room
-        ? this.data.chats.some((c) => c.room === this.room.id && c.id === target.chat)
-        : target.bot === this.bot.id);
-    if (!belongs) {
-      this.rememberItem(null);
+    if (this.offline || !this.itemKey || !this.data.items) {this.restoreItemLater=true;return false;}
+    const key=this.itemKey;
+    let uid=this.itemMemory.get(key);
+    if (!uid) try { uid=remembered(localStorage,key); } catch {this.restoreItemLater=true;return false;}
+    this.restoreItemLater=false;
+    if (!uid) return false;
+    const target=this.data.items.find(x=>x.uid===uid);
+    if (!target || target.retired_bot || !this.data.bots.some(b=>b.id===target.bot && !b.archived)) {
+      if (this.ready && !this.opening) {
+        if (this.itemMemory.get(key)===uid) this.itemMemory.delete(key);
+        try { saveOpenItem(localStorage,key,null,uid); } catch {}
+      } else this.restoreItemLater=true;
       return false;
     }
-    this.item = id;
-    openComment(this, id);
+    this.item=target.id;
+    this.itemMemory.set(key,uid);
+    if (this.itemMemory.size>64) this.itemMemory.delete(this.itemMemory.keys().next().value);
+    this.openedItemUid=uid;
+    this.itemOpening=true;
+    openComment(this,target.id);
     return true;
   }
 
   detail(cx, id, walk = null) {
     this.itemWalk = walk;
+    this.itemWalkUids=walk && new Map(this.data.items.map(x=>[x.id,x.uid]));
+    this.itemHistoryFailed=false;
+    this.itemReturn=null;
+    this.itemOpening=true;
+    this.itemMenu=null;
+    this.itemHistoryLimit=50;
+    this.itemPreviewFile=null;
+    this.itemDetailScroll.scroll_to_item(0);
+    this.itemLinkExpanded=false;
+    this.itemWorkerHover=null;
+    this.openedItemUid=null;
     this.rememberItem(id);
     this.item = id;
     this.workerAgent = "";
@@ -1402,12 +2911,15 @@ class Panel {
     this.data.links = [];
     openComment(this, id);
     for (const key of ["spec", "worker", "reason"]) this.inputs[key].set_value("");
+    const row=this.data.items.find(x=>x.id===id);
+    if (row?.state==="waiting") this.inputs.reason.set_value(row.reason);
     this.reload(cx);
   }
 
   beginChat() {
     this.nextAgent = "";
     this.chatEffort = "";
+    this.chatProviderDefault = false;
     this.chatEffortChosen = this.chatExtra = this.confirmTransfer = false;
     this.takeFolder = this.takeSpace = "";
     this.takeFrom = null;
@@ -1420,14 +2932,26 @@ class Panel {
     this.inputs.chatAgentSearch.focus();
   }
   switchChat(cx, next) {
+    const stamp = this.cancelSidebarOpen();
     editorGuard(this, cx, (c) => {
+      if (stamp !== shared(sidebarIntent)) return;
       if (this.mode === "edit" || this.mode === "connectors") this.dismiss();
       next(c);
     });
   }
-  beginGroup(action = "room.create") {
-    const room = action === "room.create" ? null : this.parentRoom;
+  beginGroup(action = "room.create", scope = props()?.groupScope, existing = this.parentRoom) {
+    if (this.roomSaving || this.bindingGroup) return;
+    const room = action === "room.create" ? null : existing;
+    this.groupRetry=null;
+    if (action !== "room.create" && !room) return;
     this.roomAction = action;
+    this.groupDraftRoom = room;
+    this.groupDraftOrigin = groupOrigin(this);
+    this.groupPickOrigins = new Map();
+    this.groupScope = action === "room.create" ? (scope ?? groupWindowScope(this)) : null;
+    this.groupPurposes = new Map();
+    this.groupPurposeHosts = new Set();
+    this.groupSaved = false;
     this.editRevision = room?.revision;
     this.replyMode = room?.mode || "";
     this.members = room
@@ -1445,19 +2969,24 @@ class Panel {
     name.set_value(action === "room.update" ? room.name : "");
     this.inputs.folder.set_value(room?.folder || "");
     this.inputs.groupSearch.set_value("");
-    this.groupFilterUsed = false;
+    this.groupFilterUsed = this.groupSearchFocused = false;
+    this.error = "";
     this.editingRemoval = this.removingGroup = this.roomExtras = this.menu = false;
     this.replyPopup = "";
     this.mode = "room";
     this.panel = 1;
-    name.focus();
-    name.set_selected_range({ start: 0, end: name.value().length });
+    this.groupFocusPending = this.editorFocus.is_focused() || !this.fleet.settings;
+    if (this.fleet.settings) {
+      name.focus();
+      name.set_selected_range({ start: 0, end: name.value().length });
+    } else this.editorFocus.focus();
   }
   edit(profile) {
+    this.projectTransfer=this.pendingTransfer=null;
     this.creationEntry = "";
     this.transferPreview = this.transferCopied = false;
     this.settingsScroll.scroll_to_item(0);
-    this.template = null;
+    this.template = this.offerSeed = this.proposalTarget = this.proposalSource = null;
     this.keptSkills = this.templateParts = null;
     this.profile = profile;
     this.projectDraft = this.skillLinks = this.skillSources = this.fromOffer = this.offeredWorktrees = null;
@@ -1491,6 +3020,7 @@ class Panel {
     this.color = profile?.color || colors[0];
     this.agent = profile?.agent || this.data?.choices?.defaultAgent || "codex";
     this.chooseDefault = !profile;
+    this.hostChange = this.serverTicket = null;
     this.hostPick = null;
     this.showAllAgents = false;
     this.delegate = !!profile?.delegate;
@@ -1505,25 +3035,42 @@ class Panel {
     this.mode = profile ? "edit" : "new";
     this.menu = false;
     this.panel = 1;
-    for (const k of ["name", "role", "memory", "project", "model", "folder", "template"])
+    for (const k of ["name", "role", "memory", "project", "model", "folder", "template", "watches", "does", "reports"])
       this.inputs[k].set_value(profile?.[k] || "");
     startEditor(this, profile);
-    if (!profile && !checking()) this.inputs.name.focus();
+    if (!profile && !checking()) {
+      if (this.agentOptions) this.inputs.name.focus();
+      else { this.awaitingName = this.editorOrigin; this.editorFocus.focus(); }
+    }
   }
-  createFrom(mode) {
+  createFrom(mode, cx, templateId = null) {
+    this.fleet.waitingHost = null;
     this.edit(null);
     this.creationEntry = mode;
-    if (mode !== "new") this.editorFocus.focus();
-    if (mode === "templates") this.mode = mode;
+    try { this.nudgeDismissed = localStorage.getItem("bots.importHintDismissed") === "1"; }
+    catch { this.nudgeDismissed = false; }
+    if (mode === "templates") openTemplates(this, cx, templateId);
     if (mode === "import" || mode === "package") page(this, mode);
+    if (mode === "import") {
+      this.inputs.name.focus();
+      discoverImports(this, cx);
+    }
+    if (mode === "new" && !this.nudgeDismissed && this.fleet.panels.every((p) => p.ready && !p.data.bots.length))
+      discoverImports(this, cx, true);
   }
-  moveDraft(target, cx) {
+  moveDraft(target, cx, deadline = null) {
     if (this === target) return popup(this, "");
-    if (this.fromOffer) {
-      this.error = "作成提案には提案元のホストで回答してください。";
+    if (this.pendingTransfer) {
+      this.error = "この作業場所のホストで作成してください。";
       return popup(this, "");
     }
-    if (this.importFolder || this.parts || this.portrait) {
+    if (this.fromOffer && (!offerValid(this.proposalSource) || !offerValid(this.proposalTarget) || !offerRoute(target))) {
+      this.error = "作成提案のホストを確認してください。";
+      return popup(this, "");
+    }
+    if (this.busy || this.pictureLoading || !sameEditor(this)) return;
+    if (this.importFolder || this.parts || this.portrait || this.importFrom || this.inputs.oldReply.value() ||
+      this.importPaths.length || (this.inputs.source.value() && this.inputs.source.value() !== this.importChoice?.path)) {
       this.error = "取り込んだ資料や画像は元のホストでのみ使えます。";
       return popup(this, "");
     }
@@ -1531,15 +3078,32 @@ class Panel {
       this.error = "移動先の編集中の設定を閉じてください。";
       return popup(this, "");
     }
+    if (hostPinned(this) || !this.fleet.panels.includes(target) || target.offline || !target.ready || target.busy) return;
     const source = this;
-    target.request(cx, "snapshot", { editor: true }, (snapshot, c) => {
-      if (source.mode !== "new" || !source.active || source.popup !== "host") return;
+    const origin = profileOrigin(target);
+    if (!origin) { this.error = "移動先を確認できません。"; return; }
+    loadHostChoices(source,target,cx,(snapshot,c) => {
+      if (target.busy || !["home","settings"].includes(target.mode) || source.pictureLoading) {
+        source.error = "移動先を開いているため切り替えられません。処理が終わってからもう一度選択してください。";
+        return;
+      }
+      target.data.createProtocol = snapshot.createProtocol;
+      target.data.wslHost = snapshot.wslHost;
       target.data.choices = snapshot.choices;
       target.data.folders = snapshot.folders;
+      target.data.projects = snapshot.projects;
       target.agentOptions = snapshot.choices.agents;
-      target.createFrom(source.editorPage || "new");
-      for (const k of ["name", "role", "memory", "idle"])
+      if (source.fromOffer && (snapshot.offerProtocol !== 1 || !offerValid(source.proposalSource) ||
+          !offerValid(source.proposalTarget) || !offerRoute(target))) {
+        source.error = "提案の作成先を確認してください。";
+        return;
+      }
+      target.createFrom(source.editorPage || "new", c);
+      transferOffer(source,target);
+      for (const k of ["name", "role", "memory", "idle"]) {
+        if (k === "name" && source.importChoice && source.inputs.name.value() === source.sourceName) continue;
         target.inputs[k].set_value(source.inputs[k].value());
+      }
       for (const k of [
         "face",
         "emoji",
@@ -1555,11 +3119,12 @@ class Panel {
       // The launch pick belongs to the computer where it was made. A round
       // trip can restore it until the owner makes another explicit choice.
       const picked = source.chatDefault ? source.hostPick : {
-        key: source.host.key, agent: source.agent, model: source.inputs.model.value(),
+        key: source.host.key, origin: source.editorOrigin.destination,
+        agent: source.agent, model: source.inputs.model.value(),
         effort: source.effort, tier: source.serviceTier, permission: source.permission,
       };
       target.hostPick = picked;
-      if (picked?.key === target.host.key &&
+      if (picked?.key === target.host.key && picked.origin === target.editorOrigin.destination &&
           target.agentOptions.some((a) => a.agent === picked.agent && a.installed)) {
         target.agent = picked.agent;
         target.inputs.model.set_value(picked.model);
@@ -1575,25 +3140,40 @@ class Panel {
       source.mode = source.fleet.settings ? "settings" : "home";
       source.fleet.switchHost(target, c);
       target.editorFocus.focus();
-    });
+    },deadline);
   }
 
   loadEditor(cx, section = "") {
     if (this.mode === "edit" && this.profile?.id === this.bot?.id) {
+      if (leaveNotes(this, cx, (c) => this.loadEditor(c, section))) return;
       if (section === "looks") popup(this, section);
+      else if (section === "review-tidy") { page(this, "tidy"); openTidyReview(this, cx); }
       else page(this, section);
       return;
     }
     const cid = this.cid;
-    this.request(cx, "profile", { bot: this.bot.id, toolSummary: true }, (p) => {
-      if (this.cid !== cid) return;
+    const origin = profileOrigin(this), botId = this.bot.id;
+    if (!origin) { this.error = "実行先を確認できません。"; return; }
+    this.request(cx, "profile", { bot: botId, toolSummary: true, requesterRoutes: true, ...origin }, (p, c) => {
+      if (this.cid !== cid || this.bot?.id !== botId || p.id !== botId ||
+        JSON.stringify(profileOrigin(this)) !== JSON.stringify(origin)) return;
       this.edit(p);
       this.editorFocus.focus();
       if (section === "looks") popup(this, section);
+      else if (section === "review-tidy") { page(this, "tidy"); openTidyReview(this, c); }
       else if (section) page(this, section);
     });
   }
   dismiss() {
+    if (this.mode==="auto") this.jobFilter=this.jobExecution=this.jobRead=this.focusJob=null;
+    if (this.mode==="transfer") this.projectTransfer=null;
+    if (this.mode==="projects") this.projectAdmission=this.projectDraft=null;
+    if (this.pendingTransfer && resumeTransfer(this)) {
+      this.popup="";
+      this.error="";
+      return;
+    }
+    if (this.mode === "room" && (this.roomSaving || this.bindingGroup)) return;
     this.threadMenu = "";
     this.composerMore = this.showAppearance = false;
     this.composerPermissions = false;
@@ -1617,16 +3197,25 @@ class Panel {
       return;
     }
     this.setRecipients([]);
+    const gear = this.mode === "edit" && this.panelSettingsBot === chatScope(this);
+    this.panelSettingsBot = null;
     this.mode = this.fleet.settings ? "settings" : "home";
     this.error = "";
-    this.panel = 1;
+    this.panel = gear ? 2 : 1;
+    if (gear) this.panelSettingsFocus.focus();
   }
   toggle(cx, b, field) {
-    this.request(cx, "bot.toggle", { bot: b.id, field });
+    this.request(cx, "bot.toggle", { bot: b.id, field, ...profileOrigin(this) });
   }
   commit(cx) {
-    if (this.busy || this.controlQueue?.saving) return;
+    if (this.busy || this.hostChange || this.controlQueue?.saving || this.pictureDelay || this.pictureLoading) return;
     const p = this.profile;
+    const origin = profileOrigin(this);
+    if (!sameEditor(this) || !origin) {
+      this.error = "接続先が変わりました。設定を開き直してください。";
+      return;
+    }
+    if (p && leaveNotes(this, cx, (c) => { c.notify(); })) return;
     if (p && this.inputs.newFact.value().trim()) {
       if (this.editorPage !== "memory") page(this, "memory");
       this.memoryHistory = false;
@@ -1635,23 +3224,45 @@ class Panel {
       return;
     }
     this.submitted = true;
-    if (!this.inputs.name.value().trim()) {
-      page(this);
-      this.error = p ? "名前を入力してください。" : "";
+    const name = this.inputs.name.value().trim();
+    const conflict = name && this.data.bots.some((b) => b.id !== p?.id && b.name.trim().toLowerCase() === name.toLowerCase());
+    this.takenName = conflict ? name : null;
+    if (!name || (name.length > 64 && name !== p?.name) || conflict && !this.fromOffer) {
+      if (this.editorPage !== "import") page(this);
+      this.inputs.name.focus();
+      this.error = p ? (conflict ? "この名前は使用中です。" : "名前を64文字以内で入力してください。") : "";
       cx.notify();
       return;
     }
+    if (!p && !this.importFolder && this.inputs.role.value().length > 1000) {
+      page(this);
+      this.inputs.role.focus();
+      this.error = "役割は1000文字以内で入力してください。";
+      return;
+    }
+    if (!p && this.fromOffer) {
+      for (const [key, max] of [["watches", 300], ["does", 500], ["reports", 200]]) {
+        if (this.inputs[key].value().trim().length > max) {
+          this.error = "提案の追加項目は" + max + "文字以内で入力してください。";
+          this.inputs[key].focus();
+          return;
+        }
+      }
+    }
+    if (!p && canCreate(this)) { this.error = canCreate(this); return; }
     if (!permissionRows(this).some(([id]) => id === this.permission)) {
       this.error = "Agent が変わりました。対応する権限を選び直してください。";
       if (p) page(this, "permission");
       cx.notify();
       return;
     }
-    if ((this.initialSchedule.lookAround.focus || "") !== this.inputs.lookFocus.value())
-      this.schedule.lookAround.focus = this.inputs.lookFocus.value();
+    if ((this.initialSchedule.lookAround.focus || "") !== this.inputs.lookFocus.value().trim())
+      this.schedule.lookAround.focus = this.inputs.lookFocus.value().trim();
     this.schedule.tidyUp.at = this.inputs.tidyAt.value().trim();
     const updates = editorChanges(this);
     const data = {
+      ...origin,
+      profileCreate: !p,
       home: this.importFolder ? appHome() : undefined,
       importFolder: this.importFolder,
       importHash: this.importHash,
@@ -1686,15 +3297,38 @@ class Panel {
       tools: p ? undefined : this.inputs.tools.value() || "{}",
     };
     for (const k of ["name", "role", "memory", "project", "folder"]) data[k] = this.inputs[k].value();
+    data.name = name;
+    if (!p) creationFields(this, data);
+    if (!p && this.projectChoice) {
+      if (!this.data.projects?.some((x)=>x.id===this.projectChoice && x.root===data.project)) {
+        this.error="プロジェクトが変更されました。もう一度選んでください。";
+        return;
+      }
+      data.expectedProject = data.projectId = this.projectChoice;
+    }
     if (!Number.isInteger(data.idle) || data.idle < 0 || data.idle > 1440) {
       this.error = "接続の保持時間は0～1440分で入力してください。";
       return;
     }
-    const save = (c) =>
+    const editor = this.editorOrigin;
+    const save = (c) => {
+      if (!sameEditor(this) || this.editorOrigin !== editor) return;
+      if (!p && this.fromOffer && saveOffer(this,c,data)) return;
       this.request(c, "bot.save", data, (r, a) => {
-        if (this.fleet.settings) this.dismiss();
+        if (!sameEditor(this) || this.editorOrigin !== editor) return;
+        if (!p && resumeTransfer(this,r,a)) return;
+        if (!p && (this.fleet.settings || this.tabs) && !data.fromOffer) {
+          if (r.chat && spaces().some((s) => s.active)) {
+            if (this.tabs) this.dismiss();
+            this.openPanel("home", r.chat);
+          } else {
+            notify({ title: name + " を作成しました", body: "サイドバーからホームを開けます。" });
+            this.dismiss();
+          }
+        } else if (this.fleet.settings) this.dismiss();
         else this.select(a, p || data.fromOffer ? this.cid : r.chat);
       });
+    };
     if (data.importFolder && !data.importHash) {
       this.error = "取り込み元を再確認してください";
       return;
@@ -1726,7 +3360,105 @@ class Panel {
     } else save(cx);
   }
 
-  send(cx) {
+  sendSide(cx, question, raw, draft, state) {
+    if (this.busy || this.sidePlacement) {
+      this.error = "分岐または送信の処理が終わってから操作してください。";
+      cx.notify();
+      return;
+    }
+    if (state.files.length || this.inputs.message.tokens().length ||
+        /\]\(orca-(?:paste|attachment|agent):[^)]+\)/i.test(raw)) {
+      this.error = "分岐の質問はテキストだけ送れます。添付と参照を外してください。";
+      cx.notify();
+      return;
+    }
+    const source = this.chat;
+    const origin = groupOrigin(this);
+    if (!origin || !source) {
+      this.error = "分岐元の保存先を確認できません。";
+      cx.notify();
+      return;
+    }
+    if (this.data.forkAvailability?.chat === source.id && this.data.forkAvailability.allowed === false) {
+      this.error = "GitHub 専用の会話は分岐できません。";
+      cx.notify();
+      return;
+    }
+    const at = focused();
+    const stamp = this.navigationStamp;
+    const scope = this.sidebarScope;
+    const rpc = this.rpc;
+    const current = () => !this.closed && this.active && this.rpc === rpc && this.cid === source.id &&
+      this.mode === "home" && !this.confirm && this.sidebarScope === scope && this.navigationStamp === stamp;
+    const inPlace = () => {
+      const here = focused();
+      return current() && !!at && here?.space === at.space && here?.tab === at.tab && here?.pane === at.pane;
+    };
+    const placement = { current: inPlace, moved: !inPlace() };
+    this.sidePlacement = placement;
+    const previous = this.sideSubmission;
+    const nonceKey = previous?.draft === draft && previous.question === question ? previous.nonce : nonce();
+    this.sideSubmission = { draft, question, nonce: nonceKey };
+    this.error = "";
+    cx.spawn(async (c) => {
+      try {
+        const result = await rpc.call("chat.fork", { ...origin, chat: source.id, question, nonce: nonceKey });
+        if (typeof result.chat !== "string" || (question && !Number.isSafeInteger(result.message)))
+          throw Error("分岐の受付を確認できません。");
+        if (result.errors?.length) throw Error(result.errors.join("\n"));
+        if (this.closed) return;
+        if (question) {
+          const deadline = Date.now() + 60000;
+          const request = { ...origin, chat: source.id, destination: result.chat, id: result.message, nonce: nonceKey };
+          let status;
+          let delay = 100;
+          do {
+            if (!inPlace()) placement.moved = true;
+            status = await rpc.call("chat.sideStatus", request);
+            if (status.status !== "pending") break;
+            await c.sleep(delay);
+            delay = Math.min(delay * 2, 1500);
+          } while (Date.now() < deadline && !this.closed && this.rpc === rpc);
+          if (status.status !== "delivered")
+            throw Error((status.error || "分岐した会話への質問の送達を確認できません。") +
+              (status.status === "failed" ? " 再送は分岐した会話から行ってください。" : ""));
+        }
+        this.sideSubmission = null;
+        if (this.closed) return;
+        try {
+          const input = this.inputs.message;
+          if ((this.drafts.key !== draft || input.value() === raw) && this.drafts.commandSent(draft, state)) {
+            this.inputs.message.set_value("");
+            this.inputs.message.set_selected_range({ start: 0, end: 0 });
+          }
+        } catch {
+          if (current()) this.error = "分岐を送信しましたが、この端末の下書きを削除できませんでした。";
+        }
+        if (placement.moved || !inPlace()) return;
+        const panel = { host: this.host.key, binding: this.host, origin, tabs: [{
+          chat: result.chat, kind: "bot", id: source.bot, name: this.bot?.name || source.title,
+        }] };
+        const committed = Date.now();
+        await c.sleep(0);
+        if (placement.moved || !inPlace() || Date.now() - committed >= 5000) return;
+        const sideFocus = { chat: result.chat, space: at.space, tab: at.tab, stamp, until: committed + 60000 };
+        if (this.tabs) {
+          openOverlay({ mod: "bots", kind: "window", width: 0.54, height: 0.76, props: { ...panel, sideFocus } });
+        } else if (at.pane && at.pane === props()?.pane) {
+          run("pane.split", { direction: "right", pane: at.pane, mod: "bots", props: { ...panel, sideFocus, sizeScope:props()?.sizeScope || props()?.overlay } });
+        }
+      } catch (error) {
+        if (current()) this.error = String(error);
+      } finally {
+        if (this.sidePlacement === placement) this.sidePlacement = null;
+        if (!this.closed && this.rpc === rpc) this.reload(c);
+        c.notify();
+      }
+    });
+  }
+
+  send(cx, alternate = false) {
+    if (this.busy || this.editQueue || this.compose?.pending || this.compose?.stopping || queueFor(this)?.stopping || this.rewinding || !this.room && this.bot?.shareViewer || this.compose?.composing || this.compose?.paste || !this.canUseComposer()) return;
     if (this.offline || this.composerPermissions || this.composerMore || this.composerSetup?.saving) return;
     this.saveDraft();
     const draft = this.drafts.key;
@@ -1735,59 +3467,171 @@ class Panel {
       raw = this.inputs.message.value();
     if (!draft || draft !== draftKey(this.host, this.data, this.chat) || (this.chat?.room && !room)) return;
     const state = this.drafts.state;
+    const goalScope=!room && state.goal;
+    if (goalScope && !goalObjective(raw)) return;
+    const question = !room && !goalScope && ["home", "chat"].includes(this.chat.kind) ? sideQuestion(raw) : null;
+    let refs;
+    if (!room) {
+      const error = goalError(this,raw) || attachmentReason(this);
+      if (!goalScope && state.files.length && /^\s*\/(?:compact|goal|side|btw)(?:\s|$)/i.test(raw)) {
+        this.error = "コマンドを送る前に添付を外してください。";
+        cx.notify();
+        return;
+      }
+      try {
+        refs = references(raw, this);
+        if (error) throw Error(error);
+      } catch (e) { this.error=String(e); cx.notify(); return; }
+    }
+    if (question !== null) {
+      if (refs.length) { this.error="分岐の質問を送る前にボットの指名を外してください。"; cx.notify(); return; }
+      return this.sendSide(cx, question, raw, draft, state);
+    }
     if (this.drafts.stale(room, room ? groupMembers(this) : [])) {
       this.error = "グループが変更されました。返信先から宛先を選び直してください。";
       cx.notify();
       return;
     }
-    if (state.files.length && this.host.machine) {
-      this.error = "このマシンのファイルを別ホストには添付できません。";
+    if (state.files.length && groupImageProblem(this)) {
+      this.error = groupImageProblem(this);
       cx.notify();
       return;
     }
-    const body = [raw.trimEnd(), ...state.files.map((f) => "添付ファイル  " + f)].filter(Boolean).join("\n");
-    if (!body.trim()) return;
-    const command = !state.files.length && /^\s*\/compact(?:\s|$)/i.test(raw);
-    const audience = room && state.reply && !command ? audienceForDraft(raw, room, groupMembers(this), state) : null;
-    if (audience?.invalid) {
+    const body = room ? raw.trim() : goalScope ? "/goal "+goalObjective(raw) : [raw.trimEnd(), ...state.files.map((f) => "添付ファイル  " + f)].filter(Boolean).join("\n");
+    if (!body.trim() && !(room && state.files.length)) return;
+    const plainCommand = !state.files.length && /^\s*\/compact(?:\s|$)/i.test(raw);
+    const audience = room ? audienceForDraft(raw, room, groupMembers(this), state) : null;
+    const command = room ? !!audience?.command : !!goalScope || plainCommand;
+    if (room && !state.files.length && !command && /^\/[^\s/]*(?:\s|$)/.test(body)) {
+      this.error="このコマンドは各ボットのネイティブセッションで実行してください。";
+      cx.notify();
+      return;
+    }
+    if (command && room && !this.host.primary && !this.data.groupCompact) {
+      this.error="この接続先は /compact に対応していません。各ボットのネイティブセッションで実行してください。";
+      cx.notify();
+      return;
+    }
+    if (audience?.invalid || room && command && !audience?.ids.length) {
       this.error = "返信先を確認してください。";
       cx.notify();
       return;
     }
+    const destination = room ? groupOrigin(this) : individualSendOrigin(this.host, this.data);
+    if (!destination) {
+      this.error = "保存先を確認できません。対象の実行先の Pod を更新してから開き直してください。";
+      cx.notify();
+      return;
+    }
     const p = {
-      body: command ? body : withReply(state.reply, body),
+      ...destination,
+      ...(room ? groupPostFields(body, state, audience)
+        : { body: command ? body : withReply(state.reply, body), members: state.members }),
       nonce: room ? groupMessageId() : nonce(),
       chat: id,
       room: room?.id,
       revision: room?.revision,
-      members: audience?.ids ?? state.members,
+      groupId: room?.main || room?.id,
+      threadId: room?.main ? room.id : undefined,
       attachments: state.files,
       steer: this.bot?.follow === "steer" || (this.bot?.follow !== "queue" && !this.data.queueFollow),
     };
-    this.request(cx, room ? "room.post" : "chat.send", p, () => {
-      try {
-        if (this.drafts.sent(draft, state) && this.inputs.message.value() === raw) {
-          this.inputs.message.set_value("");
-          if (command && state.reply) this.drafts.update({ reply:state.reply });
+    if (room && p.body.length>100000) {
+      this.error="本文と引用は合わせて10万文字以内にしてください。";
+      cx.notify();
+      return;
+    }
+    if (!room) {
+      p.botId=this.chat.bot;
+      if (goalScope) p.goalScope=goalScope;
+      if (refs.length) p.references=refs;
+      if (["home","chat"].includes(this.chat.kind)) {
+        const here=selection(this);
+        if (!here) { this.error="送信先の会話を選び直してください。"; cx.notify(); return; }
+        p.expectedChat=here.expectedChat;
+        if (this.composerSetup?.saving && this.composerSetup.chat===id) {
+          this.error="Agent の設定を保存中です。";cx.notify();return;
         }
-      } catch {
-        this.error = "送信しましたが、この端末の下書きを削除できませんでした。";
+        if (this.data.switchProtocol===1) p.stagedTarget=this.chat.staged_target ?? null;
+        const problem=queueAgent(this,p);
+        if (problem) {this.error=problem;cx.notify();return;}
+        p.steer=primary(this,alternate).steer;
+        if (!p.steer) p.delivery="queue-if-active";
+        if (alternate && this.chat.running && p.steer && !goalScope) p.forceSteer=true;
       }
-      if (this.cid === id && this.drafts.key === draft) {
-        this.page = 0;
-        this.toEnd = true;
+      if (bytes(p.body)>32000) {
+        this.error="本文と引用・添付先を合わせて32,000バイト以内にしてください。";
+        cx.notify();
+        return;
+      }
+    }
+    if (alternate && !p.steer && this.compose) this.compose.spent=true;
+    submitChatDraft(this, cx, p, draft, state, raw, command);
+  }
+
+  checkReplyTarget(cx) {
+    const id = this.drafts?.state.reply?.id;
+    const draft = this.drafts?.key;
+    if (!Number.isSafeInteger(id) || !draft || this.offline || !this.canUseComposer() ||
+        this.data.messages?.some((message) => message.id === id)) return;
+    const origin = individualSendOrigin(this.host, this.data);
+    if (!origin || !this.rpc) return;
+    const chat = this.cid;
+    const revision = this.data.revision;
+    const previous = this.replyTarget;
+    if (previous?.draft === draft && previous.id === id && previous.revision === revision) return;
+    const target = { draft, id, revision };
+    this.replyTarget = target;
+    cx.spawn(async (c) => {
+      let available = false;
+      try {
+        available = (await this.rpc.call("chat.replyTarget", { ...origin, chat, id })).available === true;
+      } catch {}
+      if (!this.closed && this.replyTarget === target && this.cid === chat && this.drafts.key === draft) {
+        target.available = available;
+        c.notify();
       }
     });
   }
 
   render(cx) {
-    if (this.document) return renderDocument(this);
+    if (this.document) return renderDocument(this, cx);
+    receiveServer(this,cx);
+    if (this.mode === "new") refreshOnReturn(this,cx,window()?.active);
+    if (this.rewinding?.awaiting && !this.groupTranscriptVisible()) this.rewinding.hidden=true;
+    if (!this.nav && !this.rail) watchReader(this,cx,revealPost,lastIndex);
+    watchComposer(this,cx);
+    watchOffers(this,cx);
+    if (!this.nav && !this.rail && this.ready && this.rpc) watchRequests(this,cx,profileOrigin(this));
+    this.checkReplyTarget(cx);
+    if (this.sidePlacement && !this.sidePlacement.current()) this.sidePlacement.moved = true;
+    if (this.groupHistoryDeferred && this.groupTranscriptVisible()) {
+      this.groupHistoryDeferred = false;
+      cx.spawn(async (c) => {
+        await c.sleep(0);
+        if (!this.closed && this.groupTranscriptVisible()) this.reload(c);
+      });
+    }
     watchNotes(this, cx);
     const root = this.content(cx);
-    if (this.fleet.settings && this.fleet.shortcut && this.mode !== "folder")
+    if (this.mode === "auto" && this.automation || this.fleet.settings && this.fleet.shortcut && this.mode !== "folder")
       root.on_mouse_down("left", (_, c) => c.stop_propagation());
     if (this.nav || (this.rail && !this.confirm)) return root;
     root.relative();
+    if (this.confirm) {
+      const confirmation = this.confirm;
+      root.track_focus(this.confirmFocus).on_key_down((event, c) => confirmationKey(this, event, c));
+      if (this.focusedConfirmation !== confirmation) {
+        this.focusedConfirmation = confirmation;
+        cx.spawn(async (c) => {
+          await c.sleep(0);
+          if (!this.closed && this.confirm === confirmation)
+            (confirmation.cancelFirst?this.confirmCancelFocus:this.confirmFocus).focus();
+        });
+      }
+      return root;
+    }
+    this.focusedConfirmation = null;
     const editing = ["edit", "new", "templates"].includes(this.mode);
     const mentions = activeMention(this);
     const groupInput = this.room && this.mode === "home";
@@ -1813,13 +3657,12 @@ class Panel {
         this.threadMenu ||
         this.openModels ||
         this.composerPermissions ||
-        this.confirm ||
-        ["folder", "room", "chat", "auto", "github", "records", "inbox", "activity"].includes(this.mode) ||
+        ["folder", "room", "chat", "taskStart", "auto", "github", "records", "inbox", "activity", "transfer", "projects"].includes(this.mode) ||
         this.replyPopup) &&
       this.mode !== "connectors"
     ) {
       // A raw key-down is too late if Herdr already handled the window zoom.
-      if (this.mode === "home" && this.chat && !this.confirm) {
+      if (this.mode === "home" && this.chat && !this.confirm && shared("bots.chatMirrorTerminal")!==true) {
         root.key_context("PodChat");
         for (const [action, step] of chatActions) {
           root.on_action(action, (_, c) => {
@@ -1830,8 +3673,60 @@ class Panel {
         }
       }
       root.track_focus(this.editorFocus).on_key_down((event, c) => {
+        const key = event.keystroke;
+        if (timeKey(this,event) || historyKey(this,event,c)) {
+          c.stop_propagation();
+          c.notify();
+          return;
+        }
+        if (this.mode==="auto" && this.automation && this.scheduleTitleFocused && key==="enter") {
+          c.stop_propagation();
+          return;
+        }
+        if (editing && !this.openModels && !this.confirm) {
+          let handled = false;
+          if (key === "escape" && this.mode === "edit" && !this.popup && memoryEscape(this)) handled = true;
+          else if (key === "escape" && this.mode === "edit" && !this.popup && this.noteFocus === "role" &&
+              this.editorPage === "role" && this.soulEdit) {
+            if (!this.soulConflict) { this.soulEdit = false; saveSoul(this, c); this.editorFocus.focus(); }
+            handled = true;
+          } else if (this.popup === "looks" && this.editorFocus.is_focused() && sameEditor(this)) {
+            if (key === "left" || key === "right") {
+              this.face = cycleFace(this, key === "left" ? -1 : 1);
+              this.emoji = this.portrait = "";
+              queuePicture(this, c);
+              handled = true;
+            } else if (key === "enter" || key === "space") {
+              closeEditor(this, c);
+              handled = true;
+            }
+          } else if (!this.popup && this.mode === "templates") handled = templateKey(this, key, event.is_held);
+          else if (!this.popup && this.mode === "edit" && this.renamingProfile && key === "escape") {
+            finishName(this, c, true);
+            this.editorFocus.focus();
+            handled = true;
+          } else if (!this.popup && this.mode === "edit" && this.editorPage === "permission" &&
+            sameEditor(this) && ["left","right","up","down"].includes(key)) {
+            const choices = permissionRows(this);
+            const index = choices.findIndex(([id]) => id === this.permission);
+            const next = (index + (["right","down"].includes(key) ? 1 : -1) + choices.length) % choices.length;
+            if (choices[next]) {
+              this.permission = choices[next][0];
+              this.profilePermissionFocus.focus();
+              changeControl(this, c, { permission: this.permission === "standard" ? null : this.permission });
+            }
+            handled = true;
+          } else if (this.editorPage === "import" && this.profileNameFocus && key === "tab" &&
+              !this.inputs.name.value() && !this.importSorting && !this.typedImportName) {
+            const suggested = sourceName(this.inputs.source.value());
+            if (suggested) { this.inputs.name.set_value(suggested); handled = true; }
+          }
+          if (handled) { c.stop_propagation(); c.notify(); return; }
+        }
+        if (readerKey(this,event,c)) { c.stop_propagation(); c.notify(); return; }
+        if (chatTabKey(this,event,c)) { c.stop_propagation(); return; }
         const step = appearanceStep(event.keystroke);
-        if (this.mode === "home" && this.chat && !this.confirm && typeof step === "number") {
+        if (this.mode === "home" && this.chat && !this.confirm && shared("bots.chatMirrorTerminal")!==true && typeof step === "number") {
           resizeChat(this, step);
           c.stop_propagation();
           c.notify();
@@ -1841,10 +3736,27 @@ class Panel {
           c.stop_propagation();
           return;
         }
+        if ((editing || this.mode==="projects") && !this.confirm && environmentKey(this,event.keystroke,c)) {
+          c.stop_propagation();
+          c.notify();
+          return;
+        }
         if (event.keystroke === "escape") {
-          if (this.messageMenu) this.messageMenu = null;
-          else if (this.confirm) this.confirm = null;
+          if (this.mode === "home" && this.scheduleCard) {
+            this.scheduleFocus.focus();
+            this.scheduleCard=null;
+            c.stop_propagation();
+          }
+          else if (this.mode === "home" && this.sideTab === "chats" && this.chatSearchFocused && this.inputs.chatSearch.value()) {
+            clearChatSearch(this);
+            c.stop_propagation();
+          }
+          else if (this.chatTabMenu) this.chatTabMenu = "";
+          else if (this.chatActions) this.chatActions = "";
+          else if (finishThreadRename(this, c, false, true)) c.stop_propagation();
+          else if (this.messageMenu) this.messageMenu = null;
           else if (this.showAppearance) this.showAppearance = false;
+          else if (this.mode==="home" && this.editQueue) { cancelQueue(this); c.stop_propagation(); }
           else if (this.alternatives.get(this.activeAlternative)?.value())
             this.alternatives.get(this.activeAlternative).set_value("");
           else if (this.composerMore) this.composerMore = false;
@@ -1854,20 +3766,30 @@ class Panel {
           }
           else if (this.threadMenu) this.threadMenu = "";
           else if (this.composerPermissions) this.composerPermissions = false;
+          else if (this.openModels==="composerModel" && (this.composerModelEditing || this.modelSearchEditing && !this.permissionMenu && !this.manualModel)) return;
           else if (this.openModels) closeModels(this);
+          else if (this.dock) {
+            this.dock = this.past = false;
+            this.workerHeld = this.workerHover = this.workerDetail = null;
+            this.watchWorkers(c);
+            c.stop_propagation();
+          }
+          else if (this.mode === "projects") { if (!this.busy && !leaveProject(this,c,()=>this.dismiss())) this.dismiss(); }
           else if (this.mode === "folder") this.dismiss();
           else if (this.mode === "activity") this.mode = "inbox";
           else if (["records", "inbox"].includes(this.mode)) this.dismiss();
           else if (this.mode === "github") {
             const g = this.github;
+            if (g.scope && g.busy) return;
             if (g.review) g.review = null;
+            else if (g.picking && !g.scope?.requesterOnly) g.picking = null;
             else if (g.assign || g.pick) g.assign = g.pick = false;
             else if (g.scope) g.scope.back(c);
             else this.dismiss();
           } else if (this.mode === "auto") {
             if (this.autoPage === "create") endSchedule(this);
             else if (this.focusJob || this.autoPage !== "list") {
-              this.focusJob = null;
+              this.jobRead = this.jobExecution = this.focusJob = null;
               this.autoPage = "list";
             } else this.dismiss();
           } else if (this.mode === "chat" && this.chatExtra) {
@@ -1875,9 +3797,9 @@ class Panel {
             this.inputs.chatAgentSearch.focus();
           } else if (this.mode === "room" && this.editingRemoval)
             this.removingGroup = this.editingRemoval = false;
-          else if (["room", "chat"].includes(this.mode)) this.dismiss();
+          else if (["room", "chat", "transfer"].includes(this.mode) && !this.busy) this.dismiss();
           else if (this.replyPopup) this.replyPopup = "";
-          else if (editing) closeEditor(this);
+          else if (editing) closeEditor(this, c);
           else return;
         } else if (
           this.mode === "auto" &&
@@ -1914,7 +3836,6 @@ class Panel {
         c.notify();
       });
     }
-    if (this.confirm) return root;
     if (
       this.threadMenu ||
       this.popup === "project" ||
@@ -1940,8 +3861,7 @@ class Panel {
     return root;
   }
 
-  content(cx) {
-    const t = theme();
+  updateTerms() {
     this.terms = this.host.primary
       ? terminals().filter((t) => !t.address?.includes("/"))
       : this.host.machine
@@ -1949,6 +3869,13 @@ class Panel {
             .filter((t) => t.address?.startsWith(this.host.machine + "/"))
             .map((t) => ({ ...t, address: t.address.slice(this.host.machine.length + 1), remote: t.address }))
         : [];
+  }
+
+  content(cx) {
+    const t = theme();
+    this.updateTerms();
+    this.acknowledgeSidebarWindowProbe(cx);
+    this.observeSidebarFocus(cx);
     const root = col(0)
       .id(this.key("root"))
       .size_full()
@@ -1966,8 +3893,7 @@ class Panel {
       !this.fleet.settings &&
       !this.nav &&
       !this.rail &&
-      !this.tabs &&
-      shared("bots.open") &&
+      (this.tabs ? shared(sidebarFloat)?.destinations?.[this.windowKey] : shared("bots.open")) &&
       !this.receiving
     ) {
       this.receiving = true;
@@ -1983,9 +3909,9 @@ class Panel {
         }
       });
     }
-    if (!this.nav && this.ready && this.sidebarReset !== shared(this.key("selectionReset"))) {
-      this.sidebarReset = shared(this.key("selectionReset"));
-      if (this.sidebarReset) cx.spawn(async (c) => this.reload(c));
+    if (this.groupOpenOrigin && this.mode==="home" && (this.error || this.windowUnavailable || this.offline)) {
+      const target=this.groupOpenOrigin;
+      root.child(button("retry-saved-group","作成したグループを開くのを再試行",(c)=>retryGroupOpen(this,c,target)));
     }
     const disconnectedChat = this.offline && this.mode === "home" && !!this.chat;
     if (this.error && this.rail && !disconnectedChat)
@@ -2019,7 +3945,14 @@ class Panel {
     if (this.nav)
       return root.child(this.nav.add ? newMenu(this) : menu(this, (op, p) => this.rpc.call(op, p)));
     if (this.addToken) receiveNew(this, cx);
-    if (this.tabs) root.child(windowBar(this));
+    if (this.tabs) {
+      const tabs = windowBar(this);
+      if (this.mode === "home" && (this.width >= 610 || this.panel !== 0) && this.ready &&
+          !this.offline && this.data.features?.bots !== false && groupAvailable(this))
+        tabs.child(button("window-new-group", "＋", () => openNewMenu(this)).tooltip("新規グループ"));
+      root.child(tabs);
+      if (this.windowUnavailable) return root.child(small(this.windowUnavailable).p(8));
+    }
     if (this.fleet.panels.length > 1 && !this.rail && !this.fleet.settings) {
       const hosts = row(3).px(8).flex_wrap().child(small("実行先"));
       for (const [n, p] of this.fleet.panels.entries()) {
@@ -2042,6 +3975,8 @@ class Panel {
       return root.child(sidebar(this, cx));
     }
     const integrated = !!this.tabs || embedded();
+    const githubWaitPill=githubPill(this);
+    if (githubWaitPill) root.child(githubWaitPill);
 
     if (this.confirm) {
       const q = this.confirm;
@@ -2064,13 +3999,27 @@ class Panel {
               .max_w(430)
               .items_center()
               .child(q.renderMessage ? q.renderMessage() : q.message)
+              .when(typeof q.skip === "boolean", (el) => el.child(
+                button("skip-confirm", (q.skip ? "☑ " : "☐ ") + "今後は確認しない", () => {
+                  q.skip = !q.skip;
+                })))
               .child(
                 row()
                   .child(
-                    button("cancel", q.cancel || "戻る", () => {
-                      this.confirm = null;
-                    }),
+                    button("cancel", q.cancel || "戻る", (c) => this.cancelConfirmation(c))
+                      .when(!!q.cancelFirst,(el)=>el.track_focus(this.confirmCancelFocus).tab_index(0)
+                        .when(this.confirmCancelFocus.is_focused(),(item)=>item.bg(t.selected))
+                        .on_key_down((event,ctx)=>{
+                          if (event.keystroke!=="enter" && event.keystroke!=="space") return;
+                          ctx.stop_propagation();
+                          if (!event.is_held) this.cancelConfirmation(ctx);
+                          ctx.notify();
+                        })),
                   )
+                  .when(!!q.other, (el) => el.child(button("alternate", q.alternate, (c) => {
+                    this.confirm = null;
+                    q.other(c);
+                  })))
                   .child(
                     button(
                       "yes",
@@ -2089,19 +4038,23 @@ class Panel {
     }
     if (this.fleet.settings && this.offline)
       return root.child(button("settings-back", "Mods 設定に戻る", () => this.dismiss()));
+    if (this.mode === "projects") return root.child(col().flex_1().items_center().justify_center()
+      .child(admissionDialog(this,()=>{ if (!this.busy) this.dismiss(); })));
+    if (this.mode === "transfer") return root.child(transferDialog(this));
     if (this.mode === "folder") return root.child(folderDialog(this));
-    if (this.mode === "room") return root.child(groupDialog(this));
+    if (this.mode === "taskStart") return root.child(taskView(this));
+    if (this.mode === "room") return root.child(groupDialog(this, cx));
     if (
       this.mode === "chat" &&
       this.chat &&
       (this.chatExtra || this.room || this.chat.kind === "worker" || this.chat.kind === "auto")
     )
       return root.child(newChat(this));
-    const connecting = this.mode === "connectors" && !this.offline;
+    const connecting = this.mode === "connectors" && !!this.connectors;
     if (connecting && (this.fleet.settings || this.width < 708 || !this.chat || this.connectors.add))
       return root.child(connectors(this, this.connectors));
     if (this.mode === "github" && !this.offline) return root.child(github(this));
-    if (this.mode === "auto") return root.child(automations(this));
+    if (this.mode === "auto") return root.child(automations(this,cx));
     if (this.offline && !this.chat && this.fleet.panels.length > 1 && !integrated)
       return root.child(sidebar(this, cx));
     if (
@@ -2117,9 +4070,11 @@ class Panel {
     this.narrow = narrow;
     this.right = narrow ? this.width : this.width >= 910 ? 342 : 278;
     if (this.mode === "edit" || connecting) this.right = Math.min(380, Math.floor(this.width * 0.46));
+    const hideRight = !narrow && this.mode === "home" && !this.item && panelClosed(this);
+    if (hideRight) this.right = 0;
     this.middle = narrow
       ? this.width
-      : this.width - (integrated ? 0 : this.width >= 1120 ? 260 : 210) - this.right;
+      : this.width - (integrated && !this.tabs ? 0 : this.width >= 1120 ? 260 : 210) - this.right;
     if (narrow)
       root.child(
         row()
@@ -2129,27 +4084,24 @@ class Panel {
               button(
                 "tab-" + n,
                 s,
-                () => {
-                  this.panel = n;
-                  if (n === 2) this.mode = "home";
-                },
+                () => showConversationPanel(this, n),
                 this.panel === n ? "selected" : "quiet",
               ),
             ),
           ),
       );
     const body = h_flex().items_stretch().flex_1().min_h(0);
-    if ((!integrated && !narrow) || (narrow && this.panel === 0)) body.child(sidebar(this, cx));
+    if (((!integrated || this.tabs) && !narrow) || (narrow && this.panel === 0)) body.child(sidebar(this, cx));
     if (!narrow || this.panel === 1)
       body.child(
         this.mode === "records" && this.chat
           ? records(this)
           : this.mode === "inbox" || this.mode === "activity"
             ? inbox(this)
-            : conversation(this),
+            : conversation(this).when(!!this.sidebarFlash, (el) => el.border_1().border_color(t.accent)),
       );
-    if ((!narrow || this.panel === 2) && this.bot && ["home", "chat"].includes(this.mode))
-      body.child(work(this));
+    if (!hideRight && (!narrow || this.panel === 2) && this.bot && ["home", "chat"].includes(this.mode))
+      body.child(work(this, cx));
     if (this.mode === "edit") body.child(rightFrame(this, editor(this, true)));
     if (connecting) body.child(rightFrame(this, connectors(this, this.connectors, true)));
     return root.child(

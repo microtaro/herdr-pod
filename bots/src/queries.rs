@@ -1,6 +1,6 @@
 //! Read models for long histories. Cursors are exclusive, newest first.
 use super::*;
-mod approvals;
+pub(crate) mod approvals;
 fn limit(p: &V) -> i64 {
     p["limit"].as_i64().unwrap_or(50).clamp(1, 200)
 }
@@ -18,13 +18,47 @@ fn page(key: &str, mut rows: Vec<V>, p: &V) -> V {
 }
 pub fn search(db: &Store, p: &V) -> Result<V> {
     let q = p["query"].as_str().context("検索語を確認してください")?;
-    if q.trim().is_empty() {
+    if p.yes("chatSearch") {
+        ensure!((1..=200).contains(&q.trim().encode_utf16().count()), "検索語は1〜200文字で指定してください");
+        ensure!(p["limit"].is_null() || p["limit"].as_i64().is_some_and(|n| (1..=100).contains(&n)), "件数は1〜100で指定してください");
+    }
+    if q.trim().is_empty() || (!p["person"].is_null() && !matches!(p.s("person"),"owner"|"me")) {
         return Ok(json!({"hits":[],"matches":[],"chats":[],"more":0}));
     }
     let viewer = viewer_bot(db, p)?;
-    let mut result=page("hits",db.rows("SELECT m.id,m.chat,c.title,b.name,m.created,c.room,substr(m.body,max(1,instr(lower(m.body),lower(?1))-14),90) AS excerpt FROM messages m JOIN chats c ON c.id=m.chat JOIN bots b ON b.id=c.bot WHERE b.archived=0 AND m.role NOT IN ('copy','tool') AND instr(lower(m.body),lower(?1))>0 AND m.id<?2 AND (?3 IS NULL OR c.bot=?3) AND (?4 IS NULL OR c.id=?4 OR c.room=?4) ORDER BY m.id DESC LIMIT ?5",params![q,before(p),viewer,p["chat"],limit(p)+1])?,p);
+    if p.yes("chatSearch") && (viewer.is_string() || p["searchBody"]==false) {
+        let mut result=json!({"hits":[]});
+        chats::search(db,p,&viewer,&mut result)?;
+        return Ok(result);
+    }
+    let sidebar = if let Some(ids) = p.get("sidebarBotIds") {
+        rooms::verify_origin(db,p)?;
+        ensure!(ids.as_array().is_some_and(|rows| rows.iter().all(V::is_string)), "検索対象のボットを確認してください");
+        Some(ids.to_string())
+    } else { None };
+    let mut result=page("hits",db.rows("SELECT m.id,m.chat,c.title,b.name,m.created,c.room,substr(m.body,max(1,instr(lower(m.body),lower(?1))-14),90) AS excerpt FROM chat_messages m JOIN chats c ON c.id=m.chat JOIN bots b ON b.id=c.bot WHERE b.archived=0 AND m.role NOT IN ('copy','tool') AND instr(lower(m.body),lower(?1))>0 AND m.id<?2 AND (?3 IS NULL OR c.bot=?3) AND (?4 IS NULL OR c.id=?4 OR c.room=?4) AND (?6 IS NULL OR c.bot IN (SELECT value FROM json_each(?6))) ORDER BY m.id DESC LIMIT ?5",params![q,before(p),viewer,p["chat"],limit(p)+1,sidebar])?,p);
+    if sidebar.is_some() { return Ok(result); }
     chats::search(db, p, &viewer, &mut result)?;
     Ok(result)
+}
+pub(super) fn verify_search_hit(db: &Store, p: &V) -> Result<Option<i64>> {
+    let hit = &p["searchHit"];
+    if hit.is_null() {
+        return Ok(None);
+    }
+    let id = hit["id"].as_i64().filter(|id| *id > 0).context("発言 ID を確認してください")?;
+    let created = hit["created"].as_i64().context("発言の作成時刻を確認してください")?;
+    ensure!(
+        db.has(
+            "SELECT 1 FROM chat_messages m JOIN chats c ON c.id=m.chat JOIN bots b ON b.id=c.bot
+             LEFT JOIN rooms r ON r.id=c.room
+             WHERE m.id=? AND m.created=? AND m.chat=? AND m.role NOT IN ('copy','tool')
+               AND b.archived=0 AND b.id NOT LIKE 'project:%' AND (c.room IS NULL OR r.archived=0)",
+            params![id, created, p.field("chat", 400)?],
+        )?,
+        "検索結果の発言は開けません。",
+    );
+    Ok(Some(id))
 }
 fn viewer_bot(db: &Store, p: &V) -> Result<V> {
     if let Some(id) = p["viewerChat"].as_str() {
@@ -39,6 +73,9 @@ fn viewer_bot(db: &Store, p: &V) -> Result<V> {
 }
 pub(super) fn chats(db: &Store, op: &str, p: &V) -> Result<V> {
     let b = viewer_bot(db, p)?;
+    if op == "bots.chatTree" && !p["person"].is_null() && !matches!(p.s("person"), "owner" | "me") {
+        return Ok(json!({"chats":[],"byBot":{},"othersWork":{},"workspaceChats":{},"workspaceTasks":{}}));
+    }
     let who = p["viewerChat"].as_str().or(p["chat"].as_str());
     if op == "bots.roster"
         && let Some(cid) = who
@@ -67,8 +104,10 @@ pub(super) fn chats(db: &Store, op: &str, p: &V) -> Result<V> {
     let mut rows = db.rows(
         "SELECT c.id,c.bot,c.title,c.kind,c.parent,c.item,c.room,c.agent,c.model,c.closed,c.created,c.seen,b.name,(c.kind IN ('home','chat') AND c.closed=0 AND c.tab_hidden=0) AS tab,
         (SELECT max(id) FROM messages WHERE chat=c.id) AS latest,
-        (SELECT count(*) FROM messages WHERE chat=c.id AND id>c.seen AND role IN ('agent','peer','report','answer','failure')) AS unread,
-        EXISTS(SELECT 1 FROM messages WHERE chat=c.id AND delivery='running') AS running
+        (SELECT count(*) FROM chat_messages WHERE chat=c.id AND id>c.seen AND role IN ('agent','peer','report','answer','failure')) AS unread,
+        EXISTS(SELECT 1 FROM messages WHERE chat=c.id AND delivery='running') AS running,
+        EXISTS(SELECT 1 FROM messages WHERE chat=c.id AND delivery='queued') AS queued,
+        EXISTS(SELECT 1 FROM continuations WHERE chat=c.id) AS usageLimitContinue
         FROM chats c JOIN bots b ON b.id=c.bot WHERE (?1 IS NULL OR c.bot=?1) AND (?2 OR (c.closed=0 AND b.archived=0)) AND (?3 IS NULL OR c.id=?3 OR c.parent=?3)
         ORDER BY latest DESC,c.created DESC",
         params![
@@ -119,9 +158,9 @@ pub(super) fn chats(db: &Store, op: &str, p: &V) -> Result<V> {
     for row in &mut rows {
         let id = row.s("id");
         let details=db.one("SELECT coalesce((SELECT max(coalesce(finished,created)) FROM messages WHERE chat=?1),?2) AS lastActivityAt,
-            (SELECT substr(body,1,200) FROM messages WHERE chat=?1 AND role IN ('owner','peer','automation') ORDER BY id DESC LIMIT 1) AS lastAsked,
+            (SELECT substr(body,1,200) FROM chat_messages WHERE chat=?1 AND role IN ('owner','peer','automation') ORDER BY id DESC LIMIT 1) AS lastAsked,
             (SELECT substr(body,1,200) FROM messages WHERE chat=?1 AND role='agent' ORDER BY id DESC LIMIT 1) AS lastSaid,
-            (SELECT substr(body,1,200) FROM messages WHERE chat=?1 AND role IN ('agent','owner','peer','automation') ORDER BY id DESC LIMIT 1) AS preview,
+            (SELECT substr(body,1,200) FROM chat_messages WHERE chat=?1 AND role IN ('agent','owner','peer','automation') ORDER BY id DESC LIMIT 1) AS preview,
             (SELECT max(finished) FROM messages WHERE chat=?1 AND delivery IN ('sent','failed')) AS ended,
             EXISTS(SELECT 1 FROM approvals WHERE chat=?1 AND state='open') AS waiting",params![id,row["created"]])?;
         for field in ["lastActivityAt", "lastAsked", "lastSaid", "preview"] {
@@ -173,8 +212,19 @@ pub(super) fn chats(db: &Store, op: &str, p: &V) -> Result<V> {
                 _ => "side",
             });
             c["children"] = json!(children.remove(c.s("id")).unwrap_or_default());
+            if c["kind"] == "auto" {
+                let run=db.rows("SELECT e.job,s.title,m.delivery FROM executions e JOIN messages m ON m.id=e.message
+                    JOIN schedules s ON s.id=e.job WHERE e.chat=? ORDER BY e.id DESC LIMIT 1",[c.s("id")])?.pop();
+                if let Some(run)=run {
+                    c["originName"]=run["title"].clone();
+                    if run["delivery"] == "sent" && c["live"] == "idle" && !c.yes("queued") {
+                        c["foldableRunOf"]=run["job"].clone();
+                    }
+                }
+            }
             let children = dispatches.remove(c.s("id")).unwrap_or_default();
             chats::workers(c, p, children)?;
+            if c.n("runningTotal") > 0 { c.as_object_mut().unwrap().remove("foldableRunOf"); }
         }
         if let Some(parent) = p["chat"].as_str() {
             ensure!(
@@ -226,7 +276,15 @@ pub fn read(db: &Store, op: &str, p: &V) -> Option<Result<V>> {
     let opening = op == "bots.chats.open";
     let before = db.conn.total_changes();
     let snapshot = op == "orchestration.workerList" && !p["terminalState"].is_null();
-    let out = db.tx(opening || snapshot, || query(db, op, p));
+    let mut out = db.tx(opening || snapshot, || query(db, op, p));
+    // Never hold a SQLite snapshot while waiting for another computer.
+    if op=="bots.roster" && p.yes("allComputers") {
+        out=out.and_then(|mut view|{
+            rooms::verify_origin(db,p)?;
+            servers::roster::append(db,&mut view)?;
+            Ok(view)
+        });
+    }
     if opening
         && db.conn.total_changes() != before
         && out.is_ok()
@@ -241,7 +299,8 @@ pub fn activity(db: &Store, p: &V) -> Result<V> {
     let latest = p.yes("latest");
     let events = db.rows("SELECT e.*,i.title,i.bot,i.chat,i.state,i.seen,i.updated,i.personal,i.revision,i.cleared_event
         FROM events e JOIN items i ON i.id=e.item
-        WHERE e.id<?1 AND (?2 IS NULL OR (i.bot=?2 AND i.personal=0))
+        WHERE e.id<?1 AND i.id NOT IN (SELECT item FROM item_identity WHERE retired_bot IS NOT NULL)
+        AND (?2 IS NULL OR (i.bot=?2 AND i.personal=0))
         AND (?3=0 OR (e.id>i.cleared_event AND i.snoozed<=?4
             AND e.id=(SELECT max(last.id) FROM events last WHERE last.item=i.id)))
         ORDER BY e.id DESC LIMIT ?5",params![before(p),bot,latest,now(),limit(p)+1])?;
@@ -253,13 +312,46 @@ pub fn activity(db: &Store, p: &V) -> Result<V> {
     }
     Ok(result)
 }
+pub(super) fn active_runs(db: &Store, cid: &str) -> Result<V> {
+    let runs = db.rows(
+        "SELECT r.* FROM runs r WHERE r.chat=? AND (
+           EXISTS(SELECT 1 FROM items i JOIN dispatches d ON d.item=i.id
+                  WHERE i.run=r.id AND d.state IN ('running','waiting'))
+           OR EXISTS(SELECT 1 FROM items WHERE run=r.id AND state NOT IN ('done','canceled'))
+           OR EXISTS(SELECT 1 FROM gates WHERE run=r.id AND answer IS NULL)
+           OR EXISTS(SELECT 1 FROM messages m WHERE m.mail_run=r.id AND
+             ((m.chat=r.chat AND m.consumed=0 AND m.role IN ('peer','notice','failure','answer','report'))
+              OR (m.purpose='question' AND m.outcome='' AND m.delivery NOT IN ('failed','canceled'))))
+           OR EXISTS(SELECT 1 FROM questions q JOIN items i ON i.id=q.item
+                     WHERE i.run=r.id AND q.canceled=0 AND q.answer IS NULL)
+           OR EXISTS(SELECT 1 FROM requests q JOIN items i ON i.id=q.item
+                     WHERE i.run=r.id AND q.state='open')
+           OR EXISTS(SELECT 1 FROM peer_questions q JOIN items i ON i.id=q.item
+                     WHERE i.run=r.id AND q.finished IS NULL)
+         ) ORDER BY r.id DESC",
+        [cid],
+    )?;
+    Ok(json!({"runIds":runs.iter().map(|r|r.n("id").to_string()).collect::<Vec<_>>(),"runs":runs,"cliCommand":"herdr-bots"}))
+}
+
 fn query(db: &Store, op: &str, p: &V) -> Result<V> {
     let bot = viewer_bot(db, p)?;
     let cid = p.s("chat");
     Ok(match op {
         "automation.list" | "automation.runs" | "automation.show" => jobs::query(db, op, p)?,
-        "bots.agentChoices" => catalog::choices(db, p)?,
+        "bots.agentChoices" => {
+            rooms::verify_origin(db,p)?;
+            if p.yes("podOffer") {
+                offers::owner(p)?;
+                p.field("expectedEnvironment",128)?;
+                p.field("expectedRoot",32768)?;
+                proposals::choices(db,&p["proposedName"])?
+            } else {catalog::choices(db,p)?}
+        },
         "bots.list" | "bots.roster" => {
+            rooms::verify_origin(db,p)?;
+            ensure!(["teammate","teammateId","shared","shareViewer","plugin","phone"].iter().all(|k|p[*k].is_null()),
+                "ボット一覧の権限を確認してください");
             if op == "bots.roster" && (p["chat"].is_string() || p["viewerChat"].is_string()) {
                 chats(db, op, p)?
             } else {
@@ -268,7 +360,8 @@ fn query(db: &Store, op: &str, p: &V) -> Result<V> {
         }
         "bots.avatar.read" => catalog::picture(db, p)?,
         "bots.chats.open" => {
-            let mut c=db.one("SELECT c.id AS chat,c.id AS sessionId,c.id AS chatId,c.bot,c.title,c.kind,b.name FROM chats c JOIN bots b ON b.id=c.bot WHERE c.id=?1 AND c.closed=0 AND (?2 IS NULL OR c.bot=?2)",params![cid,bot])?;
+            let mut c=db.one("SELECT c.id AS chat,c.id AS sessionId,c.id AS chatId,c.bot,c.title,c.kind,c.room,b.name FROM chats c JOIN bots b ON b.id=c.bot WHERE c.id=?1 AND c.closed=0 AND b.archived=0 AND (?2 IS NULL OR c.bot=?2)",params![cid,bot])?;
+            c["opensRoom"] = json!(c["room"].is_string());
             if p["chatId"].is_string() {
                 c["botId"] = c["bot"].clone();
                 c["bot"] = c["name"].clone();
@@ -278,6 +371,7 @@ fn query(db: &Store, op: &str, p: &V) -> Result<V> {
                 "UPDATE chats SET tab_hidden=0 WHERE id=? AND tab_hidden!=0",
                 [cid],
             )?;
+            db.exec("DELETE FROM settings WHERE name='chat.background/'||?",[cid])?;
             c["focused"] = json!(false);
             if p.yes("focus") {
                 c["focusRequested"] = json!(true);
@@ -303,6 +397,7 @@ fn query(db: &Store, op: &str, p: &V) -> Result<V> {
         "orchestration.taskList" => runs::tasks(db, p)?,
         "bots.items.show" | "bots.items.owner.show" => items::show(db, op, p, &bot)?,
         "bots.items.chatOpenTarget" => {
+            rooms::verify_origin(db, p)?;
             let row = db.one(
                 "SELECT chat,bot FROM items WHERE id=?1 AND (?2 IS NULL OR bot=?2 AND personal=0)",
                 params![p["item"], bot],
@@ -320,58 +415,47 @@ fn query(db: &Store, op: &str, p: &V) -> Result<V> {
                 Some(c) => json!({"sessionId":c["id"]}),
             }
         }
-        "bots.work.list" => chats::work(db, p.field("bot", 128)?)?,
+        "bots.work.list" => chats::work(db, p.field("bot", 128)?,p.yes("active") || p["mode"]=="active")?,
         "bots.memory.history" => memorylog::history(db, p.s("bot"))?,
         "bots.upNext.unseen" => look::unseen(db, p)?,
-        "bots.tidyUp.get" => tidy::view(db, p.s("bot"))?,
+        "bots.tidyUp.get" => tidy::public_view(db, p.s("bot"))?,
         "bots.tools.list" | "bots.tools.details" | "bots.tools.context" | "bots.tools.problems" => {
             mcp::info(db, p, op)?
         }
         "bots.skillProjects.scan" => files::projects(db, p)?,
         "orchestration.runShow" => runs::show(db, p)?,
-        "orchestration.sessionActiveRuns" => {
-            let runs = db.rows(
-                "SELECT r.* FROM runs r WHERE r.chat=? AND (
-                   EXISTS(SELECT 1 FROM items i JOIN dispatches d ON d.item=i.id
-                          WHERE i.run=r.id AND d.state IN ('running','waiting'))
-                   OR EXISTS(SELECT 1 FROM items WHERE run=r.id AND state NOT IN ('done','canceled'))
-                   OR EXISTS(SELECT 1 FROM gates WHERE run=r.id AND answer IS NULL)
-                   OR EXISTS(SELECT 1 FROM messages m WHERE m.mail_run=r.id AND
-                     ((m.chat=r.chat AND m.consumed=0 AND m.role IN ('peer','notice','failure','answer','report'))
-                      OR (m.purpose='question' AND m.outcome='' AND m.delivery NOT IN ('failed','canceled'))))
-                   OR EXISTS(SELECT 1 FROM questions q JOIN items i ON i.id=q.item
-                             WHERE i.run=r.id AND q.canceled=0 AND q.answer IS NULL)
-                 ) ORDER BY r.id DESC",
-                [cid],
-            )?;
-            json!({"runIds":runs.iter().map(|r|r.n("id").to_string()).collect::<Vec<_>>(),"runs":runs,"cliCommand":"herdr-bots"})
-        }
+        "orchestration.sessionActiveRuns" => active_runs(db, cid)?,
         "orchestration.runList" => runs::list(db, p)?,
         "orchestration.gateList" => runs::gates(db, p)?,
         "orchestration.dispatchShow" => runs::dispatch_info(db, p)?,
         "orchestration.sessionWorkers" => {
             let id = arguments::chat(db, p.field("session", 300)?)?;
-            let mut workers=db.rows("SELECT CAST(d.id AS TEXT) dispatchId,CAST(d.item AS TEXT) taskId,CAST(coalesce(i.run,'') AS TEXT) runId,i.title,c.agent,d.worker AS chatSessionId,d.worktree AS worktreeId,d.state,d.created AS startedAt,d.ended AS settledAt,substr(d.summary,1,280) summary,d.progress_note progressNote,d.parent_workspace AS parentWorkspace,c.address,c.token IS NOT NULL AS running FROM dispatches d JOIN items i ON d.item=i.id LEFT JOIN chats c ON d.worker=c.id WHERE d.parent=?1 AND (d.ended IS NULL OR d.id IN (SELECT id FROM dispatches WHERE parent=?1 AND ended IS NOT NULL ORDER BY id DESC LIMIT 50)) ORDER BY d.id DESC",params![id])?;
+            let mut workers=db.rows("SELECT CAST(d.id AS TEXT) dispatchId,CAST(d.item AS TEXT) taskId,CAST(coalesce(i.run,'') AS TEXT) runId,i.title,c.agent,d.worker AS chatSessionId,d.worktree AS worktreeId,d.state,d.created AS startedAt,d.ended AS settledAt,substr(d.summary,1,280) summary,d.progress_note progressNote,d.parent_workspace AS parentWorkspace,c.address,c.token IS NOT NULL AS running,c.closed,d.start_issue AS startIssue FROM dispatches d JOIN items i ON d.item=i.id LEFT JOIN chats c ON d.worker=c.id WHERE d.parent=?1 AND (d.ended IS NULL OR d.id IN (SELECT id FROM dispatches WHERE parent=?1 AND ended IS NOT NULL ORDER BY id DESC LIMIT 50)) ORDER BY d.id DESC",params![id])?;
             for w in &mut workers {
                 w["host"] = json!("local");
-                w["paneKey"] = V::Null;
-                w["liveness"] = json!(if w["settledAt"].is_number() {
+                w["paneKey"] = w["chatSessionId"].clone();
+                w["liveness"] = json!(if w["settledAt"].is_number() || w.yes("closed") {
                     "exited"
-                } else if w.yes("running") {
-                    "live"
+                } else if w.yes("running") && w["address"].is_string() {
+                    match runtime::owned_terminal(&db.chat(w.s("chatSessionId"))?) {
+                        Ok(Some(t)) if t["state"]=="live"=>"live",
+                        Ok(_) => "exited",
+                        Err(_) => "unverifiable",
+                    }
                 } else {
                     "unverifiable"
                 });
                 w["state"] = json!(match w.s("state") {
                     "reported" | "done" => "completed",
-                    "running" | "waiting" if w.yes("running") => "working",
+                    "running" | "waiting" if w["liveness"]=="exited" => "stopped",
+                    "running" | "waiting" if w["liveness"]=="live" && w["startIssue"]!="unconfirmed" => "working",
                     "running" | "waiting" => "unverifiable",
                     "failed" => "failed",
                     _ => "stopped",
                 });
                 w.as_object_mut().unwrap().remove("running");
             }
-            json!({"workers":workers})
+            json!({"workers":workers,"workerNotices":true})
         }
         "orchestration.workerTranscript" => {
             // Native chats have no external terminal log. Expose the same
@@ -391,7 +475,10 @@ fn query(db: &Store, op: &str, p: &V) -> Result<V> {
             dock::read(db, p, op.ends_with("Read"))?
         }
         "orchestration.workerApprovals" => {
-            json!({"approvals":db.rows("SELECT a.* FROM approvals a JOIN chats c ON c.id=a.chat WHERE a.state='open' AND (?1 IS NULL OR c.parent=?1 OR c.id=?1) ORDER BY created",params![p["chat"]])?})
+            let mut rows=db.rows("SELECT a.* FROM approvals a JOIN chats c ON c.id=a.chat WHERE a.state='open'
+                AND (?1 IS NULL OR c.parent=?1 OR c.id=?1) ORDER BY a.created DESC,a.id DESC",params![p["chat"]])?;
+            for row in &mut rows { approvals::sanitize(row); }
+            json!({"approvals":rows})
         }
         "orchestration.requestShow" => mail::lookup(db, p)?,
         "bots.request.outcome" => mail::outcome(db, p)?,
@@ -534,7 +621,7 @@ pub fn book(db: &Store, c: &V, book: &V) -> Result<V> {
     let mut result = match book.s("tab") {
         "memory" => {
             let profile = db.profile(db.bot(b)?)?;
-            let tidy = tidy::view(db, b)?;
+            let tidy = tidy::public_view(db, b)?;
             let mut revisions = memorylog::history(db, b)?;
             if let Some(rows) = revisions["rows"].as_array_mut() {
                 rows.truncate(100)
@@ -544,7 +631,7 @@ pub fn book(db: &Store, c: &V, book: &V) -> Result<V> {
         "mail" => {
             let mut mail = page("messages",db.rows("SELECT m.*,
                 (SELECT body FROM messages a WHERE a.reply_to=m.id AND a.role IN ('answer','failure') ORDER BY a.id DESC LIMIT 1) AS answer
-                FROM messages m WHERE (m.chat=?1 OR m.source=?1) AND m.role IN ('notice','peer','handoff','report')
+                FROM chat_messages m WHERE (m.chat=?1 OR m.source=?1) AND m.role IN ('notice','peer','handoff','report')
                 AND m.id<?2 ORDER BY m.id DESC LIMIT 21",params![id,before(book)])?,&args);
             mail["roster"] = chats(db, "bots.roster", &args)?["roster"].clone();
             mail
@@ -560,7 +647,7 @@ pub fn book(db: &Store, c: &V, book: &V) -> Result<V> {
             &json!({"chat":c["parent"].as_str().unwrap_or(id),"before":book["before"],"limit":20,"all":true}),
         )?,
         "manage" => {
-            json!({"work":query(db,"bots.work.list",&args)?,"agents":agents(db)?["agents"],"kickoff":db.has("SELECT 1 FROM messages WHERE chat=? AND purpose='greeting' AND delivery IN ('failed','sent') AND NOT EXISTS (SELECT 1 FROM messages WHERE chat=? AND role IN ('agent','owner'))",params![id,id])?})
+            json!({"work":query(db,"bots.work.list",&args)?,"agents":agents(db)?["agents"],"kickoff":chats::retry_candidate(db,id,true)?.is_some()})
         }
         _ => bail!("画面を確認してください"),
     };
@@ -577,11 +664,11 @@ pub fn for_agent(db: &Store, c: &V, p: &V) -> Result<V> {
     let rows=match p.s("op"){
         "mail"=>db.rows("SELECT m.id,m.root,m.role,m.source,m.chat,m.outcome,m.delivery,substr(m.body,1,5000) AS body,
             (SELECT substr(a.body,1,5000) FROM messages a WHERE a.reply_to=m.id AND a.role IN ('answer','failure') LIMIT 1) AS answer
-            FROM messages m WHERE (m.chat=?1 OR m.source=?1) AND m.role IN ('peer','notice','report')
+            FROM chat_messages m WHERE (m.chat=?1 OR m.source=?1) AND m.role IN ('peer','notice','report')
             AND (?2 IS NULL OR m.root=?2 OR m.id=?2) AND m.id<?3 AND m.id>?4 ORDER BY m.id DESC LIMIT 12",
             params![id,p["root"],cursor,boundary.max(c.n("work_since"))])?,
         "work"=>db.rows("SELECT id,title,goal,state,reason,run FROM items WHERE personal=0 AND (chat=?1 OR id=?2) AND (?3 IS NULL OR id=?3) AND id<?4 ORDER BY id DESC LIMIT 12",params![id,c["item"],p["item"],cursor])?,
-        "history"=>db.rows("SELECT id,role,root,substr(body,1,3000) AS body FROM messages WHERE chat=? AND id<? AND id>? AND role IN ('agent','owner','automation','peer','outgoing','answer','report') AND instr(lower(body),lower(?))>0 ORDER BY id DESC LIMIT 12",params![id,cursor,boundary,p.s("query")])?,
+        "history"=>db.rows("SELECT id,role,root,substr(body,1,3000) AS body FROM chat_messages WHERE chat=? AND id<? AND id>? AND role IN ('agent','owner','automation','peer','outgoing','answer','report') AND instr(lower(body),lower(?))>0 ORDER BY id DESC LIMIT 12",params![id,cursor,boundary,p.s("query")])?,
         _=>bail!("閲覧できない記録です")
     };
     let next = rows.last().map(|m| &m["id"]);

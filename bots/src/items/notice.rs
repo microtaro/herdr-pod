@@ -108,6 +108,8 @@ pub(crate) fn record(db: &Store, mid: i64, event_ids: &[i64]) -> Result<()> {
                 }
                 ("commented", change)
             }
+            "edit" => ("edited", format!("edited the item{suffix}")),
+            "link" => ("linked", "added links".to_owned()),
             "assign" => {
                 let from = &data["from"];
                 if from["kind"] == "bot"
@@ -163,7 +165,7 @@ pub(crate) fn record(db: &Store, mid: i64, event_ids: &[i64]) -> Result<()> {
             }
             _ => bail!("通知する履歴の種類を確認してください"),
         };
-        refs.push(json!({"uid":item.to_string(),"number":item,"eventId":key,"kind":kind}));
+        refs.push(json!({"uid":identifier(db,item)?,"number":item,"eventId":key,"kind":kind}));
         body.push(format!(
             "- {named}: {change} (event {}){comment}",
             key.as_str().unwrap()
@@ -215,5 +217,45 @@ pub(crate) fn record(db: &Store, mid: i64, event_ids: &[i64]) -> Result<()> {
         "UPDATE room_turns SET subject=? WHERE message=? AND mail_kind='fromItems'",
         params![subject, mid],
     )?;
+    Ok(())
+}
+
+// A write from another chat produces one notice with all its event
+// references. Rewording the same wait does not start a new turn.
+pub(super) fn changes(db: &Store, row: &V, by: &str, after: i64, fx: &mut Effects) -> Result<()> {
+    let cid = row.s("chat");
+    let id = row.n("id");
+    if cid.is_empty() || by == cid || row.yes("personal") {
+        return Ok(());
+    }
+    let events=db.rows("SELECT id,kind,body FROM events WHERE item=? AND id>? AND actor=? AND kind IN ('edit','comment','state','link') ORDER BY id",
+        params![id,after,by])?;
+    if events.is_empty()
+        || (events.len() == 1
+            && events[0]["kind"] == "state"
+            && events[0]["body"] == "waiting"
+            && row["state"] == "waiting")
+    {
+        return Ok(());
+    }
+    let ids = events.iter().map(|e| e.n("id")).collect::<Vec<_>>();
+    let chat = db.chat(cid)?;
+    if chat.yes("closed") || chat["bot"] != row["bot"] {
+        return Ok(());
+    }
+    let ready = db.ready(&chat).is_ok();
+    let m = db.add(
+        cid,
+        "item",
+        &format!("仕事 #{id} が更新されました。"),
+        ready,
+        &json!({"item":id,"purpose":"item","source":by,"nonce":format!("item_event_{}",ids[0])}),
+    )?;
+    record(db, m, &ids)?;
+    if ready {
+        fx.wake.push(cid.into());
+    } else {
+        db.exec("UPDATE messages SET delivery='held' WHERE id=?", [m])?;
+    }
     Ok(())
 }

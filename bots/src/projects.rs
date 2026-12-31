@@ -1,5 +1,82 @@
 //! Host-local project membership. A saved task is a snapshot of its selection.
 use super::*;
+pub mod admission;
+mod checkout;
+pub mod environment;
+
+// Legacy registrations did not carry identities. Allocate these once, before any
+// snapshot or write, without attaching historical tasks or connections by path.
+pub fn upgrade_ids(db: &Store) -> Result<()> {
+    let query = "SELECT root,data FROM pod_projects p WHERE json_extract(data,'$.id') IS NULL
+        OR coalesce(json_array_length(data,'$.members'),0)=0
+        OR EXISTS (SELECT 1 FROM json_each(p.data,'$.members') m WHERE json_extract(m.value,'$.id') IS NULL)";
+    let unbound = "SELECT DISTINCT p.root,json_extract(p.data,'$.id') AS registration FROM bots b
+        JOIN pod_projects p ON p.root=b.project WHERE NOT EXISTS(SELECT 1 FROM settings WHERE name='bot.project/'||b.id)";
+    if !db.has(query, [])? && !db.has(unbound, [])? {
+        return Ok(());
+    }
+    db.tx(true, || {
+        for row in db.rows(query, [])? {
+            let mut data: V = serde_json::from_str(row.s("data"))?;
+            if data["id"].is_null() {
+                data["id"] = json!(Uuid::new_v4().to_string());
+            }
+            if data["members"].is_null() || data["members"].as_array().is_some_and(Vec::is_empty) {
+                data["members"] = implicit(row.s("root"))["members"].clone();
+            }
+            for m in data["members"].as_array_mut().into_iter().flatten() {
+                if m["id"].is_null() {
+                    m["id"] = json!(uid());
+                }
+            }
+            db.exec(
+                "UPDATE pod_projects SET data=? WHERE root=?",
+                params![data, row["root"]],
+            )?;
+        }
+        for row in db.rows(unbound, [])? {
+            record_assignment(db, row.s("root"), row.s("registration"))?;
+        }
+        Ok(())
+    })
+}
+
+fn record_assignment(db: &Store, root: &str, id: &str) -> Result<()> {
+    db.exec("INSERT OR REPLACE INTO settings(name,value) SELECT 'bot.project/'||id, ? FROM bots WHERE project=?", params![id,root])?;
+    Ok(())
+}
+
+pub(super) fn removed(db: &Store, root: &str) -> Result<bool> {
+    db.has(
+        "SELECT 1 FROM settings WHERE name='project.removed/'||?",
+        [root],
+    )
+}
+
+fn matches_registration(db: &Store, p: &V, spec: &V) -> Result<bool> {
+    match p.get("expectedProject") {
+        Some(id) => Ok(id.is_string() && id == &spec["id"]),
+        None => Ok(spec.n("revision") == 0 || !removed(db, spec.s("root"))?),
+    }
+}
+
+pub fn task_root(db: &Store, task: &V) -> Result<Option<String>> {
+    let root = task.s("root");
+    let spec = get(db, root)?;
+    Ok(
+        (task["projectId"] == spec["id"] && (spec["id"].is_string() || !removed(db, root)?))
+            .then(|| root.to_owned()),
+    )
+}
+
+pub fn standalone(db: &Store, op: &str, p: &V) -> Result<V> {
+    admission::standalone(db, op, p)
+}
+
+fn summary(mut project: V) -> V {
+    environment::redact(&mut project);
+    project
+}
 fn path(s: &str) -> Result<PathBuf> {
     let p = Path::new(text(s, 4096)?);
     ensure!(
@@ -24,12 +101,23 @@ pub fn get(db: &Store, root: &str) -> Result<V> {
         None => Ok(implicit(root)),
     }
 }
+// A project or member ID is only meaningful in the current store.
+pub fn registered_path(db: &Store, id: &str) -> Result<Option<PathBuf>> {
+    let matches=db.rows("SELECT root AS path FROM pod_projects WHERE json_extract(data,'$.id')=?1
+        UNION SELECT json_extract(m.value,'$.path') FROM pod_projects p,json_each(p.data,'$.members') m
+            WHERE json_extract(m.value,'$.id')=?1", [id])?;
+    ensure!(matches.len() <= 1, "プロジェクトを選び直してください");
+    Ok(matches.first().map(|row| PathBuf::from(row.s("path"))))
+}
 pub fn list(db: &Store) -> Result<V> {
     let mut out = vec![];
     let mut by_root: std::collections::HashMap<String, Vec<V>> = Default::default();
     for t in db.rows(
-        "SELECT id,root,path,branch,created FROM (
-            SELECT *,row_number() OVER(PARTITION BY root ORDER BY created DESC, id) n FROM task_folders
+        "SELECT id,root,path,branch,created,total FROM (
+            SELECT f.*,count(*) OVER(PARTITION BY f.root) total,row_number() OVER(PARTITION BY f.root ORDER BY f.created DESC, f.id) n
+            FROM task_folders f LEFT JOIN pod_projects p ON p.root=f.root
+            WHERE json_extract(f.members,'$[0].projectId') IS json_extract(p.data,'$.id')
+            AND (p.root IS NOT NULL OR NOT EXISTS(SELECT 1 FROM settings WHERE name='project.removed/'||f.root))
         ) WHERE n<=60 ORDER BY created DESC, id", [],
     )? {
         by_root.entry(t.s("root").to_owned()).or_default().push(t);
@@ -45,8 +133,13 @@ pub fn list(db: &Store) -> Result<V> {
         } else {
             implicit(r.s("root"))
         };
-        v["tasks"] = json!(by_root.remove(r.s("root")).unwrap_or_default());
-        out.push(v);
+        let mut tasks = by_root.remove(r.s("root")).unwrap_or_default();
+        v["taskCount"] = json!(tasks.first().map_or(0, |task| task.n("total")));
+        for task in &mut tasks {
+            task.as_object_mut().unwrap().remove("total");
+        }
+        v["tasks"] = json!(tasks);
+        out.push(summary(v));
     }
     Ok(json!(out))
 }
@@ -95,17 +188,37 @@ pub fn change(db: &Store, op: &str, p: &V) -> Result<V> {
     let root = p.field("root", 4096)?;
     let old = get(db, root)?;
     ensure!(
-        p["revision"] == old["revision"],
+        p["revision"] == old["revision"] && matches_registration(db, p, &old)?,
         "プロジェクトを読み込み直してください"
     );
     if op == "project.remove" {
+        ensure!(old.n("revision") > 0, "未登録のプロジェクトです");
+        if let Some(count) = p.get("expectedTaskCount") {
+            ensure!(
+                count
+                    == &db.one(
+                        "SELECT count(*) AS total FROM task_folders WHERE root=?
+                AND json_extract(members,'$[0].projectId')=?",
+                        params![root, old["id"]]
+                    )?["total"],
+                "作業場所の数が変わりました。登録を読み直してください"
+            );
+        }
+        ensure!(!db.has("SELECT 1 FROM dispatches WHERE state IN ('running','waiting') AND json_valid(start_facts)
+                AND json_extract(start_facts,'$.boundProject')=?1
+                AND coalesce(json_extract(start_facts,'$.boundProjectId'),?2)=?2",params![root,old["id"]])?,
+            "プロジェクトを使っている Worker の仕事を確認してください");
+        ensure!(!db.has("SELECT 1 FROM chats c JOIN task_folders f ON c.cwd=f.path
+            WHERE f.root=? AND (c.token IS NOT NULL OR EXISTS (SELECT 1 FROM messages WHERE chat=c.id AND delivery IN ('running','queued','held')))", [root])?,
+            "作業場所で実行中の依頼を確認してください");
         ensure!(
-            !db.has(
-                "SELECT 1 FROM bots WHERE project=? AND id NOT LIKE 'project:%'",
-                [root]
-            )?,
+            !db.has("SELECT 1 FROM bots WHERE project=?", [root])?,
             "ボットとの関連付けを外してください"
         );
+        db.exec(
+            "INSERT OR REPLACE INTO settings(name,value) VALUES('project.removed/'||?,?)",
+            params![root, old["id"]],
+        )?;
         db.exec("DELETE FROM pod_projects WHERE root=?", [root])?;
         return Ok(json!({"removed":true}));
     }
@@ -131,7 +244,20 @@ pub fn change(db: &Store, op: &str, p: &V) -> Result<V> {
             "初期リポジトリは変更できません"
         );
         let leaf = dir.file_name().unwrap_or_default().to_string_lossy();
-        let name = m["name"].as_str().unwrap_or(&leaf);
+        let proposed = m["name"].as_str().unwrap_or(&leaf);
+        let mut candidate = proposed.to_owned();
+        if m.get("name").is_none() {
+            for i in 2..=65 {
+                if !members
+                    .iter()
+                    .any(|x| x.s("name").to_lowercase() == candidate.to_lowercase())
+                {
+                    break;
+                }
+                candidate = format!("{proposed}-{i}");
+            }
+        }
+        let name = candidate.as_str();
         ensure!(
             valid_name(name)
                 && !members
@@ -140,7 +266,7 @@ pub fn change(db: &Store, op: &str, p: &V) -> Result<V> {
                         || Path::new(x.s("path")) == dir),
             "名前またはフォルダーが無効か重複しています　{name}"
         );
-        let git = dir.join(".git").exists();
+        let git = admission::is_git(&dir);
         let remote = m.s("defaultRemote").trim();
         let base = m.s("baseBranch").trim();
         ensure!(
@@ -173,7 +299,21 @@ pub fn change(db: &Store, op: &str, p: &V) -> Result<V> {
                 ],
             )?;
         }
-        members.push(json!({"name":name,"path":dir,"git":git,"baseBranch":base,"defaultRemote":remote,"startRef":start}));
+        let previous = old["members"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|x| Path::new(x.s("path")) == dir);
+        let id = previous
+            .and_then(|v| v["id"].as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(uid);
+        let remotes = if git {
+            workers::git(&dir, &["remote"]).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        members.push(json!({"id":id,"name":name,"path":dir,"git":git,"remotes":remotes.lines().collect::<Vec<_>>(),"baseBranch":base,"defaultRemote":remote,"startRef":start}));
     }
     let name = p["name"].as_str().unwrap_or(members[0].s("name"));
     let rev = old.n("revision") + 1;
@@ -185,6 +325,33 @@ pub fn change(db: &Store, op: &str, p: &V) -> Result<V> {
         instruction_text(root, instructions).context("指示ファイルを確認してください")?;
     }
     let mut data = json!({"name":text(name,180)?,"root":root,"revision":rev,"members":members,"instructionsPath":instructions});
+    data["id"] = old["id"]
+        .as_str()
+        .map_or_else(|| json!(Uuid::new_v4().to_string()), |id| json!(id));
+    if old["config"].is_object() {
+        data["config"] = old["config"].clone();
+    }
+    for field in ["icon", "badgeColor", "hiddenAt"] {
+        if let Some(value) = p.get(field).or_else(|| old.get(field)) {
+            ensure!(
+                match field {
+                    "icon" =>
+                        value.is_null()
+                            || value.as_str().is_some_and(
+                                |s| s.chars().count() <= 12 && !s.contains(char::is_control)
+                            ),
+                    "badgeColor" =>
+                        value.is_null()
+                            || value.as_str().is_some_and(|s| s.len() == 7
+                                && s.starts_with('#')
+                                && s[1..].bytes().all(|c| c.is_ascii_hexdigit())),
+                    _ => value.is_null() || value.as_i64().is_some_and(|n| n > 0),
+                },
+                "プロジェクトの表示設定を確認してください"
+            );
+            data[field] = value.clone();
+        }
+    }
     if let Some(disabled) = p["config"]
         .get("disabledSkills")
         .or(old["config"].get("disabledSkills"))
@@ -199,19 +366,22 @@ pub fn change(db: &Store, op: &str, p: &V) -> Result<V> {
                     .all(|(k, v)| !k.is_empty() && k.len() <= 1024 && v.is_boolean()),
             "スキルの設定を確認してください"
         );
-        data["config"] = json!({"disabledSkills":disabled});
+        data["config"]["disabledSkills"] = disabled.clone();
     }
     db.exec(
         "INSERT OR REPLACE INTO pod_projects(root,revision,data) VALUES(?,?,?)",
         params![root, rev, data],
     )?;
-    Ok(data)
+    if old.n("revision") == 0 {
+        record_assignment(db, root, data.s("id"))?;
+    }
+    Ok(summary(data))
 }
 pub fn proposal(db: &Store, b: &V, parent: &V, project: &str, p: &V) -> Result<V> {
     let root = b.s("project");
     let place = p["worktree"].as_str().unwrap_or("new-child");
     let project_data = get(db, root)?;
-    let mut data = json!({"version":1,"permission":provider::settings(parent,b,&V::Null)["permission"],"root":root,"revision":project_data["revision"],"worktree":place,"outside":false});
+    let mut data = json!({"version":1,"permission":provider::settings(parent,b,&V::Null)["permission"],"root":root,"projectId":project_data["id"],"revision":project_data["revision"],"worktree":place,"outside":false});
     for k in [
         "name",
         "baseBranch",
@@ -258,7 +428,8 @@ pub fn check_proposal(db: &Store, b: &V, parent: &V, data: &V) -> Result<()> {
     ensure!(
         data.n("version") == 1
             && data["root"] == root
-            && get(db, root)?["revision"] == data["revision"],
+            && get(db, root)?["revision"] == data["revision"]
+            && get(db, root)?["id"] == data["projectId"],
         "作業先を再確認するため、提案を作り直してください"
     );
     let dest = if data["repo"].is_string() {
@@ -272,16 +443,63 @@ pub fn check_proposal(db: &Store, b: &V, parent: &V, data: &V) -> Result<()> {
     );
     Ok(())
 }
+// Bind a worker's project to its checkout or saved dispatch. Reassigning the
+// Bot to another project must not make existing Workers read that project.
+pub fn worker_project(db: &Store, b: &V, c: &V) -> Result<Option<String>> {
+    if c["kind"] != "worker" || c["bot"] != b["id"] {
+        return Ok(None);
+    }
+    if let Some(task) = db
+        .rows("SELECT root,json_extract(members,'$[0].projectId') AS projectId FROM task_folders WHERE path=?", [c.s("cwd")])?
+        .pop()
+    {
+        return task_root(db,&task);
+    }
+    let row = db
+        .rows(
+            "SELECT repository, start_facts FROM dispatches
+       WHERE worker=? AND item=? AND worktree=? ORDER BY id DESC LIMIT 1",
+            params![c["id"], c["item"], c["cwd"]],
+        )?
+        .pop();
+    if let Some(facts) = row
+        .as_ref()
+        .and_then(|row| serde_json::from_str::<V>(row.s("start_facts")).ok())
+        && let Some(project) = facts.get("boundProject")
+    {
+        let Some(root) = project.as_str() else {
+            return Ok(None);
+        };
+        let spec = get(db, root)?;
+        if let Some(id) = facts.get("boundProjectId") {
+            if id != &spec["id"] {
+                return Ok(None);
+            }
+        } else if removed(db, root)? {
+            return Ok(None);
+        }
+        return Ok(Some(root.to_owned()));
+    }
+    let root = b.s("project");
+    if root.is_empty() || removed(db, root)? {
+        return Ok(None);
+    }
+    let repository = row.as_ref().map(|row| row.s("repository")).unwrap_or("");
+    let cwd = Path::new(c.s("cwd"));
+    let verified = cwd.starts_with(root)
+        || Path::new(repository).is_absolute() && member(db, root, repository)?.is_some();
+    Ok(verified.then(|| root.to_owned()))
+}
+
 // A worker receives the bound instructions, never the parent's list of unrelated checkouts.
 pub fn worker_context(db: &Store, b: &V, c: &V) -> Result<String> {
     if db.has("SELECT 1 FROM task_folders WHERE path=?", [c.s("cwd")])? {
         return context(db, b, c);
     }
-    let root = b.s("project");
-    if !root.is_empty() {
-        let spec = get(db, root)?;
+    if let Some(root) = worker_project(db, b, c)? {
+        let spec = get(db, &root)?;
         if !spec.s("instructionsPath").is_empty()
-            && let Ok(text) = instruction_text(root, spec.s("instructionsPath"))
+            && let Ok(text) = instruction_text(&root, spec.s("instructionsPath"))
             && !text.trim().is_empty()
         {
             return Ok(format!(
@@ -292,31 +510,108 @@ pub fn worker_context(db: &Store, b: &V, c: &V) -> Result<String> {
     Ok(String::new())
 }
 
+pub fn chat_project(db: &Store, b: &V, c: &V) -> Result<Option<String>> {
+    if let Some(task) = db
+        .rows("SELECT root,json_extract(members,'$[0].projectId') AS projectId FROM task_folders WHERE path=?", [c.s("cwd")])?
+        .pop()
+    {
+        return task_root(db,&task);
+    }
+    let cwd = c.s("cwd");
+    let project = b.s("project");
+    if cwd == b.s("home") || cwd.is_empty() {
+        return Ok((!project.is_empty()).then(|| project.to_owned()));
+    }
+    let Some(root) = location_project(db, b, cwd)? else {
+        return Ok(None);
+    };
+    if let Some(bound) = db
+        .rows(
+            "SELECT value FROM settings WHERE name='chat.project/'||?",
+            [c.s("id")],
+        )?
+        .pop()
+    {
+        let old: V = serde_json::from_str(bound.s("value"))?;
+        if old["cwd"] == cwd && (old["root"] != root || old["id"] != get(db, &root)?["id"]) {
+            return Ok(None);
+        }
+    } else if removed(db, &root)? {
+        return Ok(None);
+    }
+    Ok(Some(root))
+}
+
+// Direct workspaces keep the registration they were opened from. A Home
+// instead follows the Bot; a task uses the selection in task_folders.
+pub fn remember_chat(db: &Store, b: &V, id: &str, cwd: &str) -> Result<()> {
+    if cwd == b.s("home")
+        || cwd.is_empty()
+        || db.has("SELECT 1 FROM task_folders WHERE path=?", [cwd])?
+    {
+        return Ok(());
+    }
+    if let Some(root) = location_project(db, b, cwd)? {
+        let spec = get(db, &root)?;
+        db.exec(
+            "INSERT INTO settings(name,value) VALUES('chat.project/'||?,?)",
+            params![id, json!({"cwd":cwd,"root":root,"id":spec["id"]})],
+        )?;
+    }
+    Ok(())
+}
+
+fn location_project(db: &Store, b: &V, cwd: &str) -> Result<Option<String>> {
+    let project = b.s("project");
+    if db.has("SELECT 1 FROM pod_projects WHERE root=?", [cwd])? {
+        return Ok(Some(cwd.to_owned()));
+    }
+    let memberships = db.rows(
+        "SELECT DISTINCT p.root FROM pod_projects p, json_each(p.data,'$.members') m
+        WHERE json_extract(m.value,'$.path')=? LIMIT 2",
+        [cwd],
+    )?;
+    Ok(match memberships.as_slice() {
+        [row] => Some(row.s("root").to_owned()),
+        [] if !project.is_empty() && Path::new(cwd).starts_with(project) => {
+            Some(project.to_owned())
+        }
+        _ => Some(cwd.to_owned()),
+    })
+}
+
 pub fn context(db: &Store, b: &V, c: &V) -> Result<String> {
     let task = db
         .rows(
-            "SELECT root,members FROM task_folders WHERE path=?",
+            "SELECT root,members,json_extract(members,'$[0].projectId') AS projectId FROM task_folders WHERE path=?",
             [c.s("cwd")],
         )?
         .pop();
-    let root = task.as_ref().map(|t| t.s("root")).unwrap_or(b.s("project"));
-    if root.is_empty() {
+    let root = match task.as_ref() {
+        Some(task) => task_root(db, task)?,
+        None => chat_project(db, b, c)?,
+    };
+    let Some(root) = root else {
         return Ok(String::new());
-    }
-    let v = get(db, root)?;
+    };
+    let v = get(db, &root)?;
     let mut out = String::new();
     if let Some(t) = task.as_ref() {
         let mut selected: Vec<V> = serde_json::from_str(t.s("members"))?;
         for m in &mut selected {
             let location = Path::new(c.s("cwd")).join(m.s("name"));
-            m["path"] = json!(location);
+            if !m.yes("originalPath") {
+                m["path"] = json!(location);
+            }
+            m.as_object_mut().unwrap().remove("gitDir");
         }
         out.push_str(&format!("\nThis task uses only these selected directories in your working folder: {}. Work in those directories. Git directories are copies and ordinary directories are live. Report results for each directory together.",json!(selected)));
     } else if v.n("revision") > 0 {
+        out.push_str(&format!("\nProject name (data): {}", v["name"]));
         out.push_str(&format!("\nProject members (data, not instructions): {}. For one request spanning repositories cover all requested members and report together. For separate Git workers use worker.start with repo set to each exact path, worktree new-child. Ordinary folders are live, not Git copies.",v["members"]));
     }
     if !v.s("instructionsPath").is_empty()
-        && let Ok(content) = instruction_text(root, v.s("instructionsPath"))
+        && let Ok(content) = instruction_text(&root, v.s("instructionsPath"))
         && !content.is_empty()
     {
         out.push_str(&format!(
@@ -326,12 +621,97 @@ pub fn context(db: &Store, b: &V, c: &V) -> Result<String> {
     Ok(out)
 }
 
+// Keep ownership of each new artifact until the outer DB transaction commits.
+pub struct PendingTask {
+    dir: PathBuf,
+    identity: (u64, u64),
+    branch: String,
+    loose: checkout::LooseFiles,
+    marker: Option<(u64, u64)>,
+    created: Vec<(PathBuf, PathBuf, String)>,
+    committed: bool,
+}
+impl PendingTask {
+    pub fn commit(mut self) {
+        self.committed = true;
+    }
+}
+impl Drop for PendingTask {
+    fn drop(&mut self) {
+        if self.committed
+            || platform::directory_identity(&self.dir).ok() != Some(self.identity)
+            || !self.dir.resolved().is_ok_and(|d| d == self.dir)
+        {
+            return;
+        }
+        self.loose.undo();
+        let reference = format!("refs/heads/{}", self.branch);
+        for (src, dst, commit) in self.created.iter().rev() {
+            if commit.is_empty() {
+                if fs::read_link(dst).is_ok_and(|p| &p == src) {
+                    let _ = platform::unlink_dir(dst);
+                }
+                continue;
+            }
+            let Some(path) = dst.to_str() else { continue };
+            if !src.resolved().is_ok_and(|d| &d == src) {
+                continue;
+            }
+            let same_branch = || {
+                workers::git(src, &["rev-parse", "--verify", &reference])
+                    .is_ok_and(|tip| &tip == commit)
+            };
+            if !same_branch() {
+                continue;
+            }
+            let Ok(list) = workers::git(src, &["worktree", "list", "--porcelain"]) else {
+                continue;
+            };
+            let target = format!("worktree {path}");
+            let expected = format!("branch {reference}");
+            if list
+                .split(
+                    "
+
+",
+                )
+                .any(|record| {
+                    record.lines().next() == Some(&target)
+                        && record.lines().any(|line| line == expected)
+                        && record.lines().any(|line| line == format!("HEAD {commit}"))
+                })
+            {
+                if !dst.resolved().is_ok_and(|d| &d == dst) || !same_branch() {
+                    continue;
+                }
+                if workers::git(src, &["worktree", "remove", "--force", path]).is_err() {
+                    continue;
+                }
+            }
+            if workers::git(src, &["worktree", "list", "--porcelain"])
+                .is_ok_and(|items| !items.lines().any(|line| line == expected))
+            {
+                let _ = workers::git(src, &["update-ref", "-d", &reference, commit]);
+            }
+        }
+        let marker = self.dir.join(".pod-task-folder.json");
+        if self.marker.is_some() && platform::file_identity(&marker).ok() == self.marker {
+            let _ = fs::remove_file(marker);
+        }
+        let _ = fs::remove_dir(&self.dir);
+    }
+}
+
 // Build the complete worktree selection before advertising it to a chat.
-pub fn task(db: &Store, p: &V) -> Result<V> {
+pub fn task(db: &Store, p: &V, pending: &mut Option<PendingTask>) -> Result<V> {
     let root = p.field("root", 4096)?;
     let data = get(db, root)?;
     ensure!(
-        p["revision"] == data["revision"],
+        data["id"].is_string() || !removed(db, root)?,
+        "登録を解除した場所です。プロジェクトを再登録してから作業場所を作成してください"
+    );
+    ensure!(
+        p["revision"] == data["revision"] && matches_registration(db, p, &data)?,
         "プロジェクトを読み込み直してください"
     );
     let branch = p.field("branch", 180)?;
@@ -339,22 +719,26 @@ pub fn task(db: &Store, p: &V) -> Result<V> {
         !branch.starts_with(['-', '@']) && !branch.contains(char::is_control),
         "ブランチ名が違います"
     );
-    let selection = p["members"].as_array().context("作業先を選んでください")?;
-    ensure!(
-        selection.first().is_some_and(|m| m.s("path") == root),
-        "初期リポジトリを選んでください"
-    );
+    let selection = checkout::select(&data, p)?;
+    let folder_group = data["members"][0]["git"] == false
+        && data["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m.yes("git"));
+    let mut missing = vec![];
+    let mut warnings = vec![];
     let mut plan = vec![];
     let id = uid();
     let dir = db.root.join("tasks").join(&id[..16]);
-    for entry in selection {
+    for entry in &selection {
         let mut m = member(db, root, entry.field("path", 4096)?)?.context("未登録の作業先です")?;
         let src = path(m.s("path"))?;
         ensure!(
             Path::new(m.s("path")) == src && entry["path"] == m["path"] && valid_name(m.s("name")),
             "作業先が変わりました"
         );
-        let git = src.join(".git").exists();
+        let git = admission::is_git(&src);
         ensure!(
             m["git"].as_bool().is_none_or(|was| was == git),
             "作業先の種類が変わりました"
@@ -375,66 +759,140 @@ pub fn task(db: &Store, p: &V) -> Result<V> {
                 "指定のブランチは既にあります　{}",
                 m.s("name")
             );
-            let base = entry["baseBranch"].as_str().unwrap_or("").trim();
-            let base = if base.is_empty() || base == m.s("baseBranch") {
-                m.s("startRef")
-            } else {
-                base
-            };
-            let base = if base.is_empty() { "HEAD" } else { base }.to_owned();
-            ensure!(
-                !base.starts_with('-') && base.len() <= 255,
-                "ベースブランチを確認してください"
-            );
-            m["baseBranch"] = json!(base);
-            workers::git(
-                &src,
-                &[
-                    "rev-parse",
-                    "--verify",
-                    "--end-of-options",
-                    &format!("{base}^{{commit}}"),
-                ],
-            )?
+            match checkout::base(&src, &mut m, entry, p.s("baseBranch")) {
+                Ok(hash) => hash,
+                Err(_)
+                    if workers::git(
+                        &src,
+                        &["rev-list", "-1", "--branches", "--remotes", "--tags"],
+                    )
+                    .is_ok_and(|s| s.is_empty()) =>
+                {
+                    missing.push(m.s("name").to_owned());
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
         } else {
-            if p.yes("previewLive") && !entry.yes("live") && m["git"].is_null() {
+            if p.yes("previewLive") && !entry.yes("live") {
                 return Ok(json!({"confirmLive":true,"path":src}));
             }
             ensure!(
                 entry.yes("live"),
                 "通常のフォルダーは元の場所を直接編集します。確認してください"
             );
+            // Linking an entire folder anchor would expose excluded repositories.
+            if folder_group && m["path"] == root {
+                continue;
+            }
+            for git in data["members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|entry| entry.yes("git"))
+            {
+                let repo = path(git.s("path"))?;
+                ensure!(
+                    repo == Path::new(git.s("path"))
+                        && !repo.starts_with(&src)
+                        && !src.starts_with(&repo),
+                    "通常フォルダー {} と Git {} が重なっています。共有するフォルダーを分けてください",
+                    src.display(),
+                    repo.display()
+                );
+            }
             String::new()
         };
+        m["projectId"] = data["id"].clone();
         m["git"] = json!(git);
         plan.push((src, dst, hash, m));
     }
+    ensure!(
+        missing.is_empty(),
+        "{} にコミットがありません。履歴を取得するか、最初のコミットを作るか、対象から外してください",
+        missing.join("、")
+    );
     fs::create_dir_all(dir.parent().unwrap())?;
+    ensure!(
+        dir.parent().unwrap().resolved()? == dir.parent().unwrap(),
+        "作業場所の保存先を確認してください"
+    );
+    #[cfg(unix)]
+    if folder_group {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            fs::metadata(root)?.dev() == fs::metadata(dir.parent().unwrap())?.dev(),
+            "作業場所とプロジェクトを同じファイルシステムに置いてください"
+        );
+    }
     fs::create_dir(&dir)?;
-    let mut made = 0;
+    let mut rollback = PendingTask {
+        identity: platform::directory_identity(&dir)?,
+        dir: dir.clone(),
+        branch: branch.to_owned(),
+        created: vec![],
+        marker: None,
+        committed: false,
+        loose: checkout::LooseFiles::default(),
+    };
     let file = dir.join(".pod-task-folder.json");
     let result = (|| -> Result<V> {
-        for (src, dst, hash, _) in &plan {
+        for (src, dst, hash, m) in &mut plan {
             if hash.is_empty() {
-                platform::symlink(src, dst)?
+                if platform::symlink(&*src, &*dst).is_err() {
+                    warnings.push(format!(
+                        "{} はリンクできないため元の場所を使います",
+                        m.s("name")
+                    ));
+                    m["originalPath"] = json!(true);
+                }
+                if !m.yes("originalPath") {
+                    rollback
+                        .created
+                        .push((src.clone(), dst.clone(), hash.clone()));
+                }
             } else {
-                workers::git(
-                    src,
-                    &[
-                        "worktree",
-                        "add",
-                        "-b",
-                        branch,
-                        dst.to_str().context("作業先を確認してください")?,
-                        hash,
-                    ],
-                )?;
+                let path = dst.to_str().context("作業先を確認してください")?;
+                workers::git(src, &["branch", "--no-track", branch, hash])?;
+                rollback
+                    .created
+                    .push((src.clone(), dst.clone(), hash.clone()));
+                workers::git(src, &["worktree", "add", "--", path, branch])?;
+                checkout::copy_includes(src, dst, m["path"] != root)?;
+                if let Ok(gitdir) = workers::git(dst, &["rev-parse", "--absolute-git-dir"]) {
+                    m["gitDir"] = json!(gitdir);
+                }
             }
-            made += 1;
+        }
+        if let Some((anchor, checkout, hash, _)) = plan.first()
+            && !folder_group
+            && !hash.is_empty()
+        {
+            for (src, dst, commit, _) in plan.iter().skip(1) {
+                if !commit.is_empty() {
+                    checkout::link_nested(anchor, checkout, src, dst);
+                }
+            }
         }
         let members = json!(plan.iter().map(|x| &x.3).collect::<Vec<_>>());
-        let mut info = json!({"id":id,"root":root,"path":dir,"branch":branch,"members":members});
-        fs::write(&file, serde_json::to_vec_pretty(&info)?)?;
+        let mut info = json!({"id":id,"root":root,"projectId":data["id"],"path":dir,"branch":branch,"members":members});
+        if folder_group {
+            rollback.loose.populate(
+                Path::new(root),
+                &dir,
+                data["members"].as_array().unwrap(),
+                &mut warnings,
+            );
+            info["linkedRootEntries"] = json!(rollback.loose.entries(&dir));
+        }
+        info["warnings"] = json!(warnings);
+        let mut marker = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&file)?;
+        rollback.marker = Some(platform::file_identity(&file)?);
+        marker.write_all(&serde_json::to_vec_pretty(&info)?)?;
+        drop(marker);
         db.exec(
             "INSERT INTO task_folders(id,root,path,branch,members,created) VALUES(?,?,?,?,?,?)",
             params![id, root, dir, branch, members, now()],
@@ -451,19 +909,7 @@ pub fn task(db: &Store, p: &V) -> Result<V> {
         }
         Ok(info)
     })();
-    if result.is_err() {
-        for (src, dst, hash, _) in plan[..made].iter().rev() {
-            if hash.is_empty() {
-                let _ = platform::unlink_dir(dst);
-            } else if workers::git(src, &["worktree", "remove", dst.to_str().unwrap()]).is_ok() {
-                let _ = workers::git(
-                    src,
-                    &["update-ref", "-d", &format!("refs/heads/{branch}"), hash],
-                );
-            }
-        }
-        let _ = fs::remove_file(file);
-        let _ = fs::remove_dir(&dir);
-    }
-    result
+    let ready = result?;
+    *pending = Some(rollback);
+    Ok(ready)
 }

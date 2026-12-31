@@ -31,9 +31,10 @@ function strings(value) {
 
 function decode(raw) {
   if (!raw) return empty();
-  const { body, files, members, revision, reply } = JSON.parse(raw);
+  const { body, files, members, revision, reply, goal } = JSON.parse(raw);
   if (
     typeof body !== "string" ||
+    (goal !== undefined && (typeof goal !== "string" || !goal || goal.length>128)) ||
     (reply !== undefined &&
       (!reply ||
         typeof reply.name !== "string" ||
@@ -44,12 +45,26 @@ function decode(raw) {
     (members.length ? !Number.isSafeInteger(revision) : revision !== null)
   )
     throw Error("下書きの形式を確認できません。");
-  return { body, files, members, revision, ...(reply ? { reply } : {}) };
+  return { body, files, members, revision, ...(reply ? { reply } : {}), ...(goal ? {goal} : {}) };
+}
+
+// A newly inserted emoji may share its first or last UTF-16 unit with an old one.
+export function insertionRange(previous, current) {
+  let start=0, right=0;
+  while (start<previous.length && previous[start]===current[start]) start++;
+  if (previous.codePointAt(start-1)>65535) start--;
+  while (right<previous.length-start && right<current.length-start &&
+    previous.at(-1-right)===current.at(-1-right)) right++;
+  if (right && previous.codePointAt(previous.length-right-1)>65535) right--;
+  return { start, right };
 }
 
 export class ChatDrafts {
-  constructor(storage, warn) {
+  constructor(storage, warn, publish) {
     this.storage = storage;
+    this.publish = publish;
+    this.unsaved = new Map();
+    this.submitting = new Map();
     this.warn = warn;
     this.key = null;
     this.state = empty();
@@ -58,13 +73,45 @@ export class ChatDrafts {
     return decode(key && this.storage.getItem(key)).body;
   }
   open(key) {
+    this.flush();
     this.key = key;
     this.state = empty();
-    this.state = decode(key && this.storage.getItem(key));
+    this.base = null;
+    this.loadFailed = false;
+    this.conflict = false;
+    this.dirty = false;
+    const previous = this.unsaved.get(key);
+    if (previous) {
+      Object.assign(this, previous, { dirty: true });
+      return this.state.body;
+    }
+    try {
+      this.base = key ? this.storage.getItem(key) ?? null : null;
+      this.state = decode(this.base);
+      const sending=this.submitting.get(key);
+      if (sending && this.base!==sending.saved) sending.detached=true;
+    } catch (error) {
+      this.loadFailed = true;
+      throw error;
+    }
     return this.state.body;
   }
-  edit(body) {
-    if (body !== this.state.body) this.update({ body });
+  refresh(key, body) {
+    if (!key || key !== this.key || this.dirty || body !== this.state.body) return false;
+    const raw = this.storage.getItem(key) ?? null;
+    if (raw === this.base && !this.loadFailed) return false;
+    const next = decode(raw);
+    if (key !== this.key || this.dirty || body !== this.state.body) return false;
+    const sending=this.submitting.get(key);
+    if (sending && raw!==sending.saved) sending.detached=true;
+    this.base = raw;
+    this.state = next;
+    this.loadFailed = false;
+    return true;
+  }
+  edit(body, cx) {
+    if (body !== this.state.body) this.update({ body }, cx);
+    else if (!cx) this.flush();
   }
   addFiles(key, files) {
     if (!key || key !== this.key || !files.length) return;
@@ -79,35 +126,148 @@ export class ChatDrafts {
   stale(room, bots) {
     const { members, revision } = this.state;
     return (
-      (this.state.reply?.bot &&
-        (this.state.reply.revision !== room?.revision || !bots.some((b) => b.id === this.state.reply.bot))) ||
       (members.length > 0 &&
         (revision !== room?.revision || members.some((id) => !bots.some((bot) => bot.id === id))))
     );
   }
-  update(change) {
+  update(change, cx) {
     if (!this.key) return;
-    const previous = this.state;
-    const current = { ...previous, ...change };
-    this.state = current;
+    // Only a continuously attached path still represents the submitted image.
+    const sending=this.submitting.get(this.key);
+    if (sending && change.files) for (const path of sending.kept)
+      if (!change.files.includes(path)) sending.kept.delete(path);
+    this.state = { ...this.state, ...change };
+    this.dirty = true;
+    if (!cx || !this.publish) return this.flush();
+    if (this.pending) return;
+    const ticket = this.pending = {};
+    ticket.task=cx.spawn(async (c) => {
+      await c.sleep(250);
+      if (ticket !== this.pending) return;
+      this.pending=null;
+      this.flush();
+      c.notify();
+    });
+  }
+  flush() {
+    this.pending?.task?.cancel?.();
+    this.pending = null;
+    if (!this.key || !this.dirty) return;
+    const key = this.key, current = this.state;
     try {
-      if (current.reply || current.body || current.files.length || current.members.length)
-        this.storage.setItem(this.key, JSON.stringify(current));
-      else this.clearSaved(this.key, previous);
+      if (this.publish && (this.loadFailed || (this.storage.getItem(key) ?? null) !== this.base)) {
+        this.conflict = true;
+        throw Error("別の窓で変更された下書きがあります。");
+      }
+      const content = current.goal || current.reply || current.body || current.files.length || current.members.length
+        ? JSON.stringify(current) : null;
+      if (content) this.storage.setItem(key, content);
+      else if (this.base !== null && this.storage.getItem(key) === this.base) this.storage.removeItem(key);
+      this.base = content;
+      const sending=this.submitting.get(key);
+      if (sending) Object.assign(sending,{local:current,saved:content});
+      this.unsaved.delete(key);
+      this.conflict = this.dirty = false;
+      this.publish?.(key);
     } catch (error) {
+      this.unsaved.set(key, { base:this.base, state:current, conflict:this.conflict, loadFailed:this.loadFailed });
       if (!this.warn) throw error;
-      this.warn("下書きはこの画面だけに残っています。この端末に保存できませんでした。");
+      this.warn(this.conflict ? "他の窓の下書きは変更せず、この入力を画面に残しました。" :
+        "下書きはこの画面だけに残っています。この端末に保存できませんでした。");
     }
   }
+  // The confirmed target belongs to its draft even after the pane moves.
+  returnMessage(key, body, files) {
+    const add=(state)=>({
+      ...state, body:[body,state.body].filter(Boolean).join("\n"),
+      files:[...new Set([...files,...state.files])],
+    });
+    if (!key) return;
+    if (this.key===key) return this.update(add(this.state));
+    const pending=this.unsaved.get(key);
+    if (pending) { pending.state=add(pending.state); return; }
+    const saved=this.storage.getItem(key)??null;
+    const next=add(decode(saved));
+    if ((this.storage.getItem(key)??null)!==saved) throw Error("別の窓で変更された下書きがあります。");
+    this.storage.setItem(key, JSON.stringify(next));
+    this.publish?.(key);
+  }
   clearSaved(key, state) {
-    if (key && this.storage.getItem(key) === JSON.stringify(state)) this.storage.removeItem(key);
+    if (key && this.storage.getItem(key) === JSON.stringify(state)) {
+      this.storage.removeItem(key);
+      if (this.key === key) this.base = null;
+      this.publish?.(key);
+    }
+  }
+  submittingDraft(key, state) {
+    const ticket = { local:state, saved:this.base, kept:new Set(state.files) };
+    this.submitting.set(key,ticket);
+    return () => { if (this.submitting.get(key)===ticket) this.submitting.delete(key); };
+  }
+  // One continuous insertion survives the submission. Replacements keep all files.
+  accepted(key, state, command, sending=this.submitting.get(key)) {
+    if (sending?.detached) return null;
+    const removed = (current) => {
+      const sameReply=current.reply && state.reply && (current.reply===state.reply ||
+        current.reply.id!=null && current.reply.id===state.reply.id);
+      const reply=!command && sameReply ? undefined : current.reply;
+      const {start,right}=insertionRange(state.body,current.body);
+      if (start+right!==state.body.length) return {reply};
+      const kept=sending?.kept || new Set(state.files);
+      return {
+        body:current.body.slice(start,current.body.length-right),
+        files:current.files.filter((path)=>!kept.has(path)),
+        reply,
+        ...(current.goal ? {goal:current.goal===state.goal && current.body===state.body ? undefined : current.goal} : {}),
+      };
+    };
+    if (key !== this.key) {
+      const local=sending?.local || state;
+      const unsaved=this.unsaved.get(key);
+      if (unsaved) unsaved.state={...unsaved.state,...removed(unsaved.state)};
+      const previous=JSON.stringify(local);
+      if (key && (!unsaved || unsaved.base===previous) && this.storage.getItem(key)===previous) {
+        const next={...local,...removed(local)};
+        const saved=next.body || next.goal || next.reply || next.files.length ? JSON.stringify(next) : null;
+        if (saved) this.storage.setItem(key,saved);
+        else this.storage.removeItem(key);
+        // A failed edit kept in memory still refers to the value we just replaced.
+        if (unsaved) unsaved.base=saved;
+        this.publish?.(key);
+      }
+      return null;
+    }
+    const next=removed(this.state);
+    this.update(next);
+    return next.body?.length ?? null;
   }
   // Sending an older snapshot must not erase new text, targets or attachments.
   sent(key, state) {
     const same =
       key === this.key && (this.state === state || JSON.stringify(this.state) === JSON.stringify(state));
-    if (same) this.state = empty();
+    if (same) {
+      this.state = empty();
+      this.pending = null;
+      this.dirty = false;
+      this.unsaved.delete(key);
+    }
     this.clearSaved(key, state);
     return same;
+  }
+  commandSent(key, state) {
+    const submitted = JSON.stringify(state);
+    const current = key === this.key;
+    if ((current && JSON.stringify(this.state) !== submitted) || this.storage.getItem(key) !== submitted)
+      return false;
+    const next = { ...state, body: "" };
+    if (next.reply || next.files.length || next.members.length)
+      this.storage.setItem(key, JSON.stringify(next));
+    else this.storage.removeItem(key);
+    if (current) {
+      this.state = next;
+      this.base = this.storage.getItem(key) ?? null;
+    }
+    this.publish?.(key);
+    return current;
   }
 }

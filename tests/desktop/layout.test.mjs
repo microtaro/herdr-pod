@@ -22,13 +22,16 @@ import {
   effortLevels,
   resolvedEffort,
   chooseSetup,
+  chooseEffort,
   modelRows,
   permissionChoices,
   searchModels,
   setupParts,
 } from "../../mods/bots/launch-options.js";
 import { draftFor, saveSchedule } from "../../mods/bots/automation-draft.js";
-import { activityIndex, pinState, movePin, sections, renameFolderPin } from "../../mods/bots/pins.js";
+import { pinState, moveListedPin, renameFolderPin } from "../../mods/bots/pins.js";
+import { arrangeRows, sidebarRows } from "../../mods/bots/sidebar-list.js";
+import { rowKey, sortRows } from "../../mods/bots/sidebar-order.js";
 import { notifications, notificationChoices } from "../../mods/bots/notifications.js";
 import { status } from "../../mods/bots/model.js";
 
@@ -287,20 +290,31 @@ test("automation edits preserve the host launch definition and use the original 
 
 test("a pinned room, bot and their folder never duplicate or reparent entries", () => {
   const bots = [
-    { id: "a", folder: "blue" },
-    { id: "b", folder: "blue" },
-    { id: "c", folder: "" },
+    { id: "a", folder: "blue", name: "a" },
+    { id: "b", folder: "blue", name: "b" },
+    { id: "c", folder: "", name: "c" },
   ];
-  const rooms = [{ id: "r", folder: "blue" }];
-  const pins = pinState({ keys: ["room:r", "folder:blue", "bot:a", "room:r"] });
+  const rooms = [{ id: "r", folder: "blue", name: "r" }];
+  const panel = { host: { key: "host" }, ready: true, data: {
+    bots, rooms, folders: ["blue"], items: [],
+    chats: [...bots.map((b) => ({ id: "home-" + b.id, bot: b.id, kind: "home" })),
+      { id: "group-r", bot: "b", room: "r" }],
+  } };
+  const room = rowKey("host", "room", "r"), folder = rowKey("host", "folder", "blue"), a = rowKey("host", "bot", "a");
+  const missing = rowKey("absent", "bot", "hidden");
+  const pins = pinState({ keys: [room, folder, missing, a, room] });
+  const { rows } = sidebarRows([panel]);
   const get = (state, q = "") =>
-    sections(state, bots, rooms, ["blue"], q, false).rows.flatMap((row) => row.ordered.map((o) => o.x.id));
+    arrangeRows([panel], rows, state, q, "manual").visible.map((r) => r.id);
   assert.deepEqual(get(pins), ["r", "b", "a", "c"]);
-  assert.deepEqual(get(movePin(pins, ["bot:a"], "folder:blue")), ["r", "a", "b", "c"]);
+  const moved = moveListedPin(pins, [room, folder, a], a, folder);
+  assert.deepEqual(moved.keys, [room, a, missing, folder]);
+  assert.deepEqual(get(moved), ["r", "a", "b", "c"]);
   assert.deepEqual(get({ ...pins, folded: true }), ["c"]);
   assert.deepEqual(get({ ...pins, folded: true }, "x"), get(pins));
-  assert.equal(renameFolderPin(pins, "blue", "red").keys[1], "folder:red");
-  assert.deepEqual(renameFolderPin(pins, "blue", "").keys, ["room:r", "bot:a"]);
+  const legacy = pinState({ keys: ["room:r", "folder:blue", "bot:a"] });
+  assert.equal(renameFolderPin(legacy, "blue", "red").keys[1], "folder:red");
+  assert.deepEqual(renameFolderPin(legacy, "blue", "").keys, ["room:r", "bot:a"]);
   assert.equal(bots[0].folder, "blue");
 });
 
@@ -340,22 +354,22 @@ test("bot and group sorting keeps pending, unread, active and recent signals sep
     folder: "",
   }));
   const rooms = [{ id: "team", folder: "", name: "team", position: 6, created: 1 }];
-  const activity = activityIndex({
+  const panel = { host: { key: "activity" }, ready: true, data: {
+    bots, rooms,
     chats: [
+      ...bots.map((b) => ({ bot: b.id, id: "home-" + b.id, kind: "home" })),
       { bot: "active", id: "worker", running: 1, latest_at: 53 },
       { bot: "idle", room: "team", id: "group", unread: 1, latest_at: 37 },
       { bot: "pending", id: "ask", latest_at: 2 },
-      { bot: "new", id: "home", latest_at: 84 },
+      { bot: "new", id: "recent", latest_at: 84 },
       { bot: "idle", id: "closed", closed: true, unread: 3, latest_at: 110 },
     ],
     items: [{ bot: "idle", updated: 4 }],
     approvals: [{ chat: "ask" }],
-  });
-  assert.equal(activity.get("idle").rank, 3);
-  const order = (sort) =>
-    sections(pinState(null), bots, rooms, [], "", sort, activity).rows.flatMap((r) =>
-      r.ordered.map((i) => i.x.id),
-    );
+  } };
+  const { rows } = sidebarRows([panel]);
+  assert.equal(rows.find((r) => r.id === "idle").signal, 3);
+  const order = (sort) => sortRows(rows, sort).map((r) => r.id);
   assert.deepEqual(order("manual"), ["new", "pending", "active", "idle", "team"]);
   assert.deepEqual(order("smart"), ["pending", "team", "active", "new", "idle"]);
   assert.deepEqual(order("recent"), ["new", "active", "team", "idle", "pending"]);
@@ -708,6 +722,77 @@ test("agy effort selection uses only listed variants of this exact family", () =
   assert.equal(id, "neon-high");
 });
 
+test("agy composer effort and explicit model selection send the same model choice", async () => {
+  const bot = { id: "b", revision: 1, agent: "agy", model: "neon-low" };
+  const chat = { id: "home", kind: "home", agent: "agy", model: "neon-low" };
+  const rows = ["neon-low", "neon-high"].map((id) => ({ id }));
+  const calls = [];
+  let done;
+  const cx = { spawn: (run) => (done = run(cx)), notify() {} };
+  for (const viaEffort of [true, false]) {
+    let picked = "neon-low";
+    const v = {
+      cid: "home", chat, bot, composerSetup: composerState(chat, bot),
+      inputs: { composerModel: { value: () => picked, set_value: (value) => (picked = value) } },
+      modelLists: new Map([["agy", { rows }]]),
+      reload() {},
+      rpc: { async call(op, p) {
+        calls.push([op,p]);
+        return { chat: p.chat, bot: "b", revision: 2, agent: p.agent, model: p.model };
+      } },
+    };
+    if (viaEffort) {
+      assert.equal(chooseEffort(v, "composerModel", "agy", picked, "max", cx), false);
+      assert.equal(calls.length, 0);
+      chooseEffort(v, "composerModel", "agy", picked, "high", cx);
+    } else {
+      chooseSetup(v, "composerModel", "agy", "neon-high");
+      saveChoice(v, cx, undefined, true);
+    }
+    await done;
+  }
+  assert.deepEqual(calls[0], calls[1]);
+  assert.equal(calls[0][1].model, "neon-high");
+  assert.equal(calls[0][1].effort, "");
+  assert.equal(calls[0][1].adoptModel, true);
+});
+
+test("Antigravity can select minimal, reopen the picker and return to low", async () => {
+  for (const separator of ["-", ":"]) {
+    const family = "neon" + separator;
+    const bot = { id: "b", revision: 1, agent: "agy", model: family + "low" };
+    const chat = { id: "home", kind: "home", agent: "agy", model: bot.model };
+    const rows = ["minimal", "low", "ultra"].map((level) => ({ id: family + level }));
+    let picked = bot.model, done;
+    const calls = [];
+    const cx = { spawn: (run) => (done = run(cx)), notify() {} };
+    const v = {
+      cid: "home", chat, bot, composerSetup: composerState(chat, bot),
+      inputs: { composerModel: { value: () => picked, set_value: (value) => (picked = value) } },
+      modelLists: new Map([["agy", { rows }]]),
+      reload() {},
+      rpc: { async call(op, p) {
+        calls.push(p);
+        return { chat: p.chat, bot: bot.id, revision: calls.length + 1, agent: p.agent, model: p.model };
+      } },
+    };
+    chooseEffort(v, "composerModel", "agy", picked, "minimal", cx);
+    await done;
+    assert.equal(picked, family + "minimal");
+    assert.equal(resolvedEffort("agy", rows, picked, ""), "minimal");
+    assert.deepEqual(effortLevels("agy", rows, picked), ["minimal", "low"]);
+    v.chat = { ...chat, model: picked };
+    v.bot = { ...bot, model: picked, revision: 2 };
+    v.composerSetup = composerState(v.chat, v.bot);
+    chooseEffort(v, "composerModel", "agy", picked, "low", cx);
+    await done;
+    assert.deepEqual(calls.map((p) => [p.model, p.effort, p.adoptModel]), [
+      [family + "minimal", "", true],
+      [family + "low", "", true],
+    ]);
+  }
+});
+
 test("a home pick refreshes the open settings panel only for the same bot and chat", async () => {
   for (const kind of ["home", "chat", "group"]) {
     const bot = { id: "a", revision: 1, agent: "codex", model: "a", effort: "low" };
@@ -729,7 +814,7 @@ test("a home pick refreshes the open settings panel only for the same bot and ch
       },
     };
     v.composerSetup.effort = "high";
-    saveChoice(v, { spawn: (fn) => (saved = fn({ notify() {} })) });
+    saveChoice(v, { spawn: (fn) => (saved = fn({ notify() {} })) }, undefined, true);
     await saved;
     assert.equal(model, kind === "home" ? "b" : "a");
     assert.equal(v.profile.effort, kind === "home" ? "high" : "low");
@@ -750,4 +835,65 @@ test("a new chat inherits the bot before consulting the CLI default", () => {
   v.chatEffortChosen = true;
   v.chatEffort = "max";
   assert.equal(setupParts(v, "chatModel").level, "最大");
+});
+
+test("the home composer confirms provider changes and uses the returned bot defaults", async () => {
+  const bot = { id: "B", name: "受付", revision: 3, agent: "codex", model: "", effort: "low" };
+  const chat = { id: "C", kind: "home", agent: "codex", model: "reported-default" };
+  const calls = [];
+  let done, draft = "sonnet", editorModel = "";
+  const cx = { spawn: (run) => (done = run(cx)), notify() {} };
+  const setup = composerState(chat, bot);
+  const v = {
+    cid: "C", mode: "edit", bot, profile: { ...bot }, chat, composerSetup: setup,
+    inputs: {
+      composerModel: { value: () => draft, set_value: (value) => (draft = value) },
+      model: { set_value: (value) => (editorModel = value) },
+    },
+    editorFocus: { focus() {} }, reload() {},
+    rpc: { async call(op, p) {
+      calls.push([op, p]);
+      return { chat: "C", bot: "B", revision: 4, agent: p.agent, model: p.model,
+        serviceTier: p.serviceTier, effort: p.effort,
+        botLaunch: p.adoptModel
+          ? { agent: p.agent, model: p.model, effort: p.effort, serviceTier: p.serviceTier }
+          : { agent: bot.agent, model: bot.model, effort: bot.effort, serviceTier: null } };
+    } },
+  };
+  setup.agent = "claude";
+  saveChoice(v, cx, undefined, true);
+  assert.equal(calls.length, 0);
+  assert.equal(draft, "reported-default");
+  v.confirm = null;
+  assert.equal(setup.agent, "codex");
+
+  setup.effort = "high";
+  setup.serviceTier = "priority";
+  saveChoice(v, cx);
+  await done;
+  assert.equal(calls[0][1].adoptModel, false);
+  assert.equal(v.profile.model, "");
+  assert.equal(v.profile.effort, "low");
+  assert.equal(v.profile.service_tier, null);
+  assert.equal(v.serviceTier, null);
+  assert.equal(editorModel, "");
+  assert.equal(setup.expected.botLaunch, undefined);
+
+  v.chat = { ...chat, agent_effort: "high", service_tier: "priority" };
+  v.composerSetup = composerState(v.chat, v.profile);
+  assert.equal(v.composerSetup.serviceTier, "priority");
+  chooseEffort(v, "composerModel", "codex", draft, "xhigh", cx);
+  await done;
+  assert.equal(calls[1][1].serviceTier, "priority");
+  assert.equal(calls[1][1].adoptModel, false);
+
+  draft = "sonnet";
+  v.composerSetup.agent = "claude";
+  v.composerSetup.serviceTier = null;
+  saveChoice(v, cx, undefined, true);
+  assert.equal(calls.length, 2);
+  v.confirm.save(cx);
+  await done;
+  assert.equal(calls[2][1].agent, "claude");
+  assert.equal(calls[2][1].adoptModel, true);
 });

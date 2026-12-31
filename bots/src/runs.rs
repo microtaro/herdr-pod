@@ -2,6 +2,29 @@
 //! Wakeups come directly from changes to dependencies and gates.
 use super::*;
 
+// Record the handle only when a chat actually owns one. Persist neither
+// a reusable session token nor a later session in place of the original.
+fn incarnation(c:&V) -> Option<String> {
+    c["token"].as_str().filter(|v|!v.is_empty())
+        .map(|token|hash(&format!("worker-incarnation/{}:{token}",c.s("id"))))
+}
+
+pub(super) fn record_binding(db:&Store,run:i64,c:&V)->Result<()> {
+    ensure!(db.exec("INSERT OR REPLACE INTO run_bindings(run,generation,pane,handle,incarnation)
+        SELECT id,generation,chat,?1,?2 FROM runs WHERE id=?3 AND chat=?4",
+        params![c["address"],incarnation(c),run,c["id"]])?==1,"計画の引継ぎ先が変わりました");
+    Ok(())
+}
+
+pub(super) fn record_creator(db:&Store,id:i64,c:&V)->Result<()> {
+    db.exec("INSERT INTO task_origins(item,generation,pane,handle,incarnation)
+        SELECT i.id,r.generation,?1,?2,?3 FROM items i JOIN runs r ON r.id=i.run
+        WHERE i.id=?4 AND (r.chat=?1 OR EXISTS(SELECT 1 FROM dispatches d JOIN items parent ON parent.id=d.item
+            WHERE d.worker=?1 AND parent.run=r.id AND d.ended IS NULL))",
+        params![c["id"],c["address"],incarnation(c),id])?;
+    Ok(())
+}
+
 fn task(db: &Store, id: i64) -> Result<V> {
     db.one("SELECT * FROM task_list WHERE id=?", [id])
 }
@@ -18,6 +41,10 @@ fn run_scope(db: &Store, p: &V) -> Result<()> {
     Ok(())
 }
 pub fn tasks(db: &Store, p: &V) -> Result<V> {
+    if p["run"]==LEGACY {
+        ensure!(db.has("SELECT 1 FROM mailbox_runs WHERE id=?",[LEGACY])?,"run_not_found");
+        return Ok(json!({"runId":LEGACY,"legacyReadOnly":true,"count":0,"tasks":[],"items":[]}));
+    }
     run_scope(db, p)?;
     let mut rows=db.rows("SELECT t.*,d.progress_note AS progressNote,d.progress_updated AS progressUpdatedAt,d.worker AS worker FROM task_list t LEFT JOIN dispatches d ON d.id=t.dispatchId WHERE (?1 IS NULL OR t.run=?1) AND (?2 IS NULL OR t.state=?2) AND (?4=1 OR ?3 IS NULL OR t.status=?3) AND (?4=0 OR t.status='ready') AND (?5 IS NULL OR t.bot=?5) AND (?6 IS NULL OR t.id<?6) AND (?7 IS NULL OR t.personal=?7) ORDER BY t.id LIMIT ?8",params![p["run"],p["state"],p["status"],p.yes("ready"),p["bot"],p["before"],p["personal"],p["limit"].as_i64().unwrap_or(-1)])?;
     for row in &mut rows {
@@ -61,7 +88,7 @@ pub fn gates(db: &Store, p: &V) -> Result<V> {
         matches!(status, "" | "resolved" | "pending" | "timeout"),
         "承認の状態を確認してください"
     );
-    let mut entries=db.rows("SELECT g.*,g.body AS question,g.answer AS resolution,CASE WHEN g.answer IS NULL THEN 'pending' ELSE 'resolved' END AS status FROM gates g WHERE (?1 IS NULL OR g.run=?1) AND (?2 IS NULL OR g.task=?2) AND (?3='' OR status=?3) ORDER BY g.id",params![p["run"],p["task"],status])?;
+    let mut entries=db.rows("SELECT g.*,g.body AS question,g.answer AS resolution,CASE WHEN EXISTS(SELECT 1 FROM gate_timeouts x WHERE x.gate=g.id) THEN 'timeout' WHEN g.answer IS NULL THEN 'pending' ELSE 'resolved' END AS status FROM gates g WHERE (?1 IS NULL OR g.run=?1) AND (?2 IS NULL OR g.task=?2) AND (?3='' OR status=?3) ORDER BY g.id",params![p["run"],p["task"],status])?;
     for v in &mut entries {
         v["options"] = serde_json::from_str(v.s("options"))?;
     }
@@ -159,7 +186,7 @@ pub fn show(db: &Store, p: &V) -> Result<V> {
         );
     }
     let id = p.n("run");
-    let mut run = db.one("SELECT * FROM runs WHERE id=?", [id])?;
+    let mut run = db.one("SELECT * FROM runs WHERE id=?", [id]).context("run_not_found: 計画が見つかりません")?;
     let args = json!({"run":id,"all":true});
     if !run["coordinator"].is_null() {
         run["status"] = run["coordinator"].clone();
@@ -369,6 +396,16 @@ fn dispatch(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
     } else {
         workers::child_depth(db, &db.chat(parent)?)?
     };
+    if let Some(run) = row["run"].as_i64() {
+        let r = db.one("SELECT chat FROM runs WHERE id=?", [run])?;
+        ensure!(r["chat"] == parent, "この計画の担当から依頼してください");
+    } else {
+        ensure!(p["from"].is_null() && row["chat"]==parent, "計画のある仕事を指定してください");
+    }
+    if let Some(target) = p["target"].as_str() {
+        db.ready(&db.chat(target)?)?;
+        ensure!(!p.yes("inject") || target != parent, "同じ会話に依頼を送り返せません");
+    }
     if p.yes("dryRun") {
         return Ok(
             json!({"dispatch":null,"injected":false,"dryRun":true,"preamble":preamble(&row,"ctx_dryrun",parent,p["target"].as_str().unwrap_or("worker"),depth,workers::max_depth(db)?)}),
@@ -379,14 +416,7 @@ fn dispatch(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
         "開始可能な仕事を指定してください"
     );
     let dest = p.field("target", 160)?;
-    let c = db.chat(dest)?;
-    db.ready(&c)?;
-    if let Some(run) = row["run"].as_i64() {
-        let r = db.one("SELECT chat FROM runs WHERE id=?", [run])?;
-        ensure!(r["chat"] == parent, "この計画の担当から依頼してください");
-    }
     let inject = p.yes("inject");
-    ensure!(!inject || dest != parent, "同じ会話に依頼を送り返せません");
     db.exec(
         "INSERT INTO dispatches(item,parent,recipient,created,state,depth) VALUES(?,?,?,?,'running',?)",
         params![id, parent, dest, now(),depth],
@@ -436,13 +466,14 @@ pub(super) fn progress(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
     if let Some(c) = p["callerTerminalHandle"].as_str() {
         let who = arguments::chat(db, c)?;
         let own=db.rows("SELECT id FROM dispatches WHERE item=?1 AND (worker=?2 OR recipient=?2) AND state='running' ORDER BY id DESC LIMIT 1",params![id,who])?.pop();
-        if let Some(d) = own {
+        if p["note"].is_string() {
+            let d=own.context("この仕事の進行中の担当ではありません")?;
+            ensure!(p["dispatch"].is_null() || p["dispatch"] == d["id"], "委任番号が違います");
             current = d["id"].clone();
         } else {
-            ensure!(
-                who == r["chat"] && p["note"].is_null(),
-                "この仕事の進行中の担当ではありません"
-            );
+            ensure!(if r["run"].is_i64() {
+                db.has("SELECT 1 FROM runs WHERE id=? AND chat=?", params![r["run"],who])?
+            } else { who == r["chat"] }, "この計画の担当から更新してください");
         }
     }
     if p["note"].is_string() {
@@ -455,6 +486,9 @@ pub(super) fn progress(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
             note.encode_utf16().count() <= 500,
             "進捗のメモは500文字以内です"
         );
+        ensure!(p["callerTerminalHandle"].is_string() || !db.has(
+            "SELECT 1 FROM dispatches WHERE item=? AND state IN ('running','waiting')", [id])?,
+            "進捗を送る担当を指定してください");
         let at = now();
         let changed=db.exec("UPDATE dispatches SET progress_note=?,progress_updated=? WHERE id=? AND state='running'",params![note,at,current])?;
         if changed == 0 {
@@ -478,9 +512,12 @@ pub(super) fn progress(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
             "completed" => "done",
             _ => bail!("仕事の状態を確認してください"),
         };
-        let live=db.rows("SELECT id,worker FROM dispatches WHERE item=? AND state IN ('running','waiting') ORDER BY id DESC LIMIT 1",[id])?.pop();
+        let live=db.rows("SELECT id,worker FROM dispatches WHERE item=? AND state IN ('running','waiting') ORDER BY worker IS NOT NULL DESC,id DESC LIMIT 1",[id])?.pop();
+        let remote = db.has("SELECT 1 FROM peer_questions WHERE item=? AND finished IS NULL", [id])?;
+        ensure!(!remote || status == "dispatched" && r["status"] == "dispatched",
+            "task_not_startable: 別の実行先の Worker を先に確認してください");
         ensure!(
-            status != "dispatched" || live.is_some(),
+            status != "dispatched" || live.is_some() || remote,
             "実行中の担当がいません"
         );
         if let Some(active) = &live {
@@ -656,6 +693,11 @@ pub(super) fn join_scheduler(db: &Store, plan: i64) -> Result<()> {
 pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
     match op {
         "local.task" => {
+            if p["callerTerminalHandle"].is_string() || p["from"].is_string() {
+                ensure!(db.has("SELECT 1 FROM runs r JOIN settings s ON s.name='run/'||r.chat
+                    AND CAST(s.value AS INTEGER)=r.id WHERE r.id=? AND r.chat=?",params![p["run"],p["chat"]])?,
+                    "consumer_fenced: 現在の計画の担当から作成してください");
+            }
             let mut result = work::change(db, "item.add", p, None, fx)?;
             result["task"] = task(db, result.n("item"))?;
             Ok(result)
@@ -679,6 +721,10 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
             Ok(json!({"runId":invocation["id"],"stopped":true}))
         }
         "local.bind" => {
+            rooms::verify_origin(db,p)?;
+            if !p["forkSource"].is_null() {
+                rooms::verify_fork_run(db, p)?;
+            }
             ensure!(!p.yes("takeoverLegacy"), "旧版の計画ではありません");
             let cid = p.field("chat", 128)?;
             let c = db.chat(cid)?;
@@ -689,7 +735,7 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
                 if r["chat"] != cid {
                     ensure!(!p["from"].is_null(), "計画を引き継ぐ会話を指定してください");
                     prior = r["chat"].clone();
-                    move_run(db, p.n("run"), r.s("chat"), cid, fx)?;
+                    move_run(db, p.n("run"), r["chat"].as_str(), cid, mail::delivery::Transfer::Binding, fx)?;
                 }
             }
             let mut out = work::change(db, "run.use", p, None, fx)?;
@@ -706,19 +752,29 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
 
 // Home replacement and run-use share the same generation fence. The old
 // coordinator can no longer acknowledge a delivery or receive worker mail.
-fn move_run(db: &Store, run: i64, old: &str, next: &str, fx: &mut Effects) -> Result<()> {
+fn move_run(db: &Store, run: i64, binding: Option<&str>, next: &str, reason: mail::delivery::Transfer, fx: &mut Effects) -> Result<()> {
+    // A detached Run has no active coordinator. Only its own recorded
+    // binding can identify the predecessor of still-running assignments.
+    let prior=db.rows("SELECT b.pane FROM run_bindings b JOIN runs r ON r.id=b.run AND r.generation=b.generation
+        JOIN chats c ON c.id=b.pane WHERE r.id=? AND r.chat IS NULL AND c.kind<>'worker'",[run])?.pop();
+    let old=binding.or_else(||prior.as_ref().and_then(|p|p["pane"].as_str()));
+    ensure!(!db.has("SELECT 1 FROM dispatches d JOIN items i ON i.id=d.item WHERE i.run=? AND d.parent=?
+        AND d.ended IS NULL AND json_extract(d.start_facts,'$.closing') IS NOT NULL",params![run,old])?,
+        "担当の停止を再確認してください");
     ensure!(
         db.exec(
-            "UPDATE runs SET chat=?,generation=generation+1 WHERE id=? AND chat=?",
-            params![next, run, old]
+            "UPDATE runs SET chat=?,generation=generation+1 WHERE id=? AND chat IS ?",
+            params![next, run, binding]
         )? == 1,
         "調整役が変更されています"
     );
+    record_binding(db,run,&db.chat(next)?)?;
+    let Some(old)=old else {return Ok(())};
     db.exec(
         "DELETE FROM settings WHERE name='run/'||? AND CAST(value AS INTEGER)=?",
         params![old, run],
     )?;
-    mail::delivery::transfer(db, run, old, next, false, fx)?;
+    mail::delivery::transfer(db, run, old, next, reason, fx)?;
     db.exec("UPDATE chats SET parent=? WHERE parent=? AND id IN (SELECT d.worker FROM dispatches d JOIN items i ON d.item=i.id WHERE i.run=? AND d.state IN ('running','waiting'))",params![next,old,run])?;
     db.exec("UPDATE dispatches SET parent=? WHERE parent=? AND item IN (SELECT id FROM items WHERE run=?) AND state IN ('running','waiting')",params![next,old,run])?;
     Ok(())
@@ -729,7 +785,7 @@ pub fn continue_home(db: &Store, old: &str, next: &str, fx: &mut Effects) -> Res
         FROM runs r WHERE r.chat=? ORDER BY r.id",[old])?;
     for plan in plans {
         let run = plan.n("id");
-        move_run(db, run, old, next, fx)?;
+        move_run(db, run, Some(old), next, mail::delivery::Transfer::Home, fx)?;
         // Same bot, continued chat. Leave explicitly assigned tasks with their assignee.
         db.exec(
             "UPDATE items SET chat=? WHERE chat=? AND run=?",

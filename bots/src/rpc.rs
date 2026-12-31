@@ -20,7 +20,53 @@ const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const IDLE: Duration = Duration::from_secs(15);
 const HEARTBEAT: Duration = Duration::from_secs(8);
 
-fn scope() -> Result<String> {
+// Only a listener launched independently of hc exec can outlive a command.
+// Its public generation is independent of the socket identity and token.
+static OFFER_RUNTIME: std::sync::OnceLock<V> = std::sync::OnceLock::new();
+
+// machine-request reads exactly one frame per process. Keep handles for
+// children it launched, including indirect launches from owner operations.
+// A shared desktop listener is never owned by this guard.
+static EXEC_CHILDREN: Mutex<Vec<std::process::Child>> = Mutex::new(Vec::new());
+struct ExecLifetime;
+impl Drop for ExecLifetime {
+    fn drop(&mut self) {
+        let mut children = EXEC_CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
+        for mut child in children.drain(..) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn direct_runtime() -> V {
+    json!({"kind":"direct"})
+}
+
+pub(crate) fn offer_runtime() -> V {
+    if let Some(runtime)=OFFER_RUNTIME.get() {
+        runtime.clone()
+    } else if cfg!(windows) {
+        direct_runtime()
+    } else { V::Null }
+}
+
+// A read-only probe must not launch a replacement when a listener disappeared.
+pub(crate) fn active_offer_runtime(db:&Store) -> V {
+    if cfg!(windows) || OFFER_RUNTIME.get().is_some(){ return offer_runtime(); }
+    let Ok(key) = scope() else { return V::Null };
+    let path = db.root.join(".runtime").join(key);
+    let file = match platform::read_regular(&path, true) {
+        Ok(file) => file,
+        Err(e) if e.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+            return direct_runtime(),
+        Err(_) => return V::Null,
+    };
+    let Ok(info) = serde_json::from_reader::<_, V>(file.take(4096)) else { return V::Null };
+    if reachable(&info) { info["offerRuntime"].clone() } else { direct_runtime() }
+}
+
+pub(crate) fn scope() -> Result<String> {
     let exe = executable()?;
     Ok(hash(&format!(
         "bots-1|{:?}|{:?}|{:?}|{:?}",
@@ -76,9 +122,16 @@ fn detach_launcher_pipes() -> io::Result<()> {
 }
 
 pub fn start(db: &Store) -> Result<V> {
+    listener(db, true)?.context("Bots の常駐処理を開始できません")
+}
+
+fn listener(db: &Store, allow_start: bool) -> Result<Option<V>> {
     let key = scope()?;
     let _lock = runtime::lock(db, &format!("rpc-{key}"))?;
     let dir = db.root.join(".runtime");
+    if !allow_start && !dir.try_exists()? {
+        return Ok(None);
+    }
     if let Err(e) = platform::private_dir(&dir) {
         if e.kind() != io::ErrorKind::AlreadyExists {
             return Err(e.into());
@@ -106,22 +159,33 @@ pub fn start(db: &Store) -> Result<V> {
     if path.try_exists()? {
         let f = platform::read_regular(&path, true)?;
         if let Ok(info) = serde_json::from_reader::<_, V>(f.take(4096))
+            && info["offerRuntime"]["kind"] == "listener"
             && reachable(&info)
         {
-            return Ok(info);
+            return Ok(Some(info));
         }
+        if !allow_start { return Ok(None); }
         if let Err(e) = fs::remove_file(&path)
             && e.kind() != io::ErrorKind::NotFound
         {
             return Err(e.into());
         }
     }
+    if !allow_start { return Ok(None); }
     let mut cmd = Command::new(executable()?);
     cmd.arg("runtime-listen")
         .env("HERDR_BOTS_HOME", &db.root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    // Linux hc also reaps descendants on exec completion. Keep the normal
+    // recovery, subscriptions and delivery while the request is running.
+    // Only the launcher determines this lifetime, never a relayed frame.
+    let hc_exec = env::args_os().nth(1).is_some_and(|op| op == "machine-request")
+        || OFFER_RUNTIME.get().is_some_and(|runtime| runtime["kind"] == "direct");
+    if hc_exec {
+        cmd.arg("--hc-exec");
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -134,7 +198,7 @@ pub fn start(db: &Store) -> Result<V> {
         cmd.process_group(0);
     }
     let mut child = cmd.spawn()?;
-    let started = (|| -> Result<V> {
+    let started = (|| -> Result<Option<V>> {
         let mut line = String::new();
         BufReader::new(
             child
@@ -149,12 +213,18 @@ pub fn start(db: &Store) -> Result<V> {
             info["pid"] == child.id() && info.s("token").len() == 32,
             "起動通知が不正です"
         );
-        platform::private_file(&path, false)?.write_all(line.as_bytes())?;
-        Ok(info)
+        // The exec that owns this child can exit while another exec is
+        // waiting for a reply. Never publish a command-scoped child.
+        if !hc_exec {
+            platform::private_file(&path, false)?.write_all(line.as_bytes())?;
+        }
+        Ok(Some(info))
     })();
     if started.is_err() {
         let _ = child.kill();
         let _ = child.wait();
+    } else if hc_exec {
+        EXEC_CHILDREN.lock().unwrap_or_else(|e| e.into_inner()).push(child);
     }
     started
 }
@@ -175,12 +245,20 @@ struct Flights {
     // instead of making two threads block on the same per-chat launch lock.
     seats: Mutex<std::collections::HashMap<String, bool>>,
     active: Arc<AtomicUsize>,
+    writes: runtime::GroupWrites,
+    launch: std::sync::OnceLock<std::result::Result<String, String>>,
 }
 
 impl Flights {
+    fn begin_launch(&self, db: &Store) -> Result<String> {
+        self.launch.get_or_init(|| {
+            self.writes.retry(db, || restart::begin(db)).map_err(|e| e.to_string())
+        }).clone().map_err(|e| anyhow!(e))
+    }
+
     fn run(&self, db: &Store, id: String) {
         loop {
-            runtime::deliver_group(db, id.clone());
+            runtime::deliver_group(db, id.clone(), &self.writes);
             let mut seats = self.seats.lock().unwrap();
             if let Some(true) = seats.insert(id.clone(), false) {
                 continue;
@@ -193,15 +271,29 @@ impl Flights {
 }
 
 impl GroupDelivery {
-    fn new(root: &Path, active: Arc<AtomicUsize>) -> Result<Self> {
+    pub(super) fn launch_generation(&self, deadline: Instant) -> Result<V> {
+        loop {
+            ensure!(self.flights.writes.owns_database(), "保存先が閉じられました");
+            if let Some(generation) = self.flights.launch.get() {
+                return generation.as_ref().map(|id| json!(id)).map_err(|e| anyhow!(e.clone()));
+            }
+            ensure!(Instant::now() < deadline, "起動時の復旧を確認できません");
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn new(owner: &Store, active: Arc<AtomicUsize>) -> Result<Self> {
+        let root = &owner.root;
         // Keep a ready connection for single-recipient sends and a fallback
         // for a transient error opening a connection during fan-out.
         let (ready, rx) = mpsc::sync_channel::<String>(0);
         let flights = Arc::new(Flights {
             seats: Mutex::default(),
             active,
+            writes: runtime::GroupWrites::new(owner)?,
+            launch: Default::default(),
         });
-        let db = Store::open(root)?;
+        let db = Store::open_owned(root, &flights.writes)?;
         let run = flights.clone();
         thread::Builder::new().spawn(move || {
             while let Ok(id) = rx.recv() {
@@ -230,7 +322,7 @@ impl GroupDelivery {
         let key = id.to_owned();
         if thread::Builder::new()
             .spawn(move || {
-                if let Ok(store) = Store::open(&extra.root) {
+                if let Ok(store) = Store::open_owned(&extra.root, &extra.flights.writes) {
                     extra.flights.run(&store, key);
                 } else {
                     // The ready receiver lives as long as this sender does.
@@ -247,6 +339,41 @@ impl GroupDelivery {
     }
 }
 
+#[test]
+fn launch_waits_for_this_listener() -> Result<()> {
+    let root = env::temp_dir().join(format!("herdr-launch-{}", uid()));
+    let result = (|| {
+        let blocker = Store::open(&root)?;
+        let mut reader = Store::open(&root)?;
+        let recovery = Store::open(&root)?;
+        let host = GroupDelivery::new(&reader, Arc::default())?;
+        reader.group_delivery = Some(host.clone());
+        let previous = restart::begin(&blocker)?;
+        blocker.exec("UPDATE settings SET value=json_set(value,'$.taken',json('[1]'))
+            WHERE name='resume.settled'", [])?;
+        blocker.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let flights = host.flights.clone();
+        let writer = thread::spawn(move || -> Result<()> {
+            let generation = flights.begin_launch(&recovery)?;
+            restart::abandon(&recovery, &generation)
+        });
+        let (tx, rx) = mpsc::channel();
+        let subscriber = thread::spawn(move || {
+            let _ = tx.send(reader.call("agentSession.restartLaunchSettled", &json!({"until":"taken"})));
+        });
+        let early = rx.recv_timeout(Duration::from_millis(150));
+        blocker.conn.execute_batch("COMMIT")?;
+        writer.join().unwrap()?;
+        subscriber.join().unwrap();
+        assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)));
+        assert_eq!(rx.recv()??["sessions"], json!([]));
+        assert_ne!(host.launch_generation(Instant::now())?, previous);
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(root);
+    result
+}
+
 struct Job {
     id: u64,
     local_caller: Option<String>,
@@ -255,9 +382,17 @@ struct Job {
     out: Out,
 }
 
+impl Job {
+    fn watches_recovery(&self) -> bool {
+        matches!(self.method.as_str(), "runtime.recovery" | "agentSession.restartLaunchSettled")
+    }
+}
+
 fn packet(id: u64, result: Result<V>) -> String {
     match result {
         Ok(v) => json!({"id":id,"result":v}).to_string(),
+        Err(e) if e.is::<machines::GroupReplyLost>() =>
+            json!({"id":id,"error":format!("{e:#}"),"errorCode":"remote_runtime_unavailable"}).to_string(),
         Err(e) => json!({"id":id,"error":format!("{e:#}")}).to_string(),
     }
 }
@@ -269,6 +404,7 @@ struct Server {
     mail_waits: mail_waits::Waits,
     peer_updates: SyncSender<()>,
     routes: Arc<Mutex<Store>>,
+    group_delivery: GroupDelivery,
     active: Arc<AtomicUsize>,
     identity: String,
     token: String,
@@ -284,20 +420,24 @@ impl Server {
         // Take the cut before admitting fresh sends. The host owns recovery,
         // including when every view stays open and just reconnects.
         let stalled = runtime::pending(&db)?;
-        let recovery = Store::open(&db.root)?;
         let startup = Arc::new(std::sync::OnceLock::new());
         // Tool checks, cancellations and normal reads can progress independently.
         // SQLite transactions and per-chat locks also cover other hc processes.
         let peer_updates = peer::start(&db.root, active.clone())?;
-        let delivery = GroupDelivery::new(&db.root, active.clone())?;
-        let routes = Arc::new(Mutex::new(Store::open(&db.root)?));
+        let delivery = GroupDelivery::new(&db, active.clone())?;
+        let recovery = Store::open_owned(&db.root, &delivery.flights.writes)?;
+        let routes = Arc::new(Mutex::new(Store::open_owned(&db.root, &delivery.flights.writes)?));
         let mut stores = vec![];
         for _ in 0..3 {
-            stores.push(Store::open(&db.root)?);
+            stores.push(Store::open_owned(&db.root, &delivery.flights.writes)?);
         }
+        // Every subscriber sees this listener's launch gate before jobs are
+        // admitted. A busy writer must not block the PID handshake.
+        let started = now();
         stores.push(db);
         for mut db in stores {
             let startup = startup.clone();
+            let flights = delivery.flights.clone();
             db.group_delivery = Some(delivery.clone());
             let rx = queue.clone();
             let count = active.clone();
@@ -305,11 +445,16 @@ impl Server {
                 loop {
                     let job = rx.lock().unwrap().recv();
                     let Ok(job) = job else { break };
+                    // Recovery itself holds a lease. A disconnected subscriber
+                    // waiting for that result must not prevent idle shutdown.
+                    let watching = job.watches_recovery();
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         if job.method == "runtime.recovery" {
                             return Ok(V::clone(startup.wait()));
                         }
+                        ensure!(flights.writes.owns_database(), "保存先が閉じられました");
                         if job.method == "worker.settings" {
+                            ensure!(job.local_caller.is_none(), "Worker の設定は端末の所有者だけが変更できます");
                             return workers::set_preferences(&db, &job.params);
                         }
                         call_local(&db, &job.method, job.params, job.local_caller.as_deref())
@@ -330,12 +475,12 @@ impl Server {
                         );
                     }
                     let _ = job.out.send(frame);
-                    count.fetch_sub(1, Ordering::Relaxed);
+                    if !watching { count.fetch_sub(1, Ordering::Relaxed); }
                     if failed || !db.conn.is_autocommit() {
                         let root = db.root.clone();
                         let delivery = db.group_delivery.take();
                         drop(db);
-                        let Ok(fresh) = Store::open(&root) else { break };
+                        let Ok(fresh) = Store::open_owned(&root, &flights.writes) else { break };
                         db = fresh;
                         db.group_delivery = delivery;
                     }
@@ -343,12 +488,18 @@ impl Server {
             });
         }
         let count = active.clone();
+        let flights = delivery.flights.clone();
         count.fetch_add(1, Ordering::Relaxed);
         thread::spawn(move || {
-            let result = runtime::recover_pending(&recovery, stalled)
+            let result = flights.begin_launch(&recovery)
+                .and_then(|generation| runtime::recover_generation(
+                    &recovery, stalled, &flights.writes, started, generation,
+                ))
                 .unwrap_or_else(|e| json!({"errors":[e.to_string()]}));
+            let retry=result.yes("retryGroups");
             let _ = startup.set(result);
             count.fetch_sub(1, Ordering::Relaxed);
+            if retry {runtime::retry_groups(&recovery,&flights.writes);}
         });
         Ok(Self {
             clients: Mutex::new(Vec::new()),
@@ -357,6 +508,7 @@ impl Server {
             mail_waits,
             peer_updates,
             routes,
+            group_delivery: delivery,
             active,
             identity: uid(),
             token: uid(),
@@ -394,10 +546,14 @@ impl Server {
         input
             .get_ref()
             .set_read_timeout(Some(Duration::from_secs(35)))?;
-        writeln!(stream, "{}", json!({"ready":true,"pid":std::process::id()}))?;
         let (tx, rx) = mpsc::sync_channel::<String>(32);
         let key = uid();
-        self.clients.lock().unwrap().push((key.clone(), tx.clone()));
+        {
+            let mut clients = self.clients.lock().unwrap();
+            ensure!(self.group_delivery.flights.writes.owns_database(), "保存先が閉じられました");
+            writeln!(stream, "{}", json!({"ready":true,"pid":std::process::id()}))?;
+            clients.push((key.clone(), tx.clone()));
+        }
         thread::spawn(move || {
             for mut frame in rx {
                 frame.push('\n');
@@ -407,14 +563,23 @@ impl Server {
             }
             let _ = stream.shutdown(Shutdown::Both);
         });
-        let result = self.requests(input, tx, &key);
+        let probes=machines::Probes::new();
+        let result = self.requests(input, tx, &key,&probes);
+        probes.close();
+        store::composer::expire_pastes(Some(&key));
+        mcp::codex_login::disconnected(&key);
         self.mail_waits.close(&key);
         self.subscriptions.close(&key);
         self.clients.lock().unwrap().retain(|(k, _)| *k != key);
+        // The socket is already closed. Waiting for a SQLite writer while
+        // clearing probe state must not extend this client's idle lease.
+        if let Ok(db)=self.routes.lock() {
+            let _=db.exec("DELETE FROM settings WHERE name GLOB ?",[format!("mcp/*/{}/*",hash(&key))]);
+        }
         result
     }
 
-    fn requests(&self, mut input: impl BufRead, tx: Out, key: &str) -> Result<()> {
+    fn requests(&self, mut input: impl BufRead, tx: Out, key: &str,probes:&machines::Probes) -> Result<()> {
         let mut line = String::new();
         loop {
             line.clear();
@@ -429,6 +594,29 @@ impl Server {
             let mut v: V = serde_json::from_str(&line)?;
             let id = v["id"].as_u64().context("受付番号がありません")?;
             let method = v.field("method", 160)?.to_owned();
+            if let Some(session)=v["orchestrationCompatibilityEvidence"]["agentSessionId"].as_str() {
+                let db=self.routes.lock().map_err(|_|anyhow!("保存先を確認できません"))?;
+                if let Err(e)=check_background(&db,&method,session){tx.send(packet(id,Err(e)))?;continue}
+            }
+            if let Err(e)=offers::frame_owner(&v){tx.send(packet(id,Err(e)))?;continue}
+            if look::owner_action(&method) || offers::restricted(&method) || matches!(method.as_str(),"bots.offer.answer"|"offer.answer"|"chat.stageAgent"|"chat.configure") {
+                if let Err(e)=offers::owner(&v){tx.send(packet(id,Err(e)))?;continue}
+            }
+            if let Some(params) = v["params"].as_object_mut() {
+                params.remove("_groupWriteScope");
+                params.remove("_probeClient");
+                params.remove("_probeActor");
+                if matches!(method.as_str(),"tools.check"|"tools.cancel"|"bots.tools.problems"|"bots.tools.cancelProblems"|"bots.tools.connect"|"bots.tools.loginStatus"|"bots.tools.cancelLogin") {
+                    params.insert("_probeClient".into(), json!(key));
+                }
+                if method == "chat.prepareAttachment" {
+                    params.insert("_pasteClient".into(),json!(key));
+                }
+            }
+            if !v["localCaller"].is_null() && !v["localCaller"].is_string() {
+                tx.send(packet(id, Err(anyhow!("呼出元を確認してください"))))?;
+                continue;
+            }
             let job = Job {
                 id,
                 local_caller: v["localCaller"].as_str().map(str::to_owned),
@@ -436,8 +624,8 @@ impl Server {
                 params: v["params"].take(),
                 out: tx.clone(),
             };
-            if job.method == "machine.call" {
-                machines::dispatch(job, self.active.clone(), self.routes.clone())?;
+            if matches!(job.method.as_str(), "machine.call" | "machine.callChecked") {
+                machines::dispatch(job, self.active.clone(), self.routes.clone(),probes.clone())?;
                 continue;
             }
             if mail_waits::Waits::handles(&job.method, &job.params) {
@@ -448,16 +636,17 @@ impl Server {
                 self.subscriptions.request(key, job, v.yes("stream"))?;
                 continue;
             }
-            self.active.fetch_add(1, Ordering::Relaxed);
+            let watching = job.watches_recovery();
+            if !watching { self.active.fetch_add(1, Ordering::Relaxed); }
             if self.jobs.try_send(job).is_err() {
-                self.active.fetch_sub(1, Ordering::Relaxed);
+                if !watching { self.active.fetch_sub(1, Ordering::Relaxed); }
                 tx.send(packet(id, Err(anyhow!("処理中の依頼が多すぎます"))))?;
             }
         }
     }
 }
 
-pub fn listen(db: Store) -> Result<()> {
+pub fn listen(db: Store, hc_exec: bool) -> Result<()> {
     let listener = TcpListener::bind((LOOPBACK, 0))?;
     let port = listener.local_addr()?.port();
     let dir = db.root.join("updates");
@@ -465,6 +654,8 @@ pub fn listen(db: Store) -> Result<()> {
     let mut lan = None;
     lan::refresh(&db, &mut lan);
     let server = Arc::new(Server::new(db)?);
+    let generation = if hc_exec { direct_runtime() } else { json!({"kind":"listener","id":uid()}) };
+    OFFER_RUNTIME.set(generation).map_err(|_|anyhow!("常駐処理は起動済みです"))?;
     let mut changes = changes::Watch::new(&dir);
     let mut revision = store::changes::Changes::read(&dir).revision();
     let owner = server.clone();
@@ -485,7 +676,7 @@ pub fn listen(db: Store) -> Result<()> {
     });
     println!(
         "{}",
-        json!({"pid":std::process::id(),"port":port,"identity":server.identity,"token":server.token})
+        json!({"pid":std::process::id(),"port":port,"identity":server.identity,"token":server.token,"offerRuntime":offer_runtime()})
     );
     io::stdout().flush()?;
     let mut last = Instant::now();
@@ -507,15 +698,22 @@ pub fn listen(db: Store) -> Result<()> {
         }
         if ping.elapsed() >= HEARTBEAT {
             ping = Instant::now();
+            store::composer::expire_pastes(None);
             server.broadcast(json!({"event":"ping","revision":revision}));
         }
-        if server.active.load(Ordering::Relaxed) > 0 || !server.clients.lock().unwrap().is_empty() {
+        // Backoff alone must not keep an abandoned listener alive forever.
+        // Stop retries first, then let the worker unwind before exiting.
+        let clients = server.clients.lock().unwrap();
+        let writes = &server.group_delivery.flights.writes;
+        let active = server.active.load(Ordering::Relaxed);
+        if !clients.is_empty() || active > writes.waiting() {
             last = Instant::now();
         } else if last.elapsed() > IDLE {
-            break;
+            writes.stop();
+            if active == 0 { break; }
         }
     }
-    if let Ok(f) = platform::read_regular(&path, true)
+    if !hc_exec && let Ok(f) = platform::read_regular(&path, true)
         && let Ok(info) = serde_json::from_reader::<_, V>(f.take(4096))
         && info["identity"] == server.identity
     {

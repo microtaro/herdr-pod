@@ -5,6 +5,21 @@ use std::io::Read;
 pub fn serve() {
     let root = PathBuf::from(env::var_os("HERDR_BOTS_HOME").unwrap());
     let args: Vec<_> = env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("auth") {
+        assert_eq!(&args[2..], ["--hostname", "github.com"]);
+        if args[1]=="token" && root.join("old-cli").exists() {
+            eprintln!("unknown command \"token\" for \"gh auth\"");
+            std::process::exit(1);
+        }
+        assert!(args[1]=="token" || args[1]=="status" && root.join("old-cli").exists());
+        if root.join("signed-out").exists() || root.join("expired").exists() {
+            eprintln!("not logged in");
+            std::process::exit(1);
+        }
+        if root.join("offline").exists() { std::process::exit(1); }
+        println!("fixture-authenticated");
+        return;
+    }
     assert_eq!(&args[..4], ["api", "--hostname", "github.com", "--method"]);
     let path = &args[5];
     let read = |name: &str| -> V {
@@ -30,6 +45,18 @@ pub fn serve() {
                 "repos/one/demo/issues/4/comments" | "repos/one/demo/pulls/4/comments/42/replies"
             ));
             assert!(text(&body["body"]).contains("<!-- herdr-pod:"));
+            if root.join("rate-limit").exists() {
+                let limit=read("rate-limit");
+                let mut attempts=read("attempts");
+                let rows=attempts.as_array_mut().unwrap();
+                rows.push(body.clone());
+                let rejected=rows.len()<=limit["count"].as_u64().unwrap() as usize;
+                fs::write(root.join("attempts"),attempts.to_string()).unwrap();
+                if rejected {
+                    println!("{}",json!({"status":"429","retry_after":limit["after"]}));
+                    std::process::exit(1)
+                }
+            }
             let mut log = read("posts");
             let reply = json!({"path":path,"body":body["body"],"user":alice,"html_url":"https://github.com/one/demo/pull/4#issuecomment-101"});
             log.as_array_mut().unwrap().push(reply.clone());
@@ -51,11 +78,17 @@ pub fn serve() {
             "user" if root.join("switched").exists() => {
                 json!({"login":"alice","type":"User","id":666})
             }
+            "user" if root.join("renamed").exists() => json!({"login":"renamed","type":"User","id":101}),
             "user" => alice,
             "users/bob" => json!({"login":"bob","type":"User","id":202}),
+            "repos/one/demo" if root.join("denied").exists() => {
+                println!("{}",read("denied"));
+                std::process::exit(1);
+            }
             "repos/one/demo" => {
                 json!({"id":if root.join("moved").exists(){567}else{123},"full_name":"one/demo"})
             }
+            "repos/one/demo/issues" if root.join("issues").exists() => read("issues"),
             "repos/one/demo/issues" => {
                 json!([{"title":"untrusted title","html_url":"https://github.com/one/demo/pull/4","number":4,"pull_request":{}}])
             }

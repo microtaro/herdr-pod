@@ -61,7 +61,7 @@ fn prefix(db: &Store, w: &str, d: &str, position: i64) -> Result<String> {
     h.update(header);
     let mut stmt = db
         .conn
-        .prepare("SELECT id,journal_revision FROM messages WHERE chat=? ORDER BY id LIMIT ?")?;
+        .prepare("SELECT id,journal_revision FROM chat_messages WHERE chat=? ORDER BY id LIMIT ?")?;
     let mut rows = stmt.query(params![w, position])?;
     let mut first = true;
     while let Some(row) = rows.next()? {
@@ -199,7 +199,7 @@ pub(super) fn read(db: &Store, params: &V, view: &mut V, row: &V) -> Result<()> 
         }
         limit = limit.min(50);
         let count = db
-            .one("SELECT count(*) AS n FROM messages WHERE chat=?", [w])?
+            .one("SELECT count(*) AS n FROM chat_messages WHERE chat=?", [w])?
             .n("n");
         let from = if page.is_null() {
             (count - limit).max(0)
@@ -217,7 +217,7 @@ pub(super) fn read(db: &Store, params: &V, view: &mut V, row: &V) -> Result<()> 
             );
         }
         let mut slice = db.rows(
-            "SELECT m.id,m.role,m.body,m.created,i.sender,i.prefix FROM messages m LEFT JOIN worker_inputs i ON i.message=m.id WHERE m.chat=? ORDER BY m.id LIMIT ? OFFSET ?",
+            "SELECT m.id,m.role,m.body,m.created,i.sender,i.prefix FROM chat_messages m LEFT JOIN worker_inputs i ON i.message=m.id WHERE m.chat=? ORDER BY m.id LIMIT ? OFFSET ?",
             params![w, limit, from],
         )?;
         let end = from + slice.len() as i64;

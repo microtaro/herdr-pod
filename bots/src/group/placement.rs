@@ -30,7 +30,7 @@ pub(super) fn end(db: &Store, rid: &str, m: &V) -> Result<()> {
     else {
         return Ok(());
     };
-    let mut newest = db
+    let newest = db
         .one(
             "SELECT coalesce(max(sequence),0) AS n FROM room_order WHERE room=?",
             [rid],
@@ -39,6 +39,7 @@ pub(super) fn end(db: &Store, rid: &str, m: &V) -> Result<()> {
     if newest <= start.n("place") {
         return Ok(());
     }
+    let mut newest = db.one("SELECT last FROM room_last_sequence WHERE room=?", [rid])?.n("last");
     let mut leads = HashSet::from([m.n("id")]);
     let mut moving = vec![(m.n("id"), start.n("post"))];
     let later = db.rows(

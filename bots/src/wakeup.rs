@@ -27,6 +27,16 @@ pub enum Event {
 }
 pub struct Listener(Option<UnixDatagram>);
 impl Listener {
+    #[cfg(test)]
+    pub(crate) fn take_notification(&self) -> io::Result<bool> {
+        // The test runner's stdin may be closed, so inspect only the socket.
+        match self.0.as_ref().expect("wake socket").recv(&mut [0]) {
+            Ok(n) => Ok(n == 1),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn new(token: &str) -> Self {
         let bind = || -> io::Result<UnixDatagram> {
             let s = UnixDatagram::bind_addr(&address(token)?)?;

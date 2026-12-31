@@ -9,12 +9,13 @@ pub(super) fn read(path: &Path) -> Option<V> {
         return None;
     }
     let mut bytes = Vec::new();
-    let handle = fs::File::open(file).ok()?;
+    let handle = platform::read_regular(&file,false).ok()?;
     if !handle.metadata().ok()?.is_file() {
         return None;
     }
     use std::io::Read;
     handle.take(256 * 1024).read_to_end(&mut bytes).ok()?;
+    if folder.resolved().ok()? != folder || file.resolved().ok()? != file { return None; }
     let mut value = metadata(&String::from_utf8_lossy(&bytes))?;
     value["folder"] = json!(folder);
     Some(value)
@@ -169,7 +170,11 @@ fn closed(s: &str, q: char) -> Option<usize> {
                 it.next();
                 continue;
             }
-            return Some(i + 1);
+            // An apostrophe inside a scalar (Don't) does not close it.
+            let tail = s[i + 1..].trim_start();
+            if tail.is_empty() || tail.starts_with('#') {
+                return Some(i + 1);
+            }
         }
     }
     None
@@ -238,6 +243,7 @@ fn unescape(s: &str) -> Option<String> {
 fn declarations() {
     let parse = |s: &str| metadata(&format!("\u{feff}---\r\n{s}\n---\n# PRIVATE"));
     for (text, description, manual) in [
+        ("name: a\ndescription: 'Don't do this'", "Don't do this", false),
         (
             "name: a\ndescription: >2- # comment\n  alpha\n  beta\ndisable-model-invocation: 'TRUE' # named",
             "alpha beta",

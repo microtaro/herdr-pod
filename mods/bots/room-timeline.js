@@ -44,8 +44,15 @@ export function roomTimeline(messages) {
     result.push(question ? { ...m, answers: question.id, quote: quote ? question : null } : m);
   }
   for (const [i, m] of messages.entries()) {
-    const original = m.role === "agent" && (questions.get(m.reply_to) || questions.get(m.root));
-    add(m, original && { id: original.id, text: original.body, name: original.roomLine?.author?.name });
+    let quote;
+    if (m.role === "agent") {
+      const original = questions.get(m.reply_to) || questions.get(m.root);
+      const botSource = m.serves?.from?.operationId && m.sourceQuote !== undefined;
+      quote = !botSource && original
+        ? { id: original.id, text: original.body, name: original.roomLine?.author?.name }
+        : m.sourceQuote;
+    }
+    add(m, quote);
     const extra = after.get(i);
     if (extra) for (const r of extra.sort((a, b) => a.created - b.created)) add(r, r.question);
   }
@@ -59,4 +66,19 @@ export function answerRevision(messages) {
     for (const p of m.priorAnswers || []) revision += p.ask.requestId + ";";
   }
   return revision;
+}
+
+// Only acknowledge replies rendered on this page. An older question may
+// receive a new answer after the snapshot has already been read.
+export function displayedAnswers(messages) {
+  const receipts=new Map();
+  const seen=(ask)=>{
+    if (ask?.requestId && ask.answeredAt && (ask.reply?.kind==="notice" || ask.reply?.text))
+      receipts.set(ask.requestId,{id:ask.requestId,at:ask.answeredAt});
+  };
+  for (const row of roomTimeline(messages || [])) {
+    if (row.peerAnswer) seen(row.peerAnswer);
+    for (const ask of row.remoteAsks || []) if (!ask.answerAfter) seen(ask);
+  }
+  return [...receipts.values()];
 }

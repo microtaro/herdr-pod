@@ -1,3 +1,5 @@
+import { projectSettings } from "./project-admission.js";
+import { profileOrigin } from "./profile.js";
 import { serversPage, refreshMachines } from "./servers.js";
 import { lanPage, loadLan } from "./lan.js";
 import { beginFolder } from "./folders.js";
@@ -8,7 +10,8 @@ import { registry, providers, accountGroups, connectorSummary } from "./connecto
 import { heights } from "./preferences.js";
 import { appearance, setAppearance } from "./display.js";
 import { page } from "./editor-parts.js";
-import { openGitHub } from "./github.js";
+import { openGitHub, resumeGitHub } from "./github.js";
+import { applyGroupInventory } from "./remote-members.js";
 
 // Herdr's Settings sections are fixed. The palette and the sidebar both open
 // this dialog, including when there is no space, bot or chat yet.
@@ -26,7 +29,8 @@ function settingsEditor(fleet, p, shortcut, botId) {
     mod: "bots",
     width: 760,
     height: 620,
-    props: { initialHost: p.host.key, shortcut, botId, returnSection: fleet.section },
+    props: { initialHost: p.host.key, shortcut, botId, returnSection: fleet.section,
+      profileOrigin: ["profile","new","projects","auto","github"].includes(shortcut) ? profileOrigin(p) : undefined },
   });
   closeOverlay(id);
 }
@@ -41,12 +45,20 @@ export function loadSettings(panel, cx) {
     try {
       const inventory = await panel.rpc.call("bots.connectors.inventory");
       if (panel.mode === "auto") {
-        const jobs = await panel.rpc.call("snapshot", {});
-        if (panel.mode === "auto") Object.assign(panel.data, jobs);
+        const origin = profileOrigin(panel), rpc = panel.rpc;
+        if (!origin || inventory.environmentId !== origin.expectedEnvironment || inventory.root !== origin.expectedRoot)
+          throw Error("予定の実行先を確認して開き直してください。");
+        const jobs = await rpc.call("snapshot", origin);
+        if (panel.closed || panel.rpc !== rpc || panel.mode !== "auto") return;
+        if (jobs.environmentId !== origin.expectedEnvironment || jobs.root !== origin.expectedRoot ||
+            JSON.stringify(profileOrigin(panel)) !== JSON.stringify(origin))
+          throw Error("予定の保存先が変わりました。");
+        Object.assign(panel.data, jobs);
       }
-      Object.assign(panel.data, inventory);
+      applyGroupInventory(panel.data, inventory);
       panel.ready = true;
       panel.offline = false;
+      if (panel.mode==="connectors" || panel.mode==="github") resumeGitHub(panel,c);
       panel.inventoryError = "";
       const fleet = panel.fleet;
       if (panel.host.primary) {
@@ -55,8 +67,22 @@ export function loadSettings(panel, cx) {
         if (fleet.section === "lan") loadLan(panel, c);
       }
       if (!panel.closed && !fleet.waitingHost && fleet.shortcut && !fleet.started && fleet.active === panel) {
+        const pinned = props()?.profileOrigin || props()?.origin;
+        if (["profile","new","import","templates","package","projects","auto","github"].includes(fleet.shortcut) && pinned &&
+            (pinned.expectedEnvironment !== panel.data.environmentId || pinned.expectedRoot !== panel.data.root)) {
+          panel.error = "実行先が変更されました。ボットを選び直してください。";
+          return;
+        }
         fleet.started = true;
-        if (fleet.shortcut === "github") openGitHub(panel, c);
+        if (fleet.shortcut === "projects") {
+          const origin=profileOrigin(panel), rpc=panel.rpc;
+          if (!origin) throw Error("実行先を確認してください。");
+          const rows=await rpc.call("project.list",origin);
+          if (panel.closed || fleet.active!==panel || panel.rpc!==rpc ||
+              JSON.stringify(profileOrigin(panel))!==JSON.stringify(origin)) return;
+          panel.data.projects=rows;
+          projectSettings(panel,c);
+        } else if (fleet.shortcut === "github") openGitHub(panel, c);
         else if (fleet.shortcut === "profile") {
           const bot = panel.data.bots.find((b) => b.id === fleet.shortcutId);
           if (bot) openProfile(fleet, panel, bot, c);
@@ -86,11 +112,14 @@ function openProfile(fleet, p, bot, cx) {
   p.error = "";
   cx.spawn(async (c) => {
     try {
-      const section = fleet.section;
-      const profile = await p.rpc.call("profile", { bot: bot.id, toolSummary: true, editor: true });
+      const section = fleet.section, rpc = p.rpc, origin = profileOrigin(p);
+      if (!origin) throw Error("接続先を確認してから開き直してください。");
+      const profile = await rpc.call("profile", { ...origin, bot: bot.id, toolSummary: true, requesterRoutes: true, editor: true });
+      if (rpc !== p.rpc || JSON.stringify(profileOrigin(p)) !== JSON.stringify(origin) || profile.id !== bot.id) return;
       if (fleet.section !== section || p.offline || !p.data.bots.some((b) => b.id === bot.id)) return;
       p.agentOptions = profile.choices.agents;
       p.data.folders = profile.folders;
+      p.data.projects = profile.projects || [];
       fleet.active = p;
       p.edit(profile);
       if (["rename", "remove"].includes(props()?.initialPage)) page(p, props().initialPage);
@@ -106,24 +135,36 @@ function openProfile(fleet, p, bot, cx) {
 
 function openEditor(fleet, p, cx, mode) {
   const section = fleet.section;
-  p.request(cx, "snapshot", { editor: true }, (snapshot) => {
+  const creates = ["new", "templates", "import", "package", "auto"].includes(mode);
+  const origin = mode === "room" || mode === "folder" ? props()?.origin : creates ? profileOrigin(p) : null;
+  if (creates && !origin) {
+    p.error = "実行先を確認してから開き直してください。";
+    return;
+  }
+  p.request(cx, "snapshot", { editor: true, ...origin }, (snapshot, c) => {
     if (fleet.section !== section) return;
+    if (creates && (snapshot.environmentId !== origin.expectedEnvironment || snapshot.root !== origin.expectedRoot ||
+        JSON.stringify(profileOrigin(p)) !== JSON.stringify(origin))) {
+      p.error = "接続先が変更されました。";
+      return;
+    }
     p.agentOptions = snapshot.choices.agents;
     fleet.active = p;
     if (mode === "folder") {
       Object.assign(p.data, snapshot);
-      beginFolder(p);
+      beginFolder(p,c);
     } else if (mode === "room") {
       Object.assign(p.data, snapshot);
       const room = props()?.editRoom;
       if (room) {
         const seat = p.data.chats.find((c) => c.room === room && !c.closed);
-        if (!seat || !p.data.rooms.some((r) => r.id === room)) {
+        const existing=p.data.rooms.find(r=>r.id===room && !r.main && !r.archived);
+        if (!existing || !seat && !existing.empty) {
           p.error = "グループが見つかりません。";
           return;
         }
-        p.cid = seat.id;
-        p.beginGroup("room.update");
+        p.cid = seat?.id;
+        p.beginGroup("room.update", null, existing);
         p.removingGroup = !!props().removeRoom;
         if (p.removingGroup) p.editorFocus.focus();
       } else p.beginGroup();
@@ -133,9 +174,12 @@ function openEditor(fleet, p, cx, mode) {
       p.mode = "auto";
       p.editorFocus.focus();
     } else {
+      p.data.createProtocol = snapshot.createProtocol;
+      p.data.wslHost = snapshot.wslHost === true;
       p.data.folders = snapshot.folders;
+      p.data.projects = snapshot.projects;
       p.data.choices = snapshot.choices;
-      p.createFrom(mode);
+      p.createFrom(mode, c, props()?.templateId);
       if (mode === "new" && props()?.folderName) p.inputs.folder.set_value(props().folderName);
       p.agent = snapshot.choices.defaultAgent || p.agent;
     }
@@ -174,7 +218,14 @@ function accountGroup(fleet, rows, index) {
   const box = card().gap(9);
   for (const [i, { panel: p, account, candidates }] of rows.entries()) {
     const key = index + "-" + i;
-    const userId = account.userId;
+    const userId = account.userId, origin=profileOrigin(p), rpc=p.rpc;
+    const same=()=>origin && !p.closed && !p.offline && p.rpc===rpc &&
+      JSON.stringify(origin)===JSON.stringify(profileOrigin(p));
+    const revision=p.data.connectionRevisions?.[userId];
+    const confirm=(reconnect)=>{
+      if (same() && !p.busy) fleet.unlink={panel:p,account,reconnect,origin,rpc,revision,
+        bots:candidates.map((b)=>b.id),names:candidates.filter((b)=>!b.paused).map((b)=>b.name)};
+    };
     if (i) box.child(line());
     const top = row()
       .child(clip(p.host.name))
@@ -182,25 +233,37 @@ function accountGroup(fleet, rows, index) {
         button(
           "unlink-" + key,
           "接続を解除",
-          () => {
-            fleet.unlink = { panel: p, account };
-          },
+          () => confirm(false),
           "warn",
         ),
       );
+    if (p.data.features?.github!==false && !p.busy && same())
+      top.child(button("reconnect-"+key,"再接続",()=>confirm(true)));
     box.child(top);
     if (!candidates.length) {
       box.child(small("このアカウントに接続されたボットはありません。"));
+      const bots=p.data.bots.filter((b)=>!b.archived && !b.shareViewer);
+      if (bots.length && p.data.features?.github!==false) {
+        const finish=row(4).flex_wrap().child(small("リポジトリを追加するボット"));
+        for (const b of bots) finish.child(button("finish-github-"+key+"-"+b.id,b.name,(c)=>{
+          if (!same() || p.busy || !p.data.bots.some((x)=>x.id===b.id && !x.archived && !x.shareViewer)) return;
+          fleet.active=p;
+          openGitHub(p,c,"connect",b.id,{expectedUser:userId,back:()=>p.dismiss()});
+        }));
+        box.child(finish);
+      }
       continue;
     }
+    if (account.defaultBotId && !candidates.some(b=>b.id===account.defaultBotId))
+      box.child(small("この実行先で既定の担当を利用できません。担当を選び直してください。"));
     const picker = row(5)
       .flex_wrap()
       .child(small("既定の担当"))
       .child(
         button(
           "clear-" + key,
-          "指定なし",
-          (c) => p.request(c, "bots.github.setDefaultBot", { userId, botId: null }),
+          "毎回選択",
+          (c) => {if (same()) p.request(c, "bots.github.setDefaultBot", { userId, botId:null,expectedDefaultBotId:account.defaultBotId,...origin });},
           !account.defaultBotId ? "selected" : "quiet",
         ),
       );
@@ -209,7 +272,7 @@ function accountGroup(fleet, rows, index) {
         button(
           "default-" + key + "-" + bot.id,
           bot.name,
-          (c) => p.request(c, "bots.github.setDefaultBot", { userId, botId: bot.id }),
+          (c) => {if (same()) p.request(c,"bots.github.setDefaultBot",{userId,botId:bot.id,expectedDefaultBotId:account.defaultBotId,...origin});},
           account.defaultBotId === bot.id ? "selected" : "quiet",
         ),
       );
@@ -219,12 +282,63 @@ function accountGroup(fleet, rows, index) {
 }
 
 function confirmUnlink(fleet, root, list, t) {
-  const { panel: p, account } = fleet.unlink;
+  const attempt=fleet.unlink;
+  const { panel:p,account,origin,rpc,reconnect,names,bots }=attempt;
+  const same=()=>fleet.unlink===attempt && p.rpc===rpc && !p.closed && !p.offline &&
+    JSON.stringify(profileOrigin(p))===JSON.stringify(origin);
+  const reread=(c)=>{
+    if (!same() || !attempt.deleted || attempt.reading || attempt.removed) return;
+    attempt.reading=true;
+    p.error="";
+    c.spawn(async(ctx)=>{
+      try {
+        const data=await rpc.call("bots.connectors.inventory");
+        if (!same()) return;
+        if (data.environmentId!==origin.expectedEnvironment || data.root!==origin.expectedRoot)
+          throw Error("接続先を開き直してください。");
+        if (data.accounts.some((a)=>a.userId===account.userId)) throw Error("このアカウントは再接続されています。");
+        attempt.removed=true;
+      } catch(e){if (same()) p.error=String(e);}
+      finally {attempt.reading=false;ctx.notify();}
+    });
+  };
+  if (attempt.deleted && !attempt.removed) {
+    list.child(small(attempt.reading?"解除後の状態を確認中…":p.error || "解除後の接続先を確認してください。"))
+      .child(button("reconnect-stop","取り消す",()=>{if(fleet.unlink===attempt)fleet.unlink=null;}));
+    if (!attempt.reading) list.child(button("reconnect-reload","もう一度確認",reread));
+    return root.child(list);
+  }
+  if (attempt.removed) {
+    list.child(title(p.host.name+" の GitHub を再接続"))
+      .child(small("以前の接続を解除しました。実行先で gh auth login または gh auth switch を実行してください。"))
+      .child(small("「ボットを選ぶ」でリポジトリを登録します。取り消しても以前の接続は戻りません。"))
+      .child(row().child(button("reconnect-cancel","取り消す",()=>{fleet.unlink=null;}))
+        .child(button("reconnect-verify","接続を確認",(c)=>{
+          if (!same() || p.busy) return;
+          p.request(c,"bots.github.state",{...origin,includeLocal:true},(r)=>{
+            if (same()) attempt.user=r.value?.current || null;
+          });
+        })));
+    if (attempt.user) {
+      list.child(small("ボットを選ぶ　@"+attempt.user.login));
+      for (const b of p.data.bots.filter((b)=>!b.archived && !b.shareViewer))
+        list.child(button("reconnect-bot-"+b.id,b.name,(c)=>{
+          if (!same() || p.busy) return;
+          fleet.active=p;
+          fleet.unlink=null;
+          openGitHub(p,c,"connect",b.id,{expectedUser:attempt.user.userId,back:()=>p.dismiss()});
+        }));
+    } else if (attempt.user===null) list.child(small("アカウントを確認できません。",t.blocked));
+    if (p.error) list.child(small(p.error,t.blocked));
+    return root.child(list);
+  }
   return root.child(
     list
       .child(title("GitHub　@" + account.login + " の接続を解除しますか？"))
       .child(small(p.host.name + " のこのアカウントの全リポジトリとの接続と受信一覧を削除します。"))
       .child(small("他の実行先、会話、GitHub 上の投稿と gh のログインは残ります。"))
+      .when(!!names.length,(el)=>el.child(small("影響するボット　"+names.join("、"))))
+      .when(reconnect,(el)=>el.child(small("解除後に別のアカウントで接続します。途中で取り消しても以前の接続は戻りません。")))
       .child(
         row()
           .child(
@@ -232,7 +346,7 @@ function confirmUnlink(fleet, root, list, t) {
               "cancel-unlink",
               "戻る",
               () => {
-                fleet.unlink = null;
+                if (!p.busy) fleet.unlink = null;
               },
               "raised",
             ),
@@ -242,9 +356,14 @@ function confirmUnlink(fleet, root, list, t) {
               "confirm-unlink",
               "接続を解除",
               (c) => {
-                if (p.offline || p.busy) return;
-                p.request(c, "bots.github.unlink", { userId: account.userId }, () => {
-                  fleet.unlink = null;
+                if (!same() || p.busy || attempt.deleted) return;
+                if (!attempt.revision) {p.error="実行先の Pod を更新して接続を確認してください。";return;}
+                p.request(c,"bots.links.unlink",{source:"github",workspaceId:"github.com",
+                  userId:account.userId,expectedBots:bots,connectionRevision:attempt.revision,...origin},(r,next)=>{
+                  if (!same() || !r.ok) return;
+                  if (!reconnect) {fleet.unlink=null;return;}
+                  attempt.deleted=true;
+                  reread(next);
                 });
               },
               "warn",
@@ -367,7 +486,10 @@ function appearancePage(list, display, fleet) {
 }
 
 function botsPage(fleet, p, index, box) {
-  if (p.data.workDefaults) {
+  if (p.data.features?.bots !== false && profileOrigin(p))
+    box.child(button("projects-"+index,"プロジェクトを管理…",()=>settingsEditor(fleet,p,"projects"),"raised"));
+  const origin = profileOrigin(p);
+  if (origin && p.data.features?.bots !== false && p.data.workDefaults) {
     for (const [key, label, yes, no] of [
       ["codeWork", "コード作業に Worker を使う", "workers", "self"],
       ["questions", "仕事と質問をタスクに記録する", "needs-you", "chat"],
@@ -375,16 +497,35 @@ function botsPage(fleet, p, index, box) {
       const checked = p.data.workDefaults[key] === yes;
       box.child(
         toggle("defaults-" + index + "-" + key, label, checked, (cx) =>
-          p.request(cx, "mods.workDefaults", { [key]: checked ? no : yes }, (d) => {
-            p.data.workDefaults = d;
+          p.request(cx, "mods.workDefaults", { ...origin, [key]: checked ? no : yes }, (d) => {
+            if (JSON.stringify(origin) === JSON.stringify(profileOrigin(p))) p.data.workDefaults = d;
           }),
         ),
       );
     }
+    if (typeof p.data.resumeWorkOnRestart === "boolean") {
+      const enabled = p.data.resumeWorkOnRestart;
+      box.child(toggle("restart-" + index, "再起動後に中断した作業を自動で続行する", enabled, (cx) => {
+        if (JSON.stringify(origin)!==JSON.stringify(profileOrigin(p))) return;
+        p.request(cx,"agentSession.resumeWorkOnRestart",{ ...origin,enabled:!enabled },result=>{
+          if (JSON.stringify(origin)===JSON.stringify(profileOrigin(p))) p.data.resumeWorkOnRestart=result.enabled;
+        });
+      }));
+    }
     box.child(toggle("defaults-follow-" + index, "ボットの作業中は追加メッセージをキューに入れる", !!p.data.queueFollow, (cx) =>
-      p.request(cx, "mods.follow", { queue: !p.data.queueFollow }, (d) => { p.data.queueFollow = d.queue; }),
+      p.request(cx, "mods.follow", { ...origin, queue: !p.data.queueFollow }, (d) => {
+        if (JSON.stringify(origin) === JSON.stringify(profileOrigin(p))) p.data.queueFollow = d.queue;
+      }),
     ));
-    box.child(small("このサーバーの既定です。個別の設定が優先されます。"));
+    box.child(small(p.data.queueFollow ? "作業が終わるまで追加の依頼を待機します。" :
+      "対応する Agent には作業中の次のステップで追加の依頼を渡します。"));
+    for (const [key, label] of [["skipAgentConfirm","Agent を切り替える前に確認する"],
+      ["skipAccessConfirm","個人のアクセスを削除する前に確認する"]]) {
+      const name = p.key(key);
+      const ask = localStorage.getItem(name) !== "1";
+      box.child(toggle("ask-" + key + index, label, ask, () => localStorage.setItem(name, ask ? "1" : "0")));
+    }
+    box.child(small("この実行先の既定です。確認の有無はこの端末に保存します。"));
   }
   if (p.data.bots.length) {
     box.child(line()).child(small("ボット名を選ぶと、個別設定と連携を変更できます。"));
@@ -441,8 +582,11 @@ function githubPage(fleet, p, index, box) {
             "接続を確認",
             (c) => {
               p.verified = null;
-              p.request(c, "bots.github.state", { includeLocal: true }, (r) => {
-                p.verified = r.value.current || { gh: r.value.gh };
+              const origin=profileOrigin(p),rpc=p.rpc;
+              if (!origin) return;
+              p.request(c,"bots.github.state",{includeLocal:true,...origin},(r)=>{
+                if (rpc===p.rpc && JSON.stringify(origin)===JSON.stringify(profileOrigin(p)))
+                  p.verified=r.value.current || { gh:r.value.gh };
               });
             },
             "raised",
@@ -460,7 +604,7 @@ function githubPage(fleet, p, index, box) {
             : p.verified.gh === "missing"
               ? "実行先に gh がありません。"
               : p.verified.gh === "signed-out"
-                ? "この実行先の gh でサインインを確認してください。"
+                ? p.host.name+" で gh auth login を実行してください。"
                 : "GitHub への接続を確認できませんでした。",
           p.verified.login ? theme().done : theme().blocked,
         ),
@@ -515,6 +659,7 @@ function hostPage(fleet, p, index, key) {
   if (!p.ready) return block;
   const box = card().gap(10);
   const enabled = p.data.features?.[key];
+  const origin = key === "bots" ? profileOrigin(p) : null;
   if (typeof enabled !== "boolean")
     box.child(small("実行先の Herdr Pod を更新すると、有効・無効を切り替えられます。", theme().blocked));
   else
@@ -525,9 +670,10 @@ function hostPage(fleet, p, index, key) {
         enabled,
         (c) => {
           if (p.busy) return;
+          if (key === "bots" && !origin) return;
           p.verified = null;
-          p.request(c, "mods.setEnabled", { feature: key, enabled: !enabled }, (r) => {
-            p.data.features = r.features;
+          p.request(c, "mods.setEnabled", { ...origin, feature: key, enabled: !enabled }, (r) => {
+            if (!origin || JSON.stringify(origin) === JSON.stringify(profileOrigin(p))) p.data.features = r.features;
           });
         },
         details[key],
@@ -550,6 +696,7 @@ export function modSettings(fleet) {
     const label = "最新の状態を再取得";
     head.child(
       button("settings-refresh", "↻", (c) => {
+        if (fleet.savingServer) return;
         if (key === "servers") refreshMachines(fleet, c);
         for (const p of fleet.panels) {
           p.verified = null;
@@ -565,7 +712,7 @@ export function modSettings(fleet) {
     );
   }
   root
-    .child(head.child(button("settings-close", "閉じる", () => closeOverlay(String(fleet.overlayId)))))
+    .child(head.child(button("settings-close", fleet.savingServer?"保存中…":"閉じる", () => {if (!fleet.savingServer) closeOverlay(String(fleet.overlayId));})))
     .child(line());
   const list = scroll("mods-settings-" + key)
     .gap(12)
@@ -578,6 +725,7 @@ export function modSettings(fleet) {
         "page-" + id,
         label,
         (cx) => {
+          if (fleet.savingServer) return;
           fleet.section = id;
           if (id === "servers") refreshMachines(fleet, cx);
           if (id === "lan") loadLan(fleet.panels[0],cx);

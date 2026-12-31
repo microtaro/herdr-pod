@@ -36,6 +36,14 @@ export class Lines {
   }
 }
 
+export class ReadRequest {
+  cancel() {
+    this.cancelled = true;
+    this.detach?.();
+    this.detach = null;
+  }
+}
+
 // Serialize writes, not requests. Responses, including cancellations, can
 // arrive in any order. A failed mutation is never replayed on reconnect.
 class Session {
@@ -46,9 +54,10 @@ class Session {
     this.writing = Promise.resolve();
     this.id = 0;
   }
-  write(text) {
+  write(text, stillNeeded) {
     // GPUI accepts at most 1 MiB per write. Don't cut a surrogate pair.
     this.writing = this.writing.then(async () => {
+      if (stillNeeded && !stillNeeded()) return;
       for (let i = 0; i < text.length; ) {
         if (this.closed) throw Error("Bots への接続が閉じました。");
         let end = Math.min(i + 131072, text.length);
@@ -59,15 +68,24 @@ class Session {
     });
     return this.writing;
   }
-  call(method, params, update) {
+  call(method, params, update, read) {
+    if (read?.cancelled) return null;
     if (this.closed) throw Error("再接続を待ってから操作してください。");
     const id = ++this.id;
     const data = JSON.stringify({ id, method, params, stream: update ? true : undefined }) + "\n";
     if (data.length > limit || (data.length > limit / 3 && unescape(encodeURIComponent(data)).length > limit))
       throw Error("依頼が8 MiBを超えました。");
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, update });
-      this.write(data).catch(() => this.close());
+      this.pending.set(id, { resolve, reject, update, read });
+      if (read) read.detach = () => {
+        this.pending.delete(id);
+        resolve(null);
+      };
+      this.write(data, read && (() => {
+        if (read.cancelled) return false;
+        read.beforeWrite?.();
+        return true;
+      })).catch(() => this.close());
     });
   }
   answer(frame) {
@@ -81,7 +99,8 @@ class Session {
     const task = this.pending.get(frame.id);
     if (!task) return;
     this.pending.delete(frame.id);
-    if (frame.error) task.reject(Error(frame.error));
+    if (task.read) task.read.detach = null;
+    if (frame.error) task.reject(Object.assign(Error(frame.error), { code: frame.errorCode }));
     else {
       if (task.update && frame.result?.subscriptionId && !frame.result.ended)
         this.subscriptions.set(frame.id, { id: frame.result.subscriptionId, update: task.update });
@@ -91,8 +110,11 @@ class Session {
   close() {
     if (this.closed) return;
     this.closed = true;
-    for (const p of this.pending.values())
-      p.reject(Error("応答を受け取る前に接続が切れました。再送前に履歴を確認してください。"));
+    for (const p of this.pending.values()) {
+      if (p.read) p.read.detach = null;
+      p.reject(Object.assign(Error("応答を受け取る前に接続が切れました。再送前に履歴を確認してください。"),
+        { code: "remote_runtime_unavailable" }));
+    }
     this.pending.clear();
     this.subscriptions.clear();
     this.socket.close();
@@ -108,11 +130,13 @@ export class Runtime {
   subscribe(method, params, update) {
     return this.call(method, params, update);
   }
-  async call(method, params = {}, update) {
+  async call(method, params = {}, update, read) {
+    if (read?.cancelled) return null;
     if (this.stopped) throw Error("Bots を終了しました。");
-    if (!this.session && this.reconnecting) throw Error("再接続を待ってから操作してください。");
+    if (!this.session && this.reconnecting) throw Object.assign(Error("再接続を待ってから操作してください。"),
+      { code: "remote_runtime_unavailable", requestSent: false });
     const session = this.session || await new Promise((resolve, reject) => this.waiting.push({ resolve, reject }));
-    return session.call(method, params, update);
+    return session.call(method, params, update, read);
   }
   close() {
     this.stopped = true;
@@ -177,7 +201,9 @@ export class Runtime {
 // The worker panel belongs to one parent chat. Closing it while a subscribe
 // request is in flight must also release the server's eventual subscription.
 export class WorkerSubscriptions {
-  constructor(runtime, parent, notify, failed) {
+  constructor(runtime, parent, notify, failed, origin = {}) {
+    this.origin = origin;
+    this.session = runtime.session;
     this.parent = parent;
     this.runtime = runtime;
     this.notify = notify;
@@ -191,15 +217,44 @@ export class WorkerSubscriptions {
   async listen(channel) {
     const dock = channel === "workerDock";
     let pushed = false;
+    let revision = 0;
     const apply = (frame) => {
-      if (this.closed || frame.ended) return;
+      if (this.closed || this.disconnected) return;
+      const serial = ++revision;
+      if (frame.ended) {
+        this.disconnected = true;
+        this.notify();
+        return;
+      }
       if (frame.error) {
+        this.disconnected = true;
         this.failed(Error(frame.error));
         return;
       }
       if (!frame.frames?.length) return;
       if (dock) {
-        this.latest = frame.frames[0];
+        const view = frame.frames[0];
+        const current = () => serial === revision && !this.closed && !this.disconnected &&
+          (!this.session || this.session === this.runtime.session);
+        if (!current()) return;
+        if (view.identities?.length > 50 && view.dispatches?.length < view.identities.length) {
+          this.loading = true;
+          return this.pages(view, current).then((snapshot) => {
+            if (!current() || !snapshot) return;
+            this.latest = snapshot;
+            this.offset = (snapshot.hostNow || Date.now()) - Date.now();
+            this.loading = false;
+            this.notify();
+          }).catch((error) => {
+            if (current()) {
+              this.disconnected = true;
+              this.failed(error);
+            }
+          });
+        }
+        this.loading = false;
+        this.latest = view;
+        this.offset = (view.hostNow || Date.now()) - Date.now();
       } else {
         const list = frame.frames;
         if (list[0].type !== "begin" || list[list.length - 1].type !== "complete") return;
@@ -214,14 +269,49 @@ export class WorkerSubscriptions {
     };
     try {
       const initial = await this.runtime.subscribe("orchestration." + channel + "Subscribe",
-        dock ? { chat: this.parent, all: true } : { chat: this.parent },
+        { ...this.origin, chat: this.parent, ...(dock ? { currentOnly: true } : {}) },
         (frame) => { pushed = true; apply(frame); });
       if (this.closed) return this.release(initial.subscriptionId);
+      this.session ||= this.runtime.session;
+      if (this.session !== this.runtime.session) {
+        this.disconnected = true;
+        this.notify();
+        return;
+      }
       this.ids.push(initial.subscriptionId);
-      if (!pushed) apply(initial);
+      if (!pushed) await apply(initial);
     } catch (error) {
+      this.disconnected = true;
       if (!this.closed) this.failed(error);
     }
+  }
+  async pages(first, current) {
+    const read = (extra) => this.runtime.call("orchestration.workerDockRead",
+      { ...this.origin, party: this.parent, chat: this.parent, currentOnly: true, ...extra });
+    let view = first;
+    for (let attempt = 0; attempt < 3 && current(); attempt++) {
+      const rows = new Map(view.dispatches.map((d) => [String(d.id), d]));
+      const matches = (page) => !page.expired && page.revision === view.revision &&
+        page.identities?.length === view.identities.length &&
+        page.identities.every((item, i) => item.id === view.identities[i].id);
+      let latest = view;
+      for (const identity of view.identities) {
+        if (rows.has(identity.dispatchId)) continue;
+        const page = await read({ revision: view.revision, direction: "after", anchor: identity.id });
+        if (!current()) return;
+        if (!matches(page)) break;
+        for (const d of page.dispatches) {
+          if (d.parent !== this.parent) throw Error("Worker の起点が変わりました。");
+          rows.set(String(d.id), d);
+        }
+        if (!rows.has(identity.dispatchId)) throw Error("Worker の続きが見つかりません。");
+        latest = page;
+      }
+      if (view.identities.every((id) => rows.has(id.dispatchId)))
+        return { ...view, hostNow: latest.hostNow, dispatches: view.identities.map((id) => rows.get(id.dispatchId)) };
+      view = await read({});
+    }
+    if (current()) throw Error("Worker の一覧が変更されました。接続を再開してください。");
   }
   rows(existing) {
     if (!this.latest) return existing;
@@ -230,7 +320,7 @@ export class WorkerSubscriptions {
     return this.latest.identities.map((item) => byId.get(item.dispatchId)).filter((row) => row?.worker);
   }
   release(id) {
-    if (!id || !this.runtime.session) return;
+    if (!id || !this.runtime.session || this.session && this.session !== this.runtime.session) return;
     // The host uses one unsubscribe operation for both channels.
     this.runtime.call("orchestration.workerApprovalsUnsubscribe", { subscription: id }).catch(() => {});
   }

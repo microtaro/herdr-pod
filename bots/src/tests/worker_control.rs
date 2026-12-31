@@ -1,0 +1,2381 @@
+//! Exercise durable control decisions without starting hc or a provider.
+use super::*;
+
+pub(super) fn remove_worker_tables(db: &Store) -> Result<()> {
+    super::item_cases::before_identity(db)?;
+    for table in [
+        "worker_handoffs",
+        "run_bindings",
+        "task_origins",
+        "mutation_callers",
+        "gate_timeouts",
+        "approval_reasons",
+    ] {
+        db.exec(&format!("DROP TABLE {table}"), [])?;
+    }
+    Ok(())
+}
+
+const START: &str = "orchestration.workerStart";
+
+fn launch(db: &Store, input: V) -> Result<V> {
+    let p = arguments::owner(db, START, input)?;
+    db.tx(true, || workers::start(db, &p, &mut Effects::default()))
+}
+
+fn worker(db: &Store, from: &V) -> Result<V> {
+    launch(db, json!({"from":from,"spec":"調査","worktree":"current"}))
+}
+
+fn assignment(db: &Store, w: &V) -> Result<V> {
+    db.one(
+        "SELECT d.*,i.run FROM dispatches d JOIN items i ON i.id=d.item WHERE d.id=?",
+        params![w["dispatchId"]],
+    )
+}
+
+#[test]
+fn launch_scope_and_rejection_are_atomic() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let from = &lab.a["chat"];
+    for invalid in [
+        json!({"spec":"依頼元なし"}),
+        json!({"from":from,"spec":"不一致","chat":lab.b["chat"]}),
+        json!({"from":from,"spec":"別ホスト","expectedRoot":"/not/the/store"}),
+        json!({"from":from,"spec":"別環境","expectedEnvironment":"other"}),
+        json!({"from":from,"spec":"呼出元なし","reuse":lab.b["chat"]}),
+        json!({"from":from,"spec":"前後の空白","model":" model"}),
+        json!({"from":from,"spec":"期限","timeoutMs":2147483647}),
+        json!({"from":from,"spec":"親がない","parent":123}),
+        json!({"from":from,"spec":"親が不正","parent":"bad"}),
+        json!({"from":from,"spec":"依存が不正","deps":{}}),
+        json!({"from":from,"spec":"依存が不正","deps":[-1]}),
+        json!({"from":from,"spec":"作成者の置換","_creator":lab.b["chat"]}),
+        json!({"from":from,"spec":"作成用の指定","worktree":"current","setup":"run"}),
+        json!({"from":from,"spec":"重複","task":"11"}),
+    ] {
+        assert!(launch(db, invalid.clone()).is_err(), "{invalid}");
+    }
+    assert!(!db.has("SELECT 1 FROM runs", [])?);
+    let w = worker(db, from)?;
+    let d = assignment(db, &w)?;
+    assert_eq!(d["parent"], *from);
+    for op in [
+        "workerStop",
+        "workerShow",
+        "workerAbandon",
+        "workerRelease",
+        "workerRetain",
+    ] {
+        assert!(
+            arguments::owner(
+                db,
+                &format!("orchestration.{op}"),
+                json!({"dispatch":d["id"],"on":"other"})
+            )
+            .is_err(),
+            "{op}"
+        );
+    }
+    assert_eq!(
+        db.chat(w.s("chat"))?["cwd"],
+        db.chat(lab.a.s("chat"))?["cwd"]
+    );
+    assert!(
+        arguments::owner(
+            db,
+            "orchestration.workerDockStop",
+            json!({"party":lab.b["chat"],"dispatch":d["id"]})
+        )
+        .is_err()
+    );
+    assert!(
+        arguments::owner(
+            db,
+            "orchestration.workerDockResult",
+            json!({"dispatch":d["id"]})
+        )
+        .is_err()
+    );
+    assert!(
+        launch(
+            db,
+            json!({"from":lab.b["chat"],"task":d["item"],"retryOf":d["id"]})
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn late_report_and_heartbeat_cannot_replace_a_result() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let w = worker(db, &lab.a["chat"])?;
+    let c = db.chat(w.s("chat"))?;
+    db.exec(
+        "UPDATE dispatches SET ready=? WHERE id=?",
+        params![now(), w["dispatchId"]],
+    )?;
+    let d = assignment(db, &w)?;
+    let payload = json!({"dispatchId":d.n("id").to_string(),"taskId":d.n("item").to_string(),"outcome":"failed"});
+    let p = json!({"manual":true,"subject":"検算","body":"元の結論","payload":payload.to_string()});
+    let send = |kind: &str, params: &V| {
+        db.tx(true, || {
+            lifecycle::record(
+                db,
+                &c,
+                &assignment(db, &w)?,
+                kind,
+                params,
+                &mut Effects::default(),
+            )
+        })
+    };
+    assert!(send("heartbeat", &json!({"payload":"{}"}))?.yes("ignored"));
+    let first = send("worker_done", &p)?;
+    assert!(first.yes("settled"));
+    assert_eq!(send("worker_done", &p)?["message"], first["message"]);
+    let mut conflicting = p.clone();
+    conflicting["body"] = json!("置き換え");
+    assert!(send("worker_done", &conflicting).is_err());
+    assert!(send("heartbeat", &p)?.yes("suppressed"));
+    let ended = assignment(db, &w)?;
+    assert_eq!(ended["summary"], "元の結論");
+    assert_eq!(
+        db.one(
+            "SELECT status FROM task_list WHERE id=?",
+            params![d["item"]]
+        )?["status"],
+        "failed"
+    );
+    let key = dock::settlement(&ended)?;
+    let ack = |rows: V, value: bool| {
+        db.tx(true, || {
+            local::change(
+                db,
+                "local.acks",
+                &json!({"chat":d["parent"],
+        "ack":value,"settlements":rows}),
+                &mut Effects::default(),
+            )
+        })
+    };
+    let row = json!({"dispatchId":d.n("id").to_string(),"settlement":key});
+    assert!(
+        ack(
+            json!([row,{"dispatchId":"1","settlement":"0","on":"other"}]),
+            true
+        )
+        .is_err()
+    );
+    assert!(!assignment(db, &w)?.yes("acknowledged"));
+    ack(json!([row]), true)?;
+    assert!(assignment(db, &w)?.yes("acknowledged"));
+    ack(json!([row]), false)?;
+    assert!(!assignment(db, &w)?.yes("acknowledged"));
+    Ok(())
+}
+
+#[test]
+fn stopping_one_tree_honors_each_desktop_hold() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let w = worker(db, &lab.a["chat"])?;
+    let child = worker(db, &w["chat"])?;
+    let keep = |value: &V, enabled: bool| -> Result<V> {
+        let d = assignment(db, value)?;
+        db.tx(true, || {
+            dock::change(
+                db,
+                "worker.keep",
+                &json!({"id":d["id"],"worker":d["worker"],
+            "settled":d["settled"],"keep":enabled}),
+                &mut Effects::default(),
+            )
+        })
+    };
+    keep(&child, true)?;
+    keep(&w, true)?;
+    let stop = || {
+        db.tx(true, || {
+            dock::stop_tree(db, w.s("chat"), &mut Effects::default())
+        })
+    };
+    assert!(stop().is_err());
+    assert!(assignment(db, &child)?["ended"].is_null());
+    keep(&w, false)?;
+    let children = stop()?;
+    assert_eq!(children[0]["state"], "terminal_kept_open");
+    assert!(assignment(db, &w)?["ended"].is_number());
+    assert!(assignment(db, &child)?["ended"].is_null());
+    Ok(())
+}
+
+#[test]
+fn current_dock_ages_without_stopping_and_limits_handoffs() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let parent = &lab.a["chat"];
+    let w = worker(db, parent)?;
+    let other = worker(db, &lab.b["chat"])?;
+    let read = || dock::snapshot(db, &json!({"chat":parent,"currentOnly":true}));
+    assert_eq!(read()?["elsewhere"], json!([]));
+    let mid = db.add(
+        lab.b.s("chat"),
+        "peer",
+        "依頼",
+        false,
+        &json!({"source":parent,"purpose":"handoff"}),
+    )?;
+    db.exec("UPDATE messages SET mail_type='handoff' WHERE id=?", [mid])?;
+    mail::record_handoff(db, mid, false)?;
+    assert_eq!(read()?["elsewhere"], json!([]));
+    mail::record_handoff(db, mid, true)?;
+    assert_eq!(read()?["elsewhere"][0]["sessionId"], lab.b["chat"]);
+    db.exec("DELETE FROM worker_handoffs WHERE message=?", [mid])?;
+    assert_eq!(read()?["elsewhere"], json!([]));
+    db.exec(
+        "UPDATE dispatches SET start_issue='unconfirmed',created=? WHERE id=?",
+        params![now() - 3590000, w["dispatchId"]],
+    )?;
+    assert!(read()?["nextExpiry"].is_number());
+    db.exec(
+        "UPDATE dispatches SET created=? WHERE id=?",
+        params![now() - 3600001, w["dispatchId"]],
+    )?;
+    assert_eq!(read()?["identities"], json!([]));
+    assert_eq!(
+        dock::snapshot(db, &json!({"chat":parent}))?["dispatches"][0]["worker"],
+        w["chat"]
+    );
+    assert!(assignment(db, &w)?["ended"].is_null());
+    assert!(assignment(db, &other)?["ended"].is_null());
+    Ok(())
+}
+
+#[test]
+fn wrapped_capability_is_denial_only_and_answer_is_bound_to_the_prompt() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let w = worker(db, &lab.a["chat"])?;
+    let at = now();
+    db.exec(
+        "UPDATE messages SET delivery='running' WHERE id=?",
+        params![w["message"]],
+    )?;
+    db.exec(
+        "INSERT INTO approvals(id,chat,message,description,created,session_option)
+        VALUES('worker-test',?,?,?,?,1)",
+        params![
+            w["chat"],
+            w["message"],
+            "run dcap_0123456789AB\\nCDEFGHIJKLMNOPQRST",
+            at
+        ],
+    )?;
+    let snapshot = db.call("snapshot", &json!({"chat":lab.a["chat"]}))?;
+    let request = &snapshot["approvals"][0];
+    assert!(request.yes("personOnly"));
+    assert!(!request.yes("session_option"));
+    assert!(!request.s("description").contains("CDEFGHIJ"));
+    let answer = |allow: bool, created: i64| {
+        db.test_approval(&json!({"id":"worker-test","allow":allow,
+        "expectedParent":lab.a["chat"],"expectedChat":w["chat"],"expectedCreated":created,"expectedMessage":w["message"]}))
+    };
+    assert!(answer(true, at).is_err());
+    assert!(answer(false, at + 1).is_err());
+    answer(false, at)?;
+    assert!(answer(true, at).is_err());
+    Ok(())
+}
+
+#[test]
+fn cli_launch_and_report_are_scoped_to_the_caller() -> Result<()> {
+    let flags = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+    let (op, params, keep) = worker_cli::parse(
+        "worker-start",
+        &flags("--from chat --spec 依頼 --item 8 --timeout-ms 100 --keep-open"),
+    )?;
+    assert_eq!(op, START);
+    assert_eq!(params["origin"], "bot-item:8");
+    assert_eq!(params["timeoutMs"], 100);
+    assert!(keep);
+    assert!(worker_cli::parse("worker-start", &flags("--timeout-ms 0")).is_err());
+    assert!(worker_cli::parse("worker-start", &flags("--task 1 --task 2")).is_err());
+    assert!(worker_cli::parse("worker-done", &["--body".into(), "  ".into()]).is_err());
+    let (_, report, _) = worker_cli::parse(
+        "send",
+        &flags("--type worker_done --dispatch 42 --task 7 --outcome succeeded --body 完了"),
+    )?;
+    assert!(report.yes("waitForLifecycleSettlement"));
+    assert_eq!(
+        serde_json::from_str::<V>(report.s("payload"))?,
+        json!({"taskId":"7","dispatchId":"42","outcome":"succeeded"})
+    );
+    let lab = Lab::new()?;
+    for op in [
+        "orchestration.workerDockStop",
+        "orchestration.approvalAnswer",
+        "approval.answer",
+        "worker.keep",
+        "worker.start",
+        "gate.resolve",
+        "run.use",
+        "local.run-stop",
+        "local.task",
+        "local.mail",
+        "orchestration.coordinatorStart",
+        "orchestration.coordinatorStop",
+        "item.set",
+        "peer.stopWorker",
+        "orchestration.reset",
+    ] {
+        assert!(
+            call_local(&lab.db, op, json!({}), Some("not.an.owner"))
+                .unwrap_err()
+                .to_string()
+                .contains("所有者"),
+            "{op}"
+        );
+    }
+    let c = lab.a.s("chat");
+    let nonworker = call_owner(
+        &lab.db,
+        "orchestration.workerAutoClose",
+        json!({"sessionId":c}),
+    )?;
+    assert_eq!(nonworker["worker"], false);
+    assert!(nonworker["autoClose"].is_null());
+    Ok(())
+}
+
+#[test]
+fn run_creator_generation_gate_timeout_and_receipt_scope() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let a = &lab.a["chat"];
+    let b = &lab.b["chat"];
+    let create = call_owner(
+        db,
+        "orchestration.runCreate",
+        json!({"objective":"確認","from":a,"requestId":"launch-plan"}),
+    )?;
+    let rid = &create["run"]["localId"];
+    let binding = db.one(
+        "SELECT pane,generation FROM run_bindings WHERE run=?",
+        params![rid],
+    )?;
+    assert_eq!(binding["pane"], *a);
+    assert_eq!(binding["generation"], 1);
+    assert!(create["run"].get("coordinator_pane_key").is_none());
+    assert_eq!(create["run"]["consumer_generation"], 1);
+    let receipt = |who: &V| {
+        call_owner(
+            db,
+            "orchestration.requestShow",
+            json!({"request":"launch-plan","from":who}),
+        )
+    };
+    assert_eq!(receipt(a)?["state"], "completed");
+    assert_eq!(receipt(b)?["state"], "absent");
+    let add = |who: &V| {
+        call_owner(
+            db,
+            "orchestration.taskCreate",
+            json!({"spec":"作業","from":who,"run":rid}),
+        )
+    };
+    let task = add(a)?;
+    let id = task.n("item");
+    assert_eq!(task["task"]["created_by_pane_key"], *a);
+    assert_eq!(task["task"]["created_by_run_generation"], 1);
+    let request = || {
+        call_owner(
+            db,
+            "orchestration.gateCreate",
+            json!({"task":id,"question":"続行しますか","from":a}),
+        )
+    };
+    let gate = request()?.n("gateId");
+    let timeout = |g| {
+        lab.work(
+            "gate.timeout",
+            json!({"gate":g,"run":rid}),
+            &mut Effects::default(),
+        )
+    };
+    assert_eq!(timeout(gate)?["gate"]["status"], "timeout");
+    let answer = |g| {
+        call_owner(
+            db,
+            "orchestration.gateResolve",
+            json!({"id":g,"resolution":"はい","from":a}),
+        )
+    };
+    assert!(answer(gate).is_err());
+    let timed = call_owner(
+        db,
+        "orchestration.gateList",
+        json!({"run":rid,"status":"timeout"}),
+    )?;
+    assert_eq!(timed["count"], 1);
+    assert!(timed["gates"][0]["resolution"].is_null());
+    let second = request()?.n("gateId");
+    answer(second)?;
+    assert_eq!(timeout(second)?["gate"]["answer"], "はい");
+    let next = call_owner(db, "orchestration.runUse", json!({"id":rid,"from":b}))?;
+    assert_eq!(next["previousCoordinator"], *a);
+    assert!(add(a).is_err());
+    assert_eq!(add(b)?["task"]["created_by_run_generation"], 2);
+    let list = call_owner(db, "orchestration.taskList", json!({"run":rid}))?;
+    assert_eq!(list["tasks"][0]["created_by_pane_key"], *a);
+    assert_eq!(list["tasks"][1]["created_by_pane_key"], *b);
+    let legacy = call_owner(
+        db,
+        "orchestration.taskList",
+        json!({"run":"run_legacy_local"}),
+    )?;
+    assert!(legacy.yes("legacyReadOnly"));
+    assert_eq!(legacy["count"], 0);
+    Ok(())
+}
+
+#[test]
+fn coordinator_permission_is_opt_in_once_and_has_a_reason() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let w = worker(db, &lab.a["chat"])?;
+    db.exec(
+        "UPDATE messages SET delivery='running' WHERE id=?",
+        params![w["message"]],
+    )?;
+    db.exec(
+        "INSERT INTO approvals(id,chat,message,description,created,session_option)
+        VALUES('opt-in',?,?,?,?,1)",
+        params![w["chat"], w["message"], "調査", now()],
+    )?;
+    let answer = |chat: &V, reason: &str, session: bool| {
+        db.test_approval(&json!({"id":"opt-in","allow":true,
+        "chat":chat,"_coordinatorAgent":true,"dispatch":w["dispatchId"],"reason":reason,"forSession":session}))
+    };
+    assert!(answer(&lab.a["chat"], "調査用", false).is_err());
+    assert!(
+        workers::set_preferences(
+            db,
+            &json!({"expectedRoot":"/different","orchestrationCoordinatorApprovalsEnabled":true})
+        )
+        .is_err()
+    );
+    workers::set_preferences(
+        db,
+        &json!({"orchestrationCoordinatorApprovalsEnabled":true}),
+    )?;
+    assert!(answer(&lab.b["chat"], "調査用", false).is_err());
+    assert!(answer(&lab.a["chat"], "調査用", true).is_err());
+    assert!(answer(&lab.a["chat"], "  ", false).is_err());
+    let result = answer(&lab.a["chat"], "調査用", false)?;
+    let sent = db.one(
+        "SELECT m.body,m.chat FROM messages m JOIN approval_reasons r ON m.id=r.message
+        WHERE r.approval='opt-in' AND m.id=?",
+        params![result["reasonMessageId"]],
+    )?;
+    assert_eq!(sent["body"], "調査用");
+    assert_eq!(sent["chat"], w["chat"]);
+    Ok(())
+}
+
+#[test]
+fn migration_keeps_existing_calls_and_only_backfills_direct_handoffs() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let a = &lab.a["chat"];
+    let b = &lab.b["chat"];
+    let old = call_owner(
+        db,
+        "orchestration.runCreate",
+        json!({"from":a,"objective":"移行","requestId":"old-plan"}),
+    )?;
+    let rid = &old["run"]["localId"];
+    let mut last = 0;
+    for target in [a, b, b] {
+        last = db.add(
+            target.as_str().unwrap(),
+            "peer",
+            "旧依頼",
+            false,
+            &json!({"source":a,"purpose":"handoff"}),
+        )?;
+        db.exec("UPDATE messages SET mail_type='handoff' WHERE id=?", [last])?;
+    }
+    remove_worker_tables(db)?;
+    db.conn.pragma_update(None, "user_version", 65)?;
+    let next = Store::open(&db.root)?;
+    assert!(!next.has("PRAGMA foreign_key_check", [])?);
+    let links = next.rows("SELECT * FROM worker_handoffs", [])?;
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0]["target"], *b);
+    assert_eq!(links[0]["message"], last);
+    assert_eq!(
+        call_owner(&next, "orchestration.runShow", json!({"id":rid}))?["run"]["objective"],
+        "移行"
+    );
+    assert_eq!(
+        mail::lookup(&next, &json!({"request":"old-plan"}))?["state"],
+        "completed"
+    );
+    assert_eq!(
+        mail::lookup(&next, &json!({"request":"old-plan","chat":b}))?["state"],
+        "absent"
+    );
+    Ok(())
+}
+
+#[test]
+fn helper_settles_only_its_own_task_and_reports_to_the_active_creator() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let lead = &lab.a["chat"];
+    let w = worker(db, lead)?;
+    let parent = assignment(db, &w)?;
+    let fake = call_owner(
+        db,
+        "orchestration.taskCreate",
+        json!({
+            "spec":"親が同じだけの別の仕事","from":lead,"run":parent["run"],"parent":parent["item"]
+        }),
+    )?;
+    assert!(launch(db, json!({"from":w["chat"],"task":fake["item"]})).is_err());
+    let child = worker(db, &w["chat"])?;
+    let d = assignment(db, &child)?;
+    assert_ne!(d["item"], parent["item"]);
+    assert_eq!(mail::delivery::receiver(db, &d)?, w.s("chat"));
+    let payload = json!({"dispatchId":d.n("id").to_string(),"taskId":d.n("item").to_string(),"outcome":"succeeded"});
+    let answer=db.tx(true,||lifecycle::record(db,&db.chat(child.s("chat"))?,&d,"worker_done",
+        &json!({"manual":true,"subject":"補助","body":"確認した範囲","payload":payload.to_string()}),&mut Effects::default()))?;
+    assert_eq!(answer["recipients"][0], w["chat"]);
+    let status = |task: &V| {
+        db.one(
+            "SELECT status FROM task_list WHERE id=?",
+            params![task["item"]],
+        )
+    };
+    assert_eq!(status(&d)?["status"], "completed");
+    assert_eq!(status(&parent)?["status"], "dispatched");
+    db.exec(
+        "UPDATE dispatches SET state='failed',ended=? WHERE id=?",
+        params![now(), parent["id"]],
+    )?;
+    assert_eq!(mail::delivery::receiver(db, &d)?, lab.a.s("chat"));
+    Ok(())
+}
+
+fn status(db: &Store, item: &V) -> Result<V> {
+    Ok(db.one("SELECT status FROM task_list WHERE id=?", params![item])?["status"].clone())
+}
+fn create_task(db: &Store, from: &V, run: &V) -> Result<V> {
+    Ok(call_owner(
+        db,
+        "orchestration.taskCreate",
+        json!({"spec":"未着手","from":from,"run":run}),
+    )?["item"]
+        .clone())
+}
+
+#[test]
+fn transferred_worker_authority_results_and_dependencies() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let a = &lab.a["chat"];
+    let b = json!(db.new_chat(&db.bot(lab.a.s("bot"))?, "次の担当", "chat", &json!({}))?);
+    let first = worker(db, a)?;
+    let run = assignment(db, &first)?["run"].clone();
+    let todo = create_task(db, a, &run)?;
+    let blocked = create_task(db, a, &run)?;
+    db.exec(
+        "INSERT INTO deps(item,requires) VALUES(?,?)",
+        params![blocked, first["taskId"]],
+    )?;
+    db.exec(
+        "UPDATE items SET task_phase='pending' WHERE id=?",
+        params![blocked],
+    )?;
+    let mut work = vec![first];
+    for _ in 0..4 {
+        work.push(worker(db, a)?);
+    }
+    let pre = arguments::owner(db, START, json!({"from":a,"task":todo}))?;
+    call_owner(db, "orchestration.runUse", json!({"id":run,"from":b}))?;
+    let db = &Store::open(&db.root)?;
+    assert!(launch(db, json!({"from":a,"task":todo})).is_err());
+    assert!(
+        db.tx(true, || workers::start(db, &pre, &mut Effects::default()))
+            .is_err()
+    );
+    launch(db, json!({"from":b,"task":todo}))?;
+    for (i, w) in work.iter().enumerate() {
+        let d = assignment(db, w)?;
+        assert_eq!(d["parent"], b);
+        let c = db.chat(w.s("chat"))?;
+        let mut fx = Effects::default();
+        let expected=db.tx(true,||{
+            Ok(match i {
+                0|1=>{
+                    let outcome=if i==0 {"succeeded"} else {"failed"};
+                    let payload=json!({"dispatchId":d.n("id").to_string(),"taskId":d.n("item").to_string(),"outcome":outcome});
+                    let out=lifecycle::record(db,&c,&d,"worker_done",&json!({"manual":true,"subject":"報告","body":"原文","payload":payload.to_string()}),&mut fx)?;
+                    assert_eq!(out["recipients"][0],b);
+                    if i==0 {"completed"}else{"failed"}
+                }
+                2=>{
+                    let m=db.one("SELECT * FROM messages WHERE id=?",params![w["message"]])?;
+                    work::report(db,&c,&m,"拒否",true,&mut fx)?;
+                    "failed"
+                }
+                3=>{
+                    dock::change(db,"worker.abandon",&json!({"chat":b,"id":d["id"],"worker":c["id"],"settled":d["settled"]}),&mut fx)?;
+                    "blocked"
+                }
+                _=>{
+                    dock::stop_tree(db,w.s("chat"),&mut fx)?;
+                    "blocked"
+                }
+            })
+        })?;
+        assert_eq!(status(db, &d["item"])?, expected, "{i}");
+        assert_eq!(
+            db.one(
+                "SELECT pane FROM task_origins WHERE item=?",
+                params![d["item"]]
+            )?["pane"],
+            *a
+        );
+    }
+    assert_eq!(status(db, &blocked)?, "ready");
+    Ok(())
+}
+
+#[test]
+fn explicit_run_and_automatic_delegation_require_authority() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let a = &lab.a["chat"];
+    let before = || {
+        db.one("SELECT (SELECT count(*) FROM items) items,(SELECT count(*) FROM dispatches) dispatches,
+        (SELECT count(*) FROM runs) runs,(SELECT count(*) FROM chats) chats,(SELECT count(*) FROM messages) messages",[])
+    };
+    let invalid = |from: &V| -> Result<()> {
+        let prior = before()?;
+        for bad in ["missing", "run_legacy_local"] {
+            assert!(launch(db, json!({"from":from,"run":bad,"spec":"不可"})).is_err());
+        }
+        assert_eq!(prior, before()?);
+        Ok(())
+    };
+    invalid(a)?;
+    let w = worker(db, a)?;
+    invalid(a)?;
+    invalid(&w["chat"])?;
+    let d = assignment(db, &w)?;
+    let other = create_task(db, a, &d["run"])?;
+    db.exec("UPDATE items SET run=NULL WHERE id=?", params![other])?;
+    let prior = before()?;
+    for dry in [true, false] {
+        for from in [a, &lab.b["chat"]] {
+            let p = json!({"from":from,"chat":from,"item":other,"target":lab.c["chat"],"dryRun":dry,"inject":true});
+            assert!(
+                db.tx(true, || runs::change(
+                    db,
+                    "local.dispatch",
+                    &p,
+                    &mut Effects::default()
+                ))
+                .is_err()
+            );
+        }
+    }
+    assert_eq!(before()?, prior);
+    db.exec(
+        "UPDATE bots SET delegate=1 WHERE id=?",
+        params![lab.a["bot"]],
+    )?;
+    db.exec("UPDATE chats SET token='active' WHERE id=?", params![a])?;
+    let c = db.chat(lab.a.s("chat"))?;
+    let mid = db.add(c.s("id"), "owner", "開始", true, &V::Null)?;
+    db.exec("UPDATE messages SET delivery='running' WHERE id=?", [mid])?;
+    assert_eq!(worker_cli::automatic_message(db, &c)?, mid);
+    for (role, purpose) in [("peer", "question"), ("owner", "task")] {
+        db.exec(
+            "UPDATE messages SET role=?,purpose=? WHERE id=?",
+            params![role, purpose, mid],
+        )?;
+        assert!(worker_cli::automatic_message(db, &c).is_err());
+    }
+    db.exec(
+        "UPDATE messages SET role='owner',purpose='' WHERE id=?",
+        [mid],
+    )?;
+    db.exec(
+        "INSERT INTO workspaces(chat,folder,goal,created,space) VALUES(?,?,?,?,?)",
+        params![a, c["cwd"], "引継ぎ", now(), "sample"],
+    )?;
+    assert!(worker_cli::automatic_message(db, &c).is_err());
+    Ok(())
+}
+
+#[test]
+fn retry_counts_are_local_to_the_chain() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let a = &lab.a["chat"];
+    for retry in [true, false] {
+        let previous = worker(db, a)?;
+        let d = assignment(db, &previous)?;
+        let fail = |w: &V| -> Result<()> {
+            db.exec(
+                "UPDATE dispatches SET state='failed',ended=? WHERE id=?",
+                params![now(), w["dispatchId"]],
+            )?;
+            workers::process_failed(db, &db.chat(w.s("chat"))?, "start_failed")?;
+            db.exec(
+                "UPDATE items SET state='planned' WHERE id=?",
+                params![w["taskId"]],
+            )?;
+            Ok(())
+        };
+        fail(&previous)?;
+        assert_eq!(assignment(db, &previous)?["failure_count"], 1);
+        let mut p = json!({"from":a,"task":d["item"],"worktree":"current"});
+        if retry {
+            p["retryOf"] = d["id"].clone();
+        }
+        let next = launch(db, p)?;
+        assert_eq!(
+            assignment(db, &next)?["failure_count"],
+            if retry { 1 } else { 0 }
+        );
+        fail(&next)?;
+        assert_eq!(
+            assignment(db, &next)?["failure_count"],
+            if retry { 2 } else { 1 }
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn setup_failure_and_unknown_launch_preserve_evidence() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    for accepted_first in [false, true] {
+        let mut w = worker(db, &lab.a["chat"])?;
+        let cid = w.s("chat").to_owned();
+        let mid = w.n("message");
+        let accept = || -> Result<()> {
+            db.exec(
+                "UPDATE dispatches SET ready=? WHERE worker=?",
+                params![now(), cid],
+            )?;
+            setup::notify_failure(db, &cid, mid)
+        };
+        if accepted_first {
+            db.tx(true, accept)?;
+        }
+        db.tx(true, || {
+            db.exec(
+                "INSERT INTO workspace_setup(chat,root,script,receipt) VALUES(?,'root','',?)",
+                params![cid, json!({"state":"failed"})],
+            )?;
+            setup::notify_failure(db, &cid, mid)
+        })?;
+        if !accepted_first {
+            w["timeoutMs"] = json!(1);
+            workers::readiness(db, &mut w)?;
+            assert_eq!(w["failedStage"], "setup");
+            db.tx(true, accept)?;
+        }
+        db.tx(true, || setup::notify_failure(db, &cid, mid))?;
+        assert_eq!(db.one("SELECT count(*) AS n FROM messages WHERE source=? AND purpose='status' AND body LIKE '%初期化%'",[&cid])?["n"],1);
+        workers::readiness(db, &mut w)?;
+        assert_eq!(w["state"], "ready");
+    }
+    let mut w = worker(db, &lab.a["chat"])?;
+    db.exec(
+        "UPDATE chats SET token='live' WHERE id=?",
+        params![w["chat"]],
+    )?;
+    db.tx(true, || workers::uncertain_launch(db, w.s("chat"), "old"))?;
+    assert!(!workers::launch_unknown(db, w.s("chat"))?);
+    db.tx(true, || workers::uncertain_launch(db, w.s("chat"), "live"))?;
+    let db = &Store::open(&db.root)?;
+    workers::readiness(db, &mut w)?;
+    assert_eq!(w["state"], "outcome_unknown");
+    assert_eq!(w["failedStage"], "agent_starting");
+    assert_eq!(status(db, &w["taskId"])?, "blocked");
+    Ok(())
+}
+
+#[test]
+fn context_dispatch_release_without_terminal_or_injection() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let a = &lab.a["chat"];
+    let b = &lab.b["chat"];
+    let run = assignment(db, &worker(db, a)?)?["run"].clone();
+    let neighbor = db.add(lab.b.s("chat"), "owner", "別作業", true, &V::Null)?;
+    for inject in [true, false] {
+        for stop in [true, false] {
+            let item = create_task(db, a, &run)?;
+            let out = db.tx(true, || {
+                runs::change(
+                    db,
+                    "local.dispatch",
+                    &json!({"chat":a,"item":item,"target":b,"inject":inject}),
+                    &mut Effects::default(),
+                )
+            })?;
+            let d = &out["dispatch"];
+            assert_eq!(d["origin"].is_number(), inject);
+            db.exec(
+                "INSERT INTO questions(item,origin,prompt,options) VALUES(?,?,'質問','[]')",
+                params![item, b],
+            )?;
+            let change = |chat: &V| {
+                db.tx(true, || {
+                    let p = json!({"chat":chat,"id":d["id"],"settled":d["settled"]});
+                    if stop {
+                        dock::stop_context(db, &p)
+                    } else {
+                        dock::change(db, "worker.abandon", &p, &mut Effects::default())
+                    }
+                })
+            };
+            assert!(change(b).is_err());
+            let result = change(a)?;
+            assert!(result.yes(if stop { "stopped" } else { "abandoned" }));
+            assert_eq!(status(db, &item)?, "blocked");
+            assert!(!db.has(
+                "SELECT 1 FROM questions WHERE item=? AND canceled=0",
+                params![item]
+            )?);
+            assert!(db.has(
+                "SELECT 1 FROM messages WHERE id=? AND delivery='queued'",
+                [neighbor]
+            )?);
+            if !stop {
+                assert!(change(a)?.yes("alreadySettled"));
+            }
+        }
+    }
+    let item = create_task(db, a, &run)?;
+    let out = db.tx(true, || {
+        runs::change(
+            db,
+            "local.dispatch",
+            &json!({"chat":a,"item":item,"target":b}),
+            &mut Effects::default(),
+        )
+    })?;
+    db.exec(
+        "UPDATE dispatches SET state='canceled',ended=? WHERE id=?",
+        params![now(), out["dispatch"]["id"]],
+    )?;
+    db.exec(
+        "UPDATE items SET state='canceled' WHERE id=?",
+        params![item],
+    )?;
+    let next = launch(
+        db,
+        json!({"from":a,"task":item,"retryOf":out["dispatch"]["id"],"worktree":"current"}),
+    )?;
+    assert_eq!(assignment(db, &next)?["retry_of"], out["dispatch"]["id"]);
+    Ok(())
+}
+
+#[test]
+fn gate_expiry_does_not_create_an_owner_reply() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let w = worker(db, &lab.a["chat"])?;
+    let d = assignment(db, &w)?;
+    let gate = || -> Result<i64> {
+        db.exec(
+            "INSERT INTO gates(run,task,body,created,requester) VALUES(?,?,'判断',?,?)",
+            params![d["run"], d["item"], now(), d["id"]],
+        )?;
+        Ok(db.last())
+    };
+    let first = gate()?;
+    let second = gate()?;
+    lab.work(
+        "gate.timeout",
+        json!({"gate":first,"run":d["run"]}),
+        &mut Effects::default(),
+    )?;
+    db.exec(
+        "UPDATE runs SET state='paused' WHERE id=?",
+        params![d["run"]],
+    )?;
+    db.exec(
+        "UPDATE gates SET answer='承認',resolved=? WHERE id=?",
+        params![now(), second],
+    )?;
+    let resume = || {
+        db.tx(true, || {
+            lifecycle::resume(db, d.n("run"), &mut Effects::default())
+        })
+    };
+    resume()?;
+    assert!(!db.has("SELECT 1 FROM messages WHERE purpose='gate'", [])?);
+    db.exec(
+        "UPDATE runs SET state='active' WHERE id=?",
+        params![d["run"]],
+    )?;
+    resume()?;
+    resume()?;
+    let replies = db.rows("SELECT body FROM messages WHERE purpose='gate'", [])?;
+    assert_eq!(replies.len(), 1);
+    assert!(replies[0].s("body").contains("承認"));
+    assert!(db.has(
+        "SELECT 1 FROM gates WHERE id=? AND responded IS NULL",
+        [first]
+    )?);
+    Ok(())
+}
+
+fn queue_close(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<()> {
+    db.tx(true, || {
+        let result = if op == "worker.release" {
+            dock::change(db, op, p, fx)?
+        } else {
+            local::change(db, op, p, fx)?
+        };
+        dock::closing::save(db, op, p, fx, &result)?;
+        Ok(())
+    })
+}
+fn complete_close(
+    db: &Store,
+    op: &str,
+    p: &V,
+    call: impl FnMut(&[&str]) -> Result<V>,
+) -> Result<V> {
+    let mut fx = Effects::default();
+    let mut result = db
+        .tx(true, || dock::closing::restore(db, op, p, &mut fx))?
+        .context("停止記録がありません")?;
+    dock::closing::complete(db, op, p, &mut result, &mut fx, call)?;
+    Ok(result)
+}
+fn fake_terminal(db: &Store, w: &V, handle: &str) -> Result<()> {
+    db.exec(
+        "UPDATE chats SET token=?,address=? WHERE id=?",
+        params![format!("gen-{handle}"), handle, w["chat"]],
+    )?;
+    Ok(())
+}
+fn prepare_close(db: &Store, w: &V, method: &str, key: &str) -> Result<V> {
+    let d = assignment(db, w)?;
+    db.exec("INSERT INTO mutations(request_id,method,params_hash,created,updated) VALUES(?,?,'mock',?,?)",
+        params![key,method,now(),now()])?;
+    let mut p = arguments::owner(
+        db,
+        method,
+        json!({"party":d["parent"],"dispatch":d["id"],"worker":w["chat"],
+        "id":d["id"],"expectedParent":d["parent"],"settled":d["settled"],"requestId":key,
+        "expectedRoot":db.root,"expectedEnvironment":servers::identity(db)?}),
+    )?;
+    p["_mutation"] = json!(key);
+    Ok(p)
+}
+
+#[test]
+fn worker_stop_recovers_each_target_after_commit_or_lost_reply() -> Result<()> {
+    for lose_child in [true, false] {
+        let lab = Lab::new()?;
+        let db = &lab.db;
+        let root = worker(db, &lab.a["chat"])?;
+        let child = worker(db, &root["chat"])?;
+        fake_terminal(db, &root, "parent")?;
+        fake_terminal(db, &child, "child")?;
+        let op = "local.dockStop";
+        let p = prepare_close(db, &root, "orchestration.workerDockStop", "stop-tree")?;
+        queue_close(db, op, &p, &mut Effects::default())?;
+        let db = &Store::open(&db.root)?;
+        assert!(assignment(db, &root)?["ended"].is_null());
+        assert!(assignment(db, &child)?["ended"].is_null());
+        assert!(db.has(
+            "SELECT 1 FROM mutations WHERE request_id='stop-tree' AND receipt IS NULL",
+            []
+        )?);
+        let mut killed = Vec::new();
+        let first = complete_close(db, op, &p, |args| {
+            let handle = args[1];
+            if args[0] == "kill" {
+                killed.push(handle.to_owned());
+                if (handle == "child") == lose_child {
+                    bail!("切断");
+                }
+                return Ok(V::Null);
+            }
+            if killed.iter().any(|h| h == handle) {
+                return Ok(V::Null);
+            }
+            let w = if handle == "child" { &child } else { &root };
+            Ok(
+                json!({"state":"live","labels":{"bots_chat":w["chat"],"bots_run":format!("gen-{handle}")}}),
+            )
+        })?;
+        assert_eq!(killed, vec!["child", "parent"]);
+        assert_eq!(first["children"][0]["stopped"], !lose_child);
+        assert_eq!(first["stopped"], lose_child);
+        let failed = if lose_child { &child } else { &root };
+        let closed = if lose_child { &root } else { &child };
+        assert_eq!(dock::worker_state(&assignment(db, failed)?), "stop_unknown");
+        assert!(assignment(db, failed)?["ended"].is_null());
+        assert!(db.chat(failed.s("chat"))?["address"].is_string());
+        assert!(assignment(db, closed)?["ended"].is_number());
+        assert!(db.chat(closed.s("chat"))?["address"].is_null());
+        assert!(db.has(
+            "SELECT 1 FROM mutations WHERE request_id='stop-tree' AND receipt IS NULL",
+            []
+        )?);
+        let db = &Store::open(&db.root)?;
+        let mut checks = 0;
+        let second = complete_close(db, op, &p, |args| {
+            checks += 1;
+            assert_eq!(args, ["get", if lose_child { "child" } else { "parent" }]);
+            Ok(V::Null)
+        })?;
+        assert_eq!(checks, 1);
+        assert!(second.yes("stopped") && second["children"][0].yes("stopped"));
+        assert!(db.has(
+            "SELECT 1 FROM mutations WHERE request_id='stop-tree' AND receipt IS NOT NULL",
+            []
+        )?);
+        assert!(db.chat(failed.s("chat"))?["address"].is_null());
+        assert!(!dock::closing::pending(db, failed.s("chat"))?);
+    }
+    Ok(())
+}
+
+#[test]
+fn worker_stop_rechecks_launch_identity_and_durable_request() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let w = worker(db, &lab.a["chat"])?;
+    let d = assignment(db, &w)?;
+    db.exec(
+        "UPDATE chats SET token='new' WHERE id=?",
+        params![w["chat"]],
+    )?;
+    let op = "orchestration.workerDockStop";
+    let request = json!({"party":d["parent"],"expectedParent":d["parent"],"dispatch":d["id"],
+        "worker":w["chat"],"id":d["id"],"settled":d["settled"],"requestId":"late-stop",
+        "expectedEnvironment":servers::identity(db)?,"expectedRoot":db.root});
+    let unknown = call_owner(db, op, request.clone())?;
+    assert_eq!(unknown["state"], "stop_unknown");
+    assert_eq!(unknown["stopped"], false);
+    assert!(db.has(
+        "SELECT 1 FROM mutations WHERE request_id='late-stop' AND receipt IS NULL",
+        []
+    )?);
+    assert!(db.ready(&db.chat(w.s("chat"))?).is_err());
+    let mut p = arguments::owner(db, op, request.clone())?;
+    p["_mutation"] = json!("late-stop");
+    db.exec(
+        "UPDATE chats SET address='late',token='changed' WHERE id=?",
+        params![w["chat"]],
+    )?;
+    let wrong = complete_close(db, "local.dockStop", &p, |_| panic!("別世代"))?;
+    assert!(!wrong.yes("stopped"));
+    db.exec(
+        "UPDATE chats SET token='new' WHERE id=?",
+        params![w["chat"]],
+    )?;
+    let wrong = complete_close(db, "local.dockStop", &p, |args| {
+        assert_eq!(args, ["get", "late"]);
+        Ok(json!({"state":"live","labels":{"bots_chat":"other","bots_run":"new"}}))
+    })?;
+    assert!(!wrong.yes("stopped"));
+    let mut killed = false;
+    let stopped = complete_close(db, "local.dockStop", &p, |args| {
+        assert_eq!(args[1], "late");
+        if args[0] == "kill" {
+            killed = true;
+        }
+        if killed {
+            return Ok(V::Null);
+        }
+        Ok(json!({"state":"live","labels":{"bots_chat":w["chat"],"bots_run":"new"}}))
+    })?;
+    assert!(killed && stopped.yes("stopped"));
+    let replay = call_owner(db, op, request)?;
+    assert!(replay.yes("stopped") && replay["mutation"].yes("replayed"));
+    Ok(())
+}
+
+#[test]
+fn worker_release_keeps_lease_and_restarts_countdown() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let w = worker(db, &lab.a["chat"])?;
+    fake_terminal(db, &w, "retained")?;
+    let cid = w.s("chat");
+    db.exec(
+        "UPDATE dispatches SET state='reported',ended=?,kept=1 WHERE worker=?",
+        params![now() - 3 * dock::GRACE_MS, cid],
+    )?;
+    let keep = |value: bool| {
+        db.tx(true, || {
+            dock::change(
+                db,
+                "worker.keep",
+                &json!({"id":w["dispatchId"],"worker":cid,
+        "settled":0,"keep":value}),
+                &mut Effects::default(),
+            )
+        })
+    };
+    keep(false)?;
+    assert!(dock::deadline(db, cid)?.is_none());
+    db.exec("UPDATE messages SET delivery='sent' WHERE chat=?", [cid])?;
+    keep(true)?;
+    let before = now();
+    keep(false)?;
+    let after = now();
+    let due = dock::deadline(db, cid)?.unwrap();
+    assert!((before + dock::GRACE_MS..=after + dock::GRACE_MS).contains(&due));
+    assert!(!dock::expire(db, cid, "gen-retained")?);
+    assert_eq!(dock::deadline(&Store::open(&db.root)?, cid)?, Some(due));
+    keep(true)?;
+    assert!(dock::deadline(db, cid)?.is_none());
+    keep(false)?;
+    let op = "worker.release";
+    let p = prepare_close(db, &w, "orchestration.workerRelease", "release")?;
+    queue_close(db, op, &p, &mut Effects::default())?;
+    assert!(dock::deadline(db, cid)?.is_none());
+    let unknown = complete_close(db, op, &p, |_| bail!("切断"))?;
+    assert_eq!(unknown["state"], "release_unknown");
+    assert_eq!(db.chat(cid)?["address"], "retained");
+    assert_eq!(db.chat(cid)?["token"], "gen-retained");
+    db.exec("UPDATE dispatches SET kept=1 WHERE worker=?", [cid])?;
+    assert!(!complete_close(db, op, &p, |_| panic!("保持中"))?.yes("released"));
+    db.exec("UPDATE dispatches SET kept=0 WHERE worker=?", [cid])?;
+    db.exec("UPDATE messages SET delivery='running' WHERE chat=?", [cid])?;
+    assert!(!complete_close(db, op, &p, |_| panic!("実行中"))?.yes("released"));
+    db.exec("UPDATE messages SET delivery='sent' WHERE chat=?", [cid])?;
+    assert!(complete_close(db, op, &p, |_| Ok(V::Null))?.yes("released"));
+    assert!(db.chat(cid)?["address"].is_null());
+    Ok(())
+}
+
+#[test]
+fn active_worker_is_visible_beyond_global_snapshot_limit() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let w = worker(db, &lab.a["chat"])?;
+    let other = worker(db, &lab.b["chat"])?;
+    db.exec(
+        "UPDATE dispatches SET ended=?,state='reported',release_at=? WHERE worker=?",
+        params![now(), now() + dock::GRACE_MS, w["chat"]],
+    )?;
+    db.exec(
+        "WITH RECURSIVE nums(i) AS(VALUES(1) UNION ALL SELECT i+1 FROM nums WHERE i<205)
+        INSERT INTO dispatches(item,worker,parent,state,created,ended)
+        SELECT ?1,?2,?3,'reported',?4,?4 FROM nums",
+        params![other["taskId"], other["chat"], lab.b["chat"], now()],
+    )?;
+    let snap = db.call("snapshot", &json!({"chat":w["chat"]}))?;
+    assert!(
+        snap["dispatches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["id"] == w["dispatchId"] && d["release_at"].is_number())
+    );
+    let book = dock::snapshot(db, &json!({"chat":lab.b["chat"],"all":true}))?;
+    assert_eq!(book["dispatches"].as_array().unwrap().len(), 50);
+    let next = dock::snapshot(
+        db,
+        &json!({"chat":lab.b["chat"],"all":true,"before":book["next"]}),
+    )?;
+    assert!(next["dispatches"][0].n("id") < book.n("next"));
+    Ok(())
+}
+
+#[test]
+fn public_run_views_and_replays_hide_private_bindings() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let a = &lab.a["chat"];
+    let create = json!({"from":a,"objective":"公開列","requestId":"columns"});
+    let initial = call_owner(db, "orchestration.runCreate", create.clone())?;
+    let run = &initial["run"]["id"];
+    db.exec("UPDATE mutations SET receipt=json_set(receipt,'$.run.coordinator_pane_key','hidden','$.run.coordinator_orca_session_id','hidden') WHERE request_id='columns'",[])?;
+    for (method, data) in [
+        ("runCreate", create),
+        ("requestShow", json!({"from":a,"request":"columns"})),
+        ("runShow", json!({"id":run})),
+        ("runList", json!({"from":a})),
+        ("runCurrent", json!({"from":a})),
+        ("runUse", json!({"from":a,"id":run})),
+    ] {
+        let view = call_owner(db, &format!("orchestration.{method}"), data)?;
+        for name in ["coordinator_pane_key", "coordinator_orca_session_id"] {
+            assert!(!view.to_string().contains(name), "{method} {name}");
+        }
+        assert!(
+            view.to_string().contains("consumer_generation"),
+            "{method} {view}"
+        );
+    }
+    Ok(())
+}
+
+fn running_worker(db: &Store, from: &V) -> Result<V> {
+    let w = worker(db, from)?;
+    fake_terminal(db, &w, "pane")?;
+    db.exec(
+        "UPDATE dispatches SET ready=? WHERE id=?",
+        params![now(), w["dispatchId"]],
+    )?;
+    db.exec(
+        "UPDATE messages SET delivery='running' WHERE id=?",
+        params![w["message"]],
+    )?;
+    Ok(w)
+}
+
+#[test]
+fn stopping_worker_fences_turn_and_exit_failures() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let w = running_worker(db, &lab.a["chat"])?;
+    let d = assignment(db, &w)?;
+    let c = db.chat(w.s("chat"))?;
+    let m = db.one("SELECT * FROM messages WHERE id=?", params![w["message"]])?;
+    let op = "local.dockStop";
+    let p = prepare_close(db, &w, "orchestration.workerDockStop", "active-stop")?;
+    let mut fx = Effects::default();
+    queue_close(db, op, &p, &mut fx)?;
+    assert_eq!(status(db, &d["item"])?, "blocked");
+    let abandon = |db: &Store| {
+        db.tx(true, || {
+            dock::change(db, "worker.abandon", &p, &mut Effects::default())
+        })
+    };
+    assert!(abandon(db).is_err());
+    drop(fx);
+    let db = &Store::open(&db.root)?;
+    let mut effects = Effects::default();
+    db.tx(true, || {
+        turns::fail_delivery(db, &c, &m, "running", "停止中の通知", &mut effects)?;
+        work::report(db, &c, &m, "通常出力", false, &mut effects)?;
+        assert_eq!(
+            runtime::interrupted(
+                db,
+                &c,
+                Some(&json!({"state":"finished","reason":"killed"})),
+                &mut effects
+            )?,
+            0
+        );
+        workers::process_failed(db, &c, "start_failed")
+    })?;
+    assert!(effects.wake.is_empty());
+    assert!(db.has(
+        "SELECT 1 FROM messages WHERE id=? AND delivery='running'",
+        params![w["message"]]
+    )?);
+    assert!(!db.has(
+        "SELECT 1 FROM messages WHERE source=? AND role='failure'",
+        params![c["id"]]
+    )?);
+    let live = assignment(db, &w)?;
+    assert_eq!(live["settled"], d["settled"]);
+    assert!(live["ended"].is_null());
+    assert_eq!(live["failure_count"], 0);
+    assert_eq!(db.chat(w.s("chat"))?["address"], c["address"]);
+    let out = complete_close(db, op, &p, |args| {
+        assert_eq!(args, ["get", "pane"]);
+        Ok(V::Null)
+    })?;
+    assert!(out.yes("stopped"));
+    assert_eq!(assignment(db, &w)?["state"], "stopped");
+    Ok(())
+}
+
+#[test]
+fn stranded_stop_revokes_approval_and_permits_only_abandon() -> Result<()> {
+    for lost_reply in [true, false] {
+        let lab = Lab::new()?;
+        let db = &lab.db;
+        let w = running_worker(db, &lab.a["chat"])?;
+        let d = assignment(db, &w)?;
+        let p = prepare_close(db, &w, "orchestration.workerDockStop", "abandon-stop")?;
+        let op = "local.dockStop";
+        db.exec(
+            "INSERT INTO approvals(id,chat,message,description,created) VALUES('held',?,?,?,?)",
+            params![w["chat"], w["message"], "承認", now()],
+        )?;
+        db.exec(
+            "INSERT INTO questions(item,origin,prompt,options) VALUES(?,?,'質問','[]')",
+            params![d["item"], w["chat"]],
+        )?;
+        db.exec("INSERT INTO gates(run,task,body,created,requester,answer) VALUES(?,?,'判断',?,?,'回答')",
+            params![d["run"],d["item"],now(),d["id"]])?;
+        queue_close(db, op, &p, &mut Effects::default())?;
+        if lost_reply {
+            assert!(!complete_close(db, op, &p, |_| bail!("接続が切れました"))?.yes("stopped"));
+        }
+        let db = &Store::open(&db.root)?;
+        let cid = w.s("chat");
+        assert!(db.has(
+            "SELECT 1 FROM approvals WHERE id='held' AND state='expired'",
+            []
+        )?);
+        assert!(
+            db.test_approval(&json!({"id":"held","allow":true}))
+                .is_err()
+        );
+        assert!(db.has(
+            "SELECT 1 FROM questions WHERE origin=? AND canceled=1",
+            [cid]
+        )?);
+        assert_eq!(status(db, &d["item"])?, "blocked");
+        db.tx(true, || {
+            lifecycle::resume(db, d.n("run"), &mut Effects::default())
+        })?;
+        assert!(!db.has("SELECT 1 FROM gates WHERE responded IS NOT NULL", [])?);
+        for method in ["stop", "chat.close"] {
+            assert!(db.call(method, &json!({"chat":cid})).is_err());
+        }
+        assert_eq!(db.chat(cid)?["address"], "pane");
+        let ab = call_owner(
+            db,
+            "orchestration.workerAbandon",
+            json!({"dispatch":d["id"],"from":d["parent"]}),
+        )?;
+        assert!(ab.yes("abandoned"));
+        let row = assignment(db, &w)?;
+        assert_eq!(row["state"], "abandoned");
+        assert!(!dock::closing::pending(db, cid)?);
+        if lost_reply {
+            assert!(row.s("start_facts").contains("接続が切れました"));
+        }
+        assert_eq!(db.chat(cid)?["kind"], "chat");
+        assert!(!complete_close(db, op, &p, |_| panic!("放棄後の端末照会"))?.yes("stopped"));
+        assert_eq!(db.chat(cid)?["address"], "pane");
+    }
+    Ok(())
+}
+
+#[test]
+fn generic_worker_controls_respect_owner_holds_and_scope() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let root = worker(db, &lab.a["chat"])?;
+    let child = worker(db, &root["chat"])?;
+    let keep = |w: &V, keep: bool| {
+        db.tx(true, || {
+            dock::change(
+                db,
+                "worker.keep",
+                &json!({"id":w["dispatchId"],"worker":w["chat"],"keep":keep,"settled":0}),
+                &mut Effects::default(),
+            )
+        })
+    };
+    keep(&child, true)?;
+    keep(&root, true)?;
+    assert!(
+        call_local(
+            db,
+            "stop",
+            json!({"chat":lab.b["chat"]}),
+            Some("agent.token")
+        )
+        .is_err()
+    );
+    let base = json!({"chat":root["chat"]});
+    assert!(db.call("stop", &base).is_err());
+    assert!(
+        db.call("chat.close", &json!({"chat":child["chat"]}))
+            .is_err()
+    );
+    assert_eq!(status(db, &root["taskId"])?, "dispatched");
+    keep(&root, false)?;
+    for (field, value) in [
+        ("expectedEnvironment", json!("another")),
+        ("expectedRoot", json!("/other")),
+        ("expectedParent", lab.b["chat"].clone()),
+        ("settled", json!(99)),
+    ] {
+        let mut p = base.clone();
+        p[field] = value;
+        assert!(db.call("stop", &p).is_err());
+    }
+    let out = db.call("stop", &base)?;
+    assert!(out.yes("stopped"));
+    assert_eq!(out["children"][0]["state"], "terminal_kept_open");
+    assert_eq!(assignment(db, &root)?["state"], "stopped");
+    assert!(assignment(db, &child)?["ended"].is_null());
+    assert_eq!(status(db, &child["taskId"])?, "dispatched");
+    Ok(())
+}
+
+#[test]
+fn worker_proposal_rechecks_the_original_message_before_automatic_start() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let a = &lab.a["chat"];
+    db.exec(
+        "UPDATE bots SET delegate=1 WHERE id=?",
+        params![lab.a["bot"]],
+    )?;
+    for purpose in ["task", ""] {
+        let mut actor = db.chat(lab.a.s("chat"))?;
+        let mid = db.add(
+            actor.s("id"),
+            "owner",
+            "調査",
+            true,
+            &json!({"purpose":purpose}),
+        )?;
+        db.exec("UPDATE messages SET delivery='running' WHERE id=?", [mid])?;
+        actor["origin"] = json!(mid);
+        actor["author"] = json!("owner");
+        let mut fx = Effects::default();
+        let item = lab.work("item.add", json!({"chat":a,"title":"自分の作業"}), &mut fx)?;
+        let p = json!({"item":item["item"],"title":"担当","body":"確認","worktree":"current"});
+        let proposed = db.tx(true, || {
+            work::change(db, "worker.start", &p, Some(&actor), &mut fx)
+        })?;
+        assert_eq!(proposed["auto"], purpose.is_empty());
+        assert_eq!(fx.launch.is_empty(), !purpose.is_empty());
+        db.exec(
+            "UPDATE messages SET delivery='sent',purpose='task' WHERE id=?",
+            [mid],
+        )?;
+        let rid = &proposed["request"];
+        assert!(
+            lab.work("worker.start", json!({"request":rid,"auto":true}), &mut fx)
+                .is_err()
+        );
+        assert!(db.has(
+            "SELECT 1 FROM requests WHERE id=? AND state='open'",
+            params![rid]
+        )?);
+        let accepted = lab.work("worker.start", json!({"request":rid}), &mut fx)?;
+        assert_eq!(assignment(db, &accepted)?["parent"], *a);
+    }
+    Ok(())
+}
+
+fn finish_report(db: &Store, w: &V, outcome: &str) -> Result<V> {
+    let d = assignment(db, w)?;
+    let payload = json!({"taskId":d.n("item").to_string(),"dispatchId":d.n("id").to_string(),"outcome":outcome});
+    let p = json!({"manual":true,"subject":"結果","body":"原文","payload":payload.to_string()});
+    db.tx(true, || {
+        lifecycle::record(
+            db,
+            &db.chat(w.s("chat"))?,
+            &d,
+            "worker_done",
+            &p,
+            &mut Effects::default(),
+        )
+    })
+}
+
+#[test]
+fn current_coordinator_retries_prior_and_context_dispatches() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let a = &lab.a["chat"];
+    let b = json!(db.new_chat(&db.bot(lab.a.s("bot"))?, "引継ぎ", "chat", &json!({}))?);
+    let w = worker(db, a)?;
+    let d = assignment(db, &w)?;
+    db.exec(
+        "UPDATE dispatches SET failure_count=1 WHERE id=?",
+        params![d["id"]],
+    )?;
+    finish_report(db, &w, "failed")?;
+    call_owner(db, "orchestration.runUse", json!({"id":d["run"],"from":b}))?;
+    let retry = |from: &V, item: &V, dispatch: &V| {
+        launch(
+            db,
+            json!({"from":from,"task":item,"retryOf":dispatch,"worktree":"current"}),
+        )
+    };
+    assert!(retry(a, &d["item"], &d["id"]).is_err());
+    let next = retry(&b, &d["item"], &d["id"])?;
+    assert_eq!(assignment(db, &w)?["parent"], *a);
+    let second = assignment(db, &next)?;
+    assert_eq!(second["parent"], b);
+    assert_eq!(second["retry_of"], d["id"]);
+    assert_eq!(second["failure_count"], 1);
+    assert!(retry(&b, &d["item"], &d["id"]).is_err());
+    for op in ["orchestration.workerAbandon", "orchestration.workerStop"] {
+        let item = create_task(db, &b, &d["run"])?;
+        let context = call_owner(
+            db,
+            "orchestration.dispatch",
+            json!({"from":b,"task":item,"to":lab.c["chat"],"run":d["run"]}),
+        )?;
+        let did = &context["dispatch"]["id"];
+        call_owner(db, op, json!({"from":b,"dispatch":did}))?;
+        assert_eq!(status(db, &item)?, "blocked");
+        let next = retry(&b, &item, did)?;
+        assert_eq!(
+            assignment(db, &next)?.n("retry_of").to_string(),
+            did.as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| did.to_string())
+        );
+        assert!(retry(&b, &item, did).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn report_before_late_acceptance_settles_only_its_unconfirmed_task() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let from = &lab.a["chat"];
+    for outcome in ["succeeded", "failed", "held"] {
+        let w = worker(db, from)?;
+        let d = assignment(db, &w)?;
+        let target = create_task(db, from, &d["run"])?;
+        db.exec(
+            "INSERT INTO deps(item,requires) VALUES(?,?)",
+            params![target, d["item"]],
+        )?;
+        db.exec(
+            "UPDATE items SET task_phase='pending' WHERE id=?",
+            params![target],
+        )?;
+        db.exec(
+            "UPDATE dispatches SET start_issue='unconfirmed' WHERE id=?",
+            params![d["id"]],
+        )?;
+        workers::mark_unconfirmed(db, d.n("id"))?;
+        assert_eq!(status(db, &d["item"])?, "blocked");
+        if outcome == "held" {
+            db.exec(
+                "UPDATE items SET reason='本人が保留' WHERE id=?",
+                params![d["item"]],
+            )?;
+            assert!(finish_report(db, &w, "succeeded").is_err());
+            assert!(assignment(db, &w)?["ended"].is_null());
+            assert!(!db.has(
+                "SELECT 1 FROM messages WHERE mail_dispatch=? AND mail_type='worker_done'",
+                params![d["id"]]
+            )?);
+            continue;
+        }
+        let answer = finish_report(db, &w, outcome)?;
+        assert!(answer.yes("settled"));
+        assert!(!db.tx(true,||workers::accept(db,&db.chat(w.s("chat"))?,w.n("message")))?);
+        assert!(assignment(db,&w)?["ready"].is_number());
+        assert_eq!(
+            answer["message"],
+            finish_report(db, &w, outcome)?["message"]
+        );
+        assert_eq!(
+            status(db, &d["item"])?,
+            if outcome == "failed" {
+                "failed"
+            } else {
+                "completed"
+            }
+        );
+        assert_eq!(
+            status(db, &target)?,
+            if outcome == "failed" {
+                "pending"
+            } else {
+                "ready"
+            }
+        );
+        assert_eq!(
+            assignment(db, &w)?["state"],
+            if outcome == "failed" {
+                "failed"
+            } else {
+                "reported"
+            }
+        );
+        assert!(assignment(db, &w)?["start_issue"].is_null());
+    }
+    Ok(())
+}
+
+#[test]
+fn settled_direct_chat_keeps_the_original_receipt() -> Result<()> {
+    for outcome in ["failed", "succeeded"] {
+        let lab = Lab::new()?;
+        let db = &lab.db;
+        let from = &lab.a["chat"];
+        let w = running_worker(db, from)?;
+        let cid = w.s("chat");
+        let d = assignment(db, &w)?;
+        let target = create_task(db, from, &d["run"])?;
+        db.exec(
+            "INSERT INTO deps(item,requires) VALUES(?,?)",
+            params![target, d["item"]],
+        )?;
+        db.exec(
+            "UPDATE items SET task_phase='pending' WHERE id=?",
+            params![target],
+        )?;
+        let receipt = finish_report(db, &w, outcome)?;
+        db.exec(
+            "UPDATE messages SET delivery='sent' WHERE id=?",
+            params![w["message"]],
+        )?;
+        let mut fx = Effects::default();
+        let key = assignment(db, &w)?;
+        let p = json!({"chat":from,"worker":cid,"id":d["id"],"settled":key["settled"],"ack":true,"keep":true});
+        dock::change(db, "worker.keep", &p, &mut fx)?;
+        dock::change(db, "worker.ack", &p, &mut fx)?;
+        let read = |db: &Store| {
+            call_owner(
+                db,
+                "orchestration.workerDockResult",
+                json!({"party":from,"dispatch":d["id"]}),
+            )
+        };
+        let before = read(db)?;
+        assert_eq!(before["body"], "原文");
+        assert_eq!(before["outcome"], outcome);
+        assert!(before.yes("acknowledged"));
+        let follow = db.tx(true, || {
+            rooms::change(
+                db,
+                "chat.send",
+                &json!({"chat":cid,"body":"別の発言"}),
+                &mut fx,
+            )
+        })?;
+        let (c, _, m) = turns::claim(db, None, cid, "gen-pane", &mut false, &mut None)?
+            .context("追記が届きません")?;
+        assert_eq!(m["id"], follow["message"]);
+        assert_eq!(read(db)?, before);
+        if outcome == "failed" {
+            db.tx(true, || {
+                turns::fail_delivery(db, &c, &m, "running", "後続の失敗", &mut fx)
+            })?;
+        } else {
+            db.exec(
+                "UPDATE messages SET delivery='sent' WHERE id=?",
+                params![m["id"]],
+            )?;
+            db.tx(true, || {
+                work::report(db, &c, &m, "後続の応答", false, &mut fx)
+            })?;
+        }
+        let reopened = Store::open(&db.root)?;
+        let db = &reopened;
+        assert_eq!(read(db)?, before);
+        assert_eq!(
+            status(db, &target)?,
+            if outcome == "failed" {
+                "pending"
+            } else {
+                "ready"
+            }
+        );
+        assert_eq!(
+            status(db, &d["item"])?,
+            if outcome == "failed" {
+                "failed"
+            } else {
+                "completed"
+            }
+        );
+        assert!(workers::rest::deadline(db, cid)?.is_none());
+        let dup = finish_report(db, &w, outcome)?;
+        assert!(dup.yes("duplicate"));
+        assert_eq!(dup["message"], receipt["message"]);
+        assert!(
+            finish_report(
+                db,
+                &w,
+                if outcome == "failed" {
+                    "succeeded"
+                } else {
+                    "failed"
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(read(db)?, before);
+    }
+    Ok(())
+}
+
+#[test]
+fn coordinator_retries_a_helpers_dedicated_task_after_parent_exit() -> Result<()> {
+    for transferred in [false, true] {
+        let lab = Lab::new()?;
+        let db = &lab.db;
+        let a = &lab.a["chat"];
+        let b = json!(db.new_chat(&db.bot(lab.a.s("bot"))?, "引継ぎ", "chat", &json!({}))?);
+        let p = worker(db, a)?;
+        let parent = assignment(db, &p)?;
+        let h = worker(db, &p["chat"])?;
+        let helper = assignment(db, &h)?;
+        assert_ne!(parent["item"], helper["item"]);
+        assert_eq!(helper.n("depth"), 2);
+        db.exec(
+            "UPDATE dispatches SET failure_count=1 WHERE id=?",
+            params![helper["id"]],
+        )?;
+        assert_eq!(finish_report(db, &h, "failed")?["recipients"][0], p["chat"]);
+        let prior = assignment(db, &h)?;
+        let retry = |from: &V, run: &V| {
+            launch(
+                db,
+                json!({"from":from,"run":run,"task":helper["item"],"retryOf":helper["id"],"worktree":"current"}),
+            )
+        };
+        let sibling = worker(db, a)?;
+        assert!(retry(&sibling["chat"], &helper["run"]).is_err());
+        finish_report(db, &sibling, "succeeded")?;
+        let owner = if transferred {
+            call_owner(
+                db,
+                "orchestration.workerAbandon",
+                json!({"from":a,"dispatch":parent["id"]}),
+            )?;
+            call_owner(
+                db,
+                "orchestration.runUse",
+                json!({"from":b,"id":helper["run"]}),
+            )?;
+            assert!(retry(a, &helper["run"]).is_err());
+            &b
+        } else {
+            finish_report(db, &p, "succeeded")?;
+            a
+        };
+        assert!(retry(&p["chat"], &helper["run"]).is_err());
+        assert!(retry(owner, &json!(helper.n("run") + 1)).is_err());
+        let next = retry(owner, &helper["run"])?;
+        assert!(retry(owner, &helper["run"]).is_err());
+        let reopened = Store::open(&db.root)?;
+        assert_eq!(assignment(&reopened, &h)?, prior);
+        let now = assignment(&reopened, &next)?;
+        assert_eq!(now["retry_of"], helper["id"]);
+        assert_eq!(now["failure_count"], 1);
+        assert_eq!(now["parent"], *owner);
+        assert_eq!(now["depth"], 1);
+        assert_eq!(
+            finish_report(&reopened, &next, "failed")?["recipients"][0],
+            *owner
+        );
+        assert!(retry(owner, &helper["run"]).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn stop_cancels_the_pending_no_report_notice() -> Result<()> {
+    for case in ["normal", "kept", "unknown", "interrupted"] {
+        let lab = Lab::new()?;
+        let db = &lab.db;
+        let w = running_worker(db, &lab.a["chat"])?;
+        let d = assignment(db, &w)?;
+        let cid = w.s("chat");
+        let c = db.chat(cid)?;
+        db.exec(
+            "UPDATE messages SET delivery='sent' WHERE id=?",
+            params![w["message"]],
+        )?;
+        let m = db.one("SELECT * FROM messages WHERE id=?", params![w["message"]])?;
+        db.add(
+            cid,
+            "agent",
+            "最後の出力",
+            false,
+            &json!({"reply_to":m["id"]}),
+        )?;
+        db.tx(true, || {
+            work::report(db, &c, &m, "最後の出力", false, &mut Effects::default())
+        })?;
+        let due = workers::rest::deadline(db, cid)?.unwrap();
+        let op = "local.dockStop";
+        let p = prepare_close(db, &w, "orchestration.workerDockStop", "stop-before-notice")?;
+        let notify = matches!(case, "normal" | "kept");
+        if case == "kept" {
+            dock::change(
+                db,
+                "worker.keep",
+                &json!({"worker":cid,"id":d["id"],"settled":d["settled"],"keep":true}),
+                &mut Effects::default(),
+            )?;
+            assert!(queue_close(db, op, &p, &mut Effects::default()).is_err());
+            assert_eq!(workers::rest::deadline(db, cid)?, Some(due));
+        } else if !notify {
+            queue_close(db, op, &p, &mut Effects::default())?;
+            assert!(!db.has(
+                "SELECT 1 FROM worker_rest WHERE dispatch=?",
+                params![d["id"]]
+            )?);
+            if case == "unknown" {
+                assert!(!complete_close(db, op, &p, |_| bail!("切断"))?.yes("stopped"));
+            }
+            // An older process left a due marker with the stop already recorded.
+            db.exec(
+                "INSERT INTO worker_rest(dispatch,message,due) VALUES(?,?,?)",
+                params![d["id"], m["id"], due],
+            )?;
+            assert!(workers::rest::deadline(db, cid)?.is_none());
+        }
+        let mut fx = Effects::default();
+        if case != "interrupted" {
+            db.tx(true, || workers::rest::due(db, Some(cid), due, &mut fx))?;
+        }
+        let db = &Store::open(&db.root)?;
+        db.tx(true, || workers::rest::due(db, None, due + 5000, &mut fx))?;
+        if !notify {
+            assert!(!complete_close(db, op, &p, |_| bail!("切断"))?.yes("stopped"));
+            db.tx(true, || {
+                workers::rest::due(db, Some(cid), due + 10000, &mut fx)
+            })?;
+        }
+        assert_eq!(
+            db.rows(
+                "SELECT id FROM messages WHERE purpose='worker_stopped' AND mail_dispatch=?",
+                params![d["id"]]
+            )?
+            .len(),
+            usize::from(notify),
+            "{case}"
+        );
+        assert_eq!(fx.wake.len(), usize::from(notify), "{case}");
+        if notify {
+            assert_eq!(fx.wake[0], lab.a.s("chat"));
+        }
+    }
+    Ok(())
+}
+
+fn propose_helper(db: &Store, w: &V) -> Result<V> {
+    let mut actor = db.chat(w.s("chat"))?;
+    actor["author"] = json!("owner");
+    actor["origin"] = w["message"].clone();
+    let p =
+        json!({"item":actor["item"],"title":"追加調査","body":"確認して報告","worktree":"current"});
+    let out = db.tx(true, || {
+        work::change(
+            db,
+            "worker.start",
+            &p,
+            Some(&actor),
+            &mut Effects::default(),
+        )
+    })?;
+    assert_eq!(out["auto"], false);
+    Ok(out["request"].clone())
+}
+
+#[test]
+fn abandon_revokes_only_the_departing_workers_proposal() -> Result<()> {
+    for mode in ["direct", "unknown"] {
+        let lab = Lab::new()?;
+        let db = &lab.db;
+        let a = &lab.a["chat"];
+        let p = running_worker(db, a)?;
+        let d = assignment(db, &p)?;
+        let req = propose_helper(db, &p)?;
+        db.exec(
+            "UPDATE messages SET delivery='sent' WHERE id=?",
+            params![p["message"]],
+        )?;
+        let m = db.one("SELECT * FROM messages WHERE id=?", params![p["message"]])?;
+        db.tx(true, || {
+            work::report(
+                db,
+                &db.chat(p.s("chat"))?,
+                &m,
+                "提案を確認してください",
+                false,
+                &mut Effects::default(),
+            )
+        })?;
+        assert_eq!(assignment(db, &p)?["state"], "waiting");
+        if mode == "unknown" {
+            let ticket = prepare_close(db, &p, "orchestration.workerDockStop", "abandon-request")?;
+            let op = "local.dockStop";
+            queue_close(db, op, &ticket, &mut Effects::default())?;
+            assert!(!complete_close(db, op, &ticket, |_| bail!("切断"))?.yes("stopped"));
+        }
+        call_owner(
+            db,
+            "orchestration.workerAbandon",
+            json!({"from":a,"dispatch":d["id"]}),
+        )?;
+        let db = &Store::open(&db.root)?;
+        assert!(db.has(
+            "SELECT 1 FROM requests WHERE id=? AND state='declined'",
+            params![req]
+        )?);
+        assert!(
+            db.tx(true, || work::change(
+                db,
+                "worker.start",
+                &json!({"request":req}),
+                None,
+                &mut Effects::default()
+            ))
+            .is_err()
+        );
+        assert_eq!(db.chat(p.s("chat"))?["address"], "pane");
+        assert_eq!(status(db, &d["item"])?, "blocked");
+        let next = launch(
+            db,
+            json!({"from":a,"task":d["item"],"retryOf":d["id"],"worktree":"current"}),
+        )?;
+        let outcome = if mode == "direct" {
+            "succeeded"
+        } else {
+            "failed"
+        };
+        assert_eq!(finish_report(db, &next, outcome)?["recipients"][0], *a);
+        assert_eq!(
+            status(db, &d["item"])?,
+            if mode == "direct" {
+                "completed"
+            } else {
+                "failed"
+            }
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn shared_helper_abandon_preserves_parent_decisions_and_scope() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let a = &lab.a["chat"];
+    let p = running_worker(db, a)?;
+    let parent = assignment(db, &p)?;
+    let accepted = propose_helper(db, &p)?;
+    let h = lab.work(
+        "worker.start",
+        json!({"request":accepted}),
+        &mut Effects::default(),
+    )?;
+    let helper = assignment(db, &h)?;
+    assert_eq!(helper["item"], parent["item"]);
+    let untouched = propose_helper(db, &p)?;
+    db.exec(
+        "UPDATE messages SET delivery='running' WHERE id=?",
+        params![h["message"]],
+    )?;
+    let expired = propose_helper(db, &h)?;
+    call_owner(
+        db,
+        "orchestration.workerAbandon",
+        json!({"from":p["chat"],"dispatch":helper["id"]}),
+    )?;
+    let db = &Store::open(&db.root)?;
+    for (id, state) in [
+        (&accepted, "accepted"),
+        (&untouched, "open"),
+        (&expired, "declined"),
+    ] {
+        assert!(db.has(
+            "SELECT 1 FROM requests WHERE id=? AND state=?",
+            params![id, state]
+        )?);
+    }
+    assert_eq!(status(db, &parent["item"])?, "dispatched");
+    assert_eq!(assignment(db, &p)?, parent);
+    let retry = || {
+        launch(
+            db,
+            json!({"from":a,"task":helper["item"],"retryOf":helper["id"],"worktree":"current"}),
+        )
+    };
+    assert!(retry().is_err());
+    assert!(finish_report(db, &p, "succeeded").is_err());
+    call_owner(
+        db,
+        "orchestration.workerAbandon",
+        json!({"from":a,"dispatch":parent["id"]}),
+    )?;
+    assert_eq!(status(db, &parent["item"])?, "blocked");
+    assert!(retry().is_err());
+    Ok(())
+}
+
+fn retained_worker(db: &Store, lead: &V) -> Result<V> {
+    let w = running_worker(db, lead)?;
+    finish_report(db, &w, "failed")?;
+    db.exec(
+        "UPDATE messages SET delivery='sent' WHERE id=?",
+        params![w["message"]],
+    )?;
+    let d = assignment(db, &w)?;
+    dock::change(
+        db,
+        "worker.ack",
+        &json!({"id":d["id"],"worker":d["worker"],"settled":d["settled"],"ack":true}),
+        &mut Effects::default(),
+    )?;
+    Ok(w)
+}
+fn follow_up(db: &Store, w: &V) -> Result<Option<(V, V, V)>> {
+    db.tx(true, || {
+        rooms::change(
+            db,
+            "chat.send",
+            &json!({"chat":w["chat"],"body":"報告後の確認"}),
+            &mut Effects::default(),
+        )
+    })?;
+    turns::claim(db, None, w.s("chat"), "gen-pane", &mut false, &mut None)
+}
+
+#[test]
+fn former_worker_cannot_change_an_active_retry() -> Result<()> {
+    for retry_first in [false, true] {
+        let lab = Lab::new()?;
+        let db = &lab.db;
+        let lead = &lab.a["chat"];
+        let w = retained_worker(db, lead)?;
+        let d = assignment(db, &w)?;
+        let item = &d["item"];
+        let retry = || {
+            launch(
+                db,
+                json!({"from":lead,"task":item,"worktree":"current","retryOf":d["id"]}),
+            )
+        };
+        let next;
+        if retry_first {
+            next = retry()?;
+            assert!(follow_up(db, &w)?.is_none());
+        } else {
+            let (mut c, _, m) = follow_up(db, &w)?.context("追記がありません")?;
+            next = retry()?;
+            c["origin"] = m["id"].clone();
+            c["author"] = m["role"].clone();
+            let read = || db.one("SELECT * FROM items WHERE id=?", params![item]);
+            let before = read()?;
+            assert_eq!(before["state"], "working");
+            for (op, mut args) in [
+                ("item.ask", json!({"questions":[{"prompt":"確認しますか"}]})),
+                ("item.set", json!({"state":"waiting","reason":"応答を待つ"})),
+                (
+                    "item.link",
+                    json!({"name":"添付","target":"https://example.org/document"}),
+                ),
+                ("item.comment", json!({"body":"追記を記録"})),
+                (
+                    "worker.start",
+                    json!({"title":"補助","body":"確認","worktree":"current"}),
+                ),
+            ] {
+                args["item"] = item.clone();
+                let err = db
+                    .tx(true, || {
+                        work::change(db, op, &args, Some(&c), &mut Effects::default())
+                    })
+                    .unwrap_err();
+                assert!(err.to_string().contains("委任は終了"), "{op} {err}");
+            }
+            let mail =
+                json!({"chat":w["chat"],"item":item,"body":"旧担当からの追記","manual":true});
+            assert!(
+                db.tx(true, || mail::change(
+                    db,
+                    "local.mail",
+                    &mail,
+                    &mut Effects::default()
+                ))
+                .is_err()
+            );
+            assert_eq!(read()?, before);
+            assert!(!db.has("SELECT 1 FROM questions WHERE item=?1 UNION ALL SELECT 1 FROM requests WHERE item=?1 UNION ALL SELECT 1 FROM links WHERE item=?1",params![item])?);
+            db.exec(
+                "UPDATE messages SET delivery='sent' WHERE id=?",
+                params![m["id"]],
+            )?;
+            db.tx(true, || {
+                work::report(db, &c, &m, "通常の返答", false, &mut Effects::default())
+            })?;
+            assert_eq!(read()?, before);
+        }
+        let db = &Store::open(&db.root)?;
+        assert_eq!(
+            finish_report(db, &next, "succeeded")?["recipients"][0],
+            *lead
+        );
+        assert_eq!(status(db, item)?, "completed");
+        let prior = call_owner(
+            db,
+            "orchestration.workerDockResult",
+            json!({"party":lead,"dispatch":d["id"]}),
+        )?;
+        assert_eq!(prior["body"], "原文");
+        assert_eq!(prior["outcome"], "failed");
+        assert!(prior.yes("acknowledged"));
+        assert_eq!(assignment(db, &w)?["report_data"], d["report_data"]);
+    }
+    Ok(())
+}
+
+#[test]
+fn live_parent_and_helper_can_write_only_during_their_own_turns() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let p = running_worker(db, &lab.a["chat"])?;
+    let req = propose_helper(db, &p)?;
+    let h = lab.work(
+        "worker.start",
+        json!({"request":req}),
+        &mut Effects::default(),
+    )?;
+    fake_terminal(db, &h, "helper")?;
+    db.exec(
+        "UPDATE messages SET delivery='running' WHERE id=?",
+        params![h["message"]],
+    )?;
+    for (w, other) in [(&p, &h), (&h, &p)] {
+        let mut actor = db.chat(w.s("chat"))?;
+        actor["origin"] = w["message"].clone();
+        let post = |c: &V| {
+            db.tx(true, || {
+                work::change(
+                    db,
+                    "item.comment",
+                    &json!({"item":p["taskId"],"body":"担当からのコメント"}),
+                    Some(c),
+                    &mut Effects::default(),
+                )
+            })
+        };
+        post(&actor)?;
+        let mut stale = actor.clone();
+        stale["token"] = json!("different");
+        assert!(post(&stale).is_err());
+        stale = actor.clone();
+        stale["origin"] = other["message"].clone();
+        assert!(post(&stale).is_err());
+        db.exec(
+            "UPDATE messages SET delivery='sent' WHERE id=?",
+            params![w["message"]],
+        )?;
+        assert!(post(&actor).is_err());
+    }
+    assert_eq!(
+        db.rows(
+            "SELECT * FROM events WHERE item=? AND kind='comment'",
+            params![p["taskId"]]
+        )?
+        .len(),
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn stop_settled_worker_follow_up_fences_delivery_and_terminal() -> Result<()> {
+    for kept in [false, true] {
+        let lab = Lab::new()?;
+        let db = &lab.db;
+        let from = &lab.a["chat"];
+        let w = retained_worker(db, from)?;
+        let cid = w.s("chat");
+        let key = assignment(db, &w)?;
+        dock::change(
+            db,
+            "worker.keep",
+            &json!({"id":key["id"],"worker":cid,"settled":key["settled"],"keep":kept}),
+            &mut Effects::default(),
+        )?;
+        let (_, _, m) = follow_up(db, &w)?.context("追記がありません")?;
+        let next = launch(
+            db,
+            json!({"from":from,"task":key["item"],"worktree":"current","retryOf":key["id"]}),
+        )?;
+        let after = assignment(db, &next)?;
+        db.exec(
+            "INSERT INTO timings(message,started) VALUES(?,?)",
+            params![m["id"], now()],
+        )?;
+        db.exec("INSERT INTO approvals(id,chat,message,description,created) VALUES('stop-turn',?,?,?,?)",params![cid,m["id"],"確認",now()])?;
+        let stop = || -> Result<V> {
+            let snap = db.call("snapshot", &json!({"chat":cid}))?;
+            let turn = &snap["workerTurn"];
+            assert_eq!(turn["message"], m["id"]);
+            Ok(
+                json!({"expectedEnvironment":snap["environmentId"],"expectedRoot":snap["root"],"chat":cid,"botId":lab.a["bot"],"expectedParent":from,"dispatch":key["id"],"settled":key["settled"],"runningMessage":m["id"],"workerTurn":turn}),
+            )
+        };
+        let p = stop()?;
+        for (k, v) in [
+            ("expectedEnvironment", json!("other")),
+            ("expectedRoot", json!("/other")),
+            ("chat", next["chat"].clone()),
+            ("dispatch", next["dispatchId"].clone()),
+            ("expectedParent", lab.b["chat"].clone()),
+            ("settled", json!(1234)),
+            ("runningMessage", w["message"].clone()),
+            ("botId", lab.c["bot"].clone()),
+        ] {
+            let mut stale = p.clone();
+            stale[k] = v;
+            assert!(db.call("stop", &stale).is_err(), "{k}");
+        }
+        db.exec("UPDATE chats SET token='new-generation' WHERE id=?", [cid])?;
+        assert!(db.call("stop", &p).is_err());
+        let p = stop()?;
+        db.exec(
+            "UPDATE timings SET started=started+1 WHERE message=?",
+            params![m["id"]],
+        )?;
+        assert!(db.call("stop", &p).is_err());
+        let p = stop()?;
+        assert!(call_local(db, "stop", p.clone(), Some("agent.token")).is_err());
+        let result = db.call("stop", &p)?;
+        assert!(result.yes("stopped"));
+        assert_eq!(result["message"], m["id"]);
+        assert!(db.call("stop", &p).is_err());
+        let db = &Store::open(&db.root)?;
+        let c = db.chat(cid)?;
+        assert_eq!(c["token"], "new-generation");
+        assert_eq!(c["address"], "pane");
+        assert!(db.has(
+            "SELECT 1 FROM messages WHERE id=? AND delivery='failed' AND manual_stop=1",
+            params![m["id"]]
+        )?);
+        assert!(db.has(
+            "SELECT 1 FROM approvals WHERE id='stop-turn' AND state='expired'",
+            []
+        )?);
+        let old = assignment(db, &w)?;
+        for k in [
+            "state",
+            "settled",
+            "ended",
+            "explicit_message",
+            "summary",
+            "acknowledged",
+            "report_data",
+        ] {
+            assert_eq!(old[k], key[k], "{k}");
+        }
+        assert_eq!(old.yes("kept"), kept);
+        assert_eq!(old["release_at"].is_null(), kept);
+        assert_eq!(assignment(db, &next)?, after);
+        assert_eq!(status(db, &key["item"])?, "dispatched");
+        finish_report(db, &next, "succeeded")?;
+        assert_eq!(status(db, &key["item"])?, "completed");
+    }
+    Ok(())
+}
+
+#[test]
+fn worker_item_mail_checks_sender_separately_from_recipient() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let w = running_worker(db, &lab.a["chat"])?;
+    let receiver = lab.work(
+        "item.add",
+        json!({"chat":lab.b["chat"],"title":"別の担当の仕事"}),
+        &mut Effects::default(),
+    )?;
+    let send = |to: &str| {
+        db.tx(true,||mail::change(db,"local.mail",&json!({
+        "chat":w["chat"],"target":to,"item":receiver["item"],"type":"status","purpose":"mention","body":"確認した範囲","manual":true
+    }),&mut Effects::default()))
+    };
+    assert!(send("bot:西").is_err());
+    let sent = send("bot:東")?;
+    assert_eq!(sent["recipients"][0], lab.b["chat"]);
+    finish_report(db, &w, "failed")?;
+    assert!(send("bot:東").is_err());
+    assert_eq!(
+        db.rows(
+            "SELECT id FROM events WHERE item=? AND kind='comment'",
+            params![receiver["item"]]
+        )?
+        .len(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn rejected_follow_ups_rearm_only_the_idle_owned_terminal() -> Result<()> {
+    for mode in ["idle", "kept", "transferred", "closing"] {
+        let lab = Lab::new()?;
+        let db = &lab.db;
+        let lead = &lab.a["chat"];
+        let w = retained_worker(db, lead)?;
+        let cid = w.s("chat");
+        let d = assignment(db, &w)?;
+        dock::change(
+            db,
+            "worker.keep",
+            &json!({"id":d["id"],"worker":cid,"settled":d["settled"],"keep":mode=="kept"}),
+            &mut Effects::default(),
+        )?;
+        let (c, _, m) = follow_up(db, &w)?.context("追記がありません")?;
+        let next = launch(
+            db,
+            json!({"from":lead,"task":d["item"],"worktree":"current","retryOf":d["id"]}),
+        )?;
+        for body in ["次の追記", "最後の追記"] {
+            db.tx(true, || {
+                rooms::change(
+                    db,
+                    "chat.send",
+                    &json!({"chat":cid,"body":body}),
+                    &mut Effects::default(),
+                )
+            })?;
+        }
+        db.tx(true, || {
+            turns::cancel_turn(db, &c, &m, "停止", &mut Effects::default())?;
+            dock::rest(db, &c)
+        })?;
+        let claim = || turns::claim(db, None, cid, "gen-pane", &mut false, &mut None);
+        assert!(claim()?.is_none());
+        assert!(db.has("SELECT 1 FROM messages WHERE chat=? AND body='最後の追記' AND delivery='queued'",[cid])?);
+        assert!(assignment(db, &w)?["release_at"].is_null());
+        if mode == "transferred" {
+            db.exec("UPDATE chats SET parent=? WHERE id=?", params![lab.b["chat"],cid])?;
+        }
+        if mode == "closing" {
+            db.exec("UPDATE dispatches SET start_facts=json_set(start_facts,'$.closing',json('{}')) WHERE worker=?",[cid])?;
+        }
+        let before = now();
+        assert!(claim()?.is_none());
+        let after = now();
+        let db = &Store::open(&db.root)?;
+        let old = assignment(db, &w)?;
+        assert_eq!(old["report_data"], d["report_data"]);
+        assert!(old.yes("acknowledged"));
+        assert!(db.has("SELECT 1 FROM messages WHERE chat=? AND body='最後の追記' AND delivery=?",
+            params![cid,if mode=="closing" {"queued"} else {"failed"}])?);
+        if mode == "idle" {
+            let due = old.n("release_at");
+            assert!((before + dock::GRACE_MS..=after + dock::GRACE_MS).contains(&due));
+            assert_eq!(dock::deadline(db, cid)?, Some(due));
+        } else {
+            assert!(old["release_at"].is_null(), "{mode}");
+        }
+        finish_report(db, &next, "succeeded")?;
+        assert_eq!(status(db, &d["item"])?, "completed");
+    }
+    Ok(())
+}

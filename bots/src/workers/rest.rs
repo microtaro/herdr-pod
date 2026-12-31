@@ -22,7 +22,8 @@ pub(crate) fn deadline(db: &Store, id: &str) -> Result<Option<i64>> {
     Ok(db
         .rows(
             "SELECT w.due FROM worker_rest w JOIN dispatches d ON d.id=w.dispatch
-        WHERE d.worker=? AND d.ended IS NULL AND w.due IS NOT NULL ORDER BY w.due LIMIT 1",
+        WHERE d.worker=? AND d.ended IS NULL AND w.due IS NOT NULL
+          AND json_extract(d.start_facts,'$.closing') IS NULL ORDER BY w.due LIMIT 1",
             [id],
         )?
         .first()
@@ -47,7 +48,8 @@ fn preview(text: &str) -> String {
 pub(crate) fn due(db: &Store, worker: Option<&str>, at: i64, fx: &mut Effects) -> Result<()> {
     let rows = db.rows(
         "SELECT w.dispatch AS id,w.message,d.parent,d.worker,d.item,d.state,d.ended,i.run,
-        m.root,m.delivery,c.closed,c.stopped,c.title,d.explicit_message
+        m.root,m.delivery,c.closed,c.stopped,c.title,d.explicit_message,
+        json_extract(d.start_facts,'$.closing') IS NOT NULL AS closing
         FROM worker_rest w JOIN dispatches d ON d.id=w.dispatch
         JOIN items i ON i.id=d.item JOIN messages m ON m.id=w.message AND m.chat=d.worker
         JOIN chats c ON c.id=d.worker
@@ -67,6 +69,7 @@ pub(crate) fn due(db: &Store, worker: Option<&str>, at: i64, fx: &mut Effects) -
         if d["state"] != "running"
             || d["ended"].is_number()
             || d["delivery"] != "sent"
+            || d.yes("closing")
             || d.yes("closed")
             || d.yes("stopped")
             || d.n("explicit_message") >= mid

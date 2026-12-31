@@ -4,7 +4,9 @@ use super::*;
 /// Change the next turn in an owner's composer, without sending a prompt.
 /// Selecting a model in Home also changes the bot's default launch choice.
 /// A permission picked here belongs to that chat or that group seat alone.
-pub fn configure(db: &Store, p: &V) -> Result<V> {
+pub fn configure(db: &Store, p: &V, stage: bool) -> Result<V> {
+    rooms::verify_origin(db,p)?;
+    store::offers::owner_fields(p)?;
     let id = p.field("chat", 128)?;
     let mut c = db.chat(id)?;
     db.ready(&c)?;
@@ -42,99 +44,199 @@ pub fn configure(db: &Store, p: &V) -> Result<V> {
         )?,
         "会話の処理が終わってから変更してください"
     );
-    if group {
+    let target_key = format!("chat.target/{id}");
+    let target = staged(db,id)?;
+    if stage || p.get("expectedTarget").is_some() {
+        ensure!(p["expectedTarget"] == target, "次の Agent が変更されました。会話を開き直してください");
+    }
+    if stage {
+        p.field("expectedEnvironment",128)?;
+        p.field("expectedRoot",4096)?;
+        ensure!(!group && !context::github_chat(db,id)? && p.get("permission").is_none(),
+            "この会話では切り替えられません");
+        if p["agent"] == c["agent"] {
+            db.exec("DELETE FROM settings WHERE name=?", [target_key])?;
+            return Ok(json!({"chat":id,"staged":null}));
+        }
+        ensure!(c["switch_permission"].is_null(),"この会話では切り替えられません");
+        p.field("agent",128)?;
+    }
+    if group && p.get("permission").is_none() {
         follow_group_member(db, &mut c, &b)?;
     }
     if let Some(value) = p.get("permission") {
-        let choice = value.as_str().context("権限を選び直してください")?;
+        let settings = provider::settings(&c, &b, &V::Null);
         ensure!(
-            choice == b.s("permission")
-                || (b["permission"] == "full-access" && provider::permits(c.s("agent"), choice))
-                || (choice == "read" && agents::readable(c.s("agent")))
-                || (choice == "ask"
-                    && b.s("permission") != "read"
-                    && matches!(c.s("agent"), "codex" | "claude")),
-            "ボットの権限の範囲内で選んでください"
+            ["agent", "model", "effort", "serviceTier"]
+                .iter()
+                .all(|key| p.get(*key).is_none_or(|supplied| {
+                    let saved = &current[*key];
+                    supplied == saved || supplied == &settings[*key]
+                })),
+            "権限と起動設定は別々に変更してください"
         );
         let key = format!("chat.permission/{id}");
-        if choice == b.s("permission") {
+        if value.is_null() {
             db.exec("DELETE FROM settings WHERE name=?", [key])?;
         } else {
+            let choice = value.as_str().context("権限を選び直してください")?;
+            let agent = if group { b.s("agent") } else { c.s("agent") };
+            ensure!(
+                provider::permits(agent, choice)
+                    && (choice == b.s("permission")
+                        || b["permission"] == "full-access"
+                        || choice == "read"
+                        || (choice == "ask" && b["permission"] != "read")),
+                "ボットの権限の範囲内で選んでください"
+            );
             db.exec(
                 "INSERT OR REPLACE INTO settings(name,value) VALUES(?,?)",
                 params![key, choice],
             )?;
         }
+        if group {
+            c = db.chat(id)?;
+            follow_group_member(db, &mut c, &b)?;
+        } else if let Some(value)=target.as_str() {
+            let mut pick:V=serde_json::from_str(value)?;
+            let changed=provider::settings(&db.chat(id)?, &b, &V::Null);
+            ensure!(pick["expected"]==current && provider::permits_switch(c.s("agent"),pick.s("agent"),changed.s("permission")),
+                "切替先の権限を確認してください");
+            pick["expected"]["permission"]=p["permission"].clone();
+            db.exec("UPDATE settings SET value=? WHERE name=?",params![pick.to_string(),target_key])?;
+        }
     } else {
-        let agent = p.field("agent", 64)?;
+        let home = c["kind"] == "home";
+        ensure!(
+            p.get("agent").is_none_or(V::is_string),
+            "Agent を選び直してください"
+        );
+        let agent = p["agent"].as_str().unwrap_or(c.s("agent"));
         ensure!(
             !group || c["agent"] == agent,
             "グループの Agent はボット設定で変更してください"
         );
         provider::validate(agent)?;
-        let model = p["model"].as_str().context("モデルを指定してください")?;
-        let effort = p["effort"]
-            .as_str()
-            .context("推論レベルを選び直してください")?;
+        let setting = provider::settings(&c, &b, &V::Null);
+        let provider_change = c["agent"] != agent;
+        let option = |key: &str, fallback: &str| -> Result<String> {
+            Ok(match p.get(key) {
+                None if !provider_change => fallback.to_owned(),
+                None | Some(V::Null) => String::new(),
+                Some(v) => v
+                    .as_str()
+                    .context("起動設定を選び直してください")?
+                    .to_owned(),
+            })
+        };
+        let model = option("model", c.s("model"))?;
+        let effort = option("effort", setting.s("effort"))?;
+        let adopt_model = provider_change
+            || p.get("adoptModel")
+                .map_or(p.get("model").is_some(), |v| v == true);
+        let update_bot = home
+            && (provider_change || c["agent"] == b["agent"])
+            && (adopt_model || b["model"] == model);
         ensure!(
-            model.len() <= 160 && !model.starts_with('-') && !model.chars().any(char::is_control),
+            (p.get("model").is_none() && !provider_change) || models::valid_model(&model),
             "モデル名を確認してください"
         );
         ensure!(
-            models::valid_effort(agent, effort),
+            models::valid_effort(agent, &effort) && (agent != "agy" || effort.is_empty()),
             "推論量を確認してください"
         );
-        let setting = provider::settings(&c, &b, &V::Null);
         ensure!(
-            provider::permits(agent, setting.s("permission")),
+            provider::permits_switch(c.s("agent"), agent, setting.s("permission"))
+                && (!update_bot
+                    || provider::permits_switch(b.s("agent"), agent, b.s("permission"))),
             "指定の権限を引き継げません"
         );
-        ensure!(
-            setting["permission"] != "read" || agents::readable(agent),
-            "この Agent は読み取り専用で起動できません"
-        );
-        ensure!(
-            setting["permission"] != "ask"
-                || matches!(agent, "codex" | "claude")
-                || agent == c.s("agent"),
-            "この Agent では承認を求める設定を引き継げません"
-        );
-        let home = c["kind"] == "home";
-        let previous = if home { &b } else { &c };
-        let changed = previous.s("agent") != agent || previous.s("model") != model;
+        if provider_change {
+            ensure!(
+                platform::program(agents::launch(agent).0).is_some(),
+                "切替先の Agent が見つかりません"
+            );
+        }
+        let changed = provider_change || c["model"] != model;
         let tier = p.get("serviceTier").cloned().unwrap_or_else(|| {
             if changed {
                 V::Null
             } else {
-                previous["service_tier"].clone()
+                setting["serviceTier"].clone()
             }
         });
-        let key = if home {
+        ensure_tier(agent, &tier)?;
+        models::require_catalog_choice(
+            Path::new(c.s("cwd")),
+            agent,
+            &model,
+            provider_change || c["model"] != model,
+            if p.get("effort").is_some() && setting["effort"] != effort {
+                &effort
+            } else {
+                ""
+            },
+            if p.get("serviceTier").is_some() && setting["serviceTier"] != tier {
+                &tier
+            } else {
+                &V::Null
+            },
+        )?;
+        if stage {
+            let pick = json!({"chat":id, "expected":current,"agent":agent,"model":model,
+                "effort":effort,"serviceTier":tier,"adoptModel":true,"cwd":c["cwd"],"launch":c["launch"]});
+            let value = pick.to_string();
+            db.exec("INSERT OR REPLACE INTO settings(name,value) VALUES(?,?)", params![target_key, value])?;
+            return Ok(json!({"chat":id,"staged":value}));
+        }
+        db.exec("DELETE FROM settings WHERE name=?", [target_key])?;
+        let key = if update_bot {
             format!("bot.speed/{}", b.s("id"))
         } else {
             format!("chat.speed/{id}")
         };
-        set_tier(db, &key, agent, model, &tier)?;
-        if home {
+        if update_bot {
             if b.s("agent") != agent {
                 reset_group_choices(db, b.s("id"))?;
-            } else if changed || b.s("effort") != effort || b["service_tier"] != tier {
+            } else if b["model"] != model || b["effort"] != effort || b["service_tier"] != tier {
                 keep_existing_picks(db, &b)?;
             }
             let mut pref: V = serde_json::from_str(b.s("preferences"))?;
-            pref["launch"] = json!({"model":model,"options":{"effort":effort}});
-            if !tier.is_null() {
-                pref["launch"]["options"]["serviceTier"] = tier;
-            }
+            catalog::replace_launch_seed(&mut pref, &model, &effort, &tier);
             db.exec(
                 "UPDATE bots SET agent=?, model=?, effort=?, preferences=?, revision=revision+1 WHERE id=?",
-                params![agent, model, effort, pref, b["id"]],
+                params![agent, &model, &effort, pref, b["id"]],
+            )?;
+            if b.s("agent")!=agent { jobs::follow_agent(db,b.s("id"),agent); }
+            db.exec(
+                "DELETE FROM settings WHERE name IN ('chat.switch/'||?1,'chat.blockedSwitch/'||?1,'chat.speed/'||?1)",
+                [id],
             )?;
         }
-        // An existing CLI session is only meaningful to the same provider.
-        db.exec("UPDATE chats SET session=CASE WHEN agent=?1 THEN session END,agent=?1,model=?2,agent_effort=?3,
-            retry_at=NULL,retry_message=NULL WHERE id=?4",
-            params![agent,model,(!home).then_some(effort),id])?;
+        let pinned = (!update_bot).then_some(effort.as_str());
+        if provider_change {
+            switch_provider(db, &c, agent, &model, pinned, None)?;
+            if update_bot && b.s("agent")!=agent {look::on_switch(db,b.s("id"),agent)?;}
+            if home && let Err(error) = store::manifest(&db.bot(b.s("id"))?) {
+                eprintln!("ホーム設定を反映できませんでした: {error:#}");
+                db.add(
+                    id,
+                    "notice",
+                    "会話は切り替わりました。ホームの設定を反映できませんでした。",
+                    false,
+                    &json!({"purpose":"home_sync_failed"}),
+                )?;
+            }
+        } else {
+            db.exec(
+                "UPDATE chats SET model=?,agent_effort=? WHERE id=?",
+                params![model, pinned, id],
+            )?;
+        }
+        if p.get("model").is_some() {
+            db.exec("DELETE FROM settings WHERE name='chat.fallback/'||?",[id])?;
+        }
+        set_tier(db, &key, agent, &tier)?;
     }
     let next = db.chat(id)?;
     let bot = db.bot(c.s("bot"))?;
@@ -143,19 +245,41 @@ pub fn configure(db: &Store, p: &V) -> Result<V> {
     if !next["service_tier"].is_null() {
         reply["serviceTier"] = next["service_tier"].clone();
     }
+    if next["kind"] == "home" {
+        reply["botLaunch"] = json!({"agent":bot["agent"],"model":bot["model"],
+            "effort":bot["effort"],"serviceTier":bot["service_tier"]});
+    }
     Ok(reply)
 }
 
-pub fn set_tier(db: &Store, key: &str, agent: &str, model: &str, tier: &V) -> Result<()> {
+fn staged(db: &Store,id: &str) -> Result<V> {
+    Ok(db.one("SELECT (SELECT value FROM settings WHERE name='chat.target/'||?) AS value", [id])?["value"].clone())
+}
+
+// Apply only the exact pick displayed by this composer, in the transaction admitting its message.
+pub(super) fn apply_target(db:&Store,c:&V,p:&V,op:&str) -> Result<V> {
+    let target=staged(db,c.s("id"))?;
+    ensure!(target==p["stagedTarget"], "Agent の仮選択が変わりました。会話を開き直してください");
+    if let Some(value)=target.as_str() {
+        ensure!(matches!(op,"chat.sendChecked"|"chat.sendReferenced") && !p.yes("firstMessage")
+            && p["targetSelection"].is_null() && p["targetAgent"].is_null() && p["importPlan"].is_null()
+            && !p.s("body").trim_start().starts_with('/') && !context::github_chat(db,c.s("id"))?
+            && c["switch_permission"].is_null(), "Agent の仮選択を解除してから送信してください");
+        store::offers::owner(p)?;
+        let pick:V=serde_json::from_str(value)?;
+        ensure!(pick["chat"]==c["id"] && pick["cwd"]==c["cwd"] && pick["launch"]==c["launch"]
+            && pick["agent"]!=c["agent"],"送信先の会話が変更されました");
+        configure(db,&pick,false)?;
+        return db.chat(c.s("id"));
+    }
+    Ok(c.clone())
+}
+
+pub fn set_tier(db: &Store, key: &str, agent: &str, tier: &V) -> Result<()> {
+    ensure_tier(agent, tier)?;
     if tier.is_null() {
         db.exec("DELETE FROM settings WHERE name=?", [key])?;
     } else {
-        ensure!(
-            agent == "codex"
-                && !model.is_empty()
-                && matches!(tier.as_str(), Some("priority" | "fast" | "default")),
-            "Codex の速度設定を確認してください"
-        );
         db.exec(
             "INSERT OR REPLACE INTO settings(name,value) VALUES(?,?)",
             params![key, tier],
@@ -164,18 +288,305 @@ pub fn set_tier(db: &Store, key: &str, agent: &str, model: &str, tier: &V) -> Re
     Ok(())
 }
 
+fn ensure_tier(agent: &str, tier: &V) -> Result<()> {
+    ensure!(
+        tier.is_null()
+            || (agent == "codex" && matches!(tier.as_str(), Some("priority" | "fast" | "default"))),
+        "Codex の速度設定を確認してください"
+    );
+    Ok(())
+}
+
+pub(super) fn switch_provider(
+    db: &Store,
+    chat: &V,
+    agent: &str,
+    model: &str,
+    effort: Option<&str>,
+    first_message: Option<i64>,
+) -> Result<()> {
+    let id = chat.s("id");
+    let handoff = format!("chat.provider/{id}");
+    let shared = context::github_chat(db, id)?;
+    let prior = db
+        .rows("SELECT value FROM settings WHERE name=?", [&handoff])?
+        .pop()
+        .and_then(|row| serde_json::from_str::<V>(row.s("value")).ok());
+    let restore = prior
+        .as_ref()
+        .filter(|old| {
+            !shared
+                && chat.s("session").is_empty()
+                && old["from"] == agent
+                && old["to"] == chat["agent"]
+                && old["cwd"] == chat["cwd"]
+                && old["launch"] == chat["launch"]
+                && old["accepted"].is_null()
+        })
+        .and_then(|old| old["session"].as_str())
+        .filter(|id| !id.is_empty());
+    db.exec(
+        "UPDATE chats SET agent=?,model=?,agent_effort=?,session=?,launch_arguments='[]',
+         retry_at=NULL,retry_message=NULL WHERE id=?",
+        params![agent, model, effort, restore, id],
+    )?;
+    db.exec("DELETE FROM settings WHERE name='chat.branch/'||?", [id])?;
+    db.exec("DELETE FROM settings WHERE name='chat.speed/'||?", [id])?;
+    let prior_history = !chat.s("session").is_empty() || db.has(
+        "SELECT 1 FROM messages WHERE chat=? AND id>? AND role IN ('owner','agent','answer','peer','report')
+         AND delivery IN ('sent','saved')",
+        params![id,chat.n("launch")],
+    )?;
+    db.exec("DELETE FROM settings WHERE name='chat.target/'||?", [id])?;
+    let handover = restore.is_none() && prior_history;
+    if handover || chat["kind"] == "chat" && !shared {
+        let divider = db.add(
+            id,
+            "notice",
+            &format!("{} から {agent} に切り替えました。", chat.s("agent")),
+            false,
+            &json!({"purpose":"provider-switch"}),
+        )?;
+        if !handover {
+            db.exec("DELETE FROM settings WHERE name=?", [&handoff])?;
+            return Ok(());
+        }
+        db.exec(
+            "INSERT OR REPLACE INTO settings(name,value) VALUES(?,?)",
+            params![
+                handoff,
+                json!({"from":chat["agent"],"to":agent,"cwd":chat["cwd"],"launch":chat["launch"],
+                "session":if shared {V::Null} else {chat["session"].clone()},"divider":divider,"firstMessage":first_message})
+            ],
+        )?;
+    } else {
+        db.exec("DELETE FROM settings WHERE name=?", [&handoff])?;
+    }
+    Ok(())
+}
+
+fn sync_home_launch(
+    db: &Store,
+    old: &V,
+    agent: &str,
+    model: &str,
+    effort: &str,
+    tier: &V,
+) -> Result<()> {
+    let homes = db.rows(
+        "SELECT id FROM chats WHERE bot=? AND kind='home' AND closed=0",
+        [old.s("id")],
+    )?;
+    for row in homes {
+        let id = row.s("id");
+        let chat = db.chat(id)?;
+        let switch_key = format!("chat.switch/{id}");
+        if chat["agent"] == agent || old["agent"] != agent {
+            db.exec("DELETE FROM settings WHERE name='chat.blockedSwitch/'||?", [id])?;
+        }
+        if chat["agent"] == agent {
+            db.exec("DELETE FROM settings WHERE name=?", [&switch_key])?;
+            let provider_changed = old["agent"] != agent;
+            let model_changed = !model.is_empty() && chat["model"] != model;
+            let model_cleared = !old.s("model").is_empty() && model.is_empty();
+            let restored = restore_launch_default(old, agent, model);
+            let applied_model =
+                if old["agent"] == agent && old.s("model").is_empty() && model.is_empty() {
+                    chat.s("model")
+                } else {
+                    model
+                };
+            let (next_model, next_effort) =
+                rested_options(&chat, old, applied_model, effort, restored.as_ref());
+            let next_effort = if provider_changed
+                || model_changed
+                || model_cleared
+                || !effort.is_empty()
+                || !old.s("effort").is_empty()
+            {
+                next_effort
+            } else {
+                chat["agent_effort"].as_str()
+            };
+            db.exec(
+                "UPDATE chats SET model=?,agent_effort=? WHERE id=?",
+                params![next_model, next_effort, id],
+            )?;
+            if provider_changed
+                || model_changed
+                || model_cleared
+                || !old["service_tier"].is_null()
+                || !tier.is_null()
+            {
+                let local_tier = if next_model == model { &V::Null } else { tier };
+                set_tier(db, &format!("chat.speed/{id}"), agent, local_tier)?;
+            }
+            continue;
+        }
+        if chat["session"].is_null() && !db.has("SELECT 1 FROM messages WHERE chat=?", [id])? {
+            let settings = provider::settings(&chat, old, &V::Null);
+            ensure!(
+                provider::permits_switch(chat.s("agent"), agent, settings.s("permission")),
+                "現在の権限を引き継げないため、Agent を切り替えられません"
+            );
+            db.exec("UPDATE chats SET agent=?,model=?,agent_effort=NULL,launch_arguments='[]' WHERE id=?", params![agent, model, id])?;
+            db.exec("DELETE FROM settings WHERE name=?", [&switch_key])?;
+            continue;
+        }
+        // An in-progress turn keeps its provider. Re-check the policy at the next
+        // independent owner send, before detaching this chat's prior session.
+        if old["agent"] != agent {
+            let ceiling = provider::settings(&chat, old, &V::Null);
+            db.exec(
+                "UPDATE chats SET agent_effort=? WHERE id=?",
+                params![ceiling["effort"], id],
+            )?;
+            set_tier(
+                db,
+                &format!("chat.speed/{id}"),
+                chat.s("agent"),
+                &ceiling["serviceTier"],
+            )?;
+            let last = db.one(
+                "SELECT coalesce(max(id),0) AS last FROM messages WHERE chat=?",
+                [id],
+            )?;
+            db.exec(
+                "INSERT OR REPLACE INTO settings(name,value) VALUES(?,?)",
+                params![
+                    switch_key,
+                    json!({"permission":ceiling["permission"],"after":last["last"]})
+                ],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn follow_home_agent(
+    db: &Store,
+    c: &mut V,
+    bot: &V,
+    message: &V,
+    release_provider: impl FnOnce(),
+) -> Result<Option<&'static str>> {
+    if c["kind"] != "home"
+        || c["agent"] == bot["agent"]
+        || message["role"] != "owner"
+        || !message.s("purpose").is_empty()
+        || (matches!(message.s("attachments"), "" | "[]")
+            && mentions::command(message.s("body").trim_start()).is_some())
+    {
+        return Ok(None);
+    }
+    let id = c.s("id");
+    let key = format!("chat.switch/{id}");
+    let blocked = format!("chat.blockedSwitch/{id}");
+    let Some(saved) = db
+        .rows("SELECT value FROM settings WHERE name IN (?1,?2) ORDER BY name=?1", [&key,&blocked])?
+        .pop()
+    else {
+        return Ok(None);
+    };
+    let saved: V = serde_json::from_str(saved.s("value"))?;
+    if message.n("id") <= saved.n("after") {
+        return Ok(None);
+    }
+    let current = provider::settings(c, bot, message);
+    let mode = current.s("permission");
+    let mut candidate = c.clone();
+    candidate["agent"] = bot["agent"].clone();
+    candidate["permission_choice"] = json!(mode);
+    let next = provider::settings(&candidate, bot, message);
+    let failure = if !provider::permits_switch(c.s("agent"), bot.s("agent"), mode)
+        || !provider::permits(bot.s("agent"), next.s("permission"))
+        || provider::permission_rank(next.s("permission")) > provider::permission_rank(mode)
+    {
+        Some("現在の権限を引き継げないため、Agent を切り替えられません")
+    } else if platform::program(agents::launch(bot.s("agent")).0).is_none() {
+        Some("切替先の Agent が見つかりません")
+    } else {
+        None
+    };
+    if failure.is_some() {
+        // Retain the original cutoff and permission ceiling across restarts.
+        // A later send must also pass these checks before using the new provider.
+        db.exec("UPDATE OR REPLACE settings SET name=? WHERE name=?", [&blocked,&key])?;
+        return Ok(failure);
+    }
+    release_provider();
+    switch_provider(
+        db,
+        c,
+        bot.s("agent"),
+        bot.s("model"),
+        None,
+        Some(message.n("id")),
+    )?;
+    if mode != bot.s("permission") {
+        db.exec(
+            "INSERT OR REPLACE INTO settings(name,value) VALUES('chat.permission/'||?,?)",
+            params![id, mode],
+        )?;
+    }
+    db.exec("DELETE FROM settings WHERE name IN (?,?)", [&key,&blocked])?;
+    *c = db.chat(id)?;
+    Ok(None)
+}
+
 // A home composer pick seeds future conversations. Materialize the previous
 // inherited settings before changing the seed. A profile edit is different.
 fn keep_existing_picks(db: &Store, b: &V) -> Result<()> {
     if let Some(tier) = b["service_tier"].as_str() {
         db.exec("INSERT OR REPLACE INTO settings(name,value)
-            SELECT 'chat.speed/'||id,? FROM chats WHERE bot=? AND kind='group' AND agent_effort IS NULL",
-            params![tier,b["id"]])?;
+            SELECT 'chat.speed/'||id,? FROM chats WHERE bot=? AND agent=? AND kind='group' AND agent_effort IS NULL",
+            params![tier,b["id"],b["agent"]])?;
     }
-    db.exec("UPDATE chats SET agent=?1,model=?2,agent_effort=?3
-        WHERE bot=?4 AND agent_effort IS NULL AND (kind='group' OR (kind='chat' AND agent=?1 AND model=?2))",
-        params![b["agent"],b["model"],b.s("effort"),b["id"]])?;
+    db.exec(
+        "UPDATE chats SET model=?2,agent_effort=?3 WHERE bot=?4 AND agent=?1
+        AND agent_effort IS NULL AND (kind='group' OR (kind='chat' AND model=?2))",
+        params![b["agent"], b["model"], b.s("effort"), b["id"]],
+    )?;
     Ok(())
+}
+
+// An empty model after removing a fixed choice needs the CLI's saved default.
+// Codex and Antigravity keep the running choice if that default is unknown.
+fn restore_launch_default(
+    old: &V,
+    agent: &str,
+    model: &str,
+) -> Option<Option<(String, Option<String>)>> {
+    (old["agent"] == agent
+        && !old.s("model").is_empty()
+        && model.is_empty()
+        && matches!(agent, "codex" | "agy"))
+    .then(|| models::default_launch(Path::new(old.s("home")), agent))
+}
+
+fn rested_options<'a>(
+    chat: &'a V,
+    old: &'a V,
+    model: &'a str,
+    effort: &'a str,
+    restored: Option<&'a Option<(String, Option<String>)>>,
+) -> (&'a str, Option<&'a str>) {
+    match restored {
+        Some(Some((model, default))) => (
+            model,
+            if effort.is_empty() {
+                default.as_deref()
+            } else {
+                Some(effort)
+            },
+        ),
+        Some(None) => {
+            let inherited = (chat["agent"] == old["agent"] && chat["model"] == old["model"])
+                .then(|| old.s("effort"));
+            (chat.s("model"), chat["agent_effort"].as_str().or(inherited))
+        }
+        None => (model, Some(effort)),
+    }
 }
 
 // Only the owner's explicit bot settings page fans out launch changes.
@@ -198,42 +609,95 @@ pub fn sync_launch(
     if !model_changed && old.s("effort") == effort && next_tier == &old["service_tier"] {
         return Ok(());
     }
-    // Side chats on the same provider receive the saved launch, including a
-    // model selected after the chat opened. Other providers keep their picks.
-    db.exec(
-        "UPDATE chats SET model=?1,agent_effort=?2,retry_at=NULL,retry_message=NULL
-        WHERE bot=?3 AND kind='chat' AND agent=?4 AND closed=0 AND parent IS NULL
-        AND id NOT IN (SELECT worker FROM dispatches WHERE worker IS NOT NULL)",
-        params![model, effort, id, agent],
-    )?;
-    db.exec(
-        "DELETE FROM settings WHERE name IN (SELECT 'chat.speed/'||id FROM chats
-        WHERE bot=? AND kind='chat' AND agent=? AND closed=0 AND parent IS NULL
-        AND id NOT IN (SELECT worker FROM dispatches WHERE worker IS NOT NULL))",
-        params![id, agent],
-    )?;
-    if let Some(speed) = next_tier.as_str() {
+    sync_home_launch(db, old, agent, model, effort, next_tier)?;
+    let provider_changed = old["agent"] != agent;
+    let restored = restore_launch_default(old, agent, model);
+    for chat in db.rows(
+        "SELECT id,agent,model,agent_effort FROM chats c
+         WHERE bot=? AND kind='chat' AND agent=? AND cwd=? AND closed=0 AND parent IS NULL
+         AND NOT EXISTS(SELECT 1 FROM workspaces w WHERE w.chat=c.id)
+         AND NOT EXISTS(SELECT 1 FROM dispatches d WHERE d.worker=c.id)",
+        params![id, agent, old["home"]],
+    )? {
+        let applied_model = if !model.is_empty() || !old.s("model").is_empty() || provider_changed {
+            model
+        } else {
+            chat.s("model")
+        };
+        let model_replaced = applied_model != chat.s("model");
+        let applied_effort = if !effort.is_empty()
+            || !old.s("effort").is_empty()
+            || model_replaced
+            || provider_changed
+        {
+            Some(effort)
+        } else {
+            chat["agent_effort"].as_str()
+        };
+        let (next_model, next_effort) = if restored.is_some() {
+            rested_options(&chat, old, model, effort, restored.as_ref())
+        } else {
+            (applied_model, applied_effort)
+        };
         db.exec(
-            "INSERT INTO settings(name,value) SELECT 'chat.speed/'||id,? FROM chats
-            WHERE bot=? AND kind='chat' AND agent=? AND closed=0 AND parent IS NULL
-            AND id NOT IN (SELECT worker FROM dispatches WHERE worker IS NOT NULL)",
-            params![speed, id, agent],
+            "UPDATE chats SET model=?,agent_effort=? WHERE id=?",
+            params![next_model, next_effort, chat["id"]],
         )?;
+        if !next_tier.is_null()
+            || !old["service_tier"].is_null()
+            || model_replaced
+            || provider_changed
+        {
+            set_tier(
+                db,
+                &format!("chat.speed/{}", chat.s("id")),
+                agent,
+                next_tier,
+            )?;
+        }
     }
     if model_changed {
         reset_group_choices(db, id)?;
     } else {
         // A single option change must not discard an unrelated room model.
-        if old.s("effort") != effort {
-            db.exec("UPDATE chats SET agent_effort=? WHERE bot=? AND kind='group' AND agent=? AND agent_effort IS NOT NULL",
-                params![effort,id,agent])?;
-        }
-        if next_tier != &old["service_tier"] {
-            db.exec("DELETE FROM settings WHERE name IN (SELECT 'chat.speed/'||id FROM chats WHERE bot=? AND kind='group' AND agent=? AND model=?)",
-                params![id,agent,model])?;
-            if let Some(speed) = next_tier.as_str() {
-                db.exec("INSERT INTO settings(name,value) SELECT 'chat.speed/'||id,? FROM chats WHERE bot=? AND kind='group' AND agent=? AND model=? AND agent_effort IS NOT NULL",
-                    params![speed,id,agent,model])?;
+        let rows = if agent == "codex" {
+            models::cached_codex_rows()
+        } else {
+            vec![]
+        };
+        for seat in db.rows(
+            "SELECT id,model FROM chats WHERE bot=? AND kind='group' AND agent=?
+            AND closed=0 AND agent_effort IS NOT NULL",
+            params![id, agent],
+        )? {
+            let same_model = seat["model"] == model;
+            let capability = rows
+                .iter()
+                .find(|r| r["id"] == seat["model"])
+                .unwrap_or(&V::Null);
+            if old["effort"] != effort
+                && (same_model
+                    || effort.is_empty()
+                    || models::codex_effort(capability, effort) == Some(effort))
+            {
+                db.exec(
+                    "UPDATE chats SET agent_effort=? WHERE id=?",
+                    params![effort, seat["id"]],
+                )?;
+            }
+            if next_tier != &old["service_tier"]
+                && (same_model
+                    || next_tier.is_null()
+                    || next_tier.as_str().is_some_and(|tier| {
+                        models::codex_tier(&rows, capability, tier, "") == tier
+                    }))
+            {
+                set_tier(
+                    db,
+                    &format!("chat.speed/{}", seat.s("id")),
+                    agent,
+                    next_tier,
+                )?;
             }
         }
     }
@@ -258,7 +722,14 @@ pub fn follow_group_member(db: &Store, c: &mut V, bot: &V) -> Result<()> {
         return Ok(());
     }
     if c["agent"] != bot["agent"] {
-        c["session"] = V::Null;
+        let permission = provider::settings(c, bot, &V::Null);
+        ensure!(
+            provider::permits_switch(c.s("agent"), bot.s("agent"), permission.s("permission")),
+            "現在の権限を引き継げないため、Agent を切り替えられません"
+        );
+        switch_provider(db, c, bot.s("agent"), bot.s("model"), None, None)?;
+        *c = db.chat(c.s("id"))?;
+        return Ok(());
     }
     c["model"] = bot["model"].clone();
     c["agent"] = bot["agent"].clone();
@@ -271,6 +742,10 @@ pub fn follow_group_member(db: &Store, c: &mut V, bot: &V) -> Result<()> {
 }
 
 pub fn input(db: &Store, op: &str, p: &mut V) -> Result<()> {
+    if op == "bots.chats.open" {
+        ensure!(p["chat"].is_string() || p["chatId"].is_string(), "会話を指定してください");
+    }
+    if matches!(op,"bots.work.list"|"bots.work.forget"|"bots.asks") {rooms::verify_origin(db,p)?;}
     if let Some(key) = p["bot"].as_str().filter(|_| op.starts_with("bots.chats.")) {
         let rows = db.rows(
             "SELECT id FROM bots WHERE id=?1 OR name=?1 COLLATE NOCASE",
@@ -279,27 +754,38 @@ pub fn input(db: &Store, op: &str, p: &mut V) -> Result<()> {
         ensure!(rows.len() == 1, "対象の Bot を選んでください");
         p["bot"] = rows[0]["id"].clone();
     }
-    if let Some(id) = p["chatId"].as_str() {
+    if let Some(id) = p["chatId"].as_str().filter(|_| op != "bots.chats.close") {
         p["chat"] = arguments::chat(db, id.trim().trim_start_matches("chat:"))?;
     }
     if let Some(key) = p["callerSessionId"].as_str() {
         let cid = arguments::chat(db, key)?;
         let c = db.chat(cid.as_str().unwrap())?;
+        if op == "bots.chat.reset" {
+            ensure!(c["kind"] == "home" && !c.yes("closed") && (p["chat"].is_null() || p["chat"] == cid),
+                "自分のホームからだけ交代できます");
+            p["chat"] = cid.clone();
+        }
+        if matches!(op,"bots.work.list"|"bots.work.forget"|"bots.asks"){
+            ensure!(!c.yes("closed") && c["kind"]!="worker" && (p["chat"].is_null() || p["chat"]==cid),
+                "呼び出し元の会話が違います");
+            ensure!(op != "bots.asks" || p["botToken"] == c["token"], "本人の会話で照会してください");
+        }
         if matches!(
             op,
             "bots.chats"
+                | "bots.chats.own" | "bots.chats.search" | "bots.chatTree"
                 | "bots.chat.reset"
                 | "bots.memory.forget"
                 | "bots.work.list"
+                | "bots.asks"
+                | "bots.work.forget"
                 | "bots.chats.open"
                 | "bots.chats.close"
         ) {
-            if !matches!(op, "bots.chats.open" | "bots.chats.close") {
-                ensure!(
-                    p["bot"].is_null() || c["bot"] == p["bot"],
-                    "呼び出した Bot が違います"
-                );
+            if matches!(op,"bots.chats.open"|"bots.chats.close"|"bots.chats.search"|"bots.chats"|"bots.chats.own"|"bots.chatTree") {
+                ensure!(!c.yes("closed") && matches!(c.s("kind"),"home"|"chat") && c["room"].is_null(), "本人の会話で操作してください");
             }
+            ensure!(p["bot"].is_null() || c["bot"] == p["bot"], "呼び出した Bot が違います");
             if p["bot"].is_null() {
                 p["bot"] = c["bot"].clone();
             }
@@ -330,6 +816,9 @@ pub fn input(db: &Store, op: &str, p: &mut V) -> Result<()> {
         );
         p["bot"] = row["bot"].clone();
     }
+    if op == "bots.chat.reset" && p["bot"].is_null() && p["chat"].is_string() {
+        p["bot"] = db.chat(p.s("chat"))?["bot"].clone();
+    }
     Ok(())
 }
 // Never interrupt a running turn. A queued request, its callbacks and unread
@@ -341,41 +830,118 @@ const CARRY: &str="m.delivery IN ('queued','held') AND m.steer<>2 AND m.source I
     (m.role='owner' AND m.item IS NULL AND m.purpose IN ('','owner') AND substr(ltrim(m.body),1,1)<>'/')
     OR (m.role='automation' AND m.purpose NOT IN ('tidy','look') AND
         EXISTS(SELECT 1 FROM executions e WHERE e.chat=m.chat AND e.message=m.id)))";
-pub fn replaceable(db: &Store, id: &str) -> Result<()> {
+// Decide before stopping either chat. The same item may be named by a
+// fixed schedule, a Home schedule and an already submitted earlier version.
+fn scheduled_home_items(db:&Store, old:&str)->Result<Vec<i64>> {
+    let owner=db.chat(old)?;
+    let mut moves=std::collections::BTreeMap::new();
+    for link in db.rows(
+        "SELECT s.item,s.definition,0 AS queued FROM schedules s
+            WHERE s.chat=?1 AND s.item IS NOT NULL
+         UNION ALL SELECT m.item,json_extract(e.spec,'$.definition'),1
+            FROM messages m JOIN executions e ON e.message=m.id AND e.chat=m.chat
+            WHERE m.chat=?1 AND m.role='automation' AND m.item IS NOT NULL
+            AND m.delivery IN ('queued','held')",[old])? {
+        let item=link.n("item");
+        let def:V=serde_json::from_str(link["definition"].as_str().unwrap_or("{}"))?;
+        let bot=&def["bot"];
+        let follows=if bot.is_object(){
+            ensure!(bot["botId"]==owner["bot"] && matches!(bot.s("runsIn"),"new"|"chat")
+                && (bot["chat"].is_null() || bot["chat"]["sessionId"]==old),
+                "予定の実行先を確認してください");
+            bot["chat"].is_null()
+        } else {link.yes("queued")};
+        ensure!(moves.insert(item,follows).is_none_or(|was|was==follows),
+            "同じ仕事を旧ホームと新ホームの両方で使う予定があります。関連する項目を確認してください");
+    }
+    let mut transfer=vec![];
+    for (item,follows) in moves {
+        let state=db.one("SELECT i.bot,i.chat,i.personal,i.run,r.chat AS coordinator,
+            EXISTS(SELECT 1 FROM questions q WHERE q.item=i.id AND q.origin=?2 AND q.answer IS NULL AND q.canceled=0) AS asking,
+            EXISTS(SELECT 1 FROM dispatches d WHERE d.item=i.id AND d.state IN ('running','waiting')) AS active
+            FROM items i LEFT JOIN runs r ON r.id=i.run WHERE i.id=?1",params![item,old])?;
+        ensure!(state["bot"]==owner["bot"] && state["chat"]==old && !state.yes("personal"),
+            "予定の仕事が別の会話に移っています。関連する項目を確認してください");
+        let with_plan=state["coordinator"]==old;
+        if follows {
+            ensure!(with_plan || (state["run"].is_null() && !state.yes("active")),
+                "別の計画や実行中の担当に結び付いた仕事を移せません");
+            transfer.push(item);
+        } else {
+            ensure!(!with_plan && !state.yes("asking"),
+                "旧ホームに固定した予定と移動する仕事が競合します。関連する項目を確認してください");
+        }
+    }
+    Ok(transfer)
+}
+pub fn replaceable(db: &Store, id: &str) -> Result<Vec<i64>> {
+    // Execution uses trim_start (including tabs, line breaks and Unicode space).
+    ensure!(!db.rows("SELECT body FROM messages WHERE chat=? AND role='owner' AND delivery IN ('queued','held')",[id])?
+        .iter().any(|m| m.s("body").trim_start().starts_with('/')), "以前のホーム用のコマンドが残っています");
     ensure!(
         !db.has(
             &format!("SELECT 1 FROM messages m WHERE m.chat=?1 AND (
         delivery='running' OR (delivery IN ('queued','held') AND NOT (
           ({CARRY}) OR
-          (delivery='queued' AND role='peer' AND source IS NOT NULL AND purpose IN ('question','handoff') AND outcome='')
+          (delivery IN ('queued','held') AND role='peer' AND source IS NOT NULL AND purpose IN ('question','handoff') AND outcome='')
           OR (role IN ('answer','failure','notice') AND consumed=0 AND EXISTS (
               SELECT 1 FROM request_children l JOIN messages q ON q.id=l.parent
               WHERE l.child=m.reply_to AND q.chat=?1 AND q.outcome='' AND q.source IS NOT NULL))
-          OR (delivery='queued' AND role IN ('report','failure') AND consumed=0 AND mail_type IS NULL
-              AND EXISTS (SELECT 1 FROM runs r WHERE r.chat=?1 AND r.id=coalesce(m.mail_run,(SELECT run FROM items WHERE id=m.item))))
+          OR (delivery='queued' AND role IN ('report','failure') AND consumed=0
+              AND (mail_type IS NULL OR mail_type='worker_done')
+              AND EXISTS (SELECT 1 FROM runs r WHERE r.chat=?1 AND r.id=m.mail_run AND
+                (m.mailbox='run:'||r.id OR (m.role='report' AND m.mailbox IS NULL
+                   AND (m.item IS NULL OR m.item IN (SELECT id FROM items WHERE run=r.id))))))
         )))"),
             [id]
         )?,
         "作業中のホームは切り替えられません"
     );
-    Ok(())
+    scheduled_home_items(db,id)
 }
 
-pub fn hand_over(db: &Store, old: &str, next: &str, fx: &mut Effects) -> Result<()> {
+pub fn hand_over(db: &Store, old: &str, next: &str, items:&[i64], fx: &mut Effects) -> Result<()> {
     // All three changes belong to the same write transaction as the Home swap.
-    // Move direct requests before the Run mailboxes so reads retain their owner.
+    // Move direct requests first. Only the Run handover may reopen a
+    // registered Worker ask or readdress an unread Run question.
     let requests = db.rows(
         "SELECT id,consumed,delivery,purpose,mail_subject,
            (SELECT b.name FROM chats c JOIN bots b ON b.id=c.bot WHERE c.id=m.source) AS sender FROM messages m
         WHERE chat=? AND role='peer' AND purpose IN ('question','handoff') AND outcome=''
-        AND source IS NOT NULL AND delivery IN ('sent','saved','queued') ORDER BY id",
+        AND (purpose!='question' OR mail_run IS NULL OR mailbox IS NOT 'run:'||mail_run)
+        AND source IS NOT NULL AND delivery IN ('sent','saved','queued','held') ORDER BY id",
         [old],
     )?;
     let mut read = Vec::new();
     let mut wake = false;
-    let pending=db.rows(&format!("SELECT m.id,m.delivery FROM messages m WHERE m.chat=? AND ({CARRY}) ORDER BY coalesce(m.queue_pos,m.id),m.id"),[old])?;
+    let previous = db.chat(old)?;
+    let home = db.chat(next)?;
+    ensure!(home["kind"]=="home" && !home.yes("closed") && home["bot"]==previous["bot"],
+        "同じボットのホームを選んでください");
+    let pending=db.rows(&format!("SELECT m.id,m.delivery,e.spec FROM messages m
+        LEFT JOIN executions e ON m.role='automation' AND e.message=m.id
+        WHERE m.chat=? AND ({CARRY}) ORDER BY coalesce(m.queue_pos,m.id),m.id"),[old])?;
     for entry in pending {
         let id = entry.n("id");
+        // A fixed session is still an ordinary live chat after the swap.
+        // Decide from the submitted execution, not a later automation edit.
+        let spec: V = entry["spec"].as_str().map(serde_json::from_str).transpose()?.unwrap_or_default();
+        if let Some(raw) = spec["definition"].as_str() {
+            let def: V = serde_json::from_str(raw)?;
+            let target=&def["bot"];
+            if target.is_object() {
+                ensure!(target["botId"] == previous["bot"], "予定の所有者が異なります");
+                if !target["chat"].is_null() {
+                    ensure!(target["chat"]["sessionId"] == old && target["runsIn"]=="chat",
+                        "指定した予定の会話が異なります");
+                    if entry["delivery"]=="queued" && !fx.wake.iter().any(|s|s==old) {
+                        fx.wake.push(old.to_owned());
+                    }
+                    continue;
+                }
+            }
+        }
+        jobs::dispatch::move_home(db,&previous,&home,id,spec)?;
         db.exec(
             "UPDATE executions SET chat=? WHERE message=? AND chat=?",
             params![next, id, old],
@@ -402,7 +968,7 @@ pub fn hand_over(db: &Store, old: &str, next: &str, fx: &mut Effects) -> Result<
         db.exec(
             "UPDATE messages SET chat=?1,consumed=?2,
             mail_taker=CASE WHEN mail_taker=?3 OR ?2 THEN ?1 ELSE mail_taker END,
-            delivery=CASE WHEN ?2 AND delivery='queued' THEN 'saved' ELSE delivery END WHERE id=?4",
+            delivery=CASE WHEN ?2 AND delivery IN ('queued','held') THEN 'saved' ELSE delivery END WHERE id=?4",
             params![next, taken, old, m["id"]],
         )?;
         if taken {
@@ -444,9 +1010,33 @@ pub fn hand_over(db: &Store, old: &str, next: &str, fx: &mut Effects) -> Result<
         fx.wake.push(next.to_owned());
     }
     runs::continue_home(db, old, next, fx)?;
+    // Plan items may already have moved in continue_home.
+    for item in items {
+        ensure!(db.exec("UPDATE items SET chat=?1 WHERE id=?2 AND chat IN (?3,?1) AND bot=?4 AND personal=0",
+            params![next,item,old,home["bot"]])?==1,"予定の仕事が変更されています");
+    }
+    // Retire only undelivered requests left on this home after the transfer.
+    // Never withdraw a carried, manually unread request or a settled answer.
+    for m in db.rows("SELECT * FROM messages WHERE chat=? AND role='peer'
+          AND purpose IN ('question','handoff') AND source IS NOT NULL
+          AND delivery='failed' AND consumed=0 AND outcome=''",[old])? {
+        rooms::answer(db,&db.chat(old)?,&m,"ホームが交代したため、届かなかった依頼を終了しました。",true,fx)?;
+        db.exec("UPDATE messages SET consumed=1 WHERE id=? AND outcome<>''",[m.n("id")])?;
+    }
+    // Answers route by origin. Keep the item and its open questions together
+    // while the same transaction still excludes concurrent replies.
+    db.exec("UPDATE items SET chat=?1 WHERE chat=?2 AND id IN
+        (SELECT item FROM questions WHERE origin=?2 AND answer IS NULL AND canceled=0)",
+        params![next,old])?;
+    db.exec("UPDATE questions SET origin=?1 WHERE origin=?2 AND answer IS NULL AND canceled=0",
+        params![next,old])?;
     db.exec(
-        "UPDATE schedules SET chat=? WHERE chat=? AND kind IN ('look','tidy')",
-        params![next, old],
+        "UPDATE schedules SET chat=?1,version=version+1 WHERE chat=?2 AND
+         (kind IN ('look','tidy') OR (kind='normal' AND json_valid(definition)
+         AND json_extract(definition,'$.bot.botId')=?3
+         AND json_extract(definition,'$.bot.chat') IS NULL
+         AND json_extract(definition,'$.bot.runsIn') IN ('new','chat')))",
+        params![next, old, home["bot"]],
     )?;
     Ok(())
 }
@@ -454,25 +1044,26 @@ pub fn hand_over(db: &Store, old: &str, next: &str, fx: &mut Effects) -> Result<
 pub fn reset(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
     let old = db.chat(p.s("chat"))?;
     ensure!(
-        old["kind"] == "home" && p["bot"] == old["bot"],
+        old["kind"] == "home" && !old.yes("closed") && p["bot"] == old["bot"],
         "ホームを確認してください"
     );
-    replaceable(db, old.s("id"))?;
-    ensure!(
-        !db.has(
-            "SELECT 1 FROM questions WHERE origin=? AND answer IS NULL AND canceled=0",
-            [old.s("id")]
-        )?,
-        "未回答の質問があります"
-    );
+    let items=replaceable(db, old.s("id"))?;
     db.exec(
-        "UPDATE chats SET kind='chat',title='以前のホーム' WHERE id=?",
+        "UPDATE chats SET kind='chat',title='以前のホーム',tab_hidden=1 WHERE id=?",
         [old.s("id")],
     )?;
     let b = db.bot(old.s("bot"))?;
     let cid = db.new_chat(&b, "ホームチャット", "home", &V::Null)?;
-    hand_over(db, old.s("id"), &cid, fx)?;
-    rooms::stop(db, &old, fx)?;
+    let previous = provider::settings(&old, &b, &V::Null);
+    let mode = previous.s("permission");
+    if old["permission_choice"].is_string() || mode != b.s("permission") {
+        ensure!(provider::permits_switch(old.s("agent"),b.s("agent"),mode), "以前のホームの権限を引き継げません");
+        db.exec("INSERT INTO settings(name,value) VALUES('chat.permission/'||?,?)", params![cid,mode])?;
+        ensure!(provider::settings(&db.chat(&cid)?, &b, &V::Null)["permission"] == mode, "以前のホームの権限を引き継げません");
+    }
+    runtime::stop_before_close(db, &old)?;
+    hand_over(db, old.s("id"), &cid, &items, fx)?;
+    rooms::finish_close(db, &old, fx)?;
     db.exec(
         "UPDATE bots SET revision=revision+1 WHERE id=?",
         [old.s("bot")],
@@ -483,28 +1074,59 @@ pub fn reset(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
 /// A page-open retry is automatic and allowed just once. An owner may
 /// explicitly retry a silent attempt that ended, even after that one retry.
 pub(crate) fn retry_kickoff(db: &Store, cid: &str, asked: bool, fx: &mut Effects) -> Result<bool> {
-    let Some(mid)=db.rows("SELECT id FROM messages WHERE chat=?1 AND role='setup'
-         AND EXISTS(SELECT 1 FROM chats c JOIN bots b ON b.id=c.bot WHERE c.id=?1 AND c.kind='home' AND b.first_run=1)
+    let Some(mid) = retry_candidate(db, cid, asked)? else { return Ok(false) };
+    db.ready(&db.chat(cid)?)?;
+    let changed=db.exec("UPDATE messages SET purpose='greeting-retry',delivery='queued',finished=NULL,error='',manual_stop=0
+           WHERE id=? AND delivery IN ('failed','sent')",[mid])?==1;
+    if changed { fx.wake.push(cid.to_owned()); }
+    Ok(changed)
+}
+
+pub(super) fn retry_candidate(db:&Store, cid:&str, asked:bool) -> Result<Option<i64>> {
+    if !db.features()?.bots { return Ok(None); }
+    let Some(mid)=db.rows("SELECT id,body FROM messages WHERE chat=?1 AND role='setup'
+         AND (?2 OR (SELECT count(*) FROM messages WHERE chat=?1 AND role='setup')=1)
+         AND EXISTS(SELECT 1 FROM chats c JOIN bots b ON b.id=c.bot WHERE c.id=?1 AND c.kind='home' AND b.first_run=1 AND c.closed=0 AND b.paused=0 AND b.archived=0)
          AND (purpose='greeting' OR (?2 AND purpose='greeting-retry')) AND delivery IN ('failed','sent')
          AND NOT EXISTS(SELECT 1 FROM messages q LEFT JOIN timings t ON t.message=q.id
              WHERE q.chat=?1 AND (q.role='agent' OR q.delivery IN ('running','held','queued')
-               OR (q.role='owner' AND NOT (?2 AND q.delivery='failed' AND coalesce(t.dispatch_failure,'') IN ('refused','transport')))
+               OR t.dispatch_failure='unconfirmed'
+               OR (q.role!='setup' AND (q.role='owner' OR q.delivery IN ('sent','failed'))
+                 AND NOT (?2 AND q.delivery='failed' AND coalesce(t.dispatch_failure,'') IN ('refused','transport')))
                OR (NOT ?2 AND q.purpose='greeting-retry')))
-         ORDER BY id DESC LIMIT 1",params![cid,asked])?.pop() else{return Ok(false)};
-    let c = db.chat(cid)?;
-    db.ready(&c)?;
-    let changed=db.exec("UPDATE messages SET purpose='greeting-retry',delivery='queued',finished=NULL,error='',manual_stop=0
-           WHERE id=? AND delivery IN ('failed','sent')",[mid.n("id")])?==1;
-    if changed {
-        fx.wake.push(cid.to_owned());
+         ORDER BY id DESC LIMIT 1",params![cid,asked])?.pop() else{return Ok(None)};
+    if db.has("SELECT 1 FROM messages WHERE chat=? AND role='setup' AND (body<>? OR purpose NOT IN ('greeting','greeting-retry'))",params![cid,mid["body"]])? {
+        return Ok(None);
     }
-    Ok(changed)
+    let fingerprint = hash(&json!([cid, mid["body"]]).to_string());
+    let saved = db.rows("SELECT value FROM settings WHERE name=?", [format!("bot.kickoff/{cid}")])?;
+    if saved.first().is_some_and(|row| row["value"] != fingerprint)
+        || saved.is_empty() && mid["body"] != catalog::kickoff(&json!({}))
+    {
+        return Ok(None);
+    }
+    Ok(Some(mid.n("id")))
 }
 pub fn home(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
+    rooms::verify_origin(db, p)?;
+    ensure!(db.features()?.bots, "この実行先の Bots はオフです");
+    let bot = db.bot(p.field("bot",128)?)?;
+    ensure!(!bot.yes("archived") && !bot.s("id").starts_with("project:"), "利用できないボットです");
+    if !db.has("SELECT 1 FROM chats WHERE bot=? AND kind='home'",[bot.s("id")])? {
+        ensure!(!bot.yes("paused") && p["expectedChat"].is_null(), "ホームが変更されたか停止中です");
+        db.new_chat(&bot, "ホームチャット", "home", &V::Null)?;
+        db.exec("UPDATE bots SET revision=revision+1 WHERE id=?", [bot.s("id")])?;
+        manifest(&db.bot(bot.s("id"))?)?;
+    }
     let mut c = db.one(
         "SELECT id AS chat,bot,title,kind FROM chats WHERE bot=? AND kind='home'",
         [p.s("bot")],
     )?;
+    ensure!(p["expectedChat"].is_null() || c["chat"]==p["expectedChat"],"ホームが変更されました");
+    db.exec("UPDATE chats SET tab_hidden=0 WHERE id=? AND tab_hidden!=0", [c.s("chat")])?;
+    if db.exec("UPDATE chats SET agent=? WHERE id=? AND coalesce(agent,'')=''",params![bot["agent"], c["chat"]]).is_err() {
+        c["warnings"] = json!(["ホームの Agent を補完できませんでした"]);
+    }
     c["sessionId"] = c["chat"].clone();
     if !db.bot(c.s("bot"))?.yes("paused") && retry_kickoff(db, c.s("chat"), false, fx)? {
         c["retried"] = json!(true);
@@ -535,45 +1157,78 @@ pub fn search(db: &Store, p: &V, bot: &V, legacy: &mut V) -> Result<()> {
     let q = p.s("query").trim().to_lowercase();
     ensure!(q.chars().count() <= 200, "検索語は200文字までです");
     let cap = p["limit"].as_i64().unwrap_or(30).clamp(1, 100) as usize;
-    let mut rows=db.rows("SELECT c.id,c.title,c.kind,c.parent,c.agent,c.bot,c.closed,c.room,b.name,(SELECT max(id) FROM messages WHERE chat=c.id) latest,EXISTS(SELECT 1 FROM messages WHERE chat=c.id AND role NOT IN ('copy','tool') AND instr(lower(body),?1)>0) content FROM chats c JOIN bots b ON b.id=c.bot WHERE b.archived=0 AND (?2 IS NULL OR b.id=?2) ORDER BY latest DESC,c.created DESC",params![q,bot])?;
-    let matched = |r: &V| {
-        !q.is_empty()
-            && (r.yes("content")
-                || r.s("title").to_lowercase().contains(&q)
-                || r.s("kind").contains(&q)
-                || r.s("name").to_lowercase().contains(&q))
+    let rows=db.rows("SELECT c.id,c.title,c.kind,c.parent,c.agent,c.bot,c.closed,c.room,
+        (SELECT d.label FROM dispatches d WHERE d.worker=c.id ORDER BY d.id DESC LIMIT 1) AS label,
+        (SELECT CAST(d.id AS TEXT) FROM dispatches d WHERE d.worker=c.id ORDER BY d.id DESC LIMIT 1) AS dispatchKey,
+        (SELECT s.title FROM executions e JOIN schedules s ON s.id=e.job WHERE e.chat=c.id AND c.kind='auto' ORDER BY e.id DESC LIMIT 1) AS originName,
+        (SELECT substr(m.body,1,200) FROM chat_messages m WHERE m.chat=c.id AND m.role IN ('owner','agent','peer','automation') ORDER BY m.id DESC LIMIT 1) AS preview,
+        coalesce((SELECT max(coalesce(m.finished,m.created)) FROM messages m WHERE m.chat=c.id),c.created) AS activity,
+        CASE WHEN c.kind='home' AND c.closed=0 THEN 0 WHEN c.closed!=0 THEN 4
+             WHEN EXISTS(SELECT 1 FROM approvals a WHERE a.chat=c.id AND a.state='open')
+                 OR EXISTS(SELECT 1 FROM dispatches d WHERE d.parent=c.id AND d.state='waiting') THEN 1
+             WHEN EXISTS(SELECT 1 FROM messages m WHERE m.chat=c.id AND m.delivery='running')
+                 OR EXISTS(SELECT 1 FROM dispatches d WHERE d.parent=c.id AND d.state='running') THEN 2 ELSE 3 END AS rank,
+        (b.home<>'' AND c.cwd=b.home AND ?3 AND EXISTS(SELECT 1 FROM chat_messages WHERE chat=c.id AND role NOT IN ('copy','tool') AND instr(lower(body),?1)>0)) AS content
+        FROM chats c JOIN bots b ON b.id=c.bot WHERE b.archived=0 AND (?2 IS NULL OR b.id=?2)
+        ORDER BY rank,activity DESC,c.created DESC,c.rowid DESC",params![q,bot,p["searchBody"]!=false])?;
+    // Whole phrase before all words, without mixing title and preview.
+    let score = |row: &V| -> u8 {
+        if row.yes("content") { return 2; }
+        let origin = match row.s("kind") {
+            "home" => "Home ホーム", "auto" => "Automation オートメーション",
+            "worker" => "Worker ワーカー", _ => "Side chat サイドチャット",
+        };
+        [row.s("title"),row.s("label"),row.s("originName"),row.s("preview"),origin].into_iter().map(|value|{
+            let text=value.to_lowercase();
+            if text.contains(&q) { 2 } else { u8::from(q.split_whitespace().all(|word|text.contains(word))) }
+        }).max().unwrap_or(0)
     };
-    let mut workers = std::collections::HashMap::<String, Vec<V>>::new();
+    let mut workers = std::collections::HashMap::<&str, Vec<(u8,&V)>>::new();
+    let mut rooms = std::collections::HashMap::new();
+    let mut homes = std::collections::HashMap::new();
     for c in &rows {
-        if c["kind"] == "worker" && matched(c) {
-            let list = workers.entry(c.s("parent").to_owned()).or_default();
-            if list.len() < 8 {
-                list.push(c.clone());
-            }
-        }
+        if c["kind"]=="home" && !c.yes("closed") { homes.insert(c.s("bot"), c.s("id")); }
+        if c["kind"]=="group" { rooms.insert(c.s("id"),c.s("bot")); }
     }
+    for c in &rows {
+        if c["kind"] != "worker" { continue; }
+        let rank = score(c);
+        if rank == 0 { continue; }
+        let mut parent = c.s("parent");
+        if let Some(owner) = rooms.get(parent) {
+            let Some(home) = homes.get(owner) else {continue};
+            parent=home;
+        }
+        workers.entry(parent).or_default().push((rank,c));
+    }
+    let mut ranked = Vec::new();
+    for c in &rows {
+        if matches!(c.s("kind"),"group"|"worker") { continue; }
+        let own = score(c);
+        let mut children = workers.remove(c.s("id")).unwrap_or_default();
+        children.sort_by_key(|(score,_)|std::cmp::Reverse(*score));
+        let top = children.first().map(|r| r.0).unwrap_or(0);
+        if own.max(top) == 0 { continue; }
+        let mut counts = std::collections::HashMap::<&str,usize>::new();
+        let hits = if top>own {
+            children.into_iter().filter_map(|(_,row)| {
+                let n = counts.entry(row.s("parent")).or_default();
+                *n += 1;
+                (*n <= 8).then(||row.clone())
+            }).collect::<Vec<_>>()
+        } else { vec![] };
+        ranked.push((own.max(top), c, hits));
+    }
+    ranked.sort_by_key(|r|std::cmp::Reverse(r.0));
+    let more = ranked.len().saturating_sub(cap);
     let mut matches = vec![];
     let mut chats = vec![];
-    let mut more = 0;
-    for c in &mut rows {
-        if c["kind"] == "worker"
-            || p["person"].is_string() && !matches!(p.s("person"), "owner" | "me")
-        {
-            continue;
-        }
-        let own = c["kind"] != "group" && matched(c);
-        let children = workers.remove(c.s("id")).unwrap_or_default();
-        if !own && children.is_empty() {
-            continue;
-        }
-        if matches.len() == cap {
-            more += 1;
-            continue;
-        }
-        let keys = (!own).then(|| children.iter().map(|d| d["id"].clone()).collect::<Vec<_>>());
+    for (_, c, children) in ranked.into_iter().take(cap) {
+        let keys = (!children.is_empty()).then(|| children.iter().map(|d| if d["dispatchKey"].is_string(){d["dispatchKey"].clone()}else{d["id"].clone()}).collect::<Vec<_>>());
         matches.push(json!({"chatId":c["id"],"workerKeys":keys}));
+        let mut c=c.clone();
         c["workers"] = json!(children);
-        chats.push(c.clone());
+        chats.push(c);
     }
     if !chats.is_empty() {
         let selected = chats.iter().map(|c| c["id"].clone()).collect::<Vec<_>>();
@@ -589,20 +1244,8 @@ pub fn search(db: &Store, p: &V, bot: &V, legacy: &mut V) -> Result<()> {
             .flatten()
             .map(|n| (n.s("id").to_string(), n.clone()))
             .collect::<std::collections::HashMap<_, _>>();
-        for (c, hit) in chats.iter_mut().zip(matches.iter_mut()) {
+        for c in chats.iter_mut() {
             if let Some(mut node) = nodes.remove(c.s("id")) {
-                if let Some(keys) = hit["workerKeys"].as_array_mut() {
-                    for key in keys {
-                        if let Some(d) = node["dispatches"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .find(|d| d["worker"] == *key)
-                        {
-                            *key = d["key"].clone();
-                        }
-                    }
-                }
                 node["workers"] = c["workers"].take();
                 *c = node;
             }
@@ -683,26 +1326,30 @@ pub fn activity(db: &Store, bot: &str) -> Result<V> {
     let b = db.bot(bot)?;
     let sessions=db.rows("SELECT c.id AS sessionId,c.title AS label,c.kind,c.agent,c.closed,(SELECT max(created) FROM messages WHERE chat=c.id) AS lastAt,EXISTS(SELECT 1 FROM messages WHERE chat=c.id AND delivery='running') AS running FROM chats c WHERE c.bot=? ORDER BY lastAt DESC",[bot])?;
     let workers=db.rows("WITH RECURSIVE ancestry(child,top) AS (
-            SELECT c.id,c.parent FROM chats c WHERE c.bot=?1 AND c.kind='worker'
-            UNION SELECT a.child,c.parent FROM ancestry a JOIN chats c ON c.id=a.top WHERE c.kind='worker'
+            SELECT d.id,coalesce(d.parent,c.parent) FROM dispatches d JOIN chats c ON c.id=d.worker
+            WHERE c.bot=?1 AND c.kind='worker'
+            UNION SELECT a.child,c.parent FROM ancestry a JOIN chats c ON c.id=a.top WHERE c.kind='worker' AND c.bot=?1
         ) SELECT d.id,d.item,d.label,d.worker,d.state,d.parent,d.created,d.ended,d.summary,d.progress_note,t.title AS originTitle,t.kind AS originKind,c.address AS paneKey,c.title,
           EXISTS(SELECT 1 FROM approvals WHERE chat=d.worker AND state='open') AS permission
-          FROM dispatches d JOIN ancestry a ON d.worker=a.child JOIN chats t ON t.id=a.top AND t.kind!='worker' JOIN chats c ON c.id=d.worker
-          ORDER BY d.id DESC LIMIT 100",[bot])?;
-    let runs=db.rows("SELECT e.id,e.job,e.chat,e.created,m.delivery,m.error,e.status,coalesce(m.finished,e.created) AS at,s.title AS automationName
+          FROM dispatches d JOIN ancestry a ON d.id=a.child JOIN chats t ON t.id=a.top AND t.kind!='worker' AND t.bot=?1 JOIN chats c ON c.id=d.worker
+          WHERE NOT EXISTS(SELECT 1 FROM settings WHERE name='work.closed/'||d.id)
+          ORDER BY d.ended IS NULL DESC,d.ended DESC,d.id DESC",[bot]).unwrap_or_else(|e| {
+              eprintln!("Worker の記録を取得できません　{e:#}");
+              vec![]
+          });
+    let runs=db.rows("SELECT e.id,e.job,e.chat,e.created,e.ack_at,m.delivery,m.error,e.status,coalesce(m.finished,e.ack_at,e.created) AS at,s.title AS automationName
         FROM executions e JOIN chats c ON c.id=e.chat JOIN messages m ON m.id=e.message JOIN schedules s ON s.id=e.job
-        WHERE c.bot=? AND s.kind='normal' ORDER BY e.id DESC LIMIT 100",[bot])?;
-    let mut up = json!({"suggestions":db.rows("SELECT id,title,body AS ask,why,link,created AS createdAt FROM visible_suggestions WHERE bot=? AND kind='look' ORDER BY id DESC",[bot])?});
-    let policy = db
-        .rows("SELECT policy,seen_at FROM look_policy WHERE bot=?", [bot])?
-        .pop()
-        .unwrap_or_default();
-    up["seenAt"] = policy["seen_at"].clone();
-    up["settings"] = serde_json::from_str(policy.s("policy")).unwrap_or_default();
-    if let Some(m)=db.rows("SELECT m.* FROM messages m JOIN chats c ON c.id=m.chat WHERE c.bot=? AND m.purpose='look' ORDER BY m.id DESC LIMIT 1",[bot])?.pop(){
-        up["running"]=json!(matches!(m.s("delivery"),"queued"|"running"));up["lastLookedAt"]=m["finished"].clone();up["error"]=m["error"].clone();
-    }
-    up["state"] = json!({"running":up.yes("running"),"seenAt":up.n("seenAt"),"lastLookedAt":up["lastLookedAt"],"error":up["error"]});
+        WHERE c.bot=?1 AND s.kind='normal' AND (
+          e.id IN (SELECT x.id FROM executions x JOIN chats y ON y.id=x.chat JOIN schedules z ON z.id=x.job
+              WHERE y.bot=?1 AND z.kind='normal' ORDER BY x.id DESC LIMIT 100)
+          OR e.id=(SELECT max(x.id) FROM executions x WHERE x.job=s.id)
+          OR (e.status IS NULL AND m.delivery IN ('queued','held','running')))
+        ORDER BY e.id DESC",[bot]).unwrap_or_default();
+    let mut up = json!({"suggestions":db.rows("SELECT id,title,body AS ask,why,link,created AS createdAt FROM active_suggestions WHERE bot=? AND kind='look' ORDER BY id",[bot])?});
+    let policy=look::summary(db,bot)?;
+    up["settings"]=look::policy(&policy);
+    up["state"]=policy["state"].clone();
+    for key in ["seenAt","running","lastLookedAt","error"] {up[key]=policy["state"][key].clone();}
     up["items"] = up["suggestions"].clone();
     for row in up["items"].as_array_mut().unwrap() {
         row["id"] = json!(row.n("id").to_string());
@@ -712,6 +1359,7 @@ pub fn activity(db: &Store, bot: &str) -> Result<V> {
             }
         }
     }
+    if !matches!(b.s("agent"),"claude"|"codex") || !up["settings"].yes("on"){up=V::Null;}
     let approvals=db.rows("SELECT a.id,a.chat AS chatId,a.description,a.created AS at FROM approvals a JOIN chats c ON c.id=a.chat WHERE c.bot=? AND a.state='open' ORDER BY a.created",[bot])?;
     let mut live = vec![];
     let mut active = vec![];
@@ -748,7 +1396,9 @@ pub fn activity(db: &Store, bot: &str) -> Result<V> {
     let mut latest = std::collections::HashMap::new();
     for r in &runs {
         let status = match r["status"].as_str().unwrap_or(r.s("delivery")) {
+            "queued" if r["ack_at"].is_number() => "dispatched",
             "queued" | "held" => "pending",
+            "running" if r["ack_at"].is_null() => "dispatching",
             "running" => "dispatched",
             "sent" | "saved" => "completed",
             s @ ("completed"
@@ -766,7 +1416,7 @@ pub fn activity(db: &Store, bot: &str) -> Result<V> {
             "dot":if ongoing{"working"}else if status=="completed"{"done"}else if status.starts_with("skipped"){"idle"}else{"failed"}});
         latest
             .entry(r.n("job"))
-            .or_insert_with(|| json!({"at":r["at"],"status":status}));
+            .or_insert_with(|| json!({"at":r["at"],"status":status,"id":r["id"]}));
         if ongoing {
             active.push(row)
         } else {
@@ -775,15 +1425,26 @@ pub fn activity(db: &Store, bot: &str) -> Result<V> {
     }
     let mut automations = vec![];
     let mut waits = vec![];
-    for s in db.rows("SELECT s.* FROM schedules s JOIN chats c ON c.id=s.chat WHERE c.bot=? AND s.kind='normal' ORDER BY s.id DESC",[bot])?{
+    let claimed=schedule::claimed_waits(db)?;
+    for s in db.rows("SELECT s.* FROM schedules s JOIN chats c ON c.id=s.chat WHERE c.bot=? AND s.kind='normal'
+        ORDER BY s.created_at,s.id",[bot])?{
+        if claimed.contains(&s.n("id")){continue}
         let auto=jobs::client(db,&s)?;
+        if auto["bot"].is_object() && auto["bot"]["botId"]!=bot || auto["workspaceId"].is_string(){continue}
         let last=latest.get(&s.n("id"));
-        let mut row=json!({"key":format!("automation:{}",s.n("id")),"automation":auto,"failing":last.is_some_and(|r|r["status"]=="dispatch_failed")});
-        if let Some(last)=last{row["lastRun"]=last.clone();}
+        let mut row=json!({"key":format!("automation:{}",s.n("id")),"createdAt":auto["createdAt"],"automation":auto,"failing":false});
+        if let Some(last)=last{
+            row["lastRun"]=json!({"at":last["at"],"status":last["status"]});
+            if s.yes("enabled") && matches!(last.s("status"),"dispatch_failed"|"skipped_needs_interactive_auth"){
+                row["latestRunId"]=json!(last.n("id").to_string());
+                row[if last["status"]=="dispatch_failed"{"failing"}else{"needsSignIn"}]=json!(true);
+            }
+        }
         if s["deadline"].is_i64(){waits.push(row);}else{automations.push(row);}
     }
+    waits.sort_by_key(|r|r["automation"]["once"]["by"].as_i64().unwrap_or(i64::MAX));
     completed.sort_by_key(|r| std::cmp::Reverse(r.n("at")));
-    completed.truncate(100);
+    completed.truncate(20);
     Ok(
         json!({"readAt":now(),"sessions":sessions,"workers":live,"runs":runs,"upNext":up,"bot":b["name"],"approvals":approvals,"waits":waits,"inProgress":active,"completed":completed,"automations":automations}),
     )
@@ -807,19 +1468,90 @@ pub fn claim_open(db: &Store, p: &V) -> Result<V> {
 
 // BotWorkRecord.list follows the run back to the conversation that started
 // it. A worker's follow-ups do not become additional work entries.
-pub fn work(db: &Store, bot: &str) -> Result<V> {
+// Dispatch IDs are immutable, even when the same terminal is reused. Never
+// rewrite the dispatch or change its lifecycle when forgetting a work record.
+pub fn close_work(db: &Store, chat: &str, reason: &str) -> Result<usize> {
+    // Removed dispatches need no tombstone once the retention period expires.
+    // A live dispatch must never reappear just because its close is old.
+    let _ = db.exec("DELETE FROM settings WHERE name IN (
+            SELECT s.name FROM settings s WHERE s.name GLOB 'work.closed/*' AND json_valid(s.value)
+              AND json_extract(s.value,'$.at') < ?1
+              AND NOT EXISTS(SELECT 1 FROM dispatches WHERE id=CAST(substr(s.name,13) AS INTEGER))
+            LIMIT 256)",[now()-30*86400000]);
+    db.exec("WITH RECURSIVE lineage(id) AS (
+        SELECT ?1 UNION SELECT c.id FROM chats c JOIN lineage l ON c.parent=l.id WHERE c.kind='worker'
+    ) INSERT OR IGNORE INTO settings(name,value)
+      SELECT 'work.closed/'||d.id, json_object('reason',?2,'at',?3)
+      FROM dispatches d WHERE d.parent IN lineage AND d.worker IS NOT NULL",
+        params![chat, reason, now()])
+}
+
+
+// Use the last successful GitHub synchronization for this conversation only.
+// Older dispatches are eligible until that work was explicitly closed.
+pub fn related_pull_requests(db:&Store,c:&V,limit:usize)->Result<Vec<V>> {
+    if limit==0 || !matches!(c.s("kind"),"chat"|"home") || !db.features()?.github {
+        return Ok(Vec::new());
+    }
+    let mut found=vec![];
+    let started=std::time::Instant::now();
+    let rows=db.rows("SELECT d.pull_request,d.worktree,d.branch FROM dispatches d JOIN chats w ON w.id=d.worker
+        WHERE d.parent=?1 AND w.bot=?2 AND d.pull_request IS NOT NULL AND d.state NOT IN ('stopped','canceled','abandoned')
+          AND (d.origin>?3 OR ?3=0)
+          AND NOT EXISTS(SELECT 1 FROM settings WHERE name='work.closed/'||d.id)
+        ORDER BY d.id DESC LIMIT 100",params![c["id"],c["bot"],c.n("work_since").max(c.n("launch"))])?;
+    for row in rows {
+        if started.elapsed().as_millis()>=1500 || found.len()>=limit {break;}
+        let Ok(pr)=serde_json::from_str::<V>(row.s("pull_request")) else {continue;};
+        let number=pr.n("number");
+        let repo=pr.s("repo");
+        if number<=0 || repo.split('/').count()!=2 || !repo.bytes().all(|b|b.is_ascii_alphanumeric() || b"._-/".contains(&b))
+            || row["branch"]!=pr["branch"] || workers::gone(db,row.s("worktree")) {continue;}
+        if !matches!(pr["state"].as_str(),None|Some("open"|"draft")) {
+            let hash=pr.s("headSha");
+            let dir=Path::new(row.s("worktree"));
+            if !dir.is_absolute() || !dir.starts_with(db.root.join("worktrees")) || hash.is_empty()
+                || !workers::git(dir,&["rev-parse","--verify","HEAD"]).is_ok_and(|head|head==hash) {continue;}
+        }
+        let entry=json!({"repo":repo,"number":number,"draft":pr.yes("draft")});
+        if !found.contains(&entry){found.push(entry);}
+    }
+    Ok(found)
+}
+
+pub fn work(db: &Store, bot: &str, active: bool) -> Result<V> {
     let mut workspaces=db.rows("SELECT w.*,c.title,c.closed,c.agent,coalesce(w.space,w.chat) AS id,c.title AS name FROM workspaces w JOIN chats c ON c.id=w.chat WHERE c.bot=? ORDER BY w.created DESC",[bot])?;
     workspaces.retain(|w| !workers::gone(db, w.s("folder")));
-    let mut items=db.rows("WITH RECURSIVE origins(worker,source) AS (
-   SELECT id,parent FROM chats WHERE bot=?1 AND kind='worker'
-   UNION SELECT a.worker,c.parent FROM origins a JOIN chats c ON c.id=a.source WHERE c.kind='worker'
- ) SELECT CAST(d.id AS TEXT) AS id,CAST(d.id AS TEXT) AS dispatchId,c.title,c.agent,c.cwd AS workspace,d.repository,d.parent_workspace AS parentWorkspace,d.pull_request,d.created AS startedAt,d.state,d.progress_note,
+    let mut items=db.rows("WITH RECURSIVE origins(dispatch,source) AS (
+   SELECT d.id,coalesce(d.parent,c.parent) FROM dispatches d JOIN chats c ON c.id=d.worker WHERE c.bot=?1 AND d.worker IS NOT NULL
+   UNION SELECT a.dispatch,c.parent FROM origins a JOIN chats c ON c.id=a.source WHERE c.kind='worker' AND c.bot=?1
+ ) SELECT CAST(d.id AS TEXT) AS id,CAST(d.id AS TEXT) AS dispatchId,coalesce(d.label,c.title) AS title,c.agent,
+   coalesce(d.worktree,c.cwd) AS workspace,d.repository,d.parent_workspace AS parentWorkspace,d.pull_request,d.created AS startedAt,
+   d.state,d.progress_note,d.progress_updated AS progressUpdatedAt,d.start_issue,
+   EXISTS(SELECT 1 FROM settings s WHERE s.name='work.closed/'||d.id) AS forgotten,
    h.title AS origin_title,h.id AS chatId FROM dispatches d
-   JOIN chats c ON c.id=d.worker JOIN origins a ON a.worker=d.worker
+   JOIN chats c ON c.id=d.worker JOIN origins a ON a.dispatch=d.id
    JOIN chats h ON h.id=a.source AND h.kind!='worker'
-   WHERE h.bot=?1 AND d.created>coalesce((SELECT created FROM messages WHERE id=h.work_since),0)
+   WHERE h.bot=?1 AND (h.work_since IS NULL OR h.work_since=0 OR d.origin>h.work_since
+       OR d.origin IS NULL AND d.created>coalesce((SELECT created FROM messages WHERE id=h.work_since),0))
    ORDER BY d.created DESC,d.id DESC",[bot])?;
-    items.retain(|row| !workers::gone(db, row.s("workspace")));
+    let mut seen=std::collections::HashSet::new();
+    items.retain_mut(|row| {
+        row["current"]=json!(seen.insert(row.s("chatId").to_owned()));
+        if row.yes("forgotten") { return false; }
+        row.as_object_mut().unwrap().remove("forgotten");
+        let reason=if workers::gone(db,row.s("workspace")) { "workspace_gone" }
+            else if matches!(row.s("state"),"stopped"|"abandoned"|"canceled") {"stopped"}
+            else if row["state"]=="failed" && !row.s("start_issue").is_empty() {"start_failed"}
+            else {""};
+        row.as_object_mut().unwrap().remove("start_issue");
+        if reason.is_empty() {return true;}
+        if let Err(e)=db.exec("INSERT OR IGNORE INTO settings(name,value) VALUES(?,?)",
+            params![format!("work.closed/{}",row.s("id")),json!({"reason":reason,"at":now()})]) {
+            eprintln!("仕事の終了を次回確認します　{e:#}");
+        }
+        false
+    });
     for r in &mut items {
         r["source"] = json!({"source":"app","title":r["origin_title"]});
         r["workspace"] = json!(
@@ -847,6 +1579,11 @@ pub fn work(db: &Store, bot: &str) -> Result<V> {
         if r["state"] == "working" && !r.s("progress_note").is_empty() {
             r["progressNote"] = r["progress_note"].clone();
         }
+    }
+    if active {
+        items.retain(|r| r["state"]=="working" || r["state"]=="unverifiable" ||
+            r["state"]=="completed" && r["pr"].is_object() &&
+            matches!(r["pr"]["state"].as_str(),None|Some("open"|"draft")));
     }
     Ok(json!({"botName":db.bot(bot)?["name"],"workspaces":workspaces,"items":items}))
 }

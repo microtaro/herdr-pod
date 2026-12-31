@@ -48,11 +48,13 @@ struct Watch {
     deadline: Instant,
     stream: bool,
     first: bool,
+    expiry: Option<i64>,
 }
 impl Watch {
     fn emit(&mut self, db: &Store) -> Result<bool> {
         let view = queries::observation(db, &self.id, self.channel, &self.job.params)?;
         let end = view.yes("ended");
+        self.expiry = view["data"]["nextExpiry"].as_i64();
         if self.stream {
             if self.first || end || view.yes("changed") {
                 let frame = if self.first {
@@ -109,7 +111,13 @@ fn run(db: &Store, rx: mpsc::Receiver<Event>) {
         match next {
             Ok(Event::Request(key, mut job, stream)) => {
                 let registration = (|| {
-                    let p = owner_params(db, &job.method, job.params.take())?;
+                    let mut p = owner_params(db, &job.method, job.params.take())?;
+                    if job.method.ends_with("Unsubscribe")
+                        && let Some(watch) = pending.iter().find(|w| w.key==key && w.stream
+                            && w.channel.ends_with("Approvals") && w.job.id.to_string()==p["subscription"])
+                    {
+                        p["subscription"] = json!(watch.id);
+                    }
                     if let Some(id) = p["subscription"].as_str() {
                         ensure!(
                             owners.get(id).is_none_or(|owner| owner == &key),
@@ -142,6 +150,7 @@ fn run(db: &Store, rx: mpsc::Receiver<Event>) {
                             deadline: Instant::now() + wait,
                             stream,
                             first: true,
+                            expiry: None,
                         });
                     }
                     Ok(None) => (),
@@ -168,7 +177,7 @@ fn run(db: &Store, rx: mpsc::Receiver<Event>) {
                 let current = version();
                 if current.is_some()
                     && last == current
-                    && pending.iter().all(|w| w.deadline > Instant::now())
+                    && pending.iter().all(|w| w.deadline > Instant::now() && w.expiry.is_none_or(|at| at>now()))
                 {
                     continue;
                 }

@@ -158,32 +158,167 @@ export function groupPeerLine(message) {
 // As in Orca's useBotGroupTranscript, show the last page while re-reading it.
 // A thread has its own room in the local database. Keep only message rows,
 // never the previous room's approvals, controls, drafts or stream state.
+function transcriptIdentity(data, room) {
+  if (!data.environmentId || !data.root || !room || room.archived || !Number.isSafeInteger(room.revision)) return null;
+  const members = data.chats.filter((chat) => chat.room === room.id && !chat.closed).map((chat) => chat.id).sort();
+  const remote = (room.remoteMembers || []).map((member) => JSON.stringify([
+    member.environmentId, member.botId, member.chatSessionId,
+  ])).sort();
+  return {
+    scope: JSON.stringify([data.root, data.environmentId, room.main || room.id, room.id]),
+    members: JSON.stringify([members, remote]),
+    revision: room.revision,
+  };
+}
+
+export function groupTranscriptPage(data, room) {
+  const identity = transcriptIdentity(data, room);
+  if (!identity || !Array.isArray(data.messages) ||
+      data.messages.some((row) => !Number.isSafeInteger(row.roomSequence)))
+    return null;
+  const messages = data.messages.filter((row) => !row.retainedRoomReply).sort(transcriptOrder);
+  const first = messages.find((row) => row.roomPage) || messages[0];
+  return { ...identity, messages, retainedReplies: data.messages.filter((row) => row.retainedRoomReply),
+    earlier: first?.olderThan || 0, start: first?.pageStart || 0, replyCursor: first?.roomReplyCursor || 0 };
+}
+
+function transcriptOrder(a, b) {
+  return a.roomSequence - b.roomSequence || Number(a.role === "agent") - Number(b.role === "agent") || a.id - b.id;
+}
+
+function transcriptRows(previous, incoming) {
+  const key = (row) => row.role === "agent" && row.turnId ? "reply:" + row.turnId : row.id;
+  const rows = new Map(previous.map((row) => [key(row), row]));
+  for (const row of incoming) rows.set(key(row), row);
+  return [...rows.values()].sort(transcriptOrder);
+}
+
+export async function completeGroupReplies(data, room, read, current) {
+  if (!data.roomReplyNext) return data;
+  const identity = transcriptIdentity(data, room);
+  if (!identity) return null;
+  const messages = [...data.messages];
+  for (let next = data.roomReplyNext; next;) {
+    if (!current()) return null;
+    const slice = await read(next);
+    if (!current()) return null;
+    const found = transcriptIdentity(slice, slice.rooms?.find((entry) => entry.id === room.id));
+    if (found?.scope !== identity.scope || found?.members !== identity.members || found?.revision !== identity.revision ||
+        !Array.isArray(slice.messages) || slice.messages.some((row) => row.role !== "agent" ||
+          !Number.isSafeInteger(row.roomSequence) || row.roomSequence < next.floor || row.roomSequence > next.end)) return null;
+    messages.push(...slice.messages);
+    const cursor = slice.roomReplyNext;
+    if (cursor && (cursor.after <= next.after || ["floor", "start", "end", "through", "revision", "carryAfter"]
+      .some((key) => cursor[key] !== next[key]))) return null;
+    next = cursor;
+  }
+  return { ...data, messages: transcriptRows([], messages), roomReplyNext: undefined };
+}
+
+export function readBoundGroupReplies(snapshot, chat, previous, read, current) {
+  const seat = snapshot.chats?.find((row) => row.id === chat);
+  const room = seat?.room && snapshot.rooms?.find((row) => row.id === seat.room && !row.archived);
+  if ((seat?.room && (seat.closed || !room)) || (snapshot.roomReplyNext && !seat)) {
+    // Always pass the membership snapshot on, even when it revokes the
+    // previous room. Its obsolete transcript cannot hold up that change.
+    return { ...snapshot, messages: [], roomReplyNext: undefined };
+  }
+  if (!snapshot.roomReplyNext) return snapshot;
+  const root = snapshot.root ?? previous.root;
+  const environmentId = snapshot.environmentId ?? previous.environmentId;
+  if (!room || !root || !environmentId) return null;
+  return completeGroupReplies({ ...snapshot, root, environmentId }, room, (roomReplyPage) => read({
+    expectedRoot: root, expectedEnvironment: environmentId, chat, room: room.id, roomReplyPage,
+  }), current);
+}
+
+export function syncPostFocus(view, cx) {
+  const posts = new Set((view.data.messages || []).filter((m) => m.role === "owner" || m.role === "agent").map((m) => m.id));
+  for (const [id, handle] of view.postFocus) {
+    if (!posts.has(id)) {
+      handle.release();
+      view.postFocus.delete(id);
+    }
+  }
+  for (const id of posts) if (!view.postFocus.has(id)) view.postFocus.set(id, cx.focus_handle());
+  if (!posts.has(view.messageMenu)) view.messageMenu = null;
+  if (!posts.has(view.messageHover)) view.messageHover = null;
+}
+
+export function showConversationPanel(view, panel) {
+  if (view.panel !== panel) view.cancelSidebarOpen();
+  view.panel = panel;
+  if (panel === 2) view.mode = "home";
+}
+
+export function joinGroupTranscript(current, page, before = 0) {
+  if (!page) return current;
+  if (!current || current.scope !== page.scope) return before ? current : page;
+  if (current.revision > page.revision) return current;
+  if (before) {
+    if (current.members !== page.members || current.earlier !== before ||
+        (page.earlier && page.earlier <= before) || page.messages.some((row) => row.roomSequence >= -before)) return current;
+    return { ...current, revision: page.revision, earlier: page.earlier, start: page.start || current.start,
+      messages: transcriptRows(page.messages, current.messages) };
+  }
+  const first = page.messages[0];
+  const joins = !first || current.messages.some((row) => row.id === first.id && row.roomSequence === first.roomSequence);
+  if (!joins || current.members !== page.members) return page;
+  if (!first) return { ...current, revision: page.revision };
+  // The new page owns its covered range. An old reply may have moved there
+  // with the same operation id, or a previous row may have been removed.
+  const old = current.messages.filter((row) => row.roomSequence < page.start);
+  const retained = page.retainedReplies.filter((row) => row.roomSequence >= current.start);
+  return { ...page, earlier: current.start < page.start ? current.earlier : page.earlier,
+    start: Math.min(current.start, page.start), messages: transcriptRows(old, [...retained, ...page.messages]) };
+}
+
 export class GroupTranscripts {
   constructor() {
     this.recent = new Map();
   }
   key(data, room) {
     if (!data.root || !data.revision || !room || room.archived) return null;
-    return JSON.stringify([data.root, data.revision, room.main || room.id, room.id]);
+    return transcriptIdentity(data, room)?.scope ?? JSON.stringify([data.root, data.revision, room.main || room.id, room.id]);
   }
-  remember(data, room, before) {
+  accept(data, room, before, current) {
+    const page = !before && groupTranscriptPage(data, room);
+    const next = page ? joinGroupTranscript(current, page) : null;
+    if (next) data.messages = next.messages;
+    this.remember(data, room, before, next);
+    return next;
+  }
+  remember(data, room, before, page = null) {
     const key = this.key(data, room);
     if (!key || before || !data.messages) return;
+    if (page) {
+      const identity = transcriptIdentity(data, room);
+      if (!identity || page.scope !== identity.scope || page.members !== identity.members || page.revision !== identity.revision) return;
+    }
     this.recent.delete(key);
-    this.recent.set(key, data.messages);
+    this.recent.set(key, page ?? data.messages);
     if (this.recent.size > 16) this.recent.delete(this.recent.keys().next().value);
   }
-  read(data, room) {
+  lookup(data, room) {
     const key = this.key(data, room);
-    const rows = this.recent.get(key);
-    if (!rows) return [];
+    const entry = this.recent.get(key);
+    if (!entry) return null;
+    if (!Array.isArray(entry)) {
+      const identity = transcriptIdentity(data, room);
+      if (!identity || entry.members !== identity.members || entry.revision !== identity.revision) return null;
+    }
     this.recent.delete(key);
-    this.recent.set(key, rows);
-    return rows;
+    this.recent.set(key, entry);
+    return entry;
+  }
+  read(data, room) {
+    const entry = this.lookup(data, room);
+    return entry?.messages ?? entry ?? [];
   }
   merge(data, update) {
     if (!update.changedRooms) {
-      if (data.revision !== update.revision || data.root !== update.root) this.clear();
+      if (data.revision !== update.revision || data.root !== update.root)
+        for (const [key, rows] of this.recent) if (Array.isArray(rows)) this.recent.delete(key);
       return update;
     }
     const rooms = new Set(update.changedRooms);
@@ -199,6 +334,10 @@ export class GroupTranscripts {
     }
     const retained = new Map();
     for (const [key, rows] of this.recent) {
+      if (!Array.isArray(rows)) {
+        retained.set(key, rows);
+        continue;
+      }
       const [root, revision, groupId, id] = JSON.parse(key);
       if (root === data.root && revision === data.revision && !rooms.has(id))
         retained.set(JSON.stringify([root, next.revision, groupId, id]), rows);
@@ -209,4 +348,112 @@ export class GroupTranscripts {
   clear() {
     this.recent.clear();
   }
+}
+
+// Requests and answers use local message numbers. Cache only for this window,
+// server, chat and page. A freshly opened page always reads the stored result.
+export function requestReading(card, previous, sentAt, now) {
+  if (!card.messageId || !previous?.outcome || !sentAt || now - sentAt < 86400000) return card;
+  return previous;
+}
+
+export function requestTarget(data, card) {
+  if (card.client || !card.messageId || !data.bots.some(b => b.id === card.toBotId && !b.archived)) return null;
+  const chats = data.chats.filter(c => c.bot === card.toBotId && !c.closed);
+  return chats.find(c => card.chatId ? c.id === card.chatId : c.kind === "home") || null;
+}
+
+export function requestState(card) {
+  if (card.client) {
+    if (!card.messageId) return "接続できませんでした";
+    if (card.outcome==="dropped") return "辞退";
+    if (card.outcome==="unanswered") return "未回答";
+    if (card.outcome) return "";
+    if (!card.clientKnown) return (card.client.computer?.trim() || "相手のコンピューター")+"で承認待ち";
+    return card.held ? "あなたの承認待ち" : card.delivered ? "配信済み" : "";
+  }
+  if (!card.messageId) return "送信失敗";
+  if (card.outcome === "answered") return "回答済み";
+  if (card.outcome === "posted") return "投稿済み";
+  if (card.outcome === "unanswered" && card.purpose === "handoff") return "";
+  if (["dropped","stopped","unanswered","failed","closed"].includes(card.outcome)) return "中断";
+  return card.permission ? "承認待ち" : "進行中";
+}
+
+// Only read replies via the sender. A client's numeric id may coincide with
+// a local request, but is never a valid lookup key on its own.
+export function watchRequests(v,cx,origin) {
+  const {rpc,cid,data}=v;
+  const scope=JSON.stringify([v.sidebarScope,origin,cid,v.page]);
+  if (v.requestCache?.scope!==scope || v.requestCache.rpc!==rpc || v.requestCache.session!==rpc.session)
+    v.requestCache={scope,rpc,session:rpc.session,entries:new Map()};
+  if (!origin || v.closed || !v.active || v.offline || v.bot?.shareViewer || v.mode!=="home" || v.room) return;
+  const cache=v.requestCache, seen=new Set();
+  for (const row of data.messages || []) {
+    const a=row.card?.botRequest;
+    if (row.chat!==cid || row.role!=="outgoing" || !a?.messageId) continue;
+    const bot=!a.client && data.bots.find(b=>b.id===a.toBotId && !b.archived);
+    if (!bot && !a.client) continue;
+    const home=bot && data.chats.find(c=>c.bot===bot.id && c.kind==="home" && !c.closed);
+    const id=JSON.stringify([a.messageId,a.toBotId,a.client]);
+    seen.add(row.id);
+    const prev=cache.entries.get(row.id);
+    const same=prev?.id===id;
+    if (same && prev.value?.outcome && row.created && Date.now()-row.created>=86400000) continue;
+    const stamp=JSON.stringify([a.client && data.revision,bot?.revision,bot?.paused,home?.id,home?.running,
+      home?.latest,a.outcome,a.mailIds,a.answer]);
+    if (same && stamp===prev.stamp) continue;
+    const entry={id,stamp,value:same && prev.value || null};
+    cache.entries.set(row.id,entry);
+    const active=()=>v.requestCache===cache && cache.entries.get(row.id)===entry &&
+      !v.closed && v.active && !v.offline && v.cid===cid && v.rpc===rpc && rpc.session===cache.session &&
+      v.data.environmentId===origin.expectedEnvironment && v.data.root===origin.expectedRoot;
+    cx.spawn(async c=>{
+      if (!active()) return;
+      try {
+        const out=await rpc.call("bots.request.outcome",{...origin,chat:cid,messageId:a.messageId,
+          ...(a.client?{onClient:true}:{})});
+        if (!active() || !Array.isArray(out?.mailIds)) return;
+        entry.value={outcome:out.outcome,chatId:out.chatId,answer:out.answer,
+          mailIds:out.mailIds.map(String),held:out.held,delivered:out.delivered};
+        c.notify();
+      } catch { /* A failed reread must not replace the last reply. */ }
+    });
+  }
+  for (const id of cache.entries.keys()) if (!seen.has(id)) cache.entries.delete(id);
+}
+
+export function requestRows(messages, chat, known, previous, now, entries, panels=[]) {
+  const folded = new Set();
+  const fresh = new Map();
+  const rows = messages.map(m => {
+    const raw = m.card?.botRequest;
+    if (!raw || m.role !== "outgoing" || m.chat !== chat ||
+        !raw.client && !known.some(b => b.id === raw.toBotId && !b.archived)) return m;
+    const entry=entries?.get(m.id);
+    const result=entry?.id===JSON.stringify([raw.messageId,raw.toBotId,raw.client]) && entry.value;
+    const current=result ? {...raw,...result} : raw;
+    const read = requestReading(current, previous.get(m.id), m.created, now);
+    const reading=read.client ? {...read,clientKnown:!!read.client.installationId &&
+      panels.some(p=>!p.closed && !p.offline && p.data?.environmentId===read.client.installationId)} : read;
+    fresh.set(m.id, reading);
+    for (const id of reading.mailIds || []) folded.add(String(id));
+    return { ...m, requestReading: reading };
+  });
+  return { fresh, rows: rows.filter(m => m.purpose !== "superseded" && !(["answer","failure"].includes(m.role) && m.chat === chat && folded.has(String(m.id)))) };
+}
+
+export function sameMailView(view, origin, destination) {
+  return !!(origin?.destination && destination && !view.closed && !view.offline &&
+    view.mode === "records" && view.book === origin.book && view.cid === origin.chat &&
+    view.host?.key === origin.host && view.rpc === origin.rpc && view.rpc.session === origin.session &&
+    destination.expectedRoot === origin.destination.expectedRoot &&
+    destination.expectedEnvironment === origin.destination.expectedEnvironment);
+}
+
+export function warningText(warning) {
+  if (typeof warning === "string") return warning;
+  const text = warning?.message || warning?.code || "連絡を確認してください。";
+  const id = warning?.messageId ?? warning?.questionId;
+  return id && !text.includes("#" + id) ? text + " (#" + id + ")" : text;
 }

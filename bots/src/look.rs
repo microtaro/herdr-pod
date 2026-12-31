@@ -1,10 +1,13 @@
 //! Up next stores decisions separately from when an owner last saw the card.
 use super::*;
+pub(crate) mod cli;
+mod runs;
+pub(crate) use runs::*;
 use regex::Regex;
 use std::sync::LazyLock;
 const DAY: i64 = 86_400_000;
 static SECRET: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:\b(?:access[_-]?token|password|secret|api[_-]?key|client_secret|authorization|token|signature|auth)\s*[:=]\s*\S+|Bearer\s+\S{8,}|-----BEGIN [A-Z ]*PRIVATE KEY|(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-)[a-z0-9_-]{12,})").unwrap()
+    Regex::new(r#"(?i)(?:\b(?:[a-z0-9_]+_)?(?:access[_-]?token|refresh[_-]?token|password|secret|api[_-]?key|client[_-]?secret|account[_-]?key|access[_-]?key|private[_-]?key|authorization|token|signature|auth)(?:\\?["'])?\s*[:=]\s*\S+|(?-u:\b)[a-z0-9._%+-]+:[a-z0-9._%+-]+@[^/\s]+|Bearer\s+\S{8,}|-----BEGIN [A-Z ]*PRIVATE KEY|(?:gh[pousr]_|github_pat_|glpat-|sk-)[a-z0-9_-]{12,}|(?:xox[baprse]-|xapp-\d-)[a-z0-9-]{10,}|(?-iu:\bAKIA[0-9A-Z]{16}\b))"#).unwrap()
 });
 pub fn sensitive(s: &str) -> bool {
     SECRET.is_match(s)
@@ -52,10 +55,24 @@ fn key(link: &str, title: &str) -> Result<String> {
         .1
         .split(['?', '#'])
         .next()
-        .unwrap()
-        .to_lowercase();
+        .unwrap();
     let mut parts = addr.split('/');
-    let host = parts.next().unwrap().trim_start_matches("www.");
+    let authority = parts.next().unwrap().to_lowercase();
+    let authority = authority.as_str();
+    let canonical;
+    let (host, port) = if let Some(literal) = authority.strip_prefix('[') {
+        let (ip, rest) = literal.split_once(']').context("リンクのホストを確認してください")?;
+        let ip = ip.parse::<std::net::Ipv6Addr>().context("IPv6 アドレスを確認してください")?;
+        canonical = format!("[{ip}]");
+        (canonical.as_str(), rest.strip_prefix(':').or_else(|| rest.is_empty().then_some("")))
+    } else {
+        let (host, port) = authority.split_once(':').unwrap_or((authority, ""));
+        (host, Some(port))
+    };
+    let host=host.strip_prefix("www.").unwrap_or(host);
+    ensure!(port.is_some_and(|s|s.is_empty() || s.bytes().all(|c|c.is_ascii_digit()) && s.parse::<u16>().is_ok())
+        && !link.contains(['\\','<','>','"']) && !link.contains(char::is_control) &&
+        !host.contains(['%', '@']), "リンクのホストかポートを確認してください");
     ensure!(
         !host.is_empty()
             && !host.contains('@')
@@ -63,12 +80,30 @@ fn key(link: &str, title: &str) -> Result<String> {
             && !credential_link(link),
         "認証情報を含まないリンクを指定してください"
     );
-    let all = parts.filter(|p| !p.is_empty()).collect::<Vec<_>>();
+    let mut all = Vec::new();
+    for segment in parts {
+        // URL.pathname escapes UTF-8 before the comparison folds ASCII case.
+        let mut path = String::with_capacity(segment.len());
+        for byte in segment.bytes() {
+            if byte.is_ascii() && !matches!(byte, b'{' | b'}' | b'`' | b'^') {
+                path.push(byte.to_ascii_lowercase() as char);
+            } else {
+                use std::fmt::Write as _;
+                write!(path, "%{byte:02x}").unwrap();
+            }
+        }
+        match path.as_str() {
+            "."|"%2e"=>continue,
+            ".."|".%2e"|"%2e."|"%2e%2e"=>{all.pop();}
+            _=>all.push(path),
+        }
+    }
+    all.retain(|p|!p.is_empty());
     let end = all
         .windows(2)
         .position(|s| {
             s[0] == "issue"
-                || (matches!(s[0], "issues" | "pull") && s[1].bytes().all(|c| c.is_ascii_digit()))
+                || (matches!(s[0].as_str(), "issues" | "pull") && s[1].bytes().all(|c| c.is_ascii_digit()))
         })
         .map_or(all.len(), |i| i + 2);
     Ok(format!("link:{host}/{}", all[..end].join("/")))
@@ -81,9 +116,9 @@ pub(super) fn facts(db: &Store, b: &V, chat: &V, at: i64) -> Result<V> {
     let id = b.s("id");
     let mut history = json!({"open":[],"started":[],"dismissed":[]});
     for s in db.rows(
-        "SELECT title,link,state FROM suggestions WHERE bot=?1 AND kind='look' AND
-      ((state='open' AND created>=?2) OR (state='accepted' AND coalesce(resolved,created)>=?3)
-       OR (state='dismissed' AND coalesce(resolved,created)>=?4)) ORDER BY id",
+        "SELECT title,link,state,created FROM suggestions WHERE bot=?1 AND kind='look' AND
+      ((state='open' AND created>=?2) OR (state='accepted' AND coalesce(resolved,created)>=?3))
+      UNION ALL SELECT title,link,'dismissed',dismissed FROM look_dismissals WHERE bot=?1 AND dismissed>=?4 ORDER BY created",
         params![id, at - 3 * DAY, at - 14 * DAY, at - 30 * DAY],
     )? {
         let bucket = if s["state"] == "accepted" {
@@ -141,7 +176,7 @@ pub(super) fn complete(db: &Store, bot: &str, source: i64) -> Result<()> {
               AND state='open' AND source IS NOT ?",
         params![now(), bot, source],
     )?;
-    Ok(())
+    expire(db,bot,now())
 }
 
 pub fn propose(db: &Store, bot: &str, source: i64, p: &V) -> Result<V> {
@@ -183,7 +218,9 @@ pub fn propose(db: &Store, bot: &str, source: i64, p: &V) -> Result<V> {
         .to_lowercase();
     let k = key(link, &tk)?;
     let at = now();
-    db.exec("UPDATE suggestions SET state='replaced',resolved=? WHERE bot=? AND state='open' AND kind='look' AND created<?",params![at,bot,at-3*DAY])?;
+    expire(db,bot,at)?;
+    ensure!(!db.has("SELECT 1 FROM look_dismissals WHERE bot=? AND (match_key=? OR title_key=?)",params![bot,k,tk])?,
+        "最近見送った内容です");
     ensure!(
         !db.has(
             "SELECT 1 FROM suggestions WHERE bot=? AND source=? AND match_key=?",
@@ -215,22 +252,13 @@ pub fn propose(db: &Store, bot: &str, source: i64, p: &V) -> Result<V> {
         db.exec("INSERT INTO suggestions(bot,title,body,why,link,source,kind,created,match_key,title_key) VALUES(?,?,?,?,?,?,'look',?,?,?)",params![bot,title,ask,why,link,source,at,k,tk])?;
         db.last()
     };
-    let row = db.one(
-        "SELECT *,body AS ask,created AS createdAt,CAST(id AS TEXT) AS id FROM suggestions WHERE id=?",
-        [id],
-    )?;
-    Ok(json!({"id":id,"suggestion":row}))
+    Ok(json!({"id":id,"suggestion":{"id":id.to_string(),"title":title}}))
 }
 pub fn unseen(db: &Store, p: &V) -> Result<V> {
-    let rows=db.rows("SELECT s.bot,count(*) AS unseen,max(s.id) AS latest FROM visible_suggestions s JOIN bots b ON b.id=s.bot WHERE b.archived=0 AND s.kind='look' AND s.seen=0 AND (?1 IS NULL OR s.bot=?1) GROUP BY s.bot",params![p["bot"]])?;
+    let rows=db.rows("SELECT s.bot,count(*) AS unseen,max(s.id) AS latest FROM active_suggestions s WHERE s.kind='look' AND s.seen=0 AND (?1 IS NULL OR s.bot=?1) GROUP BY s.bot",params![p["bot"]])?;
     let mut obj = json!({});
     for row in &rows {
-        if db.has(
-            "SELECT 1 FROM look_policy WHERE bot=? AND json_extract(policy,'$.on')=1",
-            [row.s("bot")],
-        )? {
-            obj[row.s("bot")] = row["unseen"].clone();
-        }
+        obj[row.s("bot")] = row["unseen"].clone();
     }
     Ok(json!({"bots":rows,"unseen":obj}))
 }
@@ -307,6 +335,7 @@ impl Background {
         Ok(())
     }
 }
+#[cfg(test)]
 pub(super) fn limited_until(db: &Store, bot: &str) -> Result<i64> {
     let row=db.rows("WITH recent AS (
         SELECT m.delivery,t.limited_until,m.id FROM messages m JOIN chats c ON c.id=m.chat
@@ -316,46 +345,31 @@ pub(super) fn limited_until(db: &Store, bot: &str) -> Result<i64> {
         ORDER BY id DESC LIMIT 1",[bot])?;
     Ok(row.first().map_or(0, |r| r.n("limited_until")))
 }
-pub fn due(db: &Store, j: &V, ms: i64) -> Result<Option<String>> {
-    let Some(s) = db
-        .rows("SELECT * FROM look_policy WHERE job=?", [j.n("id")])?
-        .pop()
-    else {
-        return schedule::slot(j, ms);
-    };
-    let policy: V = serde_json::from_str(s.s("policy"))?;
-    let bot = s.s("bot");
-    let info=db.one("SELECT min(CASE WHEN m.role='owner' THEN m.created END) first,max(CASE WHEN m.purpose='look' THEN m.created END) last FROM chats c JOIN messages m ON m.chat=c.id WHERE c.bot=?",[bot])?;
-    let Some(armed) = info["first"].as_i64() else {
-        return Ok(None);
-    };
-    if limited_until(db, bot)? > ms {
-        return Ok(None);
-    }
-    let gap = match policy.s("every") {
-        "every-2h" => 2,
-        "twice-daily" => 5,
-        "mornings" => 24,
-        _ => 4,
-    };
-    let clock = schedule::local(ms, "")?;
-    let midnight = ms / 60000 * 60000 - i64::from(clock.tm_hour * 60 + clock.tm_min) * 60000;
-    let mut at = ms / 60000 * 60000 - spread(bot);
-    let first = midnight
-        .max(armed + gap * 3600000)
-        .max(s.n("enabled_at") - spread(bot))
-        .max(info.n("last") + 3600000);
-    while at >= first {
-        let t = schedule::local(at, "")?;
-        if t.tm_min == 0
-            && let Some(label) = schedule::slot(
-                &json!({"days":"cron","at":j["at"],"last_run":j["last_run"]}),
-                at,
-            )?
-        {
-            return Ok(Some(label));
-        }
-        at -= i64::from(t.tm_min.max(1)) * 60000;
-    }
-    Ok(None)
+
+fn expire(db:&Store,bot:&str,at:i64)->Result<()>{
+    db.exec("UPDATE suggestions SET state='replaced',resolved=?
+        WHERE bot=? AND kind='look' AND state='open' AND created<?",params![at,bot,at-3*DAY])?;
+    db.exec("DELETE FROM suggestions WHERE bot=? AND kind='look' AND state<>'open'
+        AND coalesce(resolved,created)<?",params![bot,at-30*DAY])?;
+    db.exec("DELETE FROM look_dismissals WHERE bot=? AND dismissed<?",params![bot,at-30*DAY])?;
+    db.exec("DELETE FROM suggestions WHERE id IN (SELECT id FROM suggestions WHERE bot=?1 AND kind='look'
+        AND (state='replaced' OR (state='accepted' AND coalesce(resolved,created)<?2))
+        ORDER BY id LIMIT (SELECT max(0,count(*)-200) FROM suggestions WHERE bot=?1 AND kind='look'))",
+        params![bot,at-14*DAY])?;
+    Ok(())
+}
+
+pub(crate) fn source(db:&Store,key:&str)->Result<V>{
+    let raw=key.strip_prefix("orca_session_id:").or_else(||key.strip_prefix("chat:")).unwrap_or(key);
+    let mut rows=db.rows("SELECT r.bot,r.message AS id,c.id AS chat FROM current_looks r
+        JOIN chats c ON c.id=r.chat AND c.bot=r.bot JOIN messages m ON m.id=r.message
+        WHERE r.session=?1 AND r.sent IS NOT NULL AND r.delivery='running' AND c.kind='home' AND c.closed=0
+        AND m.purpose='look' AND m.nonce=r.opening",[raw])?;
+    ensure!(rows.len()==1,"提案の実行元が無効です");
+    Ok(rows.pop().unwrap())
+}
+
+pub(crate) fn owner_action(op:&str)->bool{
+    matches!(op,"bots.lookAround.lookNow"|"local.look"|"bots.suggestions.start"|"bots.suggestions.dismiss"
+         |"suggestion.start"|"suggestion.dismiss"|"bots.upNext.seen"|"bots.upNext.unseen"|"local.seen")
 }

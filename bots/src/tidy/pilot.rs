@@ -124,9 +124,15 @@ fn matches(old: &str, new: &str) -> bool {
         return false;
     };
     let (left, right) = (x.s("text"), y.s("text"));
-    let words1 = words(left);
-    if !words1.is_empty() && words1 == words(right) || memorylog::key(left) == memorylog::key(right)
-    {
+    let plain = |text: &str| {
+        let words = words(text);
+        if words.is_empty() {
+            memorylog::key(text).to_lowercase()
+        } else {
+            words.join(" ")
+        }
+    };
+    if !left.is_empty() && plain(left) == plain(right) {
         return true;
     }
     let numbers = |s: &str| {
@@ -175,9 +181,7 @@ fn typed(text: &str) -> Vec<String> {
         .collect()
 }
 fn requested(fact: &str, owner: &str) -> bool {
-    typed(owner)
-        .iter()
-        .any(|part| requested_segment(fact, part))
+    requested_segment(fact, &typed(owner).join("\n"))
 }
 fn requested_segment(fact: &str, owner: &str) -> bool {
     let need = keywords(fact);
@@ -242,6 +246,18 @@ pub(crate) fn exclude(db: &Store, b: &V, before: &str, after: &str, owner: &str)
     if excluded.is_empty() {
         return Ok(after.to_owned());
     }
+    if let Err(error) = archive_excluded(b, out) {
+        eprintln!("除外候補を記憶の履歴に退避できません: {error}");
+        return Ok(after.to_owned());
+    }
+    Ok(after
+        .split_inclusive('\n')
+        .enumerate()
+        .filter_map(|(i, line)| (!excluded.contains(&i)).then_some(line))
+        .collect())
+}
+
+fn archive_excluded(b: &V, lines: Vec<&str>) -> Result<()> {
     let dir = Path::new(b.s("home")).join("memory");
     let path = dir.join("archive.md");
     ensure!(
@@ -255,7 +271,7 @@ pub(crate) fn exclude(db: &Store, b: &V, before: &str, after: &str, owner: &str)
         String::new()
     };
     let d = schedule::local(now(), "")?;
-    for line in out {
+    for line in lines {
         let mark = format!(
             "{line} · kept out {:04}-{:02}-{:02}",
             d.tm_year + 1900,
@@ -270,12 +286,7 @@ pub(crate) fn exclude(db: &Store, b: &V, before: &str, after: &str, owner: &str)
             text.push('\n');
         }
     }
-    atomic(&path, &text)?;
-    Ok(after
-        .split_inclusive('\n')
-        .enumerate()
-        .filter_map(|(i, line)| (!excluded.contains(&i)).then_some(line))
-        .collect())
+    atomic(&path, &text)
 }
 #[test]
 fn movement_and_similarity() {
