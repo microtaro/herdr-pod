@@ -301,7 +301,7 @@ impl Background {
             awake: unbiased_ms(),
         }
     }
-    fn awake_ms(&self) -> i64 {
+    pub(crate) fn awake_ms(&self) -> i64 {
         #[cfg(windows)]
         if let (Some(start), Some(end)) = (self.awake, unbiased_ms()) {
             return end.saturating_sub(start) as i64;

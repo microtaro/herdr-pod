@@ -67,7 +67,7 @@ pub(crate) fn frame_owner(frame: &V) -> Result<()> {
         || prompts::method(method)
         || matches!(
             method,
-            "approval.answer" | "bots.sendRunAgain" | "local.again"
+            "approval.answer" | "bots.sendRunAgain" | "local.again" | "orchestration.workerTranscript"
         )
     {
         owner(frame)?;

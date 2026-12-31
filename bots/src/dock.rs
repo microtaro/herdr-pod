@@ -2,7 +2,7 @@
 use super::*;
 pub(crate) mod closing;
 mod output;
-pub(crate) use output::redact;
+pub(crate) use output::{carry_transcript, check_output, has_archive, record_transcript, redact, redact_output, transcript};
 mod paging;
 
 pub const GRACE_MS: i64 = 120_000;
@@ -40,6 +40,7 @@ fn abandon(db: &Store, d: &V, c: &V, fx: &mut Effects) -> Result<()> {
     db.exec("UPDATE questions SET canceled=1 WHERE origin=? AND item=? AND canceled=0 AND answer IS NULL", params![id, item])?;
     db.exec("UPDATE dispatches SET state='abandoned',summary='委任を解除しました',settled=settled+1,acknowledged=0,kept=1,release_at=NULL,ended=? WHERE id=?", params![now(), d["id"]])?;
     db.exec("UPDATE chats SET kind='chat',parent=NULL,item=NULL,stopped=(SELECT coalesce(max(id),0) FROM messages) WHERE id=?", [id])?;
+    db.exec("DELETE FROM settings WHERE name='worker.transcript/'||?",[id])?;
     for msg in pending {
         if msg["role"] == "peer" {
             rooms::answer(db, c, &msg, "委任が解除されました", true, fx)?;
@@ -453,12 +454,21 @@ pub fn list(db: &Store, p: &V) -> Result<V> {
 pub fn read(db: &Store, p: &V, output: bool) -> Result<V> {
     let id = p.field("worker", 128)?;
     let mut row = db.one(
-        &format!("{FLEET} WHERE c.id=?1 AND (?2 IS NULL OR d.id=?2)"),
+        &format!("{FLEET} WHERE c.id=?1 AND (?2 IS NULL OR d.id=?2) ORDER BY d.id DESC LIMIT 1"),
         params![id, p["dispatch"]],
     )?;
-    if output && row["state"] == "failed" && row["address"].is_null()
-        && db.has("SELECT 1 FROM dispatches WHERE id=? AND ready IS NULL AND NOT EXISTS
-            (SELECT 1 FROM messages WHERE chat=? AND role='agent' AND body<>'')",params![row["dispatchId"],id])? {
+    let first = output::journal_start(db,p,&row)?;
+    ensure!(!output || first.is_some(),"保存された Worker の出力がありません");
+    // A retained chat can already have an address and an earlier answer
+    // before its new assignment ever starts.
+    if output && row["state"] == "failed"
+        && db.has("SELECT 1 FROM dispatches d WHERE d.id=? AND ready IS NULL
+            AND json_extract(d.start_facts,'$.terminal') IS NULL AND NOT EXISTS
+            (SELECT 1 FROM worker_inputs i JOIN messages m ON m.chat=d.worker
+             WHERE i.dispatch=d.id AND m.id>i.message AND m.role IN ('agent','tool') AND m.body<>''
+             AND NOT EXISTS (SELECT 1 FROM worker_inputs j JOIN dispatches x ON x.id=j.dispatch
+                WHERE x.worker=d.worker AND j.message>i.message AND j.message<=m.id))",
+            params![row["dispatchId"]])? {
         bail!("起動に失敗し、読み取れる出力がありません。workerShow で失敗の理由を確認してください");
     }
     let details = db.one(
@@ -478,16 +488,20 @@ pub fn read(db: &Store, p: &V, output: bool) -> Result<V> {
         Vec::new()
     } else {
         db.rows(
-            "SELECT * FROM chat_messages WHERE chat=? AND id<? ORDER BY id DESC LIMIT ?",
-            params![id, before, take + 1],
+            "SELECT * FROM chat_messages WHERE chat=? AND id>=? AND id<? ORDER BY id DESC LIMIT ?",
+            params![id, first, before, take + 1],
         )?
     };
     let more = messages.len() > take as usize;
     messages.truncate(take as usize);
     let next = messages.last().filter(|_| more).map(|m| m["id"].clone());
-    let mut data = json!({"worker":row,"setup":setup::receipt(db,id)?,"projection":row,"messages":messages,"next":next,"cursor":next,"hasMore":more,"dispatches":db.rows("SELECT * FROM dispatches WHERE worker=? ORDER BY id",[id])?,"stream":db.rows("SELECT * FROM streams WHERE chat=?",[id])?.pop()});
+    let mut data = json!({"worker":row,"setup":setup::receipt(db,id)?,"projection":row,"messages":messages,"next":next,"cursor":next,"hasMore":more,
+        "dispatches":db.rows("SELECT d.* FROM dispatches d JOIN worker_inputs i ON i.dispatch=d.id
+            WHERE d.worker=? AND d.parent=? AND i.message>=? ORDER BY d.id",params![id,row["parent"],first])?,
+        "stream":db.rows("SELECT s.* FROM streams s JOIN chat_messages m ON m.id=s.message AND m.chat=s.chat
+            WHERE s.chat=? AND s.message>=?",params![id,first])?.pop()});
     if output {
-        output::read(db, p, &mut data, &row)?;
+        output::read(db, p, &mut data, &row,first.context("委任の開始入力がありません")?)?;
         row.as_object_mut().unwrap().remove("dispatchId");
     } else {
         data["source"] = json!("transcript");

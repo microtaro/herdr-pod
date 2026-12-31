@@ -132,6 +132,7 @@ pub fn apply(db: &Store, op: &str, p: &V) -> Result<V> {
             db.exec("DELETE FROM workspaces WHERE chat IN del_retired",[])?;
         }
         db.exec("DELETE FROM settings WHERE name IN (SELECT 'chat.project/'||id FROM del_chat)",[])?;
+        db.exec("DELETE FROM settings WHERE name IN (SELECT 'worker.transcript/'||id FROM del_chat UNION ALL SELECT 'worker.transcript/'||id FROM del_worker)",[])?;
         let watermark=db.one("SELECT coalesce(max(seq),0) AS seq FROM removed_work",[])?.n("seq");
         db.conn.execute_batch(include_str!("../cleanup.sql"))?;
         if scope=="all" {

@@ -223,9 +223,15 @@ pub(super) fn present(db: &Store, op: &str, p: &V, out: &mut V) -> Result<()> {
                 }
             }
         }
-        "orchestration.workerShow" => show(db, p, out)?,
+        "orchestration.workerShow" => {
+            show(db, p, out)?;
+            dock::redact_output(out);
+        }
+        "orchestration.workerTranscript" => dock::redact_output(out),
         "orchestration.workerRead" => {
             let d = dispatch(db, &json!({"id":p["dispatch"],"worker":p["worker"]}))?;
+            ensure!(d["id"] == out["worker"]["dispatchId"] && d["parent"] == out["parent"],
+                "Worker の委任が変わりました。もう一度取得してください");
             let terminal = out.s("terminalState");
             let resource = fleet::resource(db, &d, terminal)?;
             let observed = match out["status"].s("liveness") {
@@ -234,6 +240,7 @@ pub(super) fn present(db: &Store, op: &str, p: &V, out: &mut V) -> Result<()> {
                 state => state,
             };
             out["projection"] = fleet::projection(&d, terminal, observed, &resource)?;
+            dock::redact_output(out);
         }
         "orchestration.workerList" => {
             fleet::list(db, out)?;
@@ -320,12 +327,7 @@ fn residual(d: &V) -> V {
     )
 }
 fn archive(db: &Store, d: &V) -> Result<V> {
-    if d["worker"].is_string()
-        && db.has(
-            "SELECT 1 FROM messages WHERE chat=? AND role='agent'",
-            params![d["worker"]],
-        )?
-    {
+    if d["worker"].is_string() && dock::has_archive(db, d)? {
         return Ok(json!({"source":"transcript","status":"captured"}));
     }
     Ok(V::Null)
@@ -424,6 +426,9 @@ fn start_effects(d: &V, accepted: bool) -> Vec<V> {
 }
 fn show(db: &Store, p: &V, out: &mut V) -> Result<()> {
     let before = dispatch(db,p)?;
+    ensure!(before["worker"].is_null() ||
+        (before["id"] == out["dispatchId"] && before["parent"] == out["parent"]),
+        "Worker の委任が変わりました。もう一度取得してください");
     let observed = if before["worker"].is_null() {
         Ok(None)
     } else {

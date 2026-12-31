@@ -1,8 +1,8 @@
-import { profileOrigin, sameEditor, skillSelection, skillRows, skillFolder, skillSourcesForHost, scanSkills } from "./profile.js";
+import { profileOrigin, sameEditor, skillSelection, skillRows, skillOpener, skillSourcesForHost, scanSkills } from "./profile.js";
 import { environment } from "./project-environment.js";
 import { projectFieldChange, taskSelection, matchesTaskSelection, selectedMembers, toggleRepository, currentProject as current, flushFields, leaveProject, projectInfo } from "./project-values.js";
 import { InputState } from "gpui-base";
-import { spaces, pickFolder } from "herdr";
+import { spaces, pickFolder, exec } from "herdr";
 import { hostPath } from "./host.js";
 import { changeControl } from "./setting-changes.js";
 import { button, card, clip, col, field, fill, form, row, small, theme, title } from "./ui.js";
@@ -501,8 +501,11 @@ function skillGroup(v, panel, scan, source, name, index, unlink) {
   const { shown, search, toggle, total } = skillRows(source, item.query?.value(), item.all);
   const reason = unavailable[source.status];
   const label = name + "　" + (reason || (total ? total + " 件" : "スキルなし"));
+  if (unlink && (!total || !source.skillsDir)) {
+    panel.child(row().child(clip(label).tooltip(label)).child(button(id+"-unlink","解除",unlink)));
+    return;
+  }
   const head = row().child(button(id, clip(label), () => { item.open = !item.open; }).flex_1().tooltip(label));
-  if (unlink) head.child(button(id+"-unlink","解除",unlink));
   panel.child(head);
   if (!item.open) return;
   const box = card();
@@ -521,8 +524,37 @@ function skillGroup(v, panel, scan, source, name, index, unlink) {
   if (toggle) box.child(button(id+"-more", item.all ? "一部を表示" : "残り " + (total-5) + " 件を表示", () => {
     item.all = !item.all;
   }));
-  const path=skillFolder(source);
-  if (path) box.child(small(path));
+  if (source.skillsDir) {
+    const line = row().child(clip(small(source.skillsDir)).tooltip(source.skillsDir));
+    const folder = skillOpener(v, scan, source);
+    if (folder) line.child(button(id+"-open", "フォルダーを開く", (cx) => cx.spawn(async (c) => {
+      const current = skillOpener(v, scan, source);
+      if (current?.path !== folder.path || current.command !== folder.command) return;
+      try {
+        const own = source === scan.own;
+        const selectedKey = () => (v.skillLinks ?? scan.profile.skillProjects ?? [])
+          .find(key => key === source.repoId || source.repoIds?.includes(key));
+        const key = own ? null : selectedKey();
+        if (!own && !key) return;
+        const fresh = await v.rpc.call("bots.skillProjects.scan", {
+          ...profileOrigin(v), botId: scan.profile.id, repoIds: own ? [] : [key],
+          ...(own ? { ownOnly:true } : { projectsOnly:true }),
+        });
+        const entry = own ? fresh.own : fresh.projects?.find(p => p.folder === source.folder && p.skills?.length &&
+          (p.repoId === key || p.repoIds?.includes(key)));
+        if (skillOpener(v, scan, source)?.path !== current.path || (!own && selectedKey() !== key)) return;
+        if (!entry || entry.skillsDirMissing || entry.skillsDir !== current.path || (!own && entry.status !== "local"))
+          throw Error("スキルの場所が変わりました。再読み込みしてください。");
+        const result = await exec(current.command, current.args, { on: null });
+        if (result.code !== 0 && !(current.command === "explorer.exe" && result.code === 1))
+          throw Error("スキルのフォルダーを開けませんでした。");
+      } catch (error) {
+        if (scan.current()) { v.error = String(error); c.notify(); }
+      }
+    })));
+    if (unlink) line.child(button(id+"-unlink","解除",unlink));
+    box.child(line);
+  }
   panel.child(box);
 }
 export function skillSources(v, panel, profile) {

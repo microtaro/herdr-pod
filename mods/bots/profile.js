@@ -423,6 +423,7 @@ export function scanSkills(v, cx, paths) {
   const scan = v.skillScan = { profile, agent: v.agent, own: undefined, projects: undefined, rows: new Map() };
   const current = () => v.skillScan === scan && v.editorPage === "skills" && v.profile === profile &&
     v.agent === scan.agent && sameEditor(v) && v.rpc === rpc && JSON.stringify(profileOrigin(v)) === JSON.stringify(origin);
+  scan.current = current;
   for (const own of [true, false]) cx.spawn(async (c) => {
     try {
       const rows = [];
@@ -463,10 +464,26 @@ export function skillRows(source, query = "", expanded = false) {
   return { shown, search, toggle: !filter && skills.length > 5, total: skills.length };
 }
 
-// GPUI open_url accepts http(s) only. Show the path without launching a URI.
 export function skillFolder(row) {
   if (row.skillsDirMissing || !row.skillsDir || row.status && row.status !== "local") return;
   return row.skillsDir;
+}
+
+// A project can be local to a different Pod. Never interpret that path on this desktop.
+export function skillOpener(v, scan, source) {
+  const host = v.host, path = skillFolder(source);
+  if (!host?.primary || host.machine || host.wsl || v.data?.wslHost || !scan.current() ||
+      (source !== scan.own && (!scan.projects?.includes(source) || !source.skills?.length ||
+       !skillSelection(source, v.skillLinks ?? scan.profile.skillProjects ?? [], host.machine).active)) ||
+      typeof path !== "string" || /[\0\r\n]/.test(path)) return;
+  if (host.windows) {
+    if (!/^[a-z]:[\\/]/i.test(path) || !/[\\/]skills$/i.test(path) || /[:*"<>?|]/.test(path.slice(2))) return;
+    return { command: "explorer.exe", args: ["/select,", path], path };
+  }
+  if (path.startsWith("/") && !path.startsWith("//") && path.endsWith("/skills"))
+    return { command: "/usr/bin/gdbus", args: ["call", "--session", "--dest", "org.freedesktop.FileManager1",
+      "--object-path", "/org/freedesktop/FileManager1", "--method", "org.freedesktop.FileManager1.ShowItems",
+      JSON.stringify(["file://" + path.split("/").map(encodeURIComponent).join("/")]), ""], path };
 }
 
 export function skillSourcesForHost(projects, choices, chosen = []) {

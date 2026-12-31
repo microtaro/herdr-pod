@@ -701,3 +701,84 @@ fn report_keeps_coordinator_follow_up_but_hands_back_helper_mail() -> Result<()>
     assert!(here(reply, owner)? && here(follow_up, owner)?);
     Ok(())
 }
+
+#[test]
+fn remote_worker_record_checks_parent_and_masks_output() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let mut m = linked(db)?;
+    let mut fx = Effects::default();
+    let item = lab.work(
+        "item.add",
+        json!({"chat":lab.a["chat"],"title":"調査","goal":"報告","state":"planned"}),
+        &mut fx,
+    )?;
+    m["item"] = item["item"].clone();
+    let q = peer::change(db, "peer.delegate", &m, &mut fx)?;
+    let secret = "dcap_ABCDEFGHIJKLMNOP01234567";
+    db.exec(
+        "UPDATE peer_questions SET answer=?1,error=?1,observation=?2,finished=?3 WHERE request=?4",
+        params![secret, json!({"progress":secret}), now(), q["requestId"]],
+    )?;
+    db.exec(
+        "UPDATE chats SET token='other',pid=35 WHERE id=?",
+        params![lab.b["chat"]],
+    )?;
+    let actor = db.chat(lab.b.s("chat"))?;
+    let claim = arguments::session_claim(&actor).unwrap();
+    let party = format!("orca_session_id:{}", lab.a.s("chat"));
+    for op in ["orchestration.workerShow", "orchestration.dispatchShow"] {
+        for selector in ["dispatch", "id"] {
+            let mut p = json!({"chat":lab.a["chat"],"party":party,"botId":lab.a["bot"]});
+            p[selector] = q["dispatchId"].clone();
+            let view = call_owner(db, op, p.clone())?;
+            assert!(!view.to_string().contains(secret));
+            for field in [
+                &view["lastReport"],
+                &view["worker"]["lastError"],
+                &view["dispatch"]["lastFailure"],
+                &view["dispatch"]["progressNote"],
+            ] {
+                assert_eq!(*field, "[dispatch capability redacted]");
+            }
+            for key in [
+                "chat",
+                "party",
+                "viewerChat",
+                "callerSessionId",
+                "expectedParent",
+                "from",
+                "bot",
+                "botId",
+            ] {
+                let mut wrong = p.clone();
+                wrong[key] = lab.b[if key.starts_with("bot") {
+                    "bot"
+                } else {
+                    "chat"
+                }]
+                .clone();
+                assert!(call_owner(db, op, wrong).is_err(), "{op} {key}");
+            }
+            let mut bare = json!({});
+            bare[selector] = q["dispatchId"].clone();
+            assert!(call_local(db, op, bare.clone(), Some(&claim)).is_err());
+            bind_chat_actor(db, &actor, &mut bare)?;
+            assert!(call_owner(db, op, bare).is_err());
+        }
+    }
+    assert!(
+        call_owner(
+            db,
+            "orchestration.workerShow",
+            json!({"dispatch":q["dispatchId"],"id":"peer:wrong"})
+        )
+        .is_err()
+    );
+    assert!(db.has(
+        "SELECT 1 FROM peer_questions WHERE request=?1 AND answer=?2 AND error=?2
+        AND json_extract(observation,'$.progress')=?2",
+        params![q["requestId"], secret]
+    )?);
+    Ok(())
+}

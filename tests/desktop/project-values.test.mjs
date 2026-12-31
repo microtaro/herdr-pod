@@ -255,7 +255,7 @@ async function projectForms() {
   const url=(text)=>"data:text/javascript,"+encodeURIComponent(text);
   const mocks=new Map([
     ["gpui-base",`export const InputState={new({value=""}){return {on(){},value:()=>value,set_value(s){value=s;}};}};`],
-    ["herdr","export const spaces=()=>[],pickFolder=()=>{};"],
+    ["herdr","export const opened=[],spaces=()=>[],pickFolder=()=>{},exec=async (...args)=>{opened.push(args);return {code:1}};"],
     ["./host.js","export function hostPath(){}"],
     ["./setting-changes.js","export function changeControl(){}"],
     ["./project-environment.js","export function environment(){}"],
@@ -268,11 +268,86 @@ async function projectForms() {
   try {
     const forms=await import(file.href);
     const {controls,row}=await import(url(widgets));
-    return {...forms,controls,row};
+    const {opened}=await import(url(mocks.get("herdr")));
+    return {...forms,controls,row,opened};
   } finally {
     hooks.deregister();
   }
 }
+
+test("expanded skill folders only open for a current, local scan", async ()=>{
+  const {skillSources,controls,row,opened}=await projectForms();
+  const profile={id:"b",name:"Bot",skillProjects:["P"]};
+  const v={host:{primary:true,windows:true},inputs:{},agent:"claude",data:{root:"C:\\Pod",environmentId:"win"}};
+  const own={skillsDir:"C:\\Bot 1\\.claude\\skills",skills:[]};
+  const project={repoId:"P",folder:"C:\\Other",name:"P",status:"local",skillsDir:"C:\\Other\\.agents\\skills",skills:[{name:"edit"}]};
+  v.rpc={call:async (op,p)=>{
+    assert.equal(op,"bots.skillProjects.scan");
+    assert.equal(p.expectedEnvironment,"win");
+    return p.ownOnly ? {own} : {projects:[project]};
+  }};
+  const scan=v.skillScan={profile,agent:v.agent,own,projects:[project],rows:new Map(),current:()=>v.skillScan===scan};
+  const render=()=>{controls.clear();skillSources(v,row(),profile);};
+  const cx={spawn:fn=>fn({notify(){}})};
+  render();
+  const key="skill-group-own-open";
+  assert.ok(!controls.has(key));
+  controls.get("skill-group-own").click();
+  controls.get("skill-group-P").click();
+  render();
+  const open=controls.get(key).click;
+  await open(cx);
+  const showProject=controls.get("skill-group-P-open").click;
+  await showProject(cx);
+  assert.deepEqual(opened, [own,project].map(s=>["explorer.exe",["/select,",s.skillsDir],{on:null}]));
+  assert.equal(v.error,undefined);
+  v.skillLinks=[];
+  await showProject(cx);
+  project.repoIds=["P","alias"];
+  v.skillLinks=["alias"];
+  let scanned;
+  v.rpc.call=async (_op,p)=>{
+    scanned=p.repoIds;
+    v.skillLinks=["P"];
+    return {projects:[project]};
+  };
+  await showProject(cx);
+  assert.deepEqual(scanned,["alias"]);
+  assert.equal(opened.length,2);
+  v.skillLinks=["P"];
+  project.skills=[];
+  render();
+  assert.ok(!controls.has("skill-group-P-open") && controls.has("skill-group-P-unlink"));
+  v.data.wslHost=true;
+  render();
+  assert.ok(!controls.has(key));
+  await open(cx);
+  v.data.wslHost=false;
+  for(const host of [{primary:false,windows:true},{primary:true,machine:"win",windows:true},{primary:true,wsl:"Ubuntu"}]){
+    v.host=host;
+    render();
+    assert.ok(!controls.has(key));
+    await open(cx);
+  }
+  v.host={primary:true,windows:true};
+  own.skillsDirMissing=true;
+  project.status="remote";
+  render();
+  assert.ok(!controls.has(key)&&!controls.has("skill-group-P-open"));
+  own.skillsDirMissing=false;
+  const saved=own.skillsDir;
+  for (own.skillsDir of ["\\\\server\\share\\skills","https://example.invalid/skills","C:\\tmp\\skills.exe","/tmp/skills"]){
+    render();
+    assert.ok(!controls.has(key));
+  }
+  own.skillsDir=saved;
+  v.rpc.call=async()=>({own:{...own,skillsDirMissing:true}});
+  await open(cx);
+  assert.match(v.error,/再読み込み/);
+  v.skillScan=null;
+  await open(cx);
+  assert.equal(opened.length,2);
+});
 
 test("taskForm with Undo pending binds exclusions and bases to members across removal, addition and replacement", async ()=>{
   const {prepareProject,repositories,taskForm,controls,row}=await projectForms();

@@ -2,7 +2,7 @@
 //! Only adjudicate its provider child when that exact seat has disappeared.
 use super::*;
 
-pub(super) fn host(db: &Store) -> Result<String> {
+pub(crate) fn host(db: &Store) -> Result<String> {
     let machine = if cfg!(windows) {
         env::var("COMPUTERNAME").unwrap_or_default()
     } else {

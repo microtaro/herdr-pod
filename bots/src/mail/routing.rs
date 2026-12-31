@@ -258,6 +258,9 @@ pub(super) fn dispatch(
     ensure!(db.exec("UPDATE dispatches SET follow_up_of=?,kept=?,start_facts=json_set(start_facts,'$.keepReason',?),
         branch=?,repository=?,parent_workspace=? WHERE id=? AND worker=?",
         params![did,d["kept"],facts["keepReason"],d["branch"],d["repository"],d["parent_workspace"],next,worker])?==1,"続きの担当を確認してください");
+    if chat.yes("closed") && !chat.s("session").is_empty() {
+        dock::carry_transcript(db, &chat, did, next)?;
+    }
     db.exec(
         "UPDATE dispatches SET release_at=NULL,kept=0 WHERE id=?",
         [did],

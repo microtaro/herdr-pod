@@ -277,6 +277,11 @@ pub fn read(db: &Store, op: &str, p: &V) -> Option<Result<V>> {
     let before = db.conn.total_changes();
     let snapshot = op == "orchestration.workerList" && !p["terminalState"].is_null();
     let mut out = db.tx(opening || snapshot, || query(db, op, p));
+    if op == "orchestration.workerRead" {
+        // A second read inside the original SQLite snapshot cannot see a
+        // concurrent replacement while hc was serving the terminal.
+        out = out.and_then(|view| dock::check_output(db, view));
+    }
     // Never hold a SQLite snapshot while waiting for another computer.
     if op=="bots.roster" && p.yes("allComputers") {
         out=out.and_then(|mut view|{
@@ -457,14 +462,7 @@ fn query(db: &Store, op: &str, p: &V) -> Result<V> {
             }
             json!({"workers":workers,"workerNotices":true})
         }
-        "orchestration.workerTranscript" => {
-            // Native chats have no external terminal log. Expose the same
-            // redacted, paginated records as workerRead alongside that fact.
-            let mut input = p.clone();
-            input["source"] = json!("transcript");
-            let result = dock::read(db, &input, true)?;
-            json!({"transcript":null,"chatSessionId":input["worker"],"chatTranscript":result["transcript"]})
-        }
+        "orchestration.workerTranscript" => dock::transcript(db, p)?,
         "orchestration.workerList" => dock::list(db, p)?,
         "orchestration.workerDockRead" => dock::snapshot(db, p)?,
         "orchestration.workerAutoClose" => dock::auto_close(db, p)?,

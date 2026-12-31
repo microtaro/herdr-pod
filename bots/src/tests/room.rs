@@ -5,6 +5,100 @@ fn change(db: &Store, op: &str, p: &V) -> Result<V> {
 }
 
 #[test]
+fn room_steer_replays_recorded_modes_without_rerunning() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let seats = lab.room()?;
+    let room = seats[0].s("room");
+    let post = |body: &str| change(db, "room.post", &json!({
+        "room":room,"members":[lab.a["bot"],lab.b["bot"]],"body":body,"nonce":body,"steer":true
+    }));
+    let first = post("最初")?;
+    let second = post("追送")?;
+    let seat = &seats[1];
+    let chat = seat.s("id");
+    db.exec("UPDATE chats SET token=id WHERE id=?", [chat])?;
+    let writes = runtime::GroupWrites::new(db)?;
+    let claim = || turns::claim(db, Some(&writes), chat, chat, &mut false, &mut None);
+    let (c, _, active) = claim()?.unwrap();
+    assert_eq!(active["root"], first["message"]);
+    let next = db.one("SELECT * FROM messages WHERE root=? AND chat=?", params![second["message"],chat])?;
+    assert_eq!(next["role"], "copy");
+    assert!(turns::group_steer_ready(db, &c, &active, &next)?);
+    assert!(!turns::group_steer_ready(db, &seats[0], &active, &next)?);
+    db.tx(true, || {
+        db.exec("UPDATE messages SET steer=2 WHERE id=?", [next.n("id")])?;
+        group::record::admit_delivery(db, room, &next, true)
+    })?;
+    let opened = Store::open(&db.root)?;
+    assert_eq!(group::record::delivery_mode(&opened, room, &active, true)?, Some(false));
+    assert_eq!(group::record::delivery_mode(&opened, room, &next, false)?, Some(true));
+    assert!(group::record::delivery_mode(&opened, "other", &next, true).is_err());
+    for field in ["body", "operation", "chat", "root", "attachments", "compact"] {
+        let mut changed = next.clone();
+        changed[field] = json!("changed");
+        assert!(group::record::delivery_mode(&opened, room, &changed, false).is_err(), "{field}");
+    }
+    let frame = json!({"error":{"code":"agent_session_operation_conflict","details":{"reason":"operationIdReused"}}});
+    let fail = |m: &V, frame: &V| db.tx(true, || turns::group_steer_failure(db, &c, m, Some(frame)));
+    let mut stale = next.clone();
+    stale["operation"] = first["turns"][1]["operationId"].clone();
+    fail(&stale, &frame)?;
+    assert!(db.has("SELECT 1 FROM messages WHERE id=? AND steer=2", [next.n("id")])?);
+    fail(&next, &frame)?;
+    fail(&next, &V::Null)?;
+    db.exec("UPDATE messages SET delivery='sent' WHERE id=?", [active.n("id")])?;
+    assert!(claim()?.is_none());
+    let again = change(&opened, "room.post", &json!({"room":room,"nonce":"追送","body":"追送","steer":false}))?;
+    assert_eq!(again["message"], second["message"]);
+    assert_eq!(again["turns"][1]["status"], "failed");
+    assert_eq!(again["turns"][1]["dispatchFailure"], "refused");
+    assert_eq!(again["turns"][0]["status"], "queued");
+    assert_eq!(again["turns"][1]["operationId"], next["operation"]);
+    db.exec("UPDATE messages SET delivery='queued' WHERE id=?", [next.n("id")])?;
+    assert!(claim()?.is_none());
+    assert!(db.has("SELECT 1 FROM messages WHERE id=? AND delivery='failed'", [next.n("id")])?);
+    db.exec("UPDATE receipts SET result='unreadable' WHERE msg=? AND key='group.delivery'", [next.n("id")])?;
+    assert!(post("追送").is_err());
+    Ok(())
+}
+
+#[test]
+fn room_steer_missing_receipt_is_not_replayed_after_reopen() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let seat = lab.room()?.remove(0);
+    let chat = seat.s("id");
+    let post = |body: &str| change(db, "room.post", &json!({
+        "room":seat["room"],"members":[seat["bot"]],"body":body,"steer":true
+    }));
+    let first = post("先行")?;
+    let pending = post("追送")?;
+    let after = post("次の依頼")?;
+    db.exec("UPDATE chats SET token=id WHERE id=?", [chat])?;
+    db.exec("UPDATE messages SET delivery='running' WHERE id=?", [first.n("message")])?;
+    let msg = |post: &V| db.one("SELECT * FROM messages WHERE id=?", [post.n("message")]);
+    let active = msg(&first)?;
+    let next = msg(&pending)?;
+    assert!(turns::group_steer_ready(db, &seat, &active, &next)?);
+    db.exec("UPDATE chats SET stopped=? WHERE id=?", params![first["message"],chat])?;
+    assert!(!turns::group_steer_ready(db, &seat, &active, &next)?);
+    db.exec("UPDATE messages SET delivery='failed' WHERE id=?", [first.n("message")])?;
+    db.exec("UPDATE messages SET steer=2 WHERE id=?", [pending.n("message")])?;
+    group::record::admit_delivery(db, seat.s("room"), &next, true)?;
+    let reopened = Store::open(&db.root)?;
+    let writes = runtime::GroupWrites::new(&reopened)?;
+    let claim = || turns::claim(&reopened, Some(&writes), chat, chat, &mut false, &mut None);
+    assert!(claim()?.is_none());
+    assert_eq!(claim()?.unwrap().2["id"], after["message"]);
+    let saved = group::posted(&reopened, pending.n("message"))?;
+    assert_eq!(saved["turns"][0]["status"], "failed");
+    assert_eq!(saved["turns"][0]["dispatchFailure"], "unconfirmed");
+    assert_eq!(saved["turns"][0]["operationId"], next["operation"]);
+    Ok(())
+}
+
+#[test]
 fn mixed_group_remote_and_local() -> Result<()> {
     let lab = Lab::new()?;
     let db = &lab.db;

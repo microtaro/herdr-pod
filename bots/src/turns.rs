@@ -88,6 +88,8 @@ struct Turn<'a> {
     question_count: Option<(i64, i64)>,
     provider_handoff: Option<context::ProviderHandoff>,
     pending_automation: bool,
+    waited: bool,
+    task_wait: Option<look::Background>,
     usage: jobs::usage::Capture,
     answered: Option<String>,
     feedback: Option<String>,
@@ -101,7 +103,7 @@ struct Turn<'a> {
     taken_request: Option<i64>,
     poll: Instant,
     paint: Instant,
-    steer_pending: bool,
+    steer_pending: Option<V>,
     interrupted: bool,
     acknowledged: bool,
     first: bool,
@@ -176,6 +178,7 @@ impl Turn<'_> {
     }
 
     fn valid(&self) -> Result<()> {
+        self.check_background()?;
         if self.c["kind"]=="worker" { ensure!(!dock::closing::pending(self.db,self.c.s("id"))?,"停止中の依頼です"); }
         ensure!(self.writes.is_none_or(runtime::GroupWrites::owns_database), "保存先が閉じられました");
         ensure!(self.db.has("SELECT 1 FROM chats c JOIN messages m ON c.id=m.chat WHERE c.id=? AND c.token=? AND c.closed=0 AND m.id=? AND m.delivery='running'", params![self.c["id"], self.c["token"], self.m["id"]])?, "停止済みの依頼です");
@@ -768,6 +771,19 @@ impl Sink for Turn<'_> {
     fn claude_usage(&mut self, frame: &V, session: &str) {
         self.usage.claude(frame, session);
     }
+    fn wait_for_background(&self) -> bool {
+        !self.quiet && self.m["role"] == "automation"
+    }
+    fn watch_background(&mut self, active: bool) {
+        self.waited = true;
+        self.task_wait = active.then(look::Background::start);
+    }
+    fn check_background(&self) -> Result<()> {
+        if let Some(timer) = &self.task_wait {
+            provider::automation::Tasks::check(timer.awake_ms())?;
+        }
+        Ok(())
+    }
     fn accepted(&mut self) -> Result<()> {
         if self.acknowledged {return Ok(());}
         self.acknowledged=true;
@@ -1008,7 +1024,7 @@ impl Sink for Turn<'_> {
     }
     fn follow(&mut self) -> Result<Option<(i64, String)>> {
         if self.quiet
-            || self.steer_pending
+            || self.steer_pending.is_some()
             || self.c.yes("githubScoped")
             || !matches!(self.m.s("role"), "owner" | "copy")
             || !self.db.features()?.bots
@@ -1030,27 +1046,61 @@ impl Sink for Turn<'_> {
             && m["item"].is_null()
             && m["attachments"] == "[]"
             && m["compact"].is_null()
-            && (m.n("steer")==3 || (m.yes("steer") && self.b["follow"]!="queue"
+            && (m.n("steer")==3 || (self.c["room"].is_string() && m.yes("steer"))
+                || (m.yes("steer") && self.b["follow"]!="queue"
                 && !(self.b["follow"]=="inherit" && self.db.has("SELECT 1 FROM settings WHERE name='follow.queue' AND value='1'",[])?)))
             && self.db.delivery_tx(self.writes,|| {
                 self.valid()?;
                 let current=self.db.chat(self.c.s("id"))?;
                 let bot=self.db.bot(current.s("bot"))?;
-                if queue::blocked(self.db,&current,m,&bot,Some(self.opener))?
-                    || current["room"].is_null() && provider::settings(&current,&bot,m)!=provider::settings(&self.c,&self.b,m) {
+                if self.c["room"].is_string() && (self.c["room"] != current["room"]
+                    || self.c["bot"] != current["bot"] || bot.yes("paused") || bot.yes("archived")
+                    || bot["follow"] == "queue"
+                    || (bot["follow"] == "inherit" && self.db.has("SELECT 1 FROM settings WHERE name='follow.queue' AND value='1'",[])?)
+                    || !self.db.features()?.bots || !group_steer_ready(self.db, &current, &self.m, m)?
+                    || group::record::delivery_mode(self.db, current.s("room"), m, true)?.is_some())
+                    || queue::blocked(self.db,&current,m,&bot,Some(self.opener))?
+                    || provider::settings(&current,&bot,m)!=provider::settings(&self.c,&self.b,m) {
                     return Ok(0)
                 }
-                self.db.exec("UPDATE messages SET steer=2 WHERE id=?1 AND body=?2 AND delivery='queued' AND steer IN (1,3)
+                let changed = self.db.exec("UPDATE messages SET steer=2 WHERE id=?1 AND body=?2 AND delivery='queued' AND steer IN (1,3)
                     AND chat=?3 AND id=(SELECT id FROM messages WHERE chat=?3 AND delivery='queued'
                     AND NOT EXISTS(SELECT 1 FROM queue_cards q WHERE q.message=messages.id AND (q.held=1 OR q.paused IS NOT NULL))
                     ORDER BY coalesce(queue_pos,id),id LIMIT 1)",
-                    params![m["id"],m["body"],current["id"]])
+                    params![m["id"],m["body"],current["id"]])?;
+                if changed == 1 && let Some(room) = current["room"].as_str() {
+                    group::record::admit_delivery(self.db, room, m, true)?;
+                }
+                Ok(changed)
             })?==1
         {
-            self.steer_pending = true;
+            self.steer_pending = Some(m.clone());
             return Ok(Some((m.n("id"), m.s("body").to_owned())));
         }
         Ok(None)
+    }
+    fn codex_steered(&mut self, id: i64, frame: Option<&V>, turn: &str, prior: &str) -> Result<bool> {
+        if self.c["room"].is_null() {
+            return self.steered(id, frame.is_some_and(|v| v["error"].is_null()), prior);
+        }
+        if frame.is_some_and(|v| {
+            let result = &v["result"];
+            let nested = &result["turn"]["id"];
+            let direct = &result["turnId"];
+            v["error"].is_null() && (nested == turn || direct == turn)
+                && (nested.is_null() || nested == turn) && (direct.is_null() || direct == turn)
+        }) {
+            return self.steered(id, true, prior);
+        }
+        let pending = self.steer_pending.as_ref().filter(|m| m["id"] == id)
+            .context("追記の対象が変わりました")?;
+        self.db.delivery_tx(self.writes, || {
+            self.valid()?;
+            group_steer_failure(self.db, &self.c, pending, frame)
+        })?;
+        self.steer_pending = None;
+        self.db.signal_room(self.c["room"].as_str())?;
+        Ok(false)
     }
     fn steered(&mut self, id: i64, ok: bool, prior: &str) -> Result<bool> {
         let opener = self.opener;
@@ -1063,7 +1113,11 @@ impl Sink for Turn<'_> {
             let cid = self.c.s("id");
             self.m=db.delivery_tx(self.writes,||{
                 self.valid()?;
-                let next=db.one("SELECT * FROM messages WHERE chat=? AND id=? AND delivery='queued' AND operation IS NOT NULL AND role IN ('owner','copy')",params![cid,id])?;
+                let pending = self.steer_pending.as_ref().filter(|m| m["id"] == id)
+                    .context("追記の対象が変わりました")?;
+                let next=db.one("SELECT * FROM messages WHERE chat=? AND id=? AND delivery='queued'
+                    AND steer=2 AND operation=? AND body=? AND root=? AND role IN ('owner','copy')",
+                    params![cid,id,pending["operation"],pending["body"],pending["root"]])?;
                 let end=now();
                 db.exec("UPDATE messages SET delivery='sent',finished=? WHERE id=?",params![end,current])?;
                 db.exec("UPDATE timings SET finished=? WHERE message=?",params![end,current])?;
@@ -1092,11 +1146,62 @@ impl Sink for Turn<'_> {
         } else {
             self.update(|| self.db.exec("UPDATE messages SET steer=0 WHERE id=?", [id]))?;
         }
-        self.steer_pending = false;
+        self.steer_pending = None;
         self.db.signal_room(self.c["room"].as_str())?;
         Ok(takeover)
     }
 }
+// A copy is another seat's delivery of the same owner post. Compare the
+// public post sequences, not the order in which individual seats were queued.
+pub(super) fn group_steer_ready(db: &Store, c: &V, active: &V, next: &V) -> Result<bool> {
+    if c["kind"] != "group" || !c["room"].is_string()
+        || !group::inbox::active(db, c, active)? || !group::inbox::active(db, c, next)?
+    {
+        return Ok(false);
+    }
+    db.has(
+        "SELECT 1 FROM messages a JOIN messages n ON n.chat=a.chat
+         JOIN messages earlier ON earlier.id=a.root JOIN messages later ON later.id=n.root
+         JOIN chats f ON f.id=earlier.chat JOIN chats l ON l.id=later.chat
+         WHERE a.chat=? AND a.id=? AND a.operation=? AND a.root=? AND a.delivery='running'
+         AND n.id=? AND n.operation=? AND n.delivery='queued' AND n.body=? AND n.root=?
+         AND a.role IN ('owner','copy') AND n.role IN ('owner','copy')
+         AND a.purpose='' AND n.purpose='' AND a.source IS NULL AND n.source IS NULL
+         AND a.manual_stop=0 AND n.manual_stop=0 AND n.item IS NULL AND n.attachments='[]'
+         AND a.compact IS NULL AND n.compact IS NULL
+         AND f.room=? AND l.room=f.room AND earlier.role='owner' AND later.role='owner'
+         AND earlier.sequence<later.sequence
+         AND NOT EXISTS(SELECT 1 FROM turn_inputs WHERE message=n.id AND kind='steer')",
+        params![c["id"],active["id"],active["operation"],active["root"],next["id"],next["operation"],
+            next["body"],next["root"],c["room"]],
+    )
+}
+
+// A CLI error is not a session operation receipt. Neither an explicit
+// refusal nor an unanswered write may start a fresh turn automatically.
+pub(super) fn group_steer_failure(
+    db: &Store, c: &V, pending: &V, frame: Option<&V>,
+) -> Result<()> {
+    let (status, error) = if frame.is_some_and(|v| v["result"].is_null() && v["error"].is_object()) {
+        ("refused", "追記を拒否されました。")
+    } else {
+        ("unconfirmed", "受領を確認できません。再送前に実行結果を確認してください。")
+    };
+    let end = now();
+    let changed = db.exec(
+        "UPDATE messages SET steer=0, delivery='failed', finished=?,error=?
+         WHERE chat=? AND id=? AND operation IS ? AND root IS ? AND body=?
+           AND delivery='queued' AND steer=2",
+        params![end,error,c["id"],pending["id"],pending["operation"],pending["root"],pending["body"]],
+    )?;
+    if changed == 1 {
+        db.exec("INSERT INTO timings(message,finished,dispatch_failure) VALUES(?,?,?)
+            ON CONFLICT(message) DO UPDATE SET finished=excluded.finished,dispatch_failure=excluded.dispatch_failure",
+            params![pending["id"],end,status])?;
+    }
+    Ok(())
+}
+
 // A queued input can outlive a settled worker's last turn. Reject it without
 // reporting another result, then recheck the lease while still in the claim transaction.
 fn reject_unstarted(db: &Store, c: &V, m: &V, reason: &str) -> Result<bool> {
@@ -1135,6 +1240,23 @@ pub(super) fn claim(
             CASE WHEN ? AND operation IS NOT NULL AND role IN ('peer','notice','answer','failure')
                 THEN root ELSE coalesce(queue_pos,id) END,id LIMIT 1",
             params![id,flags.automations,flags.github,c["kind"]=="group"])?.pop() else { return Ok(None) };
+        let room_post = c["kind"] == "group" && m["operation"].is_string()
+            && matches!(m.s("role"), "owner" | "copy");
+        if c["kind"] == "group" && m.n("steer") == 2 {
+            // A previous process exited before it could persist a steer receipt.
+            group_steer_failure(db, &c, &m, None)?;
+            rejected = true;
+            *deferred = true;
+            return Ok(None);
+        }
+        if room_post && group::record::delivery_mode(db, c.s("room"), &m, false)?.is_some() {
+            // A receipt left behind on a queued row cannot prove that no
+            // provider write occurred. Do not run it under the other mode.
+            rejected = mark_delivery_failed(db, &c, &m, "queued",
+                "受領済みの操作です。再送前に実行結果を確認してください。")?;
+            *deferred = true;
+            return Ok(None);
+        }
         if !group::inbox::active(db,&c,&m)? {
             fail_delivery(db,&c,&m,"queued","groupTurnInactive: この依頼または担当は停止しています",&mut effects)?;
             rejected=true;
@@ -1235,6 +1357,9 @@ pub(super) fn claim(
         if matches!(c.s("kind"),"home"|"chat") {
             db.exec("DELETE FROM settings WHERE name='chat.idle/'||?",[id])?;
         }
+        if room_post {
+            group::record::admit_delivery(db, c.s("room"), &m, false)?;
+        }
         db.exec("UPDATE messages SET delivery='running',error='' WHERE id=?", [m.n("id")])?;
         if matches!(m.s("role"), "answer" | "failure") {
             db.exec("UPDATE messages SET delivery='sent',finished=? WHERE chat=? AND root=? AND role IN ('answer','failure') AND delivery='queued'", params![now(), id, m["root"]])?;
@@ -1320,6 +1445,8 @@ fn run_turn(
         provider_handoff: None,
         pending_worker: c["kind"] == "worker" && m["purpose"] == "worker",
         pending_automation: m["role"] == "automation",
+        waited: false,
+        task_wait: None,
         usage: jobs::usage::Capture::default(),
         db,
         c: c.clone(),
@@ -1329,7 +1456,7 @@ fn run_turn(
         taken_request: None,
         poll: Instant::now(),
         paint: Instant::now(),
-        steer_pending: false,
+        steer_pending: None,
         interrupted: false,
         acknowledged: false,
         first: true,
@@ -1479,6 +1606,9 @@ fn run_turn(
         if !quiet && matches!(c.s("kind"),"home"|"chat") && !c.yes("githubScoped") {
             restart::ownership::bind_turn(db,c,m,live.pid(),live.applied())?;
         }
+        if !quiet && c["kind"] == "worker" && !c.yes("githubScoped") {
+            dock::record_transcript(db, c, mid, live.pid(), &live.session, live.transcript_path.as_deref())?;
+        }
         Ok(())
     })?;
     db.signal_room(c["room"].as_str())?;
@@ -1565,8 +1695,12 @@ fn run_turn(
             Ok(())
         })?;
     }
-    if turn.steer_pending && response.is_err() {
-        turn.update(|| db.exec("UPDATE messages SET delivery='failed',finished=?,error='受領を確認できません。再送前に実行結果を確認してください。',steer=0 WHERE chat=? AND steer=2 AND delivery='queued'",params![now(),c["id"]]))?;
+    if let Some(pending) = &turn.steer_pending && response.is_err() {
+        if c["room"].is_string() {
+            turn.update(|| group_steer_failure(db, c, pending, None))?;
+        } else {
+            turn.update(|| db.exec("UPDATE messages SET delivery='failed',finished=?,error='受領を確認できません。再送前に実行結果を確認してください。',steer=0 WHERE chat=? AND steer=2 AND delivery='queued'",params![now(),c["id"]]))?;
+        }
     }
     if turn.m["id"] != m["id"] {
         active.clone_from(&turn.m);
@@ -1688,7 +1822,9 @@ fn run_turn(
     db.journal()?;
     // Release a finished, unattended new automation session. A later owner
     // message will resume it. Keep watched and borrowed sessions alive.
-    if quiet || c["kind"]=="auto" && m["role"]=="automation" &&
+    // After task notifications Claude can emit another result. Resume the
+    // saved session on the next input instead of attributing that late reply to it.
+    if turn.waited || quiet || c["kind"]=="auto" && m["role"]=="automation" &&
         db.has("SELECT 1 FROM chats c WHERE c.id=?1 AND c.closed=0 AND c.seen=0 AND c.room IS NULL
             AND EXISTS(SELECT 1 FROM settings WHERE name='chat.background/'||?1)
             AND NOT EXISTS(SELECT 1 FROM messages WHERE chat=?1 AND

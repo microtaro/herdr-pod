@@ -44,13 +44,14 @@ fn record(q: &V) -> Result<V> {
     } else {
         "端末と出力は実行先のサーバーで確認してください。"
     };
-    Ok(
+    let mut view =
         json!({"dispatch":{"id":dispatch,"taskId":task,"task_id":task,"runId":run,"status":status,"dispatchedAt":stamp(&snapshot["created"])?,
         "completedAt":stamp(&snapshot["ended"])?,"progressNote":snapshot["progress"],"progressUpdatedAt":stamp(&snapshot["progressUpdated"])?,"lastFailure":q["error"]},
         "worker":{"dispatchId":dispatch,"state":state,"stage":"server_record","updatedAt":server["asOf"],"agentTerminalHandle":null,"worktreeId":null,"lastError":q["error"]},
         "server":server,"lastReport":q["answer"],"terminal":null,"terminalResource":null,"autoReleaseAt":null,"projection":null,
-        "observation":{"status":"unverifiable","exactWorker":false,"reason":reason}}),
-    )
+        "observation":{"status":"unverifiable","exactWorker":false,"reason":reason}});
+    dock::redact_output(&mut view);
+    Ok(view)
 }
 const FROM: &str = "FROM peer_questions q JOIN items i ON i.id=q.item LEFT JOIN pod_servers s ON s.id=json_extract(q.member,'$.environmentId')";
 const COLUMNS: &str = "q.request,q.member,q.item,q.state,q.stopped,q.finished,q.error,q.observation,q.observed,CASE WHEN s.enabled=1 THEN q.reachable ELSE 0 END AS reachable,i.run";
@@ -92,16 +93,22 @@ pub fn remote_operation(db: &Store, op: &str, p: &V) -> Option<Result<V>> {
     }
     Some((|| {
         rooms::verify_origin(db,p)?;
+        ensure!(
+            p["dispatch"].is_null() || p["id"].is_null() || p["id"] == p["dispatch"],
+            "委任番号が一致しません"
+        );
         let q = db.one(
-            &format!("SELECT {COLUMNS},q.answer,i.chat {FROM} WHERE q.request=?"),
+            &format!("SELECT {COLUMNS},q.answer,i.chat,c.bot {FROM} JOIN chats c ON c.id=i.chat WHERE q.request=?"),
             [key],
         )?;
-        if let Some(caller) = p["party"].as_str().or(p["chat"].as_str()) {
-            ensure!(
-                arguments::chat(db, caller)? == q["chat"],
-                "別の会話の Worker です"
-            );
-        }
+        ensure!(
+            arguments::worker_parent(db,p)?.is_none_or(|id| id == q["chat"]),
+            "別の会話の Worker です"
+        );
+        ensure!(
+            ["bot", "botId"].iter().all(|k| p[*k].is_null() || p[*k] == q["bot"]),
+            "別のボットの Worker です"
+        );
         ensure!(
             p["run"].is_null() || p["run"] == q["run"] || p["run"] == q["run"].to_string(),
             "別の Run の Worker です"

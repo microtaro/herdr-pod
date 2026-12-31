@@ -59,6 +59,7 @@ fn finish_watch(key: Option<&str>, result: &Result<V>) {
 use crate::local::notes_request;
 
 fn check_relay(frame: &V) -> Result<()> {
+    ensure!(frame["method"] != "orchestration.workerTranscript", "Worker のログは実行したコンピューターで確認してください");
     ensure!(!matches!(frame.s("method"),"bots.suggest"|"local.suggest"),"提案は見回りの実行先だけで保存できます");
     if look::owner_action(frame.s("method")) || matches!(frame.s("method"),"bots.lookAround.set"|"local.policy"){
         offers::owner(frame)?;

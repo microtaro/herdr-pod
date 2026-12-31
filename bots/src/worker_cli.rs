@@ -19,6 +19,23 @@ pub(super) fn automatic_message(db:&Store,c:&V)->Result<i64>{
 }
 
 pub(super) fn authorize(db: &Store, op: &str, p: &mut V, claim: &str) -> Result<()> {
+    // A peer dispatchShow returns the same record as workerShow.
+    if matches!(op, "orchestration.workerRead" | "orchestration.workerShow")
+        || op == "orchestration.dispatchShow"
+            && (p.s("dispatch").starts_with("peer:") || p.s("id").starts_with("peer:"))
+    {
+        let id = claim.split_once('.').context("会話を確認してください")?.0;
+        let actor = db.chat(id)?;
+        ensure!(arguments::session_claim(&actor).as_deref()==Some(claim)
+            && actor["bot"].is_string() && actor.n("pid")>0, "実行中の会話から操作してください");
+        db.ready(&actor)?;
+        bind_chat_actor(db, &actor, p)?;
+        ensure!(arguments::worker_parent(db,p)?.as_ref()==Some(&actor["id"]),
+            "別の会話の Worker です");
+        p["chat"] = actor["id"].clone();
+        ensure!(runtime::terminal(&actor)?, "実行中の会話から操作してください");
+        return Ok(());
+    }
     if op == "orchestration.approvalAnswer" && p["dispatch"].is_string() && p["reason"].is_string()
     {
         let caller = profile_cli::caller(db, claim)?;
@@ -68,6 +85,7 @@ pub(super) fn authorize(db: &Store, op: &str, p: &mut V, claim: &str) -> Result<
                     | "orchestration.workerDockStop"
                     | "orchestration.workerDockAcknowledge"
                     | "orchestration.workerKeepOpen"
+                    | "orchestration.workerTranscript"
                     | "orchestration.workerRetain"
                     | "orchestration.workerRelease"
                     | "orchestration.workerStop"

@@ -36,6 +36,19 @@ pub(super) fn chat(db: &Store, key: &str) -> Result<V> {
     ensure!(rows.len() == 1 && !key.is_empty(), "会話を指定してください");
     Ok(rows[0]["id"].clone())
 }
+// Peer records are served before the normal dispatch argument handling.
+// Resolve *all* supplied selectors before either route fills in a default.
+pub(super) fn worker_parent(db: &Store, p: &V) -> Result<Option<V>> {
+    let mut parent = None;
+    for field in ["chat", "party", "expectedParent", "from", "callerSessionId", "viewerChat"] {
+        if !p[field].is_null() {
+            let id = chat(db, p.s(field))?;
+            ensure!(parent.as_ref().is_none_or(|prior| prior == &id), "別の会話の Worker です");
+            parent = Some(id);
+        }
+    }
+    Ok(parent)
+}
 fn session(db: &Store, p: &mut V, from: &str) -> Result<()> {
     if let Some(key) = p[from].as_str() {
         let c = chat(db, key)?;
@@ -442,6 +455,10 @@ pub(super) fn local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Resu
         if op.starts_with("orchestration.workerDock") {
             session(db, &mut p, "party")?;
         }
+        if matches!(op, "orchestration.workerRead" | "orchestration.workerTranscript" | "orchestration.workerShow")
+            && let Some(parent) = worker_parent(db, &p)? {
+            p["chat"] = parent;
+        }
         if matches!(op, "orchestration.workerDockStop" | "orchestration.workerDockResult") {
             p.field("chat", 128)?;
             ensure!(p["dispatch"].is_i64(), "委任番号を指定してください");
@@ -460,7 +477,9 @@ pub(super) fn local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Resu
             "SELECT id,worker,settled,parent FROM dispatches WHERE id=?",
             [p.n("dispatch")],
         )?;
-        if op.starts_with("orchestration.workerDock") && p["chat"].is_string() {
+        if (op.starts_with("orchestration.workerDock") ||
+            matches!(op, "orchestration.workerRead" | "orchestration.workerTranscript" | "orchestration.workerShow"))
+            && p["chat"].is_string() {
             ensure!(p["chat"] == d["parent"], "別の会話の Worker です");
         }
         if let Some(party) = p["party"].as_str() {

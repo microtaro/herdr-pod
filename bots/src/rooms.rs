@@ -68,7 +68,7 @@ fn post(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
             ensure!(db.has("SELECT 1 FROM room_questions WHERE answered=? AND chat=? AND prompt=?",
                 params![prev["id"],q["sessionId"],q["promptKey"]])?,"別の質問で使用された投稿番号です");
         }
-        return group::posted(db,prev.n("id"));
+        return group::record::replay_post(db, rid, prev.n("id"), p["steer"] != false);
     }
     ensure!(
         p["revision"].is_null() || room["revision"] == p["revision"],
@@ -1331,6 +1331,13 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
                     params![id,m["id"]])?;
             }
             workers::retry_launch(db, &c, &m)?;
+            // Only the owner's explicit retry of this failed message may
+            // release its delivery receipt. A replay of room.post never does.
+            if let Some(room) = c["room"].as_str()
+                && group::record::delivery_mode(db, room, &m, false)?.is_some()
+            {
+                db.exec("DELETE FROM receipts WHERE msg=? AND key='group.delivery'", [m.n("id")])?;
+            }
             context::stopped::forget(db, m.n("id"))?;
             db.exec("DELETE FROM continuations WHERE chat=?", [id])?;
             ensure!(db.exec("UPDATE messages SET delivery='queued',manual_stop=0,error='',finished=NULL,outcome='' WHERE id=? AND chat=? AND delivery='failed'", params![p["id"], id])? == 1, "再送できません");

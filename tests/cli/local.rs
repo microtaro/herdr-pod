@@ -766,7 +766,8 @@ fn paging_and_automation_replay(t: &Lab) {
     let job = t.call(
         "automation.create",
         json!({
-            "chat":c,"title":"朝","days":"weekdays","at":"09:00","prompt":"古い依頼"
+            "chat":c,"title":"朝","days":"weekdays","at":"09:00","prompt":"古い依頼",
+            "bot":{"botId":a["bot"],"runsIn":"chat","resultsTo":"chat"}
         }),
     )["job"]
         .take();

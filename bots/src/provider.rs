@@ -1,5 +1,6 @@
 //! Real stdio protocols. Each connection has one writer, one reader and at most one active turn.
 use super::*;
+pub(crate) mod automation;
 mod claude_memory;
 mod droid;
 mod edits;
@@ -38,6 +39,7 @@ pub struct Live {
     seq: u64,
     agent: String,
     pub session: String,
+    pub(crate) transcript_path: Option<PathBuf>,
     pub context: Option<context::Cache>,
     pub edits: Edits,
     pub compacted: bool,
@@ -58,6 +60,9 @@ pub enum Approval {
     Session,
 }
 pub trait Sink {
+    fn wait_for_background(&self) -> bool { false }
+    fn watch_background(&mut self, _active: bool) {}
+    fn check_background(&self) -> Result<()> { Ok(()) }
     fn before_start(&mut self) -> Result<()> {
         Ok(())
     }
@@ -98,6 +103,9 @@ pub trait Sink {
     fn interrupt_result(&mut self, _turn:&str, _state:&str) -> Result<()> { Ok(()) }
     fn follow(&mut self) -> Result<Option<(i64, String)>>;
     fn steered(&mut self, id: i64, ok: bool, prior: &str) -> Result<bool>;
+    fn codex_steered(&mut self, id: i64, frame: Option<&V>, _turn: &str, prior: &str) -> Result<bool> {
+        self.steered(id, frame.is_some_and(|v| v["error"].is_null()), prior)
+    }
 }
 impl Drop for Live {
     fn drop(&mut self) {
@@ -530,6 +538,7 @@ impl Live {
             child,
             agent: a.into(),
             session: session.into(),
+            transcript_path: None,
             context: None,
             edits: Edits::default(),
             compacted: false,
@@ -594,6 +603,7 @@ impl Live {
             let r = client.call(method, p, sink)?;
             client.session = r["thread"].field("id", 300)?.to_owned();
             if method=="thread/resume" {ensure!(client.session==session,"続行先のセッションが変わりました");}
+            client.transcript_path = r["thread"]["path"].as_str().map(PathBuf::from);
             sink.selected_model(r.s("model"));
             let previous=client.config.as_object_mut().and_then(|values|values.remove("previousCodex")).unwrap_or_default();
             client.codex_options=policy::codex_report(&r,&previous);
@@ -607,6 +617,9 @@ impl Live {
                 }
             }
         } else if a == "pi" {
+            if !pi_file.is_empty() {
+                client.transcript_path = Some(Path::new(config.s("sessionRoot")).join(format!("{pi_file}.jsonl")));
+            }
             client.session = pi_file;
         } else if agents::acp(a) {
             let capabilities=client.call("initialize", json!({"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"herdr-bots","version":"0.1.0"}}), sink)?;
@@ -653,6 +666,7 @@ impl Live {
         Ok(())
     }
     fn write_answer(&mut self, frame: V, sink: &mut impl Sink) -> Result<()> {
+        sink.check_background()?;
         let result = self.write(frame);
         sink.answer_written(result.is_ok());
         result
@@ -703,6 +717,7 @@ impl Live {
                 self.agent
             ),
         };
+        sink.check_background()?;
         self.goal.observe(&self.agent, &self.session, &v);
         if v["method"] == "session/update"
             && v["params"]["update"]["sessionUpdate"] == "available_commands_update"
@@ -1086,6 +1101,8 @@ impl Live {
         let mut replay: Option<(String, i64, Instant)> = None;
         let mut claude_ready = false;
         let mut claude_verified=false;
+        let mut tasks = (agent == "claude" && !compact && sink.wait_for_background())
+            .then(automation::Tasks::default);
         let started = Instant::now();
         loop {
             ensure!(
@@ -1154,6 +1171,9 @@ impl Live {
                 sink.accepted()?;
             }
             if agent == "claude" {
+                if let Some(tasks) = &mut tasks {
+                    tasks.observe(&v, &self.session)?;
+                }
                 self.edits.claude(&cwd, &v);
                 self.edits.publish(sink)?;
                 self.compacted |= v["type"] == "system" && v["subtype"] == "compact_boundary";
@@ -1190,7 +1210,7 @@ impl Live {
                 } else {
                     answer.as_str()
                 };
-                if sink.steered(mid, v["error"].is_null(), prior)? {
+                if sink.codex_steered(mid, Some(&v), &turn, prior)? {
                     answer.clear();
                     stream.clear();
                 }
@@ -1353,6 +1373,21 @@ impl Live {
                         if !v.s("result").is_empty() {
                             answer = v.s("result").to_owned()
                         }
+                        if let Some(tasks) = &mut tasks && tasks.pending() {
+                            // Continue polling cancellation and permission requests. Child
+                            // notifications and summaries must not replace the owner's answer.
+                            sink.watch_background(true);
+                            while tasks.pending() {
+                                sink.check_background()?;
+                                if let Some(frame) = self.next(sink)? {
+                                    sink.check_background()?;
+                                    tasks.observe(&frame, &self.session)?;
+                                    self.edits.claude(&cwd, &frame);
+                                    self.edits.publish(sink)?;
+                                }
+                            }
+                            sink.watch_background(false);
+                        }
                         break;
                     }
                     _ => {}
@@ -1366,7 +1401,7 @@ impl Live {
             }
         }
         if let Some((_, id)) = steer {
-            sink.steered(id, false, "")?;
+            sink.codex_steered(id, None, &turn, "")?;
         }
         if answer.is_empty() {
             answer = stream;

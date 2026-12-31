@@ -18,7 +18,14 @@ fn read() -> Option<V> {
     if io::stdin().read_line(&mut line).unwrap() == 0 {
         return None;
     }
-    Some(serde_json::from_str(&line).unwrap())
+    let frame: V = serde_json::from_str(&line).unwrap();
+    if let Some(method @ ("turn/start" | "turn/steer")) = frame["method"].as_str()
+        && Path::new(".group-requests").is_file()
+    {
+        let mut log = fs::OpenOptions::new().append(true).open(".group-requests").unwrap();
+        writeln!(log, "{method}").unwrap();
+    }
+    Some(frame)
 }
 
 pub fn mcp(stall: bool) {
@@ -1112,7 +1119,41 @@ pub fn agent(name: &str) {
                     resumed=true;
                     continue;
                 }
-                let answer = if text(&params["input"][0]["text"]).ends_with("追記を待つ依頼")
+                let answer = if prompt.ends_with("追送設定の変更を待つ") {
+                    fs::write(".group-ready", "").unwrap();
+                    let at = std::time::Instant::now();
+                    while !Path::new(".group-release").exists() {
+                        assert!(at.elapsed().as_secs() < 12);
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    "設定変更前の回答".to_owned()
+                } else if prompt.ends_with("追送設定変更後の依頼") {
+                    "待ち行列から一度だけ配信".to_owned()
+                } else if prompt.ends_with("模擬追送の拒否を待つ") {
+                    let req = read().expect("missing group follow-up");
+                    assert_eq!(req["method"], "turn/steer");
+                    assert_eq!(req["params"]["expectedTurnId"], turn["id"]);
+                    let body = text(&req["params"]["input"][0]["text"]);
+                    match body {
+                        "模擬追送の再利用" | "模擬追送の別理由" | "模擬追送の別コード" => {
+                            let reason = if body == "模擬追送の別理由" { "operationPending" } else { "operationIdReused" };
+                            let code = if body == "模擬追送の別コード" { "other" } else { "agent_session_operation_conflict" };
+                            send(json!({"id":req["id"],"error":{"code":code,
+                                "message":"operationIdReused","details":{"reason":reason}}}));
+                        }
+                        "模擬追送の応答欠落" => {}
+                        "模擬追送の別ターン" => send(json!({"id":req["id"],"result":{"turnId":"wrong"}})),
+                        "模擬追送の矛盾" => send(json!({"id":req["id"],"result":{"turnId":turn["id"],"turn":{"id":"wrong"}}})),
+                        "模擬追送の数値エラー" => send(json!({"id":req["id"],"error":{"code":-32602,"message":"operationIdReused"}})),
+                        "模擬追送の入れ子" => {
+                            send(json!({"method":"item/completed","params":{"threadId":"codex-session",
+                                "turnId":turn["id"],"item":{"type":"agentMessage","text":"追送前の回答"}}}));
+                            send(json!({"id":req["id"],"result":{"turn":{"id":turn["id"]}}}));
+                        }
+                        _ => panic!("unexpected follow-up: {body}"),
+                    }
+                    format!("完了 {body}")
+                } else if text(&params["input"][0]["text"]).ends_with("追記を待つ依頼")
                 {
                     send(
                         json!({"method":"item/completed","params":{"threadId":"codex-session","turnId":turn["id"],"item":{"type":"agentMessage","text":"前半の返答"}}}),
@@ -1165,6 +1206,23 @@ pub fn agent(name: &str) {
                 assert!(env::args().any(|arg| arg == "-p"));
                 send(json!({"type":"system","subtype":"init","session_id":"claude-session"}));
                 let prompt = text(&req["message"]["content"][0]["text"]);
+                if prompt.ends_with("自動化の背景完了待ち") || prompt.ends_with("自動化の背景切断") {
+                    let home=std::path::PathBuf::from(env::var_os("HERDR_BOTS_HOME").unwrap());
+                    send(json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"tool1","name":"Agent"}]}}));
+                    send(json!({"type":"system","subtype":"task_started","session_id":"claude-session","tool_use_id":"tool1","task_id":"child"}));
+                    send(json!({"type":"result","session_id":"claude-session","result":"今回の自動化だけの返答"}));
+                    if prompt.ends_with("自動化の背景切断") { return; }
+                    send(json!({"type":"system","subtype":"task_notification","tool_use_id":"other","task_id":"child","status":"completed"}));
+                    std::fs::write(home.join("foreground-ended"),b"").unwrap();
+                    let start=std::time::Instant::now();
+                    while !home.join("release-child").is_file() {
+                        assert!(start.elapsed().as_secs()<15);
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    send(json!({"type":"system","subtype":"task_notification","tool_use_id":"tool1","task_id":"child","status":"completed"}));
+                    send(json!({"type":"result","result":"別の遅延回答"}));
+                    continue;
+                }
                 let answer = if prompt.ends_with("一括の準備確認") {
                     let home=std::path::PathBuf::from(env::var_os("HERDR_BOTS_HOME").unwrap());
                     let start=std::time::Instant::now();

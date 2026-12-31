@@ -119,6 +119,7 @@ bots/src/projects/admission.rs
 bots/src/projects/environment.rs
 bots/src/projects/checkout.rs
 bots/src/provider.rs
+bots/src/provider/automation.rs
 bots/src/provider/claude_memory.rs
 bots/src/provider/droid.rs
 bots/src/provider/edits.rs

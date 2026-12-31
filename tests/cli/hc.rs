@@ -51,6 +51,8 @@ cases!(hc:
     group_close_after_notification_failure,
     room_mentions_and_recovery,
     group_steer,
+    group_steer_refusals,
+    group_steer_live_queue_preference,
     claude_group_steer,
     compact_and_mention_audience,
     provider_compaction_dialects,
@@ -89,6 +91,7 @@ cases!(hc:
     reuse_reset_and_takeover,
     rerun_keeps_occurrence_and_cancellation_is_local,
     owner_kickoff_and_failed_automation,
+    claude_automation_background,
     owner_suggestion_to_task_and_tidy,
     owner_session_dispatch_and_gate,
     owner_manual_reply_delivery,
@@ -926,6 +929,93 @@ fn group(t: &Lab) {
 
 fn group_steer(t: &Lab) {
     check_steer(t, "codex")
+}
+fn group_steer_refusals(t: &Lab) {
+    let bot = t.call("bot.save", json!({"name":"追送担当","agent":"codex"}))["bot"].take();
+    let room = t.call("room.create", json!({"name":"追送の受領","members":[bot]}))["room"].take();
+    let trace = path(&t.profile(&bot)["home"]).join(".group-requests");
+    fs::write(&trace, "").unwrap();
+    let post = |body: &str, nonce: &str, steer: bool| {
+        t.call("room.post", json!({"room":room,"members":[bot],"body":body,"steer":steer,"nonce":nonce}))
+    };
+    let mut expected = String::new();
+    for (body, failure) in [
+        ("模擬追送の再利用", json!("refused")),
+        ("模擬追送の別理由", json!("refused")),
+        ("模擬追送の別コード", json!("refused")),
+        ("模擬追送の数値エラー", json!("refused")),
+        ("模擬追送の応答欠落", json!("unconfirmed")),
+        ("模擬追送の別ターン", json!("unconfirmed")),
+        ("模擬追送の矛盾", json!("unconfirmed")),
+        ("模擬追送の入れ子", V::Null),
+    ] {
+        let start_key = format!("start-{body}");
+        let first = post("模擬追送の拒否を待つ", &start_key, false);
+        let second = post(body, body, true);
+        let chat = &first["turns"][0]["sessionId"];
+        let answer = format!("完了 {body}");
+        let (data, _) = t.reply(chat, &answer);
+        let again = post(body, body, false);
+        assert_eq!(again["message"], second["message"]);
+        assert_eq!(again["turns"][0]["operationId"], second["turns"][0]["operationId"]);
+        assert_eq!(again["turns"][0]["dispatchFailure"], failure);
+        let replay = post("模擬追送の拒否を待つ", &start_key, true);
+        assert_eq!(replay["turns"][0]["operationId"], first["turns"][0]["operationId"]);
+        expected.push_str("turn/start\nturn/steer\n");
+        assert_eq!(fs::read_to_string(&trace).unwrap(), expected);
+        let (ok, read) = t.begin("bots.groups.read", json!({"groupId":room})).finish(15);
+        assert!(ok, "{read}");
+        // A late reply can move past its original line. Only the new position
+        // carries the outcome. The original keeps an openerKeepsTurn marker.
+        let completed = |post: &V| {
+            let mut turns = rows(&read["messages"]).iter()
+                .filter(|line| line["message"] == post["message"])
+                .flat_map(|line| rows(&line["turns"]))
+                .filter(|turn| turn["openerKeepsTurn"] != true);
+            let found = turns.next().unwrap_or_else(|| panic!("missing turn: {read}"));
+            assert!(turns.next().is_none(), "duplicate completion: {read}");
+            found
+        };
+        let opener = completed(&first);
+        if failure.is_null() {
+            assert_eq!(opener["continuedBy"], second["turns"][0]["operationId"]);
+            assert_eq!(opener["reply"], "追送前の回答");
+        } else {
+            assert!(opener["continuedBy"].is_null());
+            assert_eq!(opener["reply"], answer);
+        }
+        let follow = completed(&second);
+        assert_eq!(follow["operationId"], second["turns"][0]["operationId"]);
+        assert_eq!(follow["sessionId"], *chat);
+        assert_eq!(follow["dispatchFailure"], failure);
+        assert_eq!(follow["status"], if failure.is_null() { "sent" } else { "failed" });
+        let replies = rows(&data["messages"]).iter().filter(|m|
+            m["role"] == "agent" && m["root"] == second["message"]).count();
+        assert_eq!(replies, usize::from(failure.is_null()));
+        if failure.is_null() {
+            assert_eq!(follow["reply"], answer);
+        }
+    }
+    t.check_db();
+}
+fn group_steer_live_queue_preference(t: &Lab) {
+    let bot = t.call("bot.save", json!({"name":"待機担当","agent":"codex","follow":"steer"}))["bot"].take();
+    let room = t.call("room.create", json!({"name":"追送設定","members":[bot]}))["room"].take();
+    let home = path(&t.profile(&bot)["home"]).to_owned();
+    let trace = home.join(".group-requests");
+    fs::write(&trace, "").unwrap();
+    let first = t.call("room.post", json!({"room":room,"members":[bot],"body":"追送設定の変更を待つ"}));
+    until(|| home.join(".group-ready").exists().then_some(()));
+    t.call("bot.save", merge(t.profile(&bot), json!({"bot":bot,"follow":"queue"})));
+    assert_eq!(t.profile(&bot)["follow"], "queue");
+    let next = t.call("bots.groups.send", json!({"groupId":room,"botIds":[bot],"revision":1,
+        "messageId":"986bdc59-975d-43af-83ef-3821e7bd7890","text":"追送設定変更後の依頼"}));
+    fs::write(home.join(".group-release"), "").unwrap();
+    let (data, _) = t.reply(&first["turns"][0]["sessionId"], "待ち行列から一度だけ配信");
+    assert_eq!(fs::read_to_string(trace).unwrap(), "turn/start\nturn/start\n");
+    assert!(rows(&data["messages"]).iter().any(|m| m["role"]=="agent" && m["root"]==next["messageId"]
+        && m["body"]=="待ち行列から一度だけ配信"));
+    t.check_db();
 }
 fn claude_group_steer(t: &Lab) {
     check_steer(t, "claude")
@@ -1817,6 +1907,32 @@ fn rerun_keeps_occurrence_and_cancellation_is_local(t: &Lab) {
     assert_eq!(deliveries(&s, "executions"), ["sent", "canceled", "sent"]);
 }
 
+fn claude_automation_background(t: &Lab) {
+    let run = |prompt: &str| {
+        let bot=t.create_bot(json!({"takingOver":true,"name":prompt,"agent":"claude"}));
+        let cid=bot["chat"].clone();
+        let job=t.call("automation.create",json!({"chat":cid,"title":"背景","prompt":prompt,"days":"daily","at":"03:00",
+            "bot":{"botId":bot["bot"],"runsIn":"chat","resultsTo":"chat"}}));
+        t.call("automation.runNow",json!({"id":job["job"].to_string()}));
+        cid
+    };
+    let cid=run("自動化の背景完了待ち");
+    until(|| t.home.join("foreground-ended").is_file().then_some(()));
+    thread::sleep(std::time::Duration::from_millis(200));
+    let data=t.chat(&cid);
+    assert!(rows(&data["messages"]).iter().any(|m|m["role"]=="automation" && m["delivery"]=="running"));
+    assert!(!data.to_string().contains("今回の自動化だけの返答"));
+    std::fs::write(t.home.join("release-child"),b"").unwrap();
+    let (done,_)=t.reply(&cid,"今回の自動化だけの返答");
+    assert!(!done.to_string().contains("別の遅延回答"));
+    t.send(&cid,"本人の次の入力");
+    let (next,_)=t.reply(&cid,"本人の次の入力");
+    assert!(!next.to_string().contains("別の遅延回答"));
+    let failed=run("自動化の背景切断");
+    t.wait_for(&failed,"executions",|e|e["chat"]==failed && e["delivery"]=="failed");
+    assert!(!t.chat(&failed).to_string().contains("今回の自動化だけの返答"));
+}
+
 fn owner_kickoff_and_failed_automation(t: &Lab) {
     let b = t.create_bot(json!({"name":"紹介の再送","greet":true,"agent":"codex"}));
     t.wait_for(&b["chat"], "messages", |m| {
@@ -1849,13 +1965,15 @@ fn owner_kickoff_and_failed_automation(t: &Lab) {
     let prompt = "起動時に一度だけ拒否";
     let second = t.call(
         "automation.create",
-        json!({"chat":cid,"title":"起動の拒否","prompt":prompt,"days":"daily","at":"04:00"}),
+        json!({"chat":cid,"title":"起動の拒否","prompt":prompt,"days":"daily","at":"04:00",
+            "bot":{"botId":bot,"runsIn":"chat","resultsTo":"chat"}}),
     );
     t.call("automation.runNow", json!({"job":second["job"]}));
     let card = t.wait_for(&cid, "executions", |e| {
         e["job"] == second["job"] && e["delivery"] == "failed"
     });
     assert_eq!(card["runCard"]["notStarted"], 1);
+    assert_eq!(card["runCard"]["bot"],bot);
     t.reject("bots.sendRunAgain", json!({"sessionId":cid,"runId":card["id"].to_string()}));
     let send = json!({"sessionId":cid,"runId":card["id"].to_string(),"botId":bot});
     assert_eq!(t.call("bots.sendRunAgain", send.clone())["sessionId"], cid);

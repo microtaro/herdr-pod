@@ -2,6 +2,52 @@
 //! a bot never grants a new seat the old seat's pending work.
 use super::*;
 
+// The operation id identifies a seat's delivery. A provider's request id
+// belongs to its connection and cannot be used to replay an operation.
+fn fingerprint(room: &str, m: &V, immediate: bool) -> String {
+    store::hash(&json!([
+        room, m["chat"], m["operation"], m["root"], m["role"], m["body"],
+        m["attachments"], m["compact"], immediate
+    ]).to_string())
+}
+
+// Read the mode that actually reached admission, even when a restart or
+// changed follow-up preference would now choose the other one. The outcome
+// stays on this exact message and its timings, including failure or unknown.
+pub(crate) fn delivery_mode(db: &Store, room: &str, m: &V, immediate: bool) -> Result<Option<bool>> {
+    let Some(saved) = db.rows(
+        "SELECT result FROM receipts WHERE msg=? AND key='group.delivery'", [m.n("id")],
+    )?.pop() else {
+        return Ok(None);
+    };
+    for mode in [immediate, !immediate] {
+        if saved["result"] == fingerprint(room, m, mode) {
+            return Ok(Some(mode));
+        }
+    }
+    bail!("グループの配信記録と操作が一致しません")
+}
+
+// Commit the receipt together with the queue claim or steer reservation,
+// before writing any input to the provider.
+pub(crate) fn admit_delivery(db: &Store, room: &str, m: &V, immediate: bool) -> Result<()> {
+    db.exec(
+        "INSERT INTO receipts(msg,key,result) VALUES(?,'group.delivery',?)",
+        params![m["id"],fingerprint(room, m, immediate)],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn replay_post(db: &Store, room: &str, post: i64, immediate: bool) -> Result<V> {
+    for m in db.rows("SELECT * FROM messages WHERE root=? AND role IN ('owner','copy')
+        AND operation IS NOT NULL", [post])? {
+        // An unclaimed post can still be waiting for its seat. Returning it
+        // neither changes the mode nor queues another wake.
+        delivery_mode(db, room, &m, immediate)?;
+    }
+    posted(db, post)
+}
+
 pub(crate) fn attachments(db: &Store, room: &str, post: i64, p: &V) -> Result<()> {
     let mut paths = std::collections::BTreeSet::new();
     for file in p["attachments"].as_array().into_iter().flatten() {

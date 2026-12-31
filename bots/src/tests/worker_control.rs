@@ -2379,3 +2379,456 @@ fn rejected_follow_ups_rearm_only_the_idle_owned_terminal() -> Result<()> {
     }
     Ok(())
 }
+
+fn pi_worker(lab: &Lab) -> Result<V> {
+    let db = &lab.db;
+    db.exec(
+        "UPDATE bots SET agent='pi',permission='standard' WHERE id=?",
+        params![lab.a["bot"]],
+    )?;
+    db.exec(
+        "UPDATE chats SET agent='pi' WHERE id=?",
+        params![lab.a["chat"]],
+    )?;
+    launch(
+        db,
+        json!({"from":lab.a["chat"],"agent":"pi","spec":"調査","worktree":"current"}),
+    )
+}
+
+fn record_pi(db: &Store, w: &V, mid: i64) -> Result<PathBuf> {
+    let session = uid();
+    let path = db.root.join("pi").join(format!("{session}.jsonl"));
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::write(&path, b"{}\n")?;
+    db.exec(
+        "UPDATE chats SET token='lease',pid=27,session=? WHERE id=?",
+        params![session, w["chat"]],
+    )?;
+    db.exec("UPDATE messages SET delivery='running' WHERE id=?", [mid])?;
+    let c = db.chat(w.s("chat"))?;
+    db.tx(true, || {
+        dock::record_transcript(db, &c, mid, 27, &session, Some(&path))
+    })?;
+    Ok(path)
+}
+
+#[test]
+fn worker_transcript_is_local_and_owned() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let w = pi_worker(&lab)?;
+    let op = "orchestration.workerTranscript";
+    let p = json!({"dispatch":w["dispatchId"]});
+    let read = |db: &Store| call_owner(db, op, p.clone());
+    assert!(read(db)?["transcript"].is_null());
+    let path = record_pi(db, &w, w.n("message"))?;
+    let c = db.chat(w.s("chat"))?;
+    dock::record_transcript(db, &c, w.n("message"), 28, c.s("session"), None)?;
+    let expected = json!({"agent":"pi","path":path});
+    assert_eq!(read(db)?["transcript"], expected);
+    let mut frame = json!({"method":op,"params":p,"destination":servers::identity(db)?});
+    assert!(rpc::machines::prepare_incoming(db, &mut frame).is_err());
+    frame["phone"] = json!(true);
+    assert!(offers::frame_owner(&frame).is_err());
+    assert!(call_local(db, op, p.clone(), Some("foreign.token")).is_err());
+    for (k, v) in [
+        ("callerSessionId", &lab.a["chat"]),
+        ("expectedEnvironment", &lab.b["bot"]),
+        ("party", &lab.b["chat"]),
+        ("chat", &lab.b["chat"]),
+        ("botId", &lab.b["bot"]),
+        ("worker", &lab.b["chat"]),
+    ] {
+        let mut wrong = p.clone();
+        wrong[k] = v.clone();
+        assert!(call_owner(db, op, wrong).is_err(), "{k}");
+    }
+    assert_eq!(
+        call_owner(db, op, json!({"dispatch":"peer:1","worker":w["chat"]}))?,
+        json!({"transcript":null})
+    );
+    db.exec(
+        "UPDATE chats SET token=NULL,pid=NULL,closed=1 WHERE id=?",
+        params![w["chat"]],
+    )?;
+    let reopened = Store::open(&db.root)?;
+    let before = reopened.conn.total_changes();
+    assert_eq!(read(&reopened)?["transcript"], expected);
+    assert_eq!(reopened.conn.total_changes(), before);
+    assert!(
+        !call_owner(&reopened, "orchestration.workerRead", p.clone())?
+            .to_string()
+            .contains(path.to_str().unwrap())
+    );
+    drop(reopened);
+    let key = format!("worker.transcript/{}", w.s("chat"));
+    let record = db.one("SELECT value FROM settings WHERE name=?", [&key])?;
+    for field in [
+        "host", "parent", "session", "bot", "worker", "dispatch", "agent", "path",
+    ] {
+        let mut bad: V = serde_json::from_str(record.s("value"))?;
+        bad[field] = json!("other");
+        db.exec(
+            "UPDATE settings SET value=? WHERE name=?",
+            params![bad, key],
+        )?;
+        assert!(read(db)?["transcript"].is_null(), "{field}");
+    }
+    db.exec(
+        "UPDATE settings SET value=? WHERE name=?",
+        params![record["value"], key],
+    )?;
+    let other = db.root.join("another");
+    fs::rename(&path, &other)?;
+    assert!(read(db)?["transcript"].is_null());
+    fs::hard_link(&other, &path)?;
+    assert!(read(db)?["transcript"].is_null());
+    #[cfg(unix)]
+    {
+        fs::remove_file(&path)?;
+        platform::symlink(&other, &path)?;
+        assert!(read(db)?["transcript"].is_null());
+        fs::remove_file(&path)?;
+        fs::rename(&other, &path)?;
+        fs::rename(db.root.join("pi"), db.root.join("elsewhere"))?;
+        platform::symlink(db.root.join("elsewhere"), db.root.join("pi"))?;
+        assert!(read(db)?["transcript"].is_null());
+    }
+    Ok(())
+}
+
+#[test]
+fn worker_transcript_tracks_followup() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let w = pi_worker(&lab)?;
+    let first = record_pi(db, &w, w.n("message"))?;
+    let op = "orchestration.workerTranscript";
+    let read = |id: i64| call_owner(db, op, json!({"dispatch":id.to_string()}));
+    let did = w.n("dispatchId");
+    assert_eq!(read(did)?["transcript"]["path"], json!(first));
+    let d = continue_worker(&lab, &w, false)?;
+    assert!(read(did)?["transcript"].is_null());
+    let second = record_pi(db, &w, d.n("message"))?;
+    assert_ne!(first, second);
+    for id in [did, d.n("id")] {
+        assert_eq!(read(id)?["transcript"], json!({"agent":"pi","path":second}));
+    }
+    db.exec(
+        "UPDATE chats SET session='new' WHERE id=?",
+        params![w["chat"]],
+    )?;
+    assert!(read(did)?["transcript"].is_null());
+    Ok(())
+}
+
+#[test]
+fn worker_read_requires_its_own_output() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let w = worker(db, &lab.a["chat"])?;
+    let read = |source: &str| {
+        call_owner(
+            db,
+            "orchestration.workerRead",
+            json!({"dispatch":w["dispatchId"],"source":source}),
+        )
+    };
+    db.exec(
+        "UPDATE dispatches SET state='failed',ended=? WHERE id=?",
+        params![now(), w["dispatchId"]],
+    )?;
+    assert!(read("auto").is_err());
+    db.add(w.s("chat"), "agent", "保存済み", false, &V::Null)?;
+    let view = read("auto")?;
+    assert_eq!(view["source"], "transcript");
+    assert_eq!(view["archived"], true);
+    assert_eq!(view["messages"][0]["body"], "保存済み");
+    assert!(read("terminal").is_err());
+    db.exec("UPDATE dispatches SET state='reported',start_facts=json_set(start_facts,'$.closing',json('{}')) WHERE id=?",params![w["dispatchId"]])?;
+    assert_eq!(read("transcript")?["archived"], true);
+    db.exec("DELETE FROM messages WHERE chat=?", params![w["chat"]])?;
+    assert!(read("auto").is_err());
+    Ok(())
+}
+
+fn continue_worker(lab: &Lab, w: &V, closed: bool) -> Result<V> {
+    let db = &lab.db;
+    let did = w.n("dispatchId");
+    db.exec(
+        "UPDATE messages SET delivery='sent',finished=? WHERE id=?",
+        params![now(), w["message"]],
+    )?;
+    db.exec(
+        "UPDATE chats SET pid=NULL,token=NULL,closed=? WHERE id=?",
+        params![closed, w["chat"]],
+    )?;
+    db.exec(
+        "UPDATE dispatches SET state='reported',ended=?,kept=1,report_data=? WHERE id=?",
+        params![now(), json!({"outcome":"succeeded"}), did],
+    )?;
+    let mut args = arguments::owner(
+        db,
+        "orchestration.send",
+        json!({"from":lab.a["chat"],"to":format!("dispatch:{did}"),
+        "subject":"続きを調査","type":"dispatch","manual":true}),
+    )?;
+    args["purpose"] = json!("status");
+    let next = db.tx(true, || {
+        mail::change(db, "local.mail", &args, &mut Effects::default())
+    })?;
+    assert_eq!(next["delivery"], "follow_up");
+    let d = db.one(
+        "SELECT d.id,i.message FROM dispatches d JOIN worker_inputs i ON i.dispatch=d.id
+        WHERE d.worker=? AND d.follow_up_of=?",
+        params![w["chat"], did],
+    )?;
+    Ok(d)
+}
+
+#[test]
+fn worker_output_checks_all_parent_identifiers() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let w = worker(db, &lab.a["chat"])?;
+    let party = format!("orca_session_id:{}", lab.a.s("chat"));
+    let other = format!("orca_session_id:{}", lab.b.s("chat"));
+    for op in [
+        "orchestration.workerRead",
+        "orchestration.workerTranscript",
+        "orchestration.workerShow",
+    ] {
+        for selector in [
+            json!({"dispatch":w.n("dispatchId").to_string()}),
+            json!({"worker":w["chat"]}),
+        ] {
+            let mut p = selector;
+            p["chat"] = lab.a["chat"].clone();
+            p["party"] = json!(party);
+            call_owner(db, op, p.clone())?;
+            for (key, value) in [
+                ("chat", lab.b["chat"].clone()),
+                ("party", json!(other)),
+                ("botId", lab.b["bot"].clone()),
+            ] {
+                let mut wrong = p.clone();
+                wrong[key] = value;
+                assert!(call_owner(db, op, wrong).is_err(), "{op} {key}");
+            }
+        }
+    }
+    db.exec(
+        "UPDATE chats SET token='owner-b',pid=35 WHERE id=?",
+        params![lab.b["chat"]],
+    )?;
+    let actor = db.chat(lab.b.s("chat"))?;
+    let claim = arguments::session_claim(&actor).unwrap();
+    for op in ["orchestration.workerRead", "orchestration.workerShow"] {
+        let mut p = json!({"dispatch":w["dispatchId"]});
+        let mut bound = p.clone();
+        bind_chat_actor(db, &actor, &mut bound)?;
+        assert!(call_owner(db, op, bound).is_err());
+        assert!(call_local(db, op, p.clone(), Some(&claim)).is_err());
+        p["party"] = json!(party);
+        assert!(call_local(db, op, p, Some(&claim)).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn worker_output_starts_at_assignment_and_keeps_followups() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let chat = db.new_chat(&db.bot(lab.a.s("bot"))?, "転用する会話", "chat", &V::Null)?;
+    let old = db.add(&chat, "owner", "委任前の相談", false, &V::Null)?;
+    db.add(&chat, "agent", "委任前の回答", false, &V::Null)?;
+    let w = launch(
+        db,
+        json!({"from":lab.a["chat"],"terminal":chat,"spec":"今回の依頼"}),
+    )?;
+    assert_eq!(w["chat"], chat);
+    db.exec(
+        "INSERT INTO streams(chat,message,body) VALUES(?,?,'委任前の下書き')",
+        params![chat, old],
+    )?;
+    let p = json!({"dispatch":w["dispatchId"]});
+    let op = "orchestration.workerRead";
+    let first = call_owner(db, op, p.clone())?;
+    assert_eq!(first["transcript"]["returnedMessageCount"], 1);
+    assert_eq!(first["messages"][0]["id"], w["message"]);
+    assert!(!first.to_string().contains("委任前"));
+    db.exec("UPDATE messages SET body='委任前の訂正' WHERE id=?", [old])?;
+    let again = json!({"dispatch":w["dispatchId"],"cursor":first["cursor"]});
+    assert_eq!(
+        call_owner(db, op, again.clone())?["transcript"]["messages"],
+        json!([])
+    );
+    let d = continue_worker(&lab, &w, false)?;
+    let reopened = Store::open(&db.root)?;
+    for id in [&w["dispatchId"], &d["id"]] {
+        for method in [
+            op,
+            "orchestration.workerTranscript",
+            "orchestration.workerShow",
+        ] {
+            let view = call_owner(&reopened, method, json!({"dispatch":id}))?;
+            let text = view.to_string();
+            assert!(!text.contains("委任前"), "{method}");
+            assert!(
+                text.contains("今回の依頼") && text.contains("続きを調査"),
+                "{method}"
+            );
+        }
+    }
+    let newer = call_owner(&reopened, op, again)?;
+    assert_eq!(newer["messages"][0]["id"], d["message"]);
+    assert!(!newer.to_string().contains("委任前"));
+    assert!(call_owner(
+        &reopened,
+        "orchestration.workerShow",
+        json!({"id":w["dispatchId"],"worker":w["chat"]}),
+    )
+    .is_err());
+    Ok(())
+}
+
+#[test]
+fn worker_output_masks_every_response_field() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let secret = "dcap_ABCDEFGHIJKLMNOP01234567";
+    let w = launch(
+        db,
+        json!({"from":lab.a["chat"],"spec":format!("確認 {secret}"),"worktree":"current"}),
+    )?;
+    db.exec(
+        "UPDATE dispatches SET report_data=?,progress_note=? WHERE id=?",
+        params![
+            json!({"body":secret,"notes":[{"nested":secret}],"raw":format!("続き\n{secret}")}),
+            secret,
+            w["dispatchId"]
+        ],
+    )?;
+    db.exec(
+        "INSERT INTO streams(chat,message,body) VALUES(?,?,?)",
+        params![w["chat"], w["message"], secret],
+    )?;
+    db.exec(
+        "UPDATE worker_inputs SET sender=json_set(sender,'$.senders[0].name',?) WHERE message=?",
+        params![secret, w["message"]],
+    )?;
+    for method in [
+        "orchestration.workerRead",
+        "orchestration.workerTranscript",
+        "orchestration.workerShow",
+    ] {
+        let view = call_owner(db, method, json!({"dispatch":w["dispatchId"]}))?;
+        assert!(!view.to_string().contains(secret), "{method}");
+        assert!(
+            view.to_string().contains("[dispatch capability redacted]"),
+            "{method}"
+        );
+        if method == "orchestration.workerRead" {
+            for field in [
+                &view["projection"]["stage"]["detail"],
+                &view["stream"]["body"],
+                &view["report"]["notes"][0]["nested"],
+            ] {
+                assert_eq!(*field, "[dispatch capability redacted]");
+            }
+        }
+    }
+    assert!(db.has("SELECT 1 FROM dispatches d JOIN streams s ON s.chat=d.worker
+        JOIN messages m ON m.id=s.message WHERE d.id=?1 AND instr(m.body,?2)>0 AND instr(d.brief,?2)>0
+        AND d.progress_note=?2 AND json_extract(d.report_data,'$.body')=?2 AND s.body=?2",
+        params![w["dispatchId"],secret])?);
+    Ok(())
+}
+
+#[test]
+fn worker_transcript_reopens_only_same_session() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let w = pi_worker(&lab)?;
+    let path = record_pi(db, &w, w.n("message"))?;
+    let d = continue_worker(&lab, &w, true)?;
+    let read = |id: &V| call_owner(db, "orchestration.workerTranscript", json!({"dispatch":id}));
+    let expected = json!({"agent":"pi","path":path});
+    assert_eq!(read(&w["dispatchId"])?["transcript"], expected);
+    assert_eq!(read(&d["id"])?["transcript"], expected);
+    db.exec(
+        "UPDATE chats SET token='resumed',pid=28 WHERE id=?",
+        params![w["chat"]],
+    )?;
+    db.exec(
+        "UPDATE messages SET delivery='running' WHERE id=?",
+        params![d["message"]],
+    )?;
+    let c = db.chat(w.s("chat"))?;
+    dock::record_transcript(db, &c, d.n("message"), 28, c.s("session"), None)?;
+    assert_eq!(read(&d["id"])?["transcript"], expected);
+    db.exec(
+        "UPDATE chats SET session='fresh' WHERE id=?",
+        params![w["chat"]],
+    )?;
+    assert!(read(&d["id"])?["transcript"].is_null());
+    assert!(read(&w["dispatchId"])?["transcript"].is_null());
+    Ok(())
+}
+
+#[test]
+fn worker_archive_uses_only_assigned_history() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let chat = db.new_chat(&db.bot(lab.a.s("bot"))?, "転用", "chat", &V::Null)?;
+    db.add(&chat, "agent", "委任前の応答", false, &V::Null)?;
+    let w = launch(
+        db,
+        json!({"from":lab.a["chat"],"terminal":chat,"spec":"今回の調査"}),
+    )?;
+    db.exec(
+        "UPDATE dispatches SET state='reported',ended=? WHERE id=?",
+        params![now(), w["dispatchId"]],
+    )?;
+    let check = |captured: bool| -> Result<()> {
+        let p = json!({"dispatch":w["dispatchId"]});
+        let show = call_owner(db, "orchestration.workerShow", p)?;
+        let list = call_owner(db, "orchestration.workerList", json!({}))?;
+        let expected = if captured { json!("captured") } else { V::Null };
+        assert_eq!(show["terminalResource"]["archive"]["status"], expected);
+        assert_eq!(
+            list["workers"][0]["resource"]["archive"]["status"],
+            expected
+        );
+        for method in ["orchestration.workerRelease", "orchestration.workerRetain"] {
+            // Inspect the presentation of the receipt without closing or
+            // reopening a real terminal.
+            let receipt = response::present(db, method, &json!({"id":w["dispatchId"]}), json!({}))?;
+            assert_eq!(receipt["archive"]["status"], expected);
+        }
+        Ok(())
+    };
+    check(false)?;
+    db.add(&chat, "agent", "Worker の応答", false, &V::Null)?;
+    check(true)?;
+    let next = continue_worker(&lab, &w, false)?;
+    let follow = call_owner(
+        db,
+        "orchestration.workerShow",
+        json!({"dispatch":next["id"]}),
+    )?;
+    assert_eq!(follow["terminalResource"]["archive"]["status"], "captured");
+    // Missing ownership evidence must not fall back to the whole chat.
+    db.exec(
+        "DELETE FROM worker_inputs WHERE message=?",
+        params![w["message"]],
+    )?;
+    let follow = call_owner(
+        db,
+        "orchestration.workerShow",
+        json!({"dispatch":next["id"]}),
+    )?;
+    assert!(follow["terminalResource"]["archive"]["status"].is_null());
+    Ok(())
+}
