@@ -755,3 +755,26 @@ fn claude_denial_replays_without_another_turn() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn claude_mode_continuation_preserves_plan() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let cid = lab.a.s("chat");
+    db.exec("UPDATE bots SET agent='claude',permission='ask' WHERE id=?", [lab.a.s("bot")])?;
+    db.exec("UPDATE chats SET agent='claude' WHERE id=?", [cid])?;
+    let id = interrupted(&lab, cid, true, false)?;
+    db.exec("UPDATE messages SET interaction_mode='plan' WHERE id=?", [id])?;
+    let offer = db.call("agentSession.restartResumable", &json!({}))?["sessions"][0].clone();
+    let select = json!({"sessionIds":[cid],"markers":{(cid):offer["marker"]}});
+    let first = db.tx(true, || restart::reserve(db, &select, None))?;
+    let mid = db.tx(true, || restart::enqueue(db, &first[0]))?;
+    let reopened = Store::open(&db.root)?;
+    let m = reopened.one("SELECT * FROM messages WHERE id=?", [mid])?;
+    assert_eq!(m["purpose"], "continuation");
+    assert_eq!(m["interaction_mode"], "plan");
+    let c = reopened.chat(cid)?;
+    let b = reopened.bot(c.s("bot"))?;
+    provider::claude_mode::validate(&c,&m,&provider::settings(&c,&b,&m))?;
+    Ok(())
+}

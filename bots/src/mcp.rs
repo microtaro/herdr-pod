@@ -1064,9 +1064,9 @@ pub(crate) fn launch_settings(db:&Store,b:&V,c:&V,settings:&mut V)->Result<()> {
             "chat":c["id"],"token":c["token"],"home":b["home"],"ownStamp":own_stamp.s("value")});
     }
     settings["tools"]=json!(tools.to_string());
-    if c["agent"]=="codex" && tools!=json!({}) {
+    if matches!(c.s("agent"),"codex"|"claude") && tools!=json!({}) {
         settings["ownTools"]=json!(own.as_object().unwrap().keys().collect::<Vec<_>>());
-        settings["toolSession"]=c["id"].clone();
+        if c["agent"]=="codex" {settings["toolSession"]=c["id"].clone();}
     }
     Ok(())
 }

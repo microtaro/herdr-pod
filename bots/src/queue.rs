@@ -20,6 +20,35 @@ fn ordinary(m: &V) -> bool {
 }
 fn command(m: &V) -> bool {
     store::chat_goal::guarded(m) || m.s("body").trim_start().starts_with('/')
+        || m["interaction_mode"] == "plan" && provider::claude_mode::plan_text(m.s("body")).is_some()
+}
+pub(super) fn check_claude_mode(db: &Store, c: &V, op: &str, p: &V) -> Result<()> {
+    store::offers::owner(p)?;
+    let plain = match provider::claude_mode::plan_text(p.s("body")) {
+        Some(text) => p["options"]["interactionMode"] == "plan" && !text.starts_with('/'),
+        None => !p.s("body").trim_start().starts_with('/'),
+    };
+    ensure!(
+        matches!(op, "chat.sendChecked" | "chat.sendReferenced")
+            && personal(c)
+            && c["agent"] == "claude"
+            && c["bot"] == p["botId"]
+            && p["expectedChat"]["agent"] == "claude"
+            && p["expectedChat"]["effectivePermission"].is_string()
+            && p["expectedChat"]["effectivePermission"] != "read"
+            && p["expectedChat"]["botRevision"].is_i64()
+            && p["optionsAgent"] == "claude"
+            && matches!(p["options"].s("interactionMode"), "plan" | "default")
+            && p["options"].as_object().is_some_and(|o| o.len() == 1)
+            && p["permissionMode"].is_null()
+            && p["targetSelection"].is_null() && p["targetAgent"].is_null()
+            && p["stagedTarget"].is_null() && p["importPlan"].is_null()
+            && !p.yes("firstMessage") && !p.yes("forceSteer")
+            && plain
+            && !context::github_chat(db, c.s("id"))?,
+        "Claude の個別の会話と実行条件を確認してください"
+    );
+    Ok(())
 }
 pub(super) fn same_audience(c: &V, active: &V, next: &V) -> bool {
     // Stop marks a returned personal post as a retry. It can still be
@@ -98,7 +127,7 @@ pub(super) fn admission(db: &Store, c: &V, p: &V) -> Result<Option<V>> {
         let key = fingerprint(chat, p.s("body"), &p["attachments"]);
         if let Some(row) = db
             .rows(
-                "SELECT m.id,m.chat,m.role,m.delivery,m.body,m.attachments,
+                "SELECT m.id,m.chat,m.role,m.delivery,m.body,m.attachments,m.interaction_mode,
                 coalesce(m.queue_pos,m.id) AS position,q.original_hash,q.paused,q.origin_chat,q.admission
             FROM messages m LEFT JOIN queue_cards q ON q.message=m.id WHERE m.nonce=?",
                 [nonce],
@@ -120,7 +149,8 @@ pub(super) fn admission(db: &Store, c: &V, p: &V) -> Result<Option<V>> {
                     params![row["chat"], c["bot"]],
                 )?;
             ensure!(
-                row["role"] == "owner" && (row["chat"] == chat || moved) && (row["admission"]=="queued" || key == original),
+                row["role"] == "owner" && (row["chat"] == chat || moved) && (row["admission"]=="queued" || key == original)
+                    && row["interaction_mode"] == p["options"]["interactionMode"],
                 "messageIdReused: この送信番号は使用済みです"
             );
             return Ok(Some(
@@ -170,6 +200,11 @@ pub(super) fn record(db: &Store, c: &V, p: &V, id: i64) -> Result<V> {
     }
     let chat = c.s("id");
     let bot = db.bot(c.s("bot"))?;
+    if let Some(mode) = p["options"]["interactionMode"].as_str() {
+        ensure!(c["agent"] == "claude" && db.exec(
+            "UPDATE messages SET interaction_mode=?,steer=0 WHERE id=? AND chat=? AND role='owner'",
+            params![mode,id,chat])? == 1, "Claude の送信先が変わりました");
+    }
     let explicit = agent::explicit(p);
     let choice = explicit
         .map(|agent| agent::candidate(c, &bot, agent))
@@ -317,7 +352,7 @@ pub(super) fn blocked(db: &Store, c: &V, m: &V, b: &V, turn: Option<i64>) -> Res
             return Ok(true);
         }
         if let Some(running) = turn {
-            if card.yes("explicit") && card["agent"]!=c["agent"] || db.has("SELECT 1 FROM queue_live_turns WHERE message=? AND state IN ('pending','confirmed')",[running])?
+            if !m["interaction_mode"].is_null() || card.yes("explicit") && card["agent"]!=c["agent"] || db.has("SELECT 1 FROM queue_live_turns WHERE message=? AND state IN ('pending','confirmed')",[running])?
                 || card["target"].is_i64() && card.n("target") != running
                 || command(m)
                 || c["switch_permission"].is_string()
@@ -340,7 +375,7 @@ pub(super) fn blocked(db: &Store, c: &V, m: &V, b: &V, turn: Option<i64>) -> Res
 }
 
 fn running(db: &Store, c: &V) -> Result<V> {
-    Ok(db.rows("SELECT id,role,body,attachments,purpose,nonce,item,source FROM messages WHERE chat=? AND delivery='running' ORDER BY id LIMIT 1",[c.s("id")])?.pop().unwrap_or_default())
+    Ok(db.rows("SELECT id,role,body,attachments,purpose,nonce,item,source,interaction_mode FROM messages WHERE chat=? AND delivery='running' ORDER BY id LIMIT 1",[c.s("id")])?.pop().unwrap_or_default())
 }
 fn stop_key(c: &V, active: &V, last: &V) -> String {
     hash(
@@ -367,7 +402,7 @@ pub(super) fn stop_fence(db: &Store, c: &V) -> Result<String> {
 }
 pub(super) fn snapshot(db: &Store, c: &V) -> Result<V> {
     let chat = c.s("id");
-    let mut rows=db.rows("SELECT m.id,m.chat,m.role,m.body,m.attachments,m.nonce,m.delivery,m.purpose,m.steer,m.item,m.source,
+    let mut rows=db.rows("SELECT m.id,m.chat,m.role,m.body,m.attachments,m.nonce,m.delivery,m.purpose,m.steer,m.item,m.source,m.interaction_mode,
         coalesce(m.queue_pos,m.id) AS position,q.revision,q.held,q.paused,q.agent,q.explicit,q.settings_hash,q.permission,q.target,
         EXISTS(SELECT 1 FROM queue_edits e WHERE e.message=m.id AND e.expires>?2) AS editing
         FROM messages m LEFT JOIN queue_cards q ON q.message=m.id WHERE m.chat=?1
@@ -417,6 +452,7 @@ pub(super) fn snapshot(db: &Store, c: &V) -> Result<V> {
     let can_steer = !stopping
         && ready
         && ordinary(&active)
+        && active["interaction_mode"].is_null()
         && !command(&active)
         && c["pid"].is_number()
         && c["token"].is_string()
@@ -473,6 +509,7 @@ pub(super) fn snapshot(db: &Store, c: &V) -> Result<V> {
                 <= provider::permission_rank(m.s("permission"));
         permissions &= allowed;
         let steer = own
+            && m["interaction_mode"].is_null()
             && can_steer
             && same_audience(c, &active, m)
             && !another
@@ -507,6 +544,7 @@ pub(super) fn snapshot(db: &Store, c: &V) -> Result<V> {
             && !prior;
         let movable = own && !split && !sending && !store::chat_goal::guarded(m);
         batch &= movable
+            && m["interaction_mode"].is_null()
             && (Some(m.n("id")) != leading || available)
             && allowed
             && !command
@@ -525,7 +563,7 @@ pub(super) fn snapshot(db: &Store, c: &V) -> Result<V> {
         }
         let fingerprint = fingerprint(chat, m.s("body"), &files);
         cards.push(json!({"chat":chat,"id":m["id"],"role":m["role"],"body":if automation {V::Null}else{m["body"].clone()},
-            "attachments":if automation{json!([])}else{files},
+            "attachments":if automation{json!([])}else{files},"interactionMode":m["interaction_mode"],
             "position":m["position"],"fingerprint":fingerprint,"nonce":if automation {V::Null}else{m["nonce"].clone()},
             "agent":if explicit {m["agent"].clone()} else {V::Null},"groupAgent":group_agent,"another":another,"interrupt":interrupt,"steer":m["steer"],"delivery":m["delivery"],
             "held":m.yes("held"),"editing":m.yes("editing"),"returned":m["paused"]=="stopped",

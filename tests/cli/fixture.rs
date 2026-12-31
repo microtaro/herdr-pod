@@ -311,6 +311,20 @@ fn respond(agent: &str, prompt: &str, rid: &V, resumed: bool) -> String {
         }
         .into();
     }
+    if let Some(other)=body.strip_prefix("CALLER-SESSION-CHECK ") {
+        let mut cli=PathBuf::from(CLI);
+        if !cli.is_file() && cfg!(windows) {cli=env::current_exe().unwrap().with_file_name("herdr-bots.exe");}
+        let call=|params:V|Command::new(&cli).args(["orchestration.callerShow",&params.to_string()]).output().unwrap();
+        let token=env::var("HERDR_POD_SESSION").unwrap();
+        let current=token.split_once('.').unwrap().0;
+        let ok=call(json!({"callerSessionId":current}));
+        assert!(ok.status.success(),"{:?}",String::from_utf8_lossy(&ok.stdout));
+        let denied=call(json!({"callerSessionId":other.trim()}));
+        assert!(!denied.status.success());
+        assert!(String::from_utf8_lossy(&denied.stdout).contains("見回り・記憶整理中") ||
+            String::from_utf8_lossy(&denied.stderr).contains("見回り・記憶整理中"));
+        return "異なる会話の整理を確認".into();
+    }
     if body.starts_with("自動記憶の確認") {
         assert_eq!(agent, "claude");
         return format!(
@@ -952,6 +966,21 @@ pub fn agent(name: &str) {
     if name == "codex" && env::args().nth(1).as_deref() == Some("app-server") {
         group_probe("launch");
     }
+    if name=="claude" && Path::new(".test-managed").is_file() {
+        let args=env::args().collect::<Vec<_>>();
+        let report=Path::new(".test-starts");
+        if args.iter().any(|a|a=="--mcp-config"){
+            assert!(!report.exists(),"unexpected replay");
+            std::fs::write(report,"refused").unwrap();
+            eprintln!("Error: --mcp-config is disabled by your organization's managed settings (disableSideloadFlags)");
+            std::process::exit(1);
+        }
+        assert_eq!(std::fs::read_to_string(report).unwrap(),"refused");
+        let rules=args.windows(2).find(|v|v[0]=="--append-system-prompt-file").unwrap();
+        let rules=std::fs::read_to_string(&rules[1]).unwrap();
+        assert!(rules.contains("Managed tools") && rules.contains("disabled this bot's dedicated MCP tools"));
+        std::fs::write(report,"refused,omitted").unwrap();
+    }
     if name == "claude" && Path::new(".fail-claude-open").is_file() {
         return;
     }
@@ -993,10 +1022,26 @@ pub fn agent(name: &str) {
     }
     let mut resumed = env::args().any(|arg| arg == "--resume");
     let mut launch_instructions = String::new();
+    let mut mode = String::from("default");
+    let mut refused_plan=false;
     while let Some(req) = read() {
         let id = &req["id"];
         let params = &req["params"];
         match req["method"].as_str().unwrap_or_default() {
+            _ if name=="claude" && req["type"]=="control_request" => {
+                assert_eq!(req["request"]["subtype"],"set_permission_mode");
+                let refused=Path::new(".deny-plan").is_file();
+                if !refused { mode=text(&req["request"]["mode"]).to_owned(); }
+                else {
+                    assert_eq!(req["request"]["mode"],"plan");
+                    refused_plan=true;
+                    fs::write(".plan-observed","denied").unwrap();
+                }
+                send(json!({"type":"control_response","response":{
+                    "request_id":req["request_id"],"subtype":if refused {"error"}else{"success"},
+                    "error":if refused {json!("not available")}else{V::Null}
+                }}));
+            }
             "initialize" | "session/set_model" => send(json!({"id":id,"result":{}})),
             "config/read" => send(json!({"id":id,"result":{"config":{},"origins":{}}})),
             "model/list" => {
@@ -1108,6 +1153,14 @@ pub fn agent(name: &str) {
                 }
                 let turn = json!({"id":id.to_string(),"status":"completed"});
                 send(json!({"id":id,"result":{"turn":turn}}));
+                if prompt.ends_with("審査通知を確認") {
+                    for (thread,tid,key) in [("other",turn["id"].clone(),"a"),("codex-session",json!("old"),"b"),
+                        ("codex-session",turn["id"].clone(),"c"),("codex-session",turn["id"].clone(),"c")] {
+                        send(json!({"method":"item/autoApprovalReview/completed","params":{
+                            "threadId":thread,"turnId":tid,"reviewId":key,"action":{"type":"command","command":"demo"},
+                            "review":{"status":"denied","rationale":"テスト用の拒否"}}}));
+                    }
+                }
                 if prompt.ends_with("応答だけの中断を待つ") {
                     let stop=read().expect("missing interrupt");
                     assert_eq!(stop["method"],"turn/interrupt");
@@ -1203,9 +1256,16 @@ pub fn agent(name: &str) {
                 resumed = true;
             }
             _ if req["type"] == "user" => {
+                if refused_plan {fs::write(".plan-observed","denied but got input").unwrap();}
                 assert!(env::args().any(|arg| arg == "-p"));
                 send(json!({"type":"system","subtype":"init","session_id":"claude-session"}));
                 let prompt = text(&req["message"]["content"][0]["text"]);
+                if prompt.contains("仮の計画を作る") || prompt.contains("通常モードに戻る") || prompt.contains("拒否時送信禁止") {
+                    assert!(!prompt.contains("/plan"));
+                    assert!(!prompt.contains("拒否時送信禁止"));
+                    send(json!({"type":"result","session_id":"claude-session","result":format!("選択中 {mode}")}));
+                    continue;
+                }
                 if prompt.ends_with("自動化の背景完了待ち") || prompt.ends_with("自動化の背景切断") {
                     let home=std::path::PathBuf::from(env::var_os("HERDR_BOTS_HOME").unwrap());
                     send(json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"tool1","name":"Agent"}]}}));
@@ -1264,5 +1324,9 @@ pub fn agent(name: &str) {
             }
             _ => {}
         }
+    }
+    if refused_plan {
+        let mut file=fs::OpenOptions::new().append(true).open(".plan-observed").unwrap();
+        file.write_all(b",closed").unwrap();
     }
 }

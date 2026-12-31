@@ -72,6 +72,8 @@ bots/src/limit.rs
 bots/src/local.rs
 bots/src/look.rs
 bots/src/look/cli.rs
+bots/src/look/connector.rs
+bots/src/look/reads.rs
 bots/src/look/runs.rs
 bots/src/mail.rs
 bots/src/mail/cards.rs
@@ -106,6 +108,8 @@ bots/src/peer/delivery.rs
 bots/src/peer/messages.rs
 bots/src/peer/messages/follow.rs
 bots/src/peer/records.rs
+bots/src/peer/relay.rs
+bots/src/peer/relay/tests.rs
 bots/src/peer/roster.rs
 bots/src/peer/tasks.rs
 bots/src/platform.rs
@@ -117,10 +121,13 @@ bots/src/proposals.rs
 bots/src/projects.rs
 bots/src/projects/admission.rs
 bots/src/projects/environment.rs
+bots/src/projects/host.rs
 bots/src/projects/checkout.rs
 bots/src/provider.rs
 bots/src/provider/automation.rs
 bots/src/provider/claude_memory.rs
+bots/src/provider/claude_mode.rs
+bots/src/provider/claude_tools.rs
 bots/src/provider/droid.rs
 bots/src/provider/edits.rs
 bots/src/provider/policy.rs
@@ -289,6 +296,8 @@ bots/v70.sql
 bots/v71.sql
 bots/v72.sql
 bots/v73.sql
+bots/v74.sql
+bots/v75.sql
 bots/v7.sql
 bots/v8.sql
 bots/v9.sql

@@ -371,6 +371,9 @@ fn check_background(db:&Store,op:&str,id:&str)->Result<()>{
 }
 
 fn call_local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Result<V> {
+    // A live caller can go straight to the session method. Check the supplied
+    // session as well as the authenticated one before any routing or rewriting.
+    if let Some(id)=p["callerSessionId"].as_str(){check_background(db,op,id)?;}
     if let Some(id)=p["orchestrationCompatibilityEvidence"]["agentSessionId"].as_str(){check_background(db,op,id)?;}
     if claim.is_some(){
         ensure!(!look::owner_action(op) && !matches!(op,"local.suggest"|"bots.suggest"),

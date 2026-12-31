@@ -629,3 +629,73 @@ fn watch_ipv6_link_equivalence() -> Result<()> {
     add(first, "別パス", "https://[::1]/b")?;
     Ok(())
 }
+
+#[test]
+fn watch_local_connector_is_bound_to_sent_look() -> Result<()> {
+    let lab=Lab::new()?;
+    let db=&lab.db;
+    let bot=lab.a.s("bot");
+    let chat=db.new_chat(&db.bot(bot)?,"GitHub","chat",&json!({}))?;
+    let msg=db.add(&chat,"owner","private",false,&json!({}))?;
+    db.exec("INSERT INTO github_accounts(user_id,login) VALUES('11','owner')",[])?;
+    for (id,owner) in [("20",bot),("21",lab.b.s("bot"))] {
+        db.exec("INSERT INTO github_routes(owner,bot,repo_id,repo,handle,created,since)
+            VALUES('11',?1,?2,'org/r'||?2,'t','x','y')",params![owner,id])?;
+    }
+    db.exec("INSERT INTO github_inbox(route,origin,number,kind,author_id,author,url,body,created,marker,state,chat,message)
+        SELECT id,'c',14,'issue','11','owner','private-url','private-body',1,'marker','running',?1,?2
+        FROM github_routes WHERE repo_id='20'",params![chat,msg])?;
+    let id=db.one("SELECT id FROM github_inbox WHERE marker='marker'",[])?.n("id");
+    let run=schedule::local_change(db,"local.look",&json!({"bot":bot}),&mut Effects::default())?;
+    let mid=run.n("message");
+    db.exec("UPDATE chats SET token=? WHERE id=?",params![uid(),lab.a["chat"]])?;
+    db.exec("UPDATE messages SET delivery='running' WHERE id=?",[mid])?;
+    let claim=look::cli::claim(db,&db.chat(lab.a.s("chat"))?,mid)?;
+    let call=|claim:&str,p:V|look::cli::response(db,claim,&json!({"id":1,"method":"tools/call","params":{"name":"connector_act","arguments":p}}))["result"].clone();
+    let read=json!({"source":"github","verb":"read","ref":"20","args":{"id":id}});
+    let denied=|p:V|assert_eq!(call(&claim,p)["isError"],true);
+    denied(read.clone());
+    db.exec("UPDATE look_runs SET sent=? WHERE message=?",params![now(),mid])?;
+    let query=|token:&str,cmd:&str|look::cli::response(db,token,&json!({"id":2,"method":"tools/call",
+        "params":{"name":"query","arguments":{"command":cmd}}}))["result"].clone();
+    let reads="herdr-bots bot item list && herdr-bots bot work list && herdr-bots bot chats && herdr-bots bot connectors";
+    let result=query(&claim,reads);
+    assert_eq!(result["isError"],false);
+    let output=result["content"][0].s("text");
+    assert_eq!(serde_json::from_str::<V>(output)?["results"].as_array().unwrap().len(),4);
+    assert!(!output.contains("private-body") && !output.contains("org/r21"));
+    for invalid in [format!("{reads} && herdr-bots bot chats open"),format!("{reads} && git branch topic")] {
+        let response=query(&claim,&invalid);
+        assert_eq!(response["isError"],true);
+        assert!(!response.to_string().contains("org/r20"));
+    }
+    assert_eq!(query("tidy:other",reads)["isError"],true);
+    let list=look::cli::response(db,&claim,&json!({"id":1,"method":"tools/list"}));
+    assert!(list["result"]["tools"].as_array().unwrap().iter().any(|t|t["name"]=="connector_act"));
+    for request in [json!({"verb":"places","source":"github"}),json!({"verb":"capabilities","source":"github"}),
+        json!({"verb":"check","source":"github","ref":"20","args":{"join":false}}),
+        json!({"verb":"find","source":"github","ref":"20"}),read.clone()] {
+        let response=call(&claim,request.clone());
+        assert_eq!(response["isError"],false,"{request}");
+        let body=response["content"][0].s("text");
+        assert!(!body.contains("private") && !body.contains("org/r21") && !body.contains("author_id"));
+        if request["verb"]=="read"{assert_eq!(serde_json::from_str::<V>(body)?["number"],14);}
+    }
+    for request in [json!({"verb":"check","source":"github","ref":"20","args":{"join":true}}),
+        json!({"verb":"read","source":"github","ref":"20","args":{"id":id,"download":false}}),
+        json!({"verb":"read","source":"github","ref":"20","args":{"id":id,"download":null}}),
+        json!({"verb":"find","source":"github","ref":"21"}),
+        json!({"verb":"post","source":"github","ref":"20"}),
+        json!({"verb":"places","source":"github","bot":lab.b["bot"]})] {denied(request);}
+    assert_eq!(call("tidy:other",read.clone())["isError"],true);
+    db.exec("UPDATE github_inbox SET author_id='22'",[])?;
+    denied(read.clone());
+    db.exec("UPDATE github_inbox SET author_id='11'",[])?;
+    db.exec("UPDATE github_routes SET enabled=0",[])?;
+    denied(read.clone());
+    db.exec("UPDATE github_routes SET enabled=1",[])?;
+    db.exec("UPDATE messages SET delivery='done' WHERE id=?",[mid])?;
+    denied(read);
+    assert_eq!(query(&claim,reads)["isError"],true);
+    Ok(())
+}

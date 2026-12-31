@@ -10,6 +10,7 @@ const MEMBER_LIMIT: usize = 50;
 pub(crate) use api::local_status;
 pub(crate) use api::valid_login;
 pub(crate) use delivery::{draft,reply_actor,reply_claim};
+pub(crate) fn permitted_sender(route:&V, user:&str)->Result<bool>{delivery::allowed(route,user)}
 
 
 const ROUTES: &str = "SELECT r.*, a.login, a.default_bot, b.name, b.paused, b.archived, b.revision AS bot_revision

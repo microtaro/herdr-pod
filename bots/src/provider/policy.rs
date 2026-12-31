@@ -151,3 +151,58 @@ fn permissions_and_effective_effort() {
     v["scope"] = json!("local");
     assert!(claude_fallback(&v, "alias").is_none());
 }
+
+// Report a denial only. The runtime RPC is also available to CLI clients
+// and cannot attest that a request came from a person in this desktop.
+pub(super) fn codex_denial(p:&V)->Option<(String,String)> {
+    let action=&p["action"];
+    if p["review"]["status"]!="denied" || !action.is_object() {
+        return None;
+    }
+    static PRIVATE:std::sync::LazyLock<regex::Regex>=std::sync::LazyLock::new(||
+        regex::Regex::new(r"(?i)token|password|passwd|secret|bearer|credential|authoriz|api[-_ ]?key|private[-_ ]?key|://|--|パスワード|トークン|秘密鍵").unwrap());
+    let describe=|value:&str, fallback:&str|{
+        let value=value.trim();
+        if value.is_empty() || value.chars().any(char::is_control) || look::sensitive(value) || PRIVATE.is_match(value) {
+            fallback.to_owned()
+        } else {
+            cut(value,320)
+        }
+    };
+    let summary=match action.s("type") {
+        "command"=>"コマンド".into(),
+        "execve"=>"プログラムの実行".into(),
+        "writeStdin"=>"端末への入力".into(),
+        "applyPatch"=>format!("ファイルの変更（{}件）",action["files"].as_array().map_or(0,Vec::len)),
+        "networkAccess"=>"ネットワークへの接続".into(),
+        "mcpToolCall"=>"MCP ツール".into(),
+        "requestPermissions"=>"権限の要求".into(),
+        _=>"操作".into(),
+    };
+    let reason=describe(p["review"].s("rationale"),"");
+    let mut notice=format!("Codex の自動審査が拒否しました。\n{summary}");
+    if !reason.is_empty(){notice.push('\n');notice.push_str(&reason);}
+    let key=if p.s("reviewId").trim().is_empty(){hash(&p.to_string())}else{hash(p.s("reviewId"))};
+    Some((key,notice))
+}
+
+#[cfg(test)]
+#[test]
+fn codex_review_notice_only() {
+    let mut p=json!({"reviewId":"a","action":{"type":"command","command":"report --token=abc123"},
+        "review":{"status":"denied","rationale":"Authorization: Bearer sampletoken"}});
+    let (id,text)=codex_denial(&p).unwrap();
+    assert!(!text.contains("abc123") && !text.contains("sampletoken"));
+    for flag in ["--token", "--password", "-H Authorization:", "access_token", "api key"] {
+        p["action"]["command"]=json!(format!("report {flag} example-secret-value"));
+        p["review"]["rationale"]=json!(format!("{flag} abc123"));
+        let (_,notice)=codex_denial(&p).unwrap();
+        assert!(!notice.contains("example-secret-value") && !notice.contains("abc123"));
+    }
+    p["action"]=json!({"type":"applyPatch","files":["private"]});
+    let (same,text)=codex_denial(&p).unwrap();
+    assert_eq!(same,id);
+    assert!(text.contains("1件") && !text.contains("private"));
+    p["review"]["status"]=json!("approved");
+    assert!(codex_denial(&p).is_none());
+}

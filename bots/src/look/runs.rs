@@ -383,6 +383,8 @@ pub(crate) fn step(db: &Store, mid: i64, body: &str) -> Result<()> {
         "Grep" => "内容を検索",
         "Glob" | "LS" => "ファイルを検索",
         "mcp__pod_look__suggest" => "候補を保存",
+        "mcp__pod_look__connector_act" => "連携先を確認",
+        "mcp__pod_look__query" => "担当中の仕事を確認",
         _ => "資料を確認",
     };
     // Avoid persisting tool arguments or raw output in the owner's history.

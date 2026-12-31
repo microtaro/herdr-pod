@@ -41,6 +41,35 @@ fn catalog() -> Result<V> {
     inventory(result["machines"].clone())
 }
 
+// Only the built-in direct transports are suitable for sharing. A custom
+// --via command can itself call SSH. Keep every command off the wire.
+fn direct_project_host(machine: &V) -> bool {
+    if !machine.yes("via") {
+        return false;
+    }
+    let target = machine.s("target");
+    if admission::wsl_target(target).is_some() {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(exe) = executable()
+        && let Some(exe) = exe.to_str()
+        && let Some(rest) = target.strip_prefix(&format!("'{}' windows-connect '", exe.replace('\'', "'\\''")))
+        && let Some((core, session)) = rest.strip_suffix('\'').and_then(|s| s.split_once("' '"))
+    {
+        return !core.contains('\'') && windows_core(core).is_ok() && (session.is_empty() || valid_name(session));
+    }
+    false
+}
+
+pub(crate) fn project_routes() -> Result<Vec<V>> {
+    let machines = runtime::hc(&["machine", "ls"])?;
+    inventory(machines["machines"].clone())?;
+    Ok(machines["machines"].as_array().unwrap().iter()
+        .filter(|m| !m.yes("temporary") && m["state"]=="connected" && direct_project_host(m))
+        .map(|m| json!({"core":m["id"],"machine":m["name"]})).collect())
+}
+
 // Resolve a manually configured alias without changing the paired server list.
 pub(crate) fn manual_core(machine: &str) -> Result<String> {
     let machines = catalog()?;
@@ -346,7 +375,7 @@ fn register(db: &Store, p: &V) -> Result<V> {
            ON CONFLICT(id) DO UPDATE SET enabled=1,machine=excluded.machine,core=excluded.core,name=excluded.name,cli=excluded.cli",
            params![id,name,core,label,cli,now()])?;
         // An unknown result only triggers a receipt check. Never replay a submission.
-        db.exec("UPDATE peer_questions SET due=0 WHERE finished IS NULL AND reachable=0 AND json_extract(member,'$.environmentId')=?",[id])?;
+        db.exec("UPDATE peer_questions SET due=0 WHERE (finished IS NULL OR mail_ack>0) AND reachable=0 AND json_extract(member,'$.environmentId')=?",[id])?;
         db.exec("UPDATE peer_seats SET member=json_set(member,'$.computer',?) WHERE json_extract(member,'$.environmentId')=?",params![label,id])?;
         Ok(updated)
     }).context("接続は確認できましたが、登録内容を保存できませんでした")?;
@@ -361,6 +390,14 @@ fn register(db: &Store, p: &V) -> Result<V> {
 pub fn call(db: &Store, op: &str, p: &V) -> Result<V> {
     rooms::verify_origin(db,p)?;
     match op {
+        "servers.projectRoutes" => {
+            offers::owner(p)?;
+            p.field("expectedRoot",4096)?;
+            p.field("expectedEnvironment",128)?;
+            let routes=project_routes()?;
+            Ok(json!(listed(db)?.into_iter().filter(|r|r.yes("enabled") &&
+                routes.iter().any(|m|m["core"]==r["core"] && m["machine"]==r["machine"])).collect::<Vec<_>>()))
+        }
         "servers.sshAliases" => admission::ssh_aliases(),
         "servers.sshImport" => admission::import_alias(db,p),
         "servers.wslList" => Ok(json!({"distros":admission::list_wsl()?})),
@@ -404,6 +441,7 @@ pub fn call(db: &Store, op: &str, p: &V) -> Result<V> {
             if p.yes("offer"){result["createProtocol"]=json!(1);}
             if p["mailRecipient"].is_object(){
                 result["mailProtocol"]=json!(1);
+                result["mailPull"]=json!(1);
                 result["recipient"]=peer::messages::recipient(db,&p["mailRecipient"])?;
                 result["types"]=peer::messages::capabilities();
             }
@@ -490,4 +528,17 @@ fn peer_hosts_renames_and_removals() -> Result<()> {
     drop(db);
     fs::remove_dir_all(path)?;
     Ok(())
+}
+
+#[test]
+fn project_routes_exclude_ssh_and_custom_commands() {
+    assert!(direct_project_host(&json!({"via":true,"target":"wsl.exe -d Ubuntu -e sh -c"})));
+    for row in [
+        json!({"via":false,"target":"wsl.exe -d Ubuntu -e sh -c"}),
+        json!({"via":true,"target":"ssh myhost"}),
+        json!({"via":true,"target":"wsl.exe -d Ubuntu -e sh -c ; ssh myhost"}),
+        json!({"via":true,"target":"wsl.exe -d Ubuntu;ssh -e sh -c"}),
+    ] {
+        assert!(!direct_project_host(&row));
+    }
 }

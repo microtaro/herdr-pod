@@ -21,6 +21,10 @@ cases!(hc:
     github_scoped_draft,
     github_events,
     claude_memory,
+    claude_managed_tools,
+    claude_plan_wire,
+    background_declared_caller,
+    codex_review_notice,
     codex_launch_controls,
     answered_worker_after_restart,
     legacy_worker_question,
@@ -195,6 +199,17 @@ fn fork_run_owner_only(t: &Lab) {
     assert_eq!(coordinator(),text(target));
 }
 
+fn codex_review_notice(t: &Lab) {
+    let chat=t.bot("審査");
+    t.send(&chat,"審査通知を確認");
+    let (result,_)=t.reply(&chat,"審査通知を確認");
+    let notes=rows(&result["messages"]).iter().filter(|m|m["purpose"]=="codex-review-denied").collect::<Vec<_>>();
+    assert_eq!(notes.len(),1);
+    assert_eq!(notes[0]["role"],"notice");
+    assert!(text(&notes[0]["body"]).contains("テスト用の拒否"));
+    assert!(rows(&result["approvals"]).is_empty());
+}
+
 fn codex_launch_controls(t: &Lab) {
     let bot = t.call("bot.save", json!({"name":"モデル設定","agent":"codex"}));
     let id = &bot["bot"];
@@ -212,6 +227,50 @@ fn codex_launch_controls(t: &Lab) {
     t.send(chat, "推論を解除した送信");
     let (_, second) = t.reply(chat, "推論を解除した送信");
     assert_eq!(first["session"], second["session"]);
+}
+
+fn background_declared_caller(t: &Lab) {
+    let bot=t.call("bot.save",json!({"name":"Ordinary","agent":"claude"}));
+    let other=t.bot("Tidy");
+    t.db().execute("INSERT INTO messages(chat,role,body,created,delivery,purpose) VALUES(?,'automation','tidy',1,'running','tidy')",[text(&other)]).unwrap();
+    t.send(&bot["chat"],&format!("CALLER-SESSION-CHECK {}",text(&other)));
+    t.reply(&bot["chat"],"異なる会話の整理を確認");
+}
+
+fn claude_plan_wire(t:&Lab){
+    let bot=t.call("bot.save",json!({"name":"手順","agent":"claude","permission":"ask"}));
+    let chat=&bot["chat"];
+    let send=|text:&str|t.call("chat.sendChecked",merge(queue_origin(&t.chat(chat),&bot),
+        json!({"nonce":text,"body":text,"stagedTarget":null,"delivery":"queue-if-active"})));
+    let first=send("/plan 仮の計画を作る");
+    let (view,_)=t.reply(chat,"選択中 plan");
+    assert!(rows(&view["messages"]).iter().any(|row|row["id"]==first["message"] && row["body"]=="/plan 仮の計画を作る"));
+    send("通常モードに戻る");
+    t.reply(chat,"選択中 default");
+    let home=path(&t.profile(&bot["bot"])["home"]).to_owned();
+    fs::write(home.join(".deny-plan"),"").unwrap();
+    let last=send("/plan 拒否時送信禁止");
+    let failed=t.wait_for(chat,"messages",|m| m["id"]==last["message"] && m["delivery"]=="failed");
+    assert_eq!(failed["body"],"/plan 拒否時送信禁止");
+    assert!(text(&failed["error"]).contains("Claude が計画モードへの切替を確認しませんでした"),"{failed}");
+    let observed=until(||fs::read_to_string(home.join(".plan-observed")).ok().filter(|s|s.ends_with(",closed")));
+    assert_eq!(observed,"denied,closed");
+}
+
+fn claude_managed_tools(t: &Lab) {
+    let b=t.call("bot.save",json!({"name":"Managed tools","agent":"claude"}));
+    let home=path(&t.profile(&b["bot"])["home"]).to_owned();
+    let chat=&b["chat"];
+    let cfg=json!({"name":"example","command":t.fixture(),"args":["--fixture-mcp"]});
+    t.call("bots.tools.add",json!({"botId":b["bot"],"config":cfg}));
+    fs::write(home.join(".test-managed"),"").unwrap();
+    let first=t.call("chat.send",json!({"chat":chat,"body":"最初の依頼"}));
+    t.wait_for(chat,"messages",|m|m["id"]==first["message"] && m["delivery"]=="failed");
+    assert_eq!(fs::read_to_string(home.join(".test-starts")).unwrap(),"refused");
+    t.send(chat,"自動記憶の確認");
+    t.reply(chat,"自動記憶の停止=1");
+    assert_eq!(fs::read_to_string(home.join(".test-starts")).unwrap(),"refused,omitted");
+    t.call("bots.tools.details",json!({"callerSessionId":chat,"name":"example"}));
 }
 
 fn claude_memory(t: &Lab) {

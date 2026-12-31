@@ -290,6 +290,9 @@ pub(crate) fn enqueue(db: &Store, r: &V) -> Result<i64> {
         true,
         &json!({"purpose":"continuation","nonce":format!("continue/{}",r.s("reserved"))}),
     )?;
+    db.exec("UPDATE messages SET interaction_mode='plan' WHERE id=? AND EXISTS
+        (SELECT 1 FROM messages WHERE id=? AND chat=? AND interaction_mode='plan')",
+        params![mid,r["message"],r["chat"]])?;
     db.exec(
         "INSERT INTO restart_attempts(message,chat,marker,reservation,created) VALUES(?,?,?,?,?)",
         params![mid, r["chat"], r["marker"], r["reserved"], now()],

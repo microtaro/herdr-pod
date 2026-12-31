@@ -3,6 +3,7 @@ use super::*;
 pub mod admission;
 mod checkout;
 pub mod environment;
+pub mod host;
 
 // Legacy registrations did not carry identities. Allocate these once, before any
 // snapshot or write, without attaching historical tasks or connections by path.
@@ -185,6 +186,7 @@ fn instruction_text(root: &str, relative: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&body).trim().to_owned())
 }
 pub fn change(db: &Store, op: &str, p: &V) -> Result<V> {
+    offers::owner(p)?;
     let root = p.field("root", 4096)?;
     let old = get(db, root)?;
     ensure!(
@@ -304,6 +306,9 @@ pub fn change(db: &Store, op: &str, p: &V) -> Result<V> {
             .into_iter()
             .flatten()
             .find(|x| Path::new(x.s("path")) == dir);
+        if let Some(was) = previous.and_then(|m| m["git"].as_bool()) {
+            ensure!(was == git, "場所の種類が変わりました。ホストと作業場所で確認してください");
+        }
         let id = previous
             .and_then(|v| v["id"].as_str())
             .map(str::to_owned)
@@ -330,6 +335,12 @@ pub fn change(db: &Store, op: &str, p: &V) -> Result<V> {
         .map_or_else(|| json!(Uuid::new_v4().to_string()), |id| json!(id));
     if old["config"].is_object() {
         data["config"] = old["config"].clone();
+    }
+    for key in ["worktreeBasePath", "worktreeBaseIdentity", "sharedProjectId", "projectPeers",
+        "declarationIds", "removedDeclarations", "retiredDeclarationIds"] {
+        if let Some(value) = old.get(key) {
+            data[key] = value.clone();
+        }
     }
     for field in ["icon", "badgeColor", "hiddenAt"] {
         if let Some(value) = p.get(field).or_else(|| old.get(field)) {
@@ -704,6 +715,13 @@ impl Drop for PendingTask {
 
 // Build the complete worktree selection before advertising it to a chat.
 pub fn task(db: &Store, p: &V, pending: &mut Option<PendingTask>) -> Result<V> {
+    task_with_base(db,p,pending,checkout::base)
+}
+
+pub(super) fn task_with_base(
+    db: &Store, p: &V, pending: &mut Option<PendingTask>,
+    mut resolve: impl FnMut(&Path, &mut V, &V, &str) -> Result<String>,
+) -> Result<V> {
     let root = p.field("root", 4096)?;
     let data = get(db, root)?;
     ensure!(
@@ -730,7 +748,7 @@ pub fn task(db: &Store, p: &V, pending: &mut Option<PendingTask>) -> Result<V> {
     let mut warnings = vec![];
     let mut plan = vec![];
     let id = uid();
-    let dir = db.root.join("tasks").join(&id[..16]);
+    let dir = host::task_base(db, &data)?.join(&id[..16]);
     for entry in &selection {
         let mut m = member(db, root, entry.field("path", 4096)?)?.context("未登録の作業先です")?;
         let src = path(m.s("path"))?;
@@ -759,7 +777,7 @@ pub fn task(db: &Store, p: &V, pending: &mut Option<PendingTask>) -> Result<V> {
                 "指定のブランチは既にあります　{}",
                 m.s("name")
             );
-            match checkout::base(&src, &mut m, entry, p.s("baseBranch")) {
+            match resolve(&src, &mut m, entry, p.s("baseBranch")) {
                 Ok(hash) => hash,
                 Err(_)
                     if workers::git(
@@ -812,7 +830,9 @@ pub fn task(db: &Store, p: &V, pending: &mut Option<PendingTask>) -> Result<V> {
         "{} にコミットがありません。履歴を取得するか、最初のコミットを作るか、対象から外してください",
         missing.join("、")
     );
-    fs::create_dir_all(dir.parent().unwrap())?;
+    if data["worktreeBasePath"].is_null() {
+        fs::create_dir_all(dir.parent().unwrap())?;
+    }
     ensure!(
         dir.parent().unwrap().resolved()? == dir.parent().unwrap(),
         "作業場所の保存先を確認してください"
@@ -825,6 +845,7 @@ pub fn task(db: &Store, p: &V, pending: &mut Option<PendingTask>) -> Result<V> {
             "作業場所とプロジェクトを同じファイルシステムに置いてください"
         );
     }
+    ensure!(host::task_base(db,&data)? == dir.parent().unwrap(), "作業場所の基点が変わりました");
     fs::create_dir(&dir)?;
     let mut rollback = PendingTask {
         identity: platform::directory_identity(&dir)?,

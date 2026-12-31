@@ -4,6 +4,7 @@ use super::*;
 mod delivery;
 pub(crate) mod messages;
 mod records;
+pub(crate) mod relay;
 pub mod roster;
 mod tasks;
 pub use delivery::start;

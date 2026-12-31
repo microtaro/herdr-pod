@@ -1,6 +1,8 @@
 //! Up next stores decisions separately from when an owner last saw the card.
 use super::*;
 pub(crate) mod cli;
+mod connector;
+mod reads;
 mod runs;
 pub(crate) use runs::*;
 use regex::Regex;

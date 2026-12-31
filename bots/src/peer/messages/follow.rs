@@ -143,7 +143,7 @@ pub(super) fn resolve(db: &Store, p: &V) -> Result<V> {
 }
 
 #[cfg(test)]
-pub(super) fn check(db: &Store, other: &Store, c: &V, server: &V) -> Result<()> {
+pub(in crate::peer) fn reserved_reply(db: &Store, other: &Store, c: &V, server: &V) -> Result<(V, V)> {
     let id = db.one(
         "SELECT id FROM messages WHERE role='answer' AND chat=?",
         [c.s("id")],
@@ -164,6 +164,12 @@ pub(super) fn check(db: &Store, other: &Store, c: &V, server: &V) -> Result<()> 
         "SELECT * FROM peer_questions WHERE request=?",
         [sent.s("messageId")],
     )?;
+    Ok((q, id))
+}
+
+#[cfg(test)]
+pub(super) fn check(db: &Store, other: &Store, c: &V, server: &V) -> Result<()> {
+    let (q, id) = reserved_reply(db, other, c, server)?;
     let mut envelope: V = serde_json::from_str(q.s("envelope"))?;
     let mut bad = envelope.clone();
     bad["replyConversation"] = json!("peerconv_000000000000");

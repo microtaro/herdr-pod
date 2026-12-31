@@ -63,8 +63,18 @@ pub(crate) fn creation_owner(p: &V) -> Result<()> {
 pub(crate) fn frame_owner(frame: &V) -> Result<()> {
     let method = frame.s("method");
     let values = &frame["params"];
+    if method.starts_with("project.") || method == "servers.projectRoutes" {
+        owner(frame)?;
+        // A task's agent names the selected provider, not the caller.
+        return if method == "project.task" { owner_fields(values) } else { owner(values) };
+    }
     if restart::method(method)
         || prompts::method(method)
+        || method == "chat.queue" && values["action"] == "edit"
+        || matches!(method, "chat.sendChecked" | "chat.sendReferenced")
+            && (!values["options"]["interactionMode"].is_null()
+                || values["expectedChat"]["agent"] == "claude"
+                    && provider::claude_mode::plan_text(values.s("body")).is_some())
         || matches!(
             method,
             "approval.answer" | "bots.sendRunAgain" | "local.again" | "orchestration.workerTranscript"

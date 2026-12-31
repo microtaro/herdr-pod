@@ -2,6 +2,8 @@
 use super::*;
 pub(crate) mod automation;
 mod claude_memory;
+mod claude_tools;
+pub(crate) mod claude_mode;
 mod droid;
 mod edits;
 mod policy;
@@ -30,6 +32,7 @@ impl std::fmt::Display for AutoUnavailable {
 impl std::error::Error for AutoUnavailable {}
 
 pub struct Live {
+    claude_launch: Option<claude_tools::Attempt>,
     _pi_extension: Option<mcp::launch::PiExtension>,
     #[cfg(any(windows,test))]
     tool_relay: Option<mcp::relay::Relay>,
@@ -45,6 +48,7 @@ pub struct Live {
     pub compacted: bool,
     pub agy_instructions: bool,
     config: V,
+    claude_mode: claude_mode::State,
     codex_models: Vec<V>,
     codex_options: V,
     codex_tier: String,
@@ -113,7 +117,8 @@ impl Drop for Live {
         self.tool_relay.take();
         self.stdin.take();
         for _ in 0..25 {
-            if self.child.try_wait().ok().flatten().is_some() {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                if let Some(attempt)=self.claude_launch.take() {attempt.exited(!status.success());}
                 return;
             }
             thread::sleep(Duration::from_millis(20));
@@ -324,12 +329,11 @@ pub(crate) fn claude_admission(v:&V,expected:Option<&str>,verified:&mut bool)->R
 }
 
 impl Live {
-    pub(crate) fn applied(&self)->&V { &self.config }
     pub fn pid(&self) -> u32 {
         self.child.id()
     }
-    pub fn reusable(&mut self, c: &V, config: &V) -> bool {
-        self.config == *config
+    pub fn reusable(&mut self, c: &V, m: &V, config: &V) -> bool {
+        self.compatible(c, m, config)
             && c.s("session") == self.session
             && self.child.try_wait().is_ok_and(|s| s.is_none())
     }
@@ -370,8 +374,9 @@ impl Live {
             serde_json::from_str(config.s("tools"))?
         };
         mcp::for_provider(&config,&mut tools)?;
+        let policy=claude_tools::Policy::new(&cmd,&config,&mut tools);
         #[cfg(any(windows,test))]
-        let tool_relay = mcp::relay::start(&config, &mut tools, &mut cmd)?;
+        let tool_relay = if policy.off {None} else {mcp::relay::start(&config, &mut tools, &mut cmd)?};
         for (_, tool) in tools.as_object_mut().context("MCP の形式")?.iter_mut() {
             if let Some(data) = tool.as_object_mut()
                 && data.get("enabled") == Some(&V::Bool(true))
@@ -430,8 +435,12 @@ impl Live {
                         use std::os::unix::fs::OpenOptionsExt;
                         file.mode(0o600);
                     }
-                    file.open(&path)?.write_all(rules.as_bytes())?;
+                    let mut file=file.open(&path)?;
+                    file.write_all(rules.as_bytes())?;
+                    policy.append(&mut file)?;
                     cmd.arg("--append-system-prompt-file").arg(path);
+                } else {
+                    policy.standalone(&mut cmd);
                 }
                 if config["bot"].is_string() {
                     claude_memory::configure(&mut cmd, Path::new(cwd));
@@ -457,7 +466,10 @@ impl Live {
                 if !effort.is_empty() {
                     cmd.args(["--effort", effort]);
                 }
-                if let Some(flag) = match mode {
+                if config.yes("startInPlan") {
+                    ensure!(mode != "read", "読み取り専用で計画モードは使えません");
+                    cmd.args(["--permission-mode", "plan"]);
+                } else if let Some(flag) = match mode {
                     "ask" => Some("default"),
                     "auto" => Some("auto"),
                     "accept-edits" => Some("acceptEdits"),
@@ -475,12 +487,12 @@ impl Live {
                         cmd.args(["--settings", r#"{"disableAllHooks":true}"#]);
                     }
                     if config.yes("look") {
-                        // Only the built-in suggestion sink, with no user MCP servers or shell.
+                        // Only the built-in look tools, with no user MCP servers or shell.
                         let token=config.field("lookCaller",256)?;
                         cmd.env(arguments::SESSION_ENV,token).env("HERDR_BOTS_HOME",config.field("callerHome",32768)?);
                         cmd.arg("--mcp-config").arg(json!({"mcpServers":{"pod_look":
                             {"command":executable()?,"args":["look-suggest-mcp"]}}}).to_string());
-                        cmd.args(["--allowedTools","mcp__pod_look__suggest"]);
+                        cmd.args(["--allowedTools","mcp__pod_look__suggest","mcp__pod_look__connector_act","mcp__pod_look__query"]);
                     }
                     cmd.args([
                         "--tools",
@@ -512,25 +524,33 @@ impl Live {
             .with_context(|| format!("{a} の起動に失敗しました"))?;
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
-        let private_tools = tools != json!({});
+        let private_tools = policy.off || tools != json!({});
+        let mut report = policy.report;
         thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                claude_tools::Policy::inspect(&mut report,&line);
                 if !private_tools && (line.contains("Error:") || line.contains("error:")) {
                     eprintln!("{}", cut(&line, 350))
                 }
             }
         });
         let (tx, rx) = mpsc::sync_channel(512);
+        let mut first_frame=policy.first_frame;
         thread::spawn(move || {
-            for l in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if let Ok(event) = serde_json::from_str::<V>(&l)
-                    && tx.send(event).is_err()
-                {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(l)=line else {
+                    // A broken stream cannot prove a refusal at startup.
+                    if let Some(signal)=first_frame.take() {let _=signal.send(());}
                     break;
+                };
+                if let Ok(event) = serde_json::from_str::<V>(&l) {
+                    if let Some(signal)=first_frame.take() {let _=signal.send(());}
+                    if tx.send(event).is_err() {break;}
                 }
             }
         });
         let mut client = Self {
+            claude_launch:policy.attempt,
             _pi_extension:pi_extension,
             #[cfg(any(windows,test))]
             tool_relay,
@@ -546,6 +566,7 @@ impl Live {
             seq: 0,
             rx,
             config: config.clone(),
+            claude_mode: Default::default(),
             codex_models: Vec::new(),
             codex_options: V::Null,
             codex_tier: String::new(),
@@ -554,6 +575,9 @@ impl Live {
             goal: Default::default(),
             compact_available: None,
         };
+        if a == "claude" && config.yes("startInPlan") {
+            client.config.as_object_mut().unwrap().remove("startInPlan");
+        }
         if a == "codex" {
             client.call(
                 "initialize",
@@ -717,6 +741,7 @@ impl Live {
                 self.agent
             ),
         };
+        self.claude_launch=None;
         sink.check_background()?;
         self.goal.observe(&self.agent, &self.session, &v);
         if v["method"] == "session/update"
@@ -1092,6 +1117,7 @@ impl Live {
             }
             _ => self.write(json!({"type":"user","message":{"role":"user","content":parts}}))?,
         }
+        let mut denials = std::collections::HashSet::new();
         let mut stream = String::new();
         let mut answer = String::new();
         let mut boundary = false;
@@ -1150,6 +1176,7 @@ impl Live {
                 let session=v.field("session_id",300)?;
                 sink.event("session",session)?;
                 self.session=session.to_owned();
+                self.claude_mode.init(&v,self.config.s("permission"));
                 sink.selected_model(v.s("model"));
             }
             if claude_accepted
@@ -1297,6 +1324,12 @@ impl Live {
                     if v["method"] == "thread/tokenUsage/updated" { self.goal.codex_usage(p); }
                     let item = &p["item"];
                     match v.s("method") {
+                        "item/autoApprovalReview/completed" if p["turnId"]==turn && !compact => {
+                            if let Some((id,notice))=policy::codex_denial(p)
+                                && denials.len()<64 && denials.insert(id) {
+                                sink.event("reviewDenied",&notice)?;
+                            }
+                        }
                         "thread/compacted" => self.compacted = true,
                         "item/completed" if item["type"] == "contextCompaction" => {
                             self.compacted = true

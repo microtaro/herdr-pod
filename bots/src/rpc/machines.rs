@@ -74,7 +74,7 @@ fn check_relay(frame: &V) -> Result<()> {
     ensure!(frame["method"] != "chat.prepareAttachment", "添付は手元の実行先で操作してください");
     let method = frame.s("method");
     offers::frame_owner(frame)?;
-    if restart::method(method) || prompts::method(method) || matches!(method,"approval.answer"|"bots.sendRunAgain"|"local.again") {
+    if restart::method(method) || prompts::method(method) || matches!(method,"approval.answer"|"bots.sendRunAgain"|"local.again"|"project.host") {
         let p=&frame["params"];
         offers::owner(frame)?;
         offers::owner(p)?;
@@ -146,6 +146,18 @@ fn check_relay(frame: &V) -> Result<()> {
     let params=&frame["params"];
     let ordinary = method.starts_with("peer.") && (params["kind"]=="mail" || params["mailRecipient"].is_object()
         || params.s("requestId").starts_with("msg_") || params.yes("publicRoster"));
+    if ordinary || matches!(method,"peer.mailPull"|"peer.mailAck") {
+        offers::owner(frame)?;
+        offers::owner(params)?;
+        frame.field("destination",128)?;
+        ensure!(params["expectedEnvironment"].is_null() || frame["destination"]==params["expectedEnvironment"],
+            "配信先の実行先を確認してください");
+    }
+    if matches!(method,"peer.mailPull"|"peer.mailAck") {
+        params.field("expectedRoot",4096)?;
+        ensure!(frame["destination"]==params.field("expectedEnvironment",128)?,
+            "配信先の実行先を確認してください");
+    }
     ensure!(!matches!(method,"bots.connectors" | "bots.connector.offer" | "connector.reply"),
         "この実行先の会話から操作してください");
     if connectors::protected(method) {
@@ -158,17 +170,12 @@ fn check_relay(frame: &V) -> Result<()> {
         ensure!(frame["destination"].is_null() || frame["destination"]==params["expectedEnvironment"],
             "連携の実行先を確認してください");
     }
-    if ordinary || method=="profile" && params.yes("requesterRoutes")
+    if method=="profile" && params.yes("requesterRoutes")
         || matches!(method,"bots.request.outcome"|"bots.offer.answer"|"offer.answer"|"bots.github.users"|"bots.github.link") {
         for fields in [frame,params] {
             ensure!((fields["agent"].is_null() || fields["agent"]==false) &&
                 ["callerSessionId","caller","viewerChat","botToken","localCaller","shared","teammate","plugin"].iter()
                     .all(|key|fields[*key].is_null()),"別の実行先では所有者だけが操作できます");
-        }
-        if ordinary {
-            frame.field("destination",128)?;
-            ensure!(params["expectedEnvironment"].is_null() || frame["destination"]==params["expectedEnvironment"],
-                "配信先の実行先を確認してください");
         }
     }
     if matches!(method,"bots.offer.answer"|"offer.answer"){
@@ -383,7 +390,7 @@ pub(super) fn dispatch(
                 check_offer_peers(&offer_peers,job.params["request"]["destination"].as_str())?;
                 check_request_target(&mut job.params)?;
                 let method=job.params["request"].s("method");
-                if (offers::restricted(method) || matches!(method,"bots.agentChoices"|"chat.stageAgent"|"chat.configure"))
+                if (offers::restricted(method) || matches!(method,"bots.agentChoices"|"chat.stageAgent"|"chat.configure"|"project.host"))
                     && let Some(id)=job.params["request"]["destination"].as_str() {
                     let db=routes.lock().map_err(|_|anyhow!("サーバーの登録を確認できません"))?;
                     ensure!(job.params["core"]==servers::verify_route(&db,id,&job.params)?,"実行先が変わりました");
@@ -477,6 +484,11 @@ pub(crate) fn check_offer_peers(peers:&[V],destination:Option<&str>)->Result<()>
 // has identified itself. Pin both calls to the same core, even for hosts.js.
 fn check_request_target(p: &mut V) -> Result<()> {
     validate(p)?;
+    if p["request"]["method"]=="project.host" {
+        ensure!(p["request"]["destination"].is_string() && p["core"].is_string()
+            && servers::project_routes()?.iter().any(|m|m["core"]==p["core"] && m["machine"]==p["machine"]),
+            "登録済みの Windows または WSL の直接接続を選んでください");
+    }
     if p["core"].is_null() {
         p["core"] = json!(servers::manual_core(p.s("machine"))?);
     }
@@ -524,6 +536,22 @@ pub(crate) fn send_checked(target:&V,method:&str,params:V)->Result<V>{
     exec_request(&p)
 }
 
+// Probe without the mail body. The caller must re-read its reservations
+// after this blocking call, before submitting any still-current entries.
+pub(crate) fn probe_mail(target:&V,method:&str,route:&V)->Result<impl FnOnce(V)->Result<V> + use<>> {
+    ensure!(matches!(method,"peer.accept"|"peer.status"|"peer.mailPull"|"peer.mailAck"),"連絡の種類を確認してください");
+    let mut p=json!({"machine":target["machine"],"core":target["core"],"cli":target["cli"],
+        "request":{"method":method,"destination":target["environmentId"],"params":{
+            "expectedEnvironment":route["expectedEnvironment"],"expectedRoot":route["expectedRoot"]}}});
+    check_request_target(&mut p)?;
+    Ok(move |params:V| {
+        ensure!(["expectedEnvironment","expectedRoot"].iter().all(|k|params[*k]==p["request"]["params"][*k]),
+            "連絡の宛先が変更されました");
+        p["request"]["params"]=params;
+        exec_request(&p)
+    })
+}
+
 // A rejected probe or a withdrawn reservation has sent no question body.
 // Once exec_request starts, transport errors may instead mean an unknown result.
 pub(crate) fn send_group_question(target:&V,params:V,active:impl FnOnce()->Result<bool>)->Result<V>{
@@ -550,7 +578,7 @@ pub(crate) fn forward(p: &V) -> Result<V> {
 fn exec_request(p: &V) -> Result<V> {
     let machine = p.s("machine");
     let exe = p.s("cli");
-    let mut child = Command::new("hc")
+    let child = Command::new("hc")
         .args([
             "exec",
             "--on",
@@ -562,6 +590,8 @@ fn exec_request(p: &V) -> Result<V> {
                 "agentSession.restartContinue"|"agentSession.continueInterrupted" => "900",
                 "peer.identity"|"bots.agentChoices" => "15",
                 "peer.accept" if p["request"]["params"]["kind"]=="mail" => "15",
+                "peer.mailPull" => "35",
+                "peer.mailAck" => "15",
                 "peer.roster" if p["request"]["params"].yes("publicRoster") => "4",
                 _ => "120",
             },
@@ -571,8 +601,15 @@ fn exec_request(p: &V) -> Result<V> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
-        .context("hc exec を開始できません")?;
+        .spawn();
+    // After a successful spawn the request may reach the peer even if
+    // writing the request or reading its response subsequently fails.
+    let mut child = match child {
+        Ok(child) => child,
+        Err(e) if p["request"]["method"]=="peer.accept" && p["request"]["params"]["kind"]=="mail" =>
+            return Ok(json!({"rejected":format!("連絡を送信していません。hc exec を開始できません。{e}")})),
+        Err(e) => return Err(e).context("hc exec を開始できません"),
+    };
     let write = serde_json::to_writer(child.stdin.take().unwrap(), &p["request"]);
     let out = group_reply(&p["request"], child.wait_with_output().map_err(Into::into))?;
     write.context("別ホストへ要求を送信できません")?;
@@ -742,6 +779,8 @@ fn receive_frame(db: &Store, mut frame: V) -> Result<V> {
                 "peer.identity"
                     | "peer.roster"
                     | "peer.accept"
+                    | "peer.mailPull"
+                    | "peer.mailAck"
                     | "peer.status"
                     | "peer.cancel"
                     | "peer.answer"
@@ -755,6 +794,9 @@ fn receive_frame(db: &Store, mut frame: V) -> Result<V> {
             );
         }
         let p = &frame["params"];
+        if matches!(method,"peer.mailPull"|"peer.mailAck") {
+            return Ok(json!({"result":peer::relay::receive(db,method,p)?}));
+        }
         let result = match call_owner(db, method, p.clone()) {
             Ok(v) => v,
             Err(e) if method == "peer.answer" => json!({"responseError":cut(&e.to_string(),1000)}),
@@ -964,6 +1006,19 @@ fn chat_reopen_relay_preserves_owner_and_destination() -> Result<()> {
 
 #[test]
 fn host_relay_owner_and_destination() -> Result<()> {
+    for method in ["peer.accept","peer.status","peer.mailPull","peer.mailAck"] {
+        let frame=json!({"method":method,"destination":"west","params":{"requestId":"msg_0123456789ab",
+            "expectedEnvironment":"west","expectedRoot":"/west"}});
+        check_relay(&frame)?;
+        for name in ["phone","agentId","shareViewer","pairedDeviceId","pluginId","teammateId"] {
+            let mut outer=frame.clone();
+            outer[name]=json!(true);
+            assert!(check_relay(&outer).is_err());
+            let mut inner=frame.clone();
+            inner["params"][name]=json!(true);
+            assert!(check_relay(&inner).is_err());
+        }
+    }
     let owner = json!({"method":"bots.offer.answer","agent":false,"destination":"b",
         "params":{"expectedEnvironment":"b","expectedRoot":"/b","sessionId":"home"}});
     check_relay(&owner)?;

@@ -707,6 +707,8 @@ impl Sink for Turn<'_> {
             let bot = self.db.bot(current.s("bot"))?;
             ensure!(!bot.yes("paused") && !bot.yes("archived") && self.db.features()?.bots
                 && current["launch"] == self.c["launch"]
+                && (self.c["agent"] != "claude" || current["session"] == self.c["session"]
+                    && current["permission_choice"] == self.c["permission_choice"])
                 && provider::settings(&current, &bot, &self.m) == provider::settings(&self.c, &self.b, &self.m),
                 "担当または実行条件が変わりました。送り直す前に確認してください");
         }
@@ -941,6 +943,12 @@ impl Sink for Turn<'_> {
                     )?;
                     self.paint = Instant::now();
                 }
+                "reviewDenied" if !self.quiet && self.c["agent"]=="codex"
+                    && self.m["role"]=="owner" && self.c["room"].is_null()
+                    && !self.c.yes("githubScoped") && matches!(self.c.s("kind"),"home"|"chat")=>{
+                    self.db.add(&cid,"notice",&peer::mask(self.db,body),false,
+                        &json!({"reply_to":mid,"purpose":"codex-review-denied"}))?;
+                }
                 "tool" => {
                     let brief = cut(body, 600);
                     say(&brief);
@@ -1024,6 +1032,7 @@ impl Sink for Turn<'_> {
     }
     fn follow(&mut self) -> Result<Option<(i64, String)>> {
         if self.quiet
+            || !self.m["interaction_mode"].is_null()
             || self.steer_pending.is_some()
             || self.c.yes("githubScoped")
             || !matches!(self.m.s("role"), "owner" | "copy")
@@ -1381,7 +1390,8 @@ fn run_turn(
     slot: &mut Option<Live>,
     background: Option<&look::Background>,
 ) -> Result<()> {
-    let m = &*active;
+    let plan_prompt = provider::claude_mode::prompt_message(active);
+    let m = plan_prompt.as_ref().unwrap_or(&*active);
     let cid = c.s("id");
     let mid = m.n("id");
     ensure!(c["bot"].is_string() && c["bot"] == b["id"] && m["chat"] == c["id"], "実行する会話とボットが一致しません");
@@ -1392,6 +1402,8 @@ fn run_turn(
         return Ok(());
     }
     let mut settings = provider::settings(c, b, m);
+    provider::claude_mode::validate(c, m, &settings)?;
+    let claude_permission = settings.s("permission").to_owned();
     if m["purpose"]=="continuation" {settings["requireSession"]=json!(true);}
     if c["agent"]=="claude" && !c.s("session").is_empty() && !settings.yes("quiet") && matches!(c.s("kind"),"home"|"chat")
         && let Some(row)=db.rows("SELECT value FROM settings WHERE name='chat.fallback/'||?",[cid])?.pop() {
@@ -1503,7 +1515,7 @@ fn run_turn(
     let reuse = !quiet
         && slot
             .as_mut()
-            .is_some_and(|live| live.reusable(c, &settings));
+            .is_some_and(|live| live.reusable(c, m, &settings));
     turn.update(|| db.exec(
         "INSERT OR REPLACE INTO timings(message,started,reused) VALUES(?1,
             CASE WHEN ?4 THEN max(?2,coalesce((SELECT started+1 FROM timings WHERE message=?1),0))
@@ -1549,6 +1561,9 @@ fn run_turn(
         }
         let directory = turn.folder.0.clone();
         turn.valid()?;
+        if m["interaction_mode"] == "plan" {
+            settings["startInPlan"] = json!(true);
+        }
         let open=|config:V,turn:&mut Turn<'_>|Live::open(
             config,if quiet { "" } else { c.s("session") },b.n("idle"),turn,
             preamble.as_deref().map(|text| (text,directory.as_path())));
@@ -1593,6 +1608,11 @@ fn run_turn(
     let live = slot.as_mut().unwrap();
     ensure!(m["purpose"]!="continuation" || !c.s("session").is_empty() && c["session"]==live.session,
         "続行先のセッションが変わりました");
+    if c["agent"] == "claude"
+        && let Err(error) = live.prepare_claude(c, m, &claude_permission, &mut turn) {
+        turn.refused(false)?;
+        return Err(error);
+    }
     live.idle = b.n("idle") as u64;
     turn.update(|| {
         db.exec(
@@ -1604,7 +1624,7 @@ fn run_turn(
             params![live.pid(), mid],
         )?;
         if !quiet && matches!(c.s("kind"),"home"|"chat") && !c.yes("githubScoped") {
-            restart::ownership::bind_turn(db,c,m,live.pid(),live.applied())?;
+            restart::ownership::bind_turn(db,c,m,live.pid(),&live.applied())?;
         }
         if !quiet && c["kind"] == "worker" && !c.yes("githubScoped") {
             dock::record_transcript(db, c, mid, live.pid(), &live.session, live.transcript_path.as_deref())?;

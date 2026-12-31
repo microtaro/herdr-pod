@@ -58,7 +58,7 @@ fn release(db: &Store, p: &V) -> Result<()> {
     )?;
     Ok(())
 }
-fn edit(db: &Store, p: &V, card: &V) -> Result<V> {
+fn edit(db: &Store, c: &V, p: &V, card: &V) -> Result<V> {
     let id = p.n("id");
     let chat = p.s("chat");
     if !card.yes("editable") {
@@ -114,11 +114,13 @@ fn edit(db: &Store, p: &V, card: &V) -> Result<V> {
     } else {
         p.field("body", 32_000)?
     };
+    if c["agent"] == "claude" || card["groupAgent"] == "claude" || !card["interactionMode"].is_null() {
+        provider::claude_mode::check_edit(text)?;
+    }
     if let Some(agent) = card["agent"].as_str() {
-        let c = db.chat(chat)?;
         agent::available(
             db,
-            &c,
+            c,
             &db.bot(c.s("bot"))?,
             agent,
             text.trim_start().starts_with('/'),
@@ -357,7 +359,7 @@ fn change_one(db: &Store, c: &V, p: &V, s: &V, fx: &mut Effects) -> Result<V> {
     };
     if matches!(p.s("action"), "edit" | "holdEdit" | "renewEdit") {
         ensure!(!card.yes("goal"), "現在の目標を確認してください");
-        return edit(db, p, card);
+        return edit(db, c, p, card);
     }
     ensure!(
         if p["fingerprint"].is_null() {
@@ -427,11 +429,11 @@ fn change_one(db: &Store, c: &V, p: &V, s: &V, fx: &mut Effects) -> Result<V> {
                 }
             } else {
                 ensure!(
-                    !card.yes("returned") && (!steer || !card.yes("command")),
+                    !card.yes("returned") && (!steer || !card.yes("command") && card["interactionMode"].is_null()),
                     "待機中の通常の発言を確認してください"
                 );
             }
-            let desired = if steer && !card.yes("command") && !card.yes("another") {
+            let desired = if steer && !card.yes("command") && !card.yes("another") && card["interactionMode"].is_null() {
                 3
             } else {
                 0
@@ -466,6 +468,11 @@ fn change_one(db: &Store, c: &V, p: &V, s: &V, fx: &mut Effects) -> Result<V> {
 
 pub(crate) fn change(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
     rooms::verify_origin(db, p)?;
+    if p["action"] == "edit" {
+        store::offers::owner(p)?;
+        ensure!(p["options"]["interactionMode"].is_null() && p["interactionMode"].is_null(),
+            "送信待ちの編集では実行モードを変更できません");
+    }
     let chat = p.field("chat", 128)?;
     let c = db.chat(chat)?;
     ensure!(

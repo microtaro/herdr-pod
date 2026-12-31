@@ -578,6 +578,33 @@ fn tools_skill_refresh_and_boundaries() -> Result<()> {
 }
 
 #[test]
+fn tools_background_both_session_sources() -> Result<()> {
+    let lab=Lab::new()?;
+    let db=&lab.db;
+    let first=lab.a.s("chat");
+    let second=lab.b.s("chat");
+    let claim=|cid:&str|->Result<String>{
+        let m=lab.post(&db.chat(cid)?,"hello")?;
+        db.exec("UPDATE chats SET token=? WHERE id=?",params![uid(),cid])?;
+        db.exec("UPDATE messages SET delivery='running' WHERE id=?",params![m["id"]])?;
+        arguments::session_claim(&db.chat(cid)?).context("caller")
+    };
+    let a=claim(first)?;
+    let b=claim(second)?;
+    let caller=|token:&str,cid:&str|call_local(db,"orchestration.callerShow",
+        json!({"callerSessionId":format!("orca_session_id:{cid}")}),Some(token));
+    // Unit fixtures have no terminal. A normal caller reaches the separate live-terminal check.
+    assert!(caller(&a,first).unwrap_err().to_string().contains("実行中ではありません"));
+    db.exec("UPDATE messages SET purpose='tidy' WHERE chat=?",[second])?;
+    for result in [caller(&a,second),caller(&b,first)]{
+        assert!(result.unwrap_err().to_string().contains("見回り・記憶整理中"));
+    }
+    // Unit fixtures have no terminal. A normal caller reaches the separate live-terminal check.
+    assert!(caller(&a,first).unwrap_err().to_string().contains("実行中ではありません"));
+    Ok(())
+}
+
+#[test]
 fn tools_background_request_guard() -> Result<()> {
     let lab = Lab::new()?;
     let db = &lab.db;

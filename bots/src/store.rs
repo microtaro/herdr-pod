@@ -211,6 +211,8 @@ impl Store {
         include_str!("../v71.sql"),
         include_str!("../v72.sql"),
         include_str!("../v73.sql"),
+        include_str!("../v74.sql"),
+        include_str!("../v75.sql"),
     ];
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_checked(path, None)
@@ -1025,7 +1027,12 @@ impl Store {
             rooms::verify_origin(self, p)?;
             ensure!(self.features()?.bots, "この実行先の Bots はオフです");
         }
-        if op.starts_with("project.") || op == "bots.list" { rooms::verify_origin(self,p)?; }
+        if op.starts_with("project.") {
+            if op=="project.task" { offers::owner_fields(p)?; } else { offers::owner(p)?; }
+            rooms::verify_origin(self,p)?;
+        } else if op=="bots.list" {
+            rooms::verify_origin(self,p)?;
+        }
         if look::owner_action(op){
             offers::owner(p)?;
             rooms::verify_origin(self,p)?;
@@ -1406,6 +1413,7 @@ impl Store {
             "project.create" | "project.remove" if p["kind"]=="standalone" => return projects::standalone(self,op,p),
             "project.register" => return projects::admission::register(self,p),
             "project.environment" => return projects::environment::operate(self,p),
+            "project.host" => return projects::host::update(self,p),
             "project.mcp" => return mcp::project_servers(self,p),
             "project.save" | "project.remove" => return projects::change(self, op, p),
             "mods.follow" => {

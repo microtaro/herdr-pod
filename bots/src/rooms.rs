@@ -920,6 +920,21 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
             if matches!(op, "chat.sendChecked" | "chat.sendReferenced" | "chat.sendGoal") {
                 store::composer::verify_selection(db, &c, p)?;
             }
+            let mut plan;
+            let p = if matches!(op, "chat.sendChecked" | "chat.sendReferenced")
+                && c["agent"] == "claude"
+                && provider::claude_mode::plan_text(p.s("body")).is_some() {
+                ensure!((p["options"].is_null() || p["options"] == json!({"interactionMode":"plan"}))
+                    && (p["optionsAgent"].is_null() || p["optionsAgent"] == "claude"),
+                    "計画モードと送信設定が一致しません");
+                plan = p.clone();
+                plan["options"] = json!({"interactionMode":"plan"});
+                plan["optionsAgent"] = json!("claude");
+                &plan
+            } else { p };
+            if !p["options"]["interactionMode"].is_null() {
+                queue::check_claude_mode(db, &c, op, p)?;
+            }
             store::composer::references(db, &c, p)?;
             let goal = op=="chat.sendGoal";
             let nonce = if goal { json!(store::chat_goal::receipt(db,&c,p)?) } else { p["nonce"].clone() };
@@ -1301,6 +1316,12 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
                 params![p["id"], id],
             )?;
             ensure!(!store::chat_goal::guarded(&m), "現在の目標を確認して操作を選び直してください");
+            if m["role"]=="peer" && m["source"].is_null() {
+                ensure!(!db.has("SELECT 1 FROM peer_receipts WHERE message=? AND chat=?
+                    AND json_extract(payload,'$.kind')='mail' AND mail_result IS NOT NULL",
+                    params![m["id"],id])?,
+                    "別の実行先からの依頼は結果が確定したため再送できません。送信元から新しい依頼を送ってください");
+            }
             if !active(db, &c, m.n("root"))? {
                 ensure!(
                     matches!(m.s("role"), "owner" | "automation"),

@@ -66,7 +66,7 @@ pub(crate) fn claim(db: &Store, c: &V, mid: i64) -> Result<String> {
     Ok(format!("look:{session}.{}", hash(&scope.to_string())))
 }
 
-fn verify(db: &Store, token: &str) -> Result<String> {
+pub(super) fn verify(db: &Store, token: &str) -> Result<String> {
     let id = token
         .strip_prefix("look:")
         .and_then(|v| v.split_once('.'))
@@ -115,7 +115,7 @@ pub(crate) fn run(db: &Store, args: &[String], token: Option<&str>, suggest: boo
     Ok(V::Null)
 }
 
-fn response(db: &Store, token: &str, req: &V) -> V {
+pub(crate) fn response(db: &Store, token: &str, req: &V) -> V {
     let id = &req["id"];
     let result = match req.s("method") {
         "initialize" => json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}},
@@ -125,7 +125,14 @@ fn response(db: &Store, token: &str, req: &V) -> V {
             json!({"tools":[{"name":"suggest","description":"Save one suggestion for this look.",
             "inputSchema":{"type":"object","properties":{"title":{"type":"string","maxLength":80},
             "why":{"type":"string","maxLength":400},"ask":{"type":"string","maxLength":2000},
-            "link":{"type":"string","maxLength":2048}},"required":["title","why","ask"],"additionalProperties":false}}]})
+            "link":{"type":"string","maxLength":2048}},"required":["title","why","ask"],"additionalProperties":false}},connector::spec(),reads::spec()]})
+        }
+        "tools/call" if matches!(req["params"].s("name"),"connector_act"|"query")=>{
+            let run=if req["params"]["name"]=="query" {reads::query} else {connector::query};
+            let result=run(db,token,&req["params"]["arguments"]);
+            let failed=result.is_err();
+            let text=result.map(|v|v.to_string()).unwrap_or_else(|_|"look_around_reads_only".into());
+            json!({"isError":failed,"content":[{"type":"text","text":text}]})
         }
         "tools/call" if req["params"]["name"] == "suggest" => {
             let result = submit(db, token, &req["params"]["arguments"]);

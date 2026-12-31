@@ -59,7 +59,14 @@ pub(super) fn accept(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
     };
     db.exec("INSERT INTO peer_receipts(origin,request,payload,chat,message,dispatch) VALUES(?,?,?,?,?,?)",
         params![p["origin"],p["requestId"],p,cid,message,dispatch])?;
-    status(db, p)
+    let result = status(db, p)?;
+    // A notice completes on admission. Keep that result even if the chat
+    // disappears before the sender's first poll.
+    if p["kind"]=="mail" && result.yes("finished") {
+        db.exec("UPDATE peer_receipts SET mail_result=? WHERE origin=? AND request=? AND mail_result IS NULL",
+            params![result,p["origin"],p["requestId"]])?;
+    }
+    Ok(result)
 }
 
 pub fn status(db: &Store, p: &V) -> Result<V> {
@@ -105,13 +112,13 @@ pub fn status(db: &Store, p: &V) -> Result<V> {
 // A new group question follows the main room's home, even in a thread.
 // Existing receipts still need polling, and workers have no originating post.
 // Use the same predicate for the timer so a blocked due row cannot spin it.
-const ELIGIBLE: &str = "q.finished IS NULL AND (
+const ELIGIBLE: &str = "((q.mail_ack>0 AND q.stopped=0) OR (q.finished IS NULL AND (
     q.started IS NOT NULL OR q.post IS NULL OR EXISTS(
         SELECT 1 FROM messages m JOIN chats c ON c.id=m.chat
         LEFT JOIN rooms r ON r.id=c.room LEFT JOIN rooms g ON g.id=coalesce(r.main,r.id)
         WHERE m.id=q.post AND (c.room IS NULL OR
             (r.archived=0 AND g.archived=0 AND nullif(g.home,'') IS NOT NULL))
-    ))";
+    ))))";
 
 fn next_due(db: &Store) -> Result<Option<i64>> {
     let sql = format!("SELECT min(q.due) AS due FROM peer_questions q WHERE {ELIGIBLE}");
@@ -120,7 +127,7 @@ fn next_due(db: &Store) -> Result<Option<i64>> {
 
 // Lease before touching the transport. A crash after this point can leave the
 // outcome unknown, but the next runtime will never initiate a second submission.
-fn claim(db: &Store) -> Result<Option<V>> {
+pub(super) fn claim(db: &Store) -> Result<Option<V>> {
     claim_next(db,&[])
 }
 fn claim_next(db:&Store, busy:&[String])->Result<Option<V>> {
@@ -146,6 +153,9 @@ fn claim_next(db:&Store, busy:&[String])->Result<Option<V>> {
     })
 }
 fn contact(db: &Store, q: &V) -> Result<V> {
+    if q.s("request").starts_with("msg_") {
+        return relay::contact_mail(db,q,rpc::machines::probe_mail);
+    }
     let member: V = serde_json::from_str(q.s("member"))?;
     let host = match servers::lookup(db, member.s("environmentId")) {
         Ok(h) => h,
@@ -153,25 +163,7 @@ fn contact(db: &Store, q: &V) -> Result<V> {
         Err(e) => return Err(e),
     };
     let envelope: V = serde_json::from_str(q.s("envelope"))?;
-    if envelope["kind"]=="mail" {
-        if host["core"]!=member["core"] || host["cli"]!=member["cli"] ||
-            envelope["expectedEnvironment"]!=host["environmentId"] || envelope["origin"]!=servers::identity(db)?{
-            return Ok(json!({"rejected":"登録先が変更されたため連絡を中止しました"}));
-        }
-        if q["started"].is_null(){
-            let active=db.has("SELECT 1 FROM peer_questions q JOIN messages m ON m.id=q.post
-                JOIN chats c ON m.chat=c.id JOIN bots b ON c.bot=b.id
-                WHERE q.request=? AND q.finished IS NULL AND q.stopped=0 AND m.id=? AND c.id=? AND c.bot=?
-                AND m.purpose='remote-mail' AND c.closed=0 AND b.archived=0 AND b.paused=0",
-                params![q["request"],q["post"],member["sourceChat"],member["sourceBot"]])?;
-            if !active || !db.features()?.bots || q.yes("stopped"){
-                return Ok(json!({"rejected":"送信元が停止しました"}));
-            }
-            return rpc::machines::send_checked(&host,"peer.accept",envelope);
-        }
-        return rpc::machines::send_checked(&host,"peer.status",json!({"requestId":q["request"],"origin":envelope["origin"],
-            "conversation":envelope["conversation"],"expectedEnvironment":host["environmentId"],"expectedRoot":envelope["expectedRoot"]}));
-    }
+    ensure!(envelope["kind"]!="mail","連絡の送信番号が不正です");
     if envelope["kind"]=="question" {
         if member["binding"]["route"]!=roster::route(&host)
             || envelope["expectedEnvironment"]!=host["environmentId"]
@@ -235,6 +227,11 @@ fn contact(db: &Store, q: &V) -> Result<V> {
 }
 
 pub(super) fn settle(db: &Store, q: &V, response: Result<V>) -> Result<()> {
+    settle_mail(db,q,response,None)
+}
+
+pub(super) fn settle_mail(db: &Store, q: &V, response: Result<V>, pulled:Option<i64>) -> Result<()> {
+    let through = pulled.unwrap_or(0);
     let reachable = response.is_ok();
     let reply = response.unwrap_or_else(|_| json!({}));
     let state = if reply["rejected"].is_string() {
@@ -276,17 +273,28 @@ pub(super) fn settle(db: &Store, q: &V, response: Result<V>) -> Result<()> {
         || q["item"].is_number()
             && (q.yes("reachable") != reachable
                 || observed && q.s("observation") != reply["observation"].to_string());
-    db.tx(true,||{
+    let saved=db.tx(true,||{
+        // An empty Pull still depends on the receipt position used to issue it.
+        // Neither it nor a late transport error may undo a newer admission.
+        if (pulled.is_some() || state=="unknown" && q.s("request").starts_with("msg_"))
+            && !relay::current(db,q)? {return Ok(false);}
         if refused {
             db.exec("UPDATE peer_questions SET stopped=0,response_error=? WHERE request=? AND finished IS NULL",
                 params![reply["stopRefused"],q["request"]])?;
         }
-        if db.exec("UPDATE peer_questions SET state=?,due=CASE WHEN due=0 THEN 0 ELSE ? END,finished=?,answer=?,error=?,unread=?,
+        let saved=db.exec("UPDATE peer_questions SET state=?,due=CASE WHEN due=0 THEN 0 ELSE ? END,finished=?,answer=?,error=?,unread=?,
             observation=coalesce(?,observation),observed=coalesce(?,observed),reachable=?,
             response=CASE WHEN ? THEN NULL ELSE response END,response_error=CASE WHEN ? THEN ? ELSE response_error END
             WHERE request=? AND finished IS NULL AND (?=0 OR answer IS NULL)",
             params![state,at+delay,finished.then_some(at),answer,error,unread,reply["observation"],
-             observed.then_some(at),reachable,ack||finished,ack,reply["responseError"],q["request"],group_answer])?>0 && finished {
+             observed.then_some(at),reachable,ack||finished,ack,reply["responseError"],q["request"],group_answer])?>0;
+        if saved && through>0 {
+            // Until notification succeeds even a restarted delivery loop
+            // may only retry the notification, never acknowledge this result.
+            db.exec("UPDATE peer_questions SET mail_ack=?,mail_notify=?,due=? WHERE request=?",
+                params![through,changed,if changed {at+3000} else {at},q["request"]])?;
+        }
+        if saved && finished {
             if q.s("request").starts_with("msg_"){
                 messages::complete(db,q,&reply,error.as_deref())?;
             } else if q["item"].is_number() {
@@ -301,9 +309,10 @@ pub(super) fn settle(db: &Store, q: &V, response: Result<V>) -> Result<()> {
                     WHERE request=?2",params![q["post"],q["request"]])?;
             }
         }
-        Ok(())
+        Ok(saved)
     })?;
-    if changed {
+    if changed && saved {
+        if through>0 {return relay::notify(db,q,through);}
         let room = db
             .rows(
                 "SELECT c.room FROM chats c JOIN messages m ON m.chat=c.id WHERE m.id=?",
@@ -339,7 +348,13 @@ fn parallel_claim(db:&Store,busy:&[String],open:impl FnOnce(&Path)->Result<Store
 
 // Lease no more than one message for each environment. Other kinds of work
 // keep the existing serial path. Do not keep a database lock across hc.
-fn send_batch(db:&Store,first:&V){
+fn send_batch(db:&Store,first:&V,mail:&mut relay::Relay){
+    if relay::enabled(first) {
+        if let Err(error)=mail.sync_checked(db,first,rpc::machines::probe_mail) {
+            eprintln!("別のコンピューターの連絡を確認できません。{error:#}");
+        }
+        return;
+    }
     if first["post"].is_null() || first["item"].is_number() || first.s("request").starts_with("msg_"){
         send_claim(db,first);
         return;
@@ -367,11 +382,12 @@ pub fn start(root: &Path, active: Arc<AtomicUsize>) -> Result<std::sync::mpsc::S
     thread::Builder::new()
         .name("pod-remote".into())
         .spawn(move || {
+            let mut mail=relay::Relay::default();
             loop {
                 match claim(&db) {
                     Ok(Some(q)) => {
                         active.fetch_add(1, Ordering::Relaxed);
-                        send_batch(&db,&q);
+                        send_batch(&db,&q,&mut mail);
                         active.fetch_sub(1, Ordering::Relaxed);
                     }
                     Ok(None) => {

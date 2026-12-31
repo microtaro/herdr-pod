@@ -4,6 +4,8 @@
 use super::*;
 mod follow;
 pub(crate) use follow::reply;
+#[cfg(test)]
+pub(super) use follow::reserved_reply;
 
 const TYPES: &[&str] = &["status", "handoff", "question", "dispatch", "merge_ready"];
 fn ordinary(p: &V) -> Result<&str> {
@@ -306,7 +308,7 @@ fn words(p: &V) -> String {
         .join("\n")
 }
 
-fn reserve(
+pub(super) fn reserve(
     db: &Store,
     c: &V,
     p: &V,
@@ -325,7 +327,8 @@ fn reserve(
     let thread = p["threadId"].as_str().unwrap_or(&request);
     let origin = servers::identity(db)?;
     let member = json!({"environmentId":host["environmentId"],"core":host["core"],"cli":host["cli"],
-        "computer":host["name"],"botId":bot,"chatSessionId":chat,"sourceBot":c["bot"],"sourceChat":c["id"]});
+        "computer":host["name"],"botId":bot,"chatSessionId":chat,"sourceBot":c["bot"],"sourceChat":c["id"],
+        "mailPull":probe["mailPull"]==1});
     let mut envelope = json!({"kind":"mail","origin":origin,"requestId":request,"conversation":conversation,
         "type":kind,"threadId":thread,"priority":p["priority"],"recipient":dest,"address":address,
         "subject":p["subject"],"body":p["body"],"botId":bot,"chatSessionId":chat,
@@ -348,7 +351,7 @@ fn reserve(
     })
 }
 
-fn identifier(id: &str, prefix: &str) -> bool {
+pub(super) fn identifier(id: &str, prefix: &str) -> bool {
     id.strip_prefix(prefix)
         .is_some_and(|v| v.len() == 12 && v.bytes().all(|b| b.is_ascii_hexdigit()))
 }
@@ -443,6 +446,9 @@ pub(crate) fn received(db: &Store, chat: &str, message: i64) -> Result<bool> {
 }
 
 pub(crate) fn answer(db: &Store, c: &V, m: &V, body: &str, failed: bool) -> Result<()> {
+    if db.conn.is_autocommit() {
+        return db.tx(true, || answer(db,c,m,body,failed));
+    }
     if !received(db, c.s("id"), m.n("id"))? {
         return Ok(());
     }
@@ -460,6 +466,11 @@ pub(crate) fn answer(db: &Store, c: &V, m: &V, body: &str, failed: bool) -> Resu
         "UPDATE messages SET mail_thread=?,mail_type='status' WHERE id=?",
         params![m["mail_thread"], id],
     )?;
+    let mut result=json!({"received":true,"finished":true});
+    result[if failed {"error"} else {"answer"}]=json!(mask(db,body));
+    ensure!(db.exec("UPDATE peer_receipts SET mail_result=? WHERE message=? AND chat=?
+        AND json_extract(payload,'$.kind')='mail' AND mail_result IS NULL",
+        params![result,m["id"],c["id"]])?==1,"返信の送信先を確認できません");
     Ok(())
 }
 
@@ -471,6 +482,9 @@ pub(super) fn status(db: &Store, p: &V, record: &V, envelope: &V) -> Result<V> {
             && p["expectedEnvironment"] == envelope["expectedEnvironment"],
         "返信経路が変更されました"
     );
+    if let Some(saved)=record["mail_result"].as_str() {
+        return Ok(serde_json::from_str(saved)?);
+    }
     let rows=db.rows("SELECT m.outcome,m.delivery,m.role,
         EXISTS(SELECT 1 FROM request_watches WHERE request=m.id AND told=0) AS waiting,
         (SELECT body FROM messages a WHERE a.chat=m.chat AND a.reply_to=m.id AND a.purpose='peer-reply' AND a.role='outgoing' ORDER BY a.id DESC LIMIT 1) AS answer
@@ -540,7 +554,7 @@ pub(crate) fn detach(db: &Store, environment: &str) -> Result<()> {
     // Preserve completed answers but revoke their return path. Even the same
     // machine id may be explicitly registered again after removal.
     db.exec(
-        "UPDATE peer_questions SET stopped=1 WHERE finished IS NOT NULL AND stopped=0
+        "UPDATE peer_questions SET stopped=1,mail_ack=0,mail_notify=0 WHERE finished IS NOT NULL AND stopped=0
         AND request GLOB 'msg_*' AND json_extract(member,'$.environmentId')=?",
         [environment],
     )?;
@@ -553,7 +567,7 @@ pub(crate) fn detach(db: &Store, environment: &str) -> Result<()> {
         } else {
             "登録が解除されました。送信済みの可能性があります。返信の確認を終了します"
         };
-        db.exec("UPDATE peer_questions SET state='failed',error=?,finished=?,stopped=1 WHERE request=? AND finished IS NULL",
+        db.exec("UPDATE peer_questions SET state='failed',error=?,finished=?,stopped=1,mail_ack=0,mail_notify=0 WHERE request=? AND finished IS NULL",
             params![error,now(),q["request"]])?;
         complete(db, &q, &V::Null, Some(error))?;
     }

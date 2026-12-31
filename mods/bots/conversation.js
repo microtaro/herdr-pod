@@ -5,7 +5,7 @@ import { scheduleOrigin, stillHere, resendState } from "./automation-actions.js"
 import { runCard, savedJobCard } from "./automation-rows.js";
 import { closeTab, splitChat, tabActions, tabStyles } from "./chat-tabs.js";
 import { openTask } from "./start-task-view.js";
-import { orderedTabs, startSideChat, panelClosed, setPanelClosed, historyRequest } from "./chat-list.js";
+import { chatScope, orderedTabs, startSideChat, panelClosed, setPanelClosed, historyRequest } from "./chat-list.js";
 import { transferFacts } from "./project-transfer.js";
 import { offerCard } from "./offer-card.js";
 import { profileOrigin } from "./profile.js";
@@ -37,7 +37,7 @@ import { modelPicker } from "./model-picker.js";
 import { openConnectors } from "./connectors.js";
 import { div } from "gpui-kit";
 import { Popup, TextView } from "gpui-base";
-import { run, spaces, openOverlay, props, pickFiles } from "herdr";
+import { run, spaces, openOverlay, props, pickFiles, notify } from "herdr";
 import { requestRows, requestTarget, requestState, termFor, dateTime, stamp, eventNames, names, groupPeerLine, sendAgainTarget, unaskedGroupPost } from "./model.js";
 import {
   agentIcon,
@@ -1421,6 +1421,73 @@ function chatTabs(v, head) {
   head.child(tabs).child(picker).child(fill());
 }
 
+function botBanners(v, shell, body) {
+  const { bot, chat, rpc } = v;
+  if (v.room || chat.room || chat.id !== v.cid || chat.bot !== bot.id || bot.archived) return;
+  const scope = chatScope(v), cid = chat.id;
+  const samePage = () => scope && !v.closed && v.active && v.rpc === rpc && v.cid === cid &&
+    v.chat?.id === cid && !v.chat.room && !v.bot?.shareViewer && chatScope(v) === scope;
+
+  // The pause belongs to the bot, including when the selected history is closed.
+  if (bot.paused) {
+    const t = theme(), owner = ownerScope(v), { id, revision, name } = bot;
+    const current = () => samePage() && owner?.current() && v.bot.paused &&
+      revision != null && v.bot.revision === revision && !v.controlQueue?.saving;
+    const banner = row(10).id("bot-paused-banner").flex_none().px(12).py(6)
+      .bg(t.raised).border_b_1().border_color(t.blocked)
+      .child(icon("pause", 16).text_color(t.blocked))
+      .child(small("一時停止中です。再開するまで実行しません。", t.foreground).flex_1().min_w(0));
+    if (!bot.shareViewer) {
+      const resume = (cx) => {
+        if (v.busy || !current()) return;
+        const target = hostName(v.host) + " · " + name;
+        v.busy = true;
+        cx.spawn(async (c) => {
+          try {
+            if (!current()) return;
+            const result = await rpc.call("bot.controls", {
+              ...owner.where, bot:id, revision, updates:{ paused:false },
+            });
+            if (result?.bot !== id) throw Error("再開したボットを確認できません。");
+            // These are delivery and publication failures after the setting was committed.
+            const details = [];
+            if (result.errors?.length) details.push("保留中の依頼を配信できませんでした。", ...result.errors);
+            if (result.warnings?.length) details.push(...result.warnings);
+            if (details.length) notify({
+              title:target + " の再開設定を保存しました", body:details.join("\n"), level:"warning",
+            });
+          } catch (error) {
+            notify({ title:target + " を再開できませんでした", body:String(error), level:"error" });
+          } finally {
+            v.busy = false;
+            if (!v.closed && v.rpc === rpc && chatScope(v) === scope) v.reload(c);
+            c.notify();
+          }
+        });
+      };
+      const control = !v.busy && current() ? button("resume-home", "再開", resume)
+        : row().id("resume-home").px(8).rounded(7).flex_none().opacity(0.4).cursor_not_allowed().child("再開");
+      banner.child(control.py(4).border_1().border_color(t.border));
+    }
+    shell.child(banner);
+  }
+  if (!scope || chat.kind !== "home" || chat.closed || v.chatWidth <= 264) return;
+  const text = row(5).child(avatar(bot,20)).child(clip(bot.name).max_w(200));
+  const home = () => samePage() && v.chat.kind === "home" && !v.chat.closed;
+  const banner = bot.shareViewer ? text : button("home-banner", text, (cx) => {
+    if (!home()) return;
+    v.switchChat(cx, () => {
+      if (!home()) return;
+      setPanelClosed(v,false);
+      v.sideTab = "home";
+      v.panel = 2;
+      v.item = null;
+      v.rememberItem(null);
+    });
+  }, "raised");
+  body.child(row(0).flex_none().h(40).pt(8).justify_center().child(banner.h(32)));
+}
+
 export function conversation(v) {
   const t = theme(),
     b = v.bot,
@@ -1511,18 +1578,9 @@ export function conversation(v) {
   );
   const posting = !!v.room && v.pendingGroupPost === v.room.id;
   if (limit) body.max_w(limit);
-  const finish = () => shell.child(head).child(col(0).flex_1().items_center().child(body));
-  if (!v.room && ch.kind === "home" && ch.bot === b.id && !ch.closed && v.chatWidth > 264 && profileOrigin(v)) {
-    const text = row(5).child(avatar(b,20)).child(clip(b.name).max_w(200));
-    const banner = b.shareViewer ? text : button("home-banner",text,(cx) => v.switchChat(cx, () => {
-      setPanelClosed(v,false);
-      v.sideTab = "home";
-      v.panel = 2;
-      v.item = null;
-      v.rememberItem(null);
-    }),"raised");
-    body.child(row(0).flex_none().h(40).pt(8).justify_center().child(banner.h(32)));
-  }
+  shell.child(head);
+  botBanners(v, shell, body);
+  const finish = () => shell.child(col(0).flex_1().items_center().child(body));
   const fork = v.branchNotices?.get(v.cid);
   if (fork && fork.scope === v.sidebarScope) {
     const target = v.cid;
@@ -1723,12 +1781,7 @@ export function conversation(v) {
   if (!v.offline && !v.room && !queueFor(v)?.pause && !queueFor(v)?.limit && (ch.queued && !term || (ch.running && !term && !v.data.separateCore)))
     body.child(button("wake", "保留中の依頼を確認・再開", (cx) => v.request(cx, "wake", { chat: v.cid })));
   if (ch.closed || (b.paused && !v.room)) {
-    const paused = row(6).p(12).child(small(ch.closed ? "閉じた会話です。" : "受付を一時停止しています。"));
-    if (!ch.closed && !b.shareViewer) paused.child(button("resume-home","再開",(cx) => {
-      if (v.busy || v.offline || !profileOrigin(v) || v.bot?.id !== b.id) return;
-      v.request(cx,"bot.controls",{ bot:b.id, revision:b.revision, updates:{paused:false}, ...profileOrigin(v) });
-    },"raised").opacity(v.busy || v.offline ? 0.4 : 1));
-    body.child(paused);
+    if (ch.closed) body.child(small("閉じた会話です。").p(12));
     return finish();
   }
   const draft = v.drafts.key;

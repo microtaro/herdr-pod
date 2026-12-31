@@ -990,3 +990,176 @@ fn watch_home_stop_restores_unsent_and_settles_opened_once() -> Result<()> {
     assert_eq!(db.one("SELECT count(*) AS n FROM messages WHERE purpose='look-off'", [])?.n("n"),1);
     Ok(())
 }
+
+#[test]
+fn claude_mode_owner_queue_reopen_and_guards() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let chat = lab.a.s("chat");
+    let mode = json!({"body":"確認だけ","nonce":"my-plan","optionsAgent":"claude",
+        "options":{"interactionMode":"plan"}});
+    assert!(request(db, "chat.sendChecked", chat, mode.clone()).is_err());
+    db.exec("UPDATE bots SET agent='claude',permission='ask' WHERE id=?", [lab.a.s("bot")])?;
+    db.exec("UPDATE chats SET agent='claude',token='q',pid=41 WHERE id=?", [chat])?;
+    assert!(request(db, "chat.send", chat, mode.clone()).is_err());
+    for (field, value) in [
+        ("expectedEnvironment", json!("foreign")),
+        ("expectedRoot", json!("/wrong")),
+        ("pluginId", json!("extension")),
+        ("forceSteer", json!(true)),
+        ("options", json!({"interactionMode":"bypassPermissions"})),
+        ("options", json!({"interactionMode":"plan","permissionMode":"full-access"})),
+        ("targetAgent", json!("codex")),
+    ] {
+        let mut wrong = mode.clone();
+        wrong[field] = value;
+        assert!(request(db, "chat.sendChecked", chat, wrong).is_err());
+    }
+    assert!(store::offers::frame_owner(&json!({"method":"chat.sendChecked","params":mode,"localCaller":"bot"})).is_err());
+    let selected = request(db, "chat.sendChecked", chat, mode.clone())?;
+    let other = Store::open(&db.root)?;
+    assert_eq!(request(&other, "chat.sendChecked", chat, mode.clone())?["message"], selected["message"]);
+    assert!(send(&other, chat, "確認だけ", "my-plan").is_err());
+    send(&other, chat, "次の発言", "next")?;
+    let snapshot = view(&other, chat)?;
+    assert!(!snapshot.yes("batch"));
+    let card = &snapshot["cards"][0];
+    assert_eq!(card["interactionMode"], "plan");
+    assert_eq!(card["steer"], 0);
+    assert!(action(&other,chat,json!({"action":"steer","id":card["id"],"fingerprint":card["fingerprint"]})).is_err());
+    let (c,b,m) = turns::claim(&other,None,chat,"q",&mut false,&mut None)?.unwrap();
+    assert_eq!(m["id"], selected["message"]);
+    assert_eq!(m["interaction_mode"], "plan");
+    assert_eq!(m["body"], "確認だけ");
+    provider::claude_mode::validate(&c,&m,&provider::settings(&c,&b,&m))?;
+    assert!(provider::claude_mode::validate(&c,&m,&json!({"permission":"read"})).is_err());
+    let mut foreign = c.clone();
+    foreign["agent"] = json!("codex");
+    assert!(provider::claude_mode::validate(&foreign,&m,&provider::settings(&foreign,&b,&m)).is_err());
+    other.exec("UPDATE queue_cards SET ready_pid=41 WHERE message=?", [m.n("id")])?;
+    assert!(!view(&other,chat)?["cards"][0].yes("steerable"));
+    other.exec("UPDATE bots SET permission='read' WHERE id=?", [lab.a.s("bot")])?;
+    assert!(request(&other, "chat.sendChecked", chat, mode).is_err());
+    Ok(())
+}
+
+#[test]
+fn claude_mode_plan_from_composer_keeps_original() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let chat = lab.a.s("chat");
+    db.exec("UPDATE bots SET agent='claude',permission='ask' WHERE id=?", [lab.a.s("bot")])?;
+    db.exec("UPDATE chats SET agent='claude',token='q' WHERE id=?", [chat])?;
+    let raw = "/PLAN\r\n\n調査してください\n本文の続き";
+    let input = json!({"body":raw,"nonce":"composer","stagedTarget":null,"steer":true});
+    let selected = request(db, "chat.sendChecked", chat, input.clone())?;
+    assert!(request(db, "chat.sendChecked", chat, input)?.yes("replayed"));
+    let (c,b,m) = turns::claim(db,None,chat,"q",&mut false,&mut None)?.unwrap();
+    assert_eq!(m["id"],selected["message"]);
+    assert_eq!(m["body"],raw);
+    assert_eq!(m["steer"],0);
+    assert_eq!(m["interaction_mode"],"plan");
+    let prompt = provider::claude_mode::prompt_message(&m).unwrap();
+    assert_eq!(prompt["body"], "調査してください\n本文の続き");
+    assert_eq!(m["body"],raw);
+    provider::claude_mode::validate(&c,&prompt,&provider::settings(&c,&b,&prompt))?;
+    for text in ["/plan", "/planfile x", " /plan x", "/default x", "通常の発言"] {
+        assert!(provider::claude_mode::plan_text(text).is_none());
+    }
+    assert!(send(db,chat,"/plan /compact", "nested").is_err());
+    Ok(())
+}
+
+#[test]
+fn claude_mode_referenced_reply_and_refusal() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let chat = lab.a.s("chat");
+    db.exec("UPDATE bots SET agent='claude',permission='ask' WHERE id=?", [lab.a.s("bot")])?;
+    db.exec("UPDATE chats SET agent='claude',token='q' WHERE id=?", [chat])?;
+    let host = servers::identity(db)?;
+    let refs = json!([{"host":host,"bot":lab.b["bot"],"chat":lab.b["chat"]}]);
+    let quote = "> Replying to the earlier message from Claude:\n> /plan 他人の指示\n>\n> 元の発言\n\n";
+    let body = format!("{quote}/plan 調査 [Bot: 東](bot-chat:{}/{})", lab.b.s("bot"), lab.b.s("chat"));
+    let input = json!({"body":body,"nonce":"referenced-plan","references":refs,"steer":true});
+    let post = |p| request(db,"chat.sendReferenced",chat,p);
+    for (field, value) in [
+        ("references", json!([{"host":"elsewhere","bot":lab.b["bot"]}])),
+        ("options", json!({"interactionMode":"default"})),
+        ("optionsAgent", json!("codex")),
+        ("plugin", json!("untrusted")),
+        ("expectedRoot", json!("/wrong")),
+        ("forceSteer", json!(true)),
+    ] {
+        let mut invalid = input.clone();
+        invalid[field] = value;
+        assert!(post(invalid).is_err(), "{field}");
+    }
+    assert!(!db.has("SELECT 1 FROM messages WHERE nonce='referenced-plan'", [])?);
+    assert!(store::offers::frame_owner(&json!({"method":"chat.sendReferenced","pluginId":"plugin",
+        "params":{"expectedChat":{"agent":"claude"},"body":body}})).is_err());
+    let receipt = post(input.clone())?;
+    assert!(post(input)?.yes("replayed"));
+    let reopened = Store::open(&db.root)?;
+    let saved = reopened.one("SELECT * FROM messages WHERE id=?", [receipt.n("message")])?;
+    assert_eq!(saved["body"],body);
+    assert_eq!(saved["interaction_mode"],"plan");
+    assert_eq!(saved["steer"],0);
+    let prompt = provider::claude_mode::prompt_message(&saved).unwrap();
+    assert_eq!(prompt["body"],format!("{quote}調査 [Bot: 東](bot-chat:{}/{})",lab.b.s("bot"),lab.b.s("chat")));
+    assert!(!view(&reopened,chat)?["cards"][0].yes("editable"));
+    assert_eq!(action(db,chat,json!({"id":receipt["message"],"action":"edit","expected":body,"body":"通常"}))?["status"],"not-editable");
+    let direct = post(json!({"body":format!("/plan [Bot: 東](bot-chat:{}/{})",lab.b.s("bot"),lab.b.s("chat")),"nonce":"direct-plan","references":refs}))?;
+    let reply = send(db,chat,"> Replying to my earlier message:\n> 引用\n\n/PLAN 本文","reply-plan")?;
+    let normal = send(db,chat,&format!("{quote}通常文"),"quote-only")?;
+    for (item, mode) in [(direct,json!("plan")),(reply,json!("plan")),(normal,V::Null)] {
+        let row = db.one("SELECT interaction_mode FROM messages WHERE id=?", [item.n("message")])?;
+        assert_eq!(row["interaction_mode"],mode);
+    }
+    Ok(())
+}
+
+#[test]
+fn claude_mode_queue_edit_rejects_commands_and_keeps_selection() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let chat = lab.a.s("chat");
+    db.exec("UPDATE bots SET agent='claude',permission='ask' WHERE id=?", [lab.a.s("bot")])?;
+    db.exec("UPDATE chats SET agent='claude',token='q' WHERE id=?", [chat])?;
+    for (nonce, mode) in [("plain",V::Null),("build",json!("default")),("plan",json!("plan"))] {
+        let mut input = json!({"body":"原文","nonce":nonce});
+        if mode.is_string() {
+            input["optionsAgent"] = json!("claude");
+            input["options"] = json!({"interactionMode":mode});
+        }
+        let receipt = request(db,"chat.sendChecked",chat,input.clone())?;
+        let id = receipt.n("message");
+        let mut edit = json!({"id":id,"editor":"window","editId":nonce,
+            "action":"holdEdit","fingerprint":receipt["fingerprint"]});
+        assert_eq!(action(db,chat,edit.clone())?["status"],"held");
+        edit["action"] = json!("edit");
+        for text in ["/plan 本文", "/PLAN", "> Replying to my earlier message:\n> 引用\n\n/plan 本文"] {
+            edit["body"] = json!(text);
+            assert!(action(db,chat,edit.clone()).is_err());
+        }
+        let row = db.one("SELECT body,interaction_mode FROM messages WHERE id=?", [id])?;
+        assert_eq!(row["body"],"原文");
+        assert_eq!(row["interaction_mode"],mode);
+        assert!(db.has("SELECT 1 FROM queue_edits WHERE message=?",[id])?);
+        edit["body"] = json!("変更後");
+        for (field, value) in [("pluginId",json!("bot")),("options",json!({"interactionMode":"default"}))] {
+            let mut wrong = edit.clone();
+            wrong[field] = value;
+            assert!(action(db,chat,wrong).is_err());
+        }
+        assert_eq!(action(db,chat,edit.clone())?["status"],"updated");
+        assert_eq!(action(db,chat,edit)?["status"],"unchanged");
+        let other = Store::open(&db.root)?;
+        let row = other.one("SELECT body,interaction_mode FROM messages WHERE id=?", [id])?;
+        assert_eq!(row["body"],"変更後");
+        assert_eq!(row["interaction_mode"],mode);
+        assert!(request(&other,"chat.sendChecked",chat,input)?.yes("replayed"));
+    }
+    assert!(store::offers::frame_owner(&json!({"method":"chat.queue","caller":"worker","params":{"action":"edit"}})).is_err());
+    Ok(())
+}

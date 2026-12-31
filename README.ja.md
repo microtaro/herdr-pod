@@ -4,7 +4,7 @@
 
 **開発版** · `main` ではボットの並び順、グループの宛先、作業先と権限、会話の再開を変更しています。既存データの移行は未検証です。普段の環境で使う場合は [0.1.10](https://github.com/microtaro/herdr-pod/tree/v0.1.10) を選んでください。
 
-**0.1.10 の変更** · 発言のコピー・返信、会話の分岐と巻き戻しに対応しました。Windows から同じ PC の WSL に接続すると、Pod が接続を再利用します。 [更新方法](#0110-への更新)
+**0.1.10 の変更** · 発言のコピー・返信、会話の分岐と巻き戻しに対応しました。Windows から同じ PC の WSL に接続すると、Pod が接続を再利用します。 [更新方法](https://github.com/microtaro/herdr-pod/blob/v0.1.10/README.ja.md#0110-への更新)
 
 **Windows版 [Herdr Desktop](https://github.com/herdrdev/herdr-app) で、役割の違うAIボットを同じ会話に招き、仕事を分担できる非公式modです。**
 
@@ -32,6 +32,7 @@ Windows版Herdrで Herdr Pod 0.1.0 を撮影しました。会話と仕事は架
 
 | Herdr Pod | 参照した Orca と公開日（日本時間） | 取り込んだところ |
 | --- | --- | --- |
+| [開発版](https://github.com/microtaro/herdr-pod/compare/v0.1.10...main) | [1.4.326](https://github.com/stablyai/orca/tree/v1.4.326) · 2026-12-29 | 登録済みホスト間で、[個別の依頼と返信](https://github.com/stablyai/orca/blob/v1.4.326/src/main/runtime/rpc/methods/orchestration/federation/peer-mail-methods.ts)を受領記録で照合します。[プロジェクトの共有](https://github.com/stablyai/orca/blob/v1.4.326/src/main/runtime/repositories/runtime-project-host-setup-controller.ts)は環境変数の宣言に限ります。値と権限は各ホストで設定します。 |
 | [0.1.10](https://github.com/microtaro/herdr-pod/compare/v0.1.9...v0.1.10) · 2026-12-31 | Windows 実機 1.4.327、ソース [1.4.326](https://github.com/stablyai/orca/tree/v1.4.326)（12月29日公開） | 発言にマウスを重ねてコピーや返信ができます。個別の会話では、ボットの返答から分岐したり、自分の発言まで巻き戻したりできます。 ホームで選んだモデルと推論レベルをボットの設定に反映します。プロジェクトの会話での変更はその会話だけに適用します。 会話開始時に SOUL.md と MEMORY.md を渡し、以降は変更を伝えます。 WSL の通信改善は Pod 独自です。 |
 | [0.1.9](https://github.com/microtaro/herdr-pod/compare/v0.1.8...v0.1.9)　2026-12-30 | [1.4.326](https://github.com/stablyai/orca/releases/tag/v1.4.326)　2026-12-29 | [プロジェクト](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/workspaces/bot-project-session-context.ts)の作業先と Worker の権限を確認し、複数のリポジトリをまとめて扱えます。[会話の開始時に渡す情報](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/turns/bot-preamble.ts)、[ターンごとの差分](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/turns/bot-turn-context.ts)、[記憶の整理](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/soul-memory/bot-memory-tidy-up.ts)を見直しました。Pod 独自の LAN では、相手ごとのボット共有、指名通知と依頼ごとの承認を追加しました。 |
 | [0.1.8](https://github.com/microtaro/herdr-pod/compare/v0.1.7...v0.1.8)　2026-12-30 | Pod 独自の修正（Orca 1.4.326 を継続参照） | Windows 単独版で、Pod の初期化時に同梱の実行ファイルの場所を取得するようにしました。0.1.7 のショートカットとデータ形式は変わりません。 |
@@ -96,11 +97,11 @@ bash scripts/bots-mod.sh --install
 
 ### 開発版への更新
 
-開発版の初回起動で、0.1.10 のデータベースを v64 から v73 に更新します。更新前に各実行先のデータと mod をバックアップしてください。Windows と WSL を組み合わせるグループを使う場合は両方を更新します。0.1.10 に戻すときは常駐処理を停止し、更新前のデータ、実行ファイル、mod をまとめて復元します。
+開発版の初回起動で、0.1.10 のデータベースを v64 から v75 に更新します。更新前に各実行先のデータと mod をバックアップしてください。Windows と WSL を組み合わせるグループを使う場合は両方を更新します。0.1.10 に戻すときは常駐処理を停止し、更新前のデータ、実行ファイル、mod をまとめて復元します。
 
 ### 0.1.8 以前からの更新
 
-仕事を終え、タイマーを停止して Herdr と Bots の端末を閉じ、常駐処理の終了を待ちます。[記録の保存先](#記録と権限)と以前の mod をバックアップします。画面の mod と各実行先の Rust 版プログラムを両方更新してください。初回起動でデータベースを v73 まで更新します。元に戻す場合は更新前のバックアップを使います。
+仕事を終え、タイマーを停止して Herdr と Bots の端末を閉じ、常駐処理の終了を待ちます。[記録の保存先](#記録と権限)と以前の mod をバックアップします。画面の mod と各実行先の Rust 版プログラムを両方更新してください。初回起動でデータベースを v75 まで更新します。元に戻す場合は更新前のバックアップを使います。
 
 0.1.8 以前の Worker 起動提案が承認待ちの場合は、作業先と権限を確認できるように、ボットにもう一度提案を依頼してください。
 
@@ -129,6 +130,8 @@ bash scripts/bots-mod.sh --install
 
 左欄にも表示したい場合はレイアウト `bots` を選びます。通常のSpaces・AgentsとBotsの上下を矢印で入れ替えられます。標準レイアウトから `bots` を作れなかった場合も、タブで使えます。
 
+開発版では、本人の Claude との個別会話で `/plan 変更箇所を調べて` のように送ると、計画モードへの切り替えを確認してから本文を渡します。切り替えが拒否された場合は送信を止めます。送信待ちの文に後から `/plan` を付ける場合は、新しい依頼として送ってください。
+
 ## 複数のリポジトリに一度で依頼する
 
 1. ボットの歯車で **プロジェクト** に最初のリポジトリを選びます。
@@ -141,6 +144,10 @@ bash scripts/bots-mod.sh --install
 各 Git リポジトリには同名のブランチと作業コピーができます。**通常フォルダーは元のファイルを直接編集します**。後からメンバーを外しても、作成済みの作業コピーは残ります。指示ファイルを指定する場合は、先頭のリポジトリからの相対パスです。
 
 分担させるときは、ホームチャットで各 Worker の担当を指定し、提案のパスと権限を確認して起動します。メンバーや権限が変わったら提案を作り直してください。Codex の **承認を求める** は読み取り専用で開始し、書き込みの許可を本人に求めます。フルアクセスは明示的に選ぶ設定です。
+
+### 開発版でプロジェクト設定を共有する
+
+プロジェクトを保存して **ホストと作業場所** を開き、登録済みの Windows または WSL のプロジェクトを選びます。確認画面で送信先を確認してください。共有するのは、変数の名前、必須かどうか、利用する段階です。値・認証情報・権限・作業パスは各ホストで設定します。接続先が切断中だった場合は、再接続後に **宣言を再送…** を選びます。
 
 ## 見回りと再送
 

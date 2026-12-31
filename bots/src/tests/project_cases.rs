@@ -1536,3 +1536,397 @@ fn project_standalone_and_empty_members() -> Result<()> {
     assert_eq!(db.call("project.list", &json!({}))?, folders);
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn project_host_local_setup_and_portable_declarations() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let root = db.root.join("initial");
+    let next = db.root.join("other");
+    let base = db.root.join("selections");
+    let duplicate = db.root.join("duplicate");
+    for dir in [&root, &next, &base, &duplicate] {
+        fs::create_dir(dir)?;
+    }
+    let original = db.call("project.register", &json!({"root":root}))?["project"].clone();
+    let original_stored = projects::get(db, original.s("root"))?;
+    let second = db.call("project.register", &json!({"root":duplicate}))?["project"].clone();
+    let host = |project: &V, mut params: V| -> Result<V> {
+        params["expectedRoot"] = json!(db.root);
+        params["expectedEnvironment"] = json!(servers::identity(db)?);
+        params["root"] = project["root"].clone();
+        params["expectedProject"] = project["id"].clone();
+        params["revision"] = project["revision"].clone();
+        db.call("project.host", &params)
+    };
+    let setup = json!({"action":"setup","path":next,"kind":"git","worktreeBasePath":base});
+    assert!(host(&original,setup.clone()).is_err());
+    project_fixture_git(&next)?;
+    for (key,value) in [("phone",json!(true)),("kind",json!("folder")),("kind",json!("bogus")),
+        ("worktreeBasePath",json!(next)),("worktreeBasePath",json!(base.join("missing")))] {
+        let mut invalid = setup.clone();
+        invalid[key] = value;
+        assert!(host(&original,invalid).is_err());
+    }
+    assert_eq!(projects::get(db,original.s("root"))?, original_stored);
+    let moved = host(&original,setup.clone())?;
+    assert_eq!(moved["id"],original["id"]);
+    assert_ne!(moved["members"][0]["id"],original["members"][0]["id"]);
+    assert_eq!(moved["root"],json!(next));
+    assert!(moved["members"][0].yes("git") && root.is_dir());
+    assert!(host(&original,setup).is_err());
+    assert!(db.call("project.task",&json!({"root":root,"revision":0,"branch":"old","members":[{"path":root}]})).is_err());
+    let saved = db.call("project.save",&json!({"root":next,"revision":2,"expectedProject":moved["id"],
+        "members":moved["members"],"name":"sample"}))?;
+    assert_eq!(saved["worktreeBasePath"],json!(base));
+    let task = json!({"root":next,"revision":3,"expectedProject":moved["id"],"branch":"test-host","members":[{"path":next}]});
+    fs::rename(&base,db.root.join("stored"))?;
+    fs::create_dir(&base)?;
+    assert!(db.call("project.task",&task).is_err());
+    fs::remove_dir(&base)?;
+    fs::rename(db.root.join("stored"),&base)?;
+    let folder=db.call("project.task",&task)?;
+    assert_eq!(Path::new(folder.s("path")).parent(),Some(base.as_path()));
+    assert!(host(&saved,json!({"action":"setup","path":root,"kind":"folder","worktreeBasePath":""})).is_err());
+    let shared=uid();
+    let link=json!({"action":"link","peerEnvironment":uid(),"peerProject":uid(),"sharedProjectId":shared});
+    let linked=host(&saved,link.clone())?;
+    assert!(host(&second,link.clone()).is_err());
+    let mut sync=link.clone();
+    sync["action"]=json!("sync");
+    sync["config"]=json!({"secretDeclarations":{"DEMO":{"required":true,"stage":"runtime"}}});
+    for key in ["peerEnvironment","peerProject","sharedProjectId","callerSessionId"] {
+        let mut invalid=sync.clone();
+        invalid[key]=json!(uid());
+        assert!(host(&linked,invalid).is_err());
+    }
+    for key in ["envVars","bindings","disabledSkills","projectSecretGrants"] {
+        let mut invalid=sync.clone();
+        invalid["config"][key]=json!({"OTHER":"ignored"});
+        assert!(host(&linked,invalid).is_err());
+    }
+    let applied=host(&linked,sync.clone())?;
+    assert_eq!(applied["config"],sync["config"]);
+    assert!(host(&linked,sync.clone()).is_err());
+    let bind=db.call("project.environment",&json!({"root":next,"revision":applied["revision"],
+        "action":"bind","name":"DEMO","hostEnv":"ONLY_HERE"}))?["project"].clone();
+    sync["previous"]=sync["config"]["secretDeclarations"]["DEMO"].clone();
+    sync["config"]["secretDeclarations"]=json!({});
+    sync["removed"]=json!("DEMO");
+    assert!(host(&bind,sync.clone()).is_err());
+    assert_eq!(projects::get(db,bind.s("root"))?["config"]["bindings"]["DEMO"],"ONLY_HERE");
+    let unbound=db.call("project.environment",&json!({"root":next,"revision":bind["revision"],
+        "action":"unbind","name":"DEMO"}))?["project"].clone();
+    let removed=host(&unbound,sync.clone())?;
+    assert!(removed["config"]["secretDeclarations"]["DEMO"].is_null());
+    let mut unlink=link;
+    unlink["action"]=json!("unlink");
+    let unlinked=host(&removed,unlink)?;
+    assert!(host(&unlinked,sync).is_err());
+    let reopened=Store::open(&db.root)?.call("project.list",&json!({}))?;
+    let selected=reopened.as_array().unwrap().iter().find(|x|x["id"]==original["id"]).unwrap();
+    assert_eq!(selected["worktreeBasePath"],json!(base));
+    assert_eq!(selected["taskCount"],1);
+    assert!(selected["sharedProjectId"].is_null());
+    Ok(())
+}
+
+#[test]
+fn project_host_owner_frames_and_arguments() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let root = db.root.join("frame");
+    fs::create_dir(&root)?;
+    let spec = db.call("project.register",&json!({"root":root}))?["project"].clone();
+    let environment=servers::identity(db)?;
+    let args=json!({"expectedEnvironment":environment,"expectedRoot":db.root,"root":root,
+        "revision":1,"expectedProject":spec["id"],"members":spec["members"]});
+    let stored=projects::get(db,spec.s("root"))?;
+    for method in ["project.host","project.environment","project.save","project.remove","servers.projectRoutes"] {
+        let mut p=args.clone();
+        if method=="project.host" {
+            p["action"]=json!("setup");
+            p["kind"]=json!("folder");
+            p["path"]=json!(root);
+            p["worktreeBasePath"]=json!("");
+        } else if method=="project.environment" {
+            p["action"]=json!("declare");
+            p["name"]=json!("DEMO");
+        }
+        let clean=json!({"method":method,"destination":environment,"params":p});
+        offers::frame_owner(&clean)?;
+        if method.starts_with("project.") {
+            rpc::machines::prepare_incoming(db,&mut clean.clone())?;
+        }
+        for key in ["phone","teammate","shareViewer","callerSessionId","pluginId","localCaller"] {
+            for (outer,inner) in [(true,false),(false,true),(true,true)] {
+                let mut denied=clean.clone();
+                if outer {denied[key]=json!(true);}
+                if inner {denied["params"][key]=json!(true);}
+                assert!(offers::frame_owner(&denied).is_err(),"{method} {key}");
+                assert!(rpc::machines::prepare_incoming(db,&mut denied).is_err(),"{method} {key}");
+                if inner {
+                    let error=db.call(method,&denied["params"]).unwrap_err();
+                    assert!(error.to_string().contains("所有者"),"{method} {error}");
+                }
+            }
+        }
+        assert_eq!(projects::get(db,spec.s("root"))?,stored);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn project_host_kind_and_base_during_git_probe() -> Result<()> {
+    let lab=Lab::new()?;
+    let db=&lab.db;
+    let root=db.root.join("from-folder");
+    let base=db.root.join("task-place");
+    let backup=db.root.join("retained");
+    fs::create_dir(&root)?;
+    fs::create_dir(&base)?;
+    let project=db.call("project.register",&json!({"root":root}))?["project"].clone();
+    let member=&project["members"][0]["id"];
+    let bot=lab.a.s("bot");
+    db.call("bot.controls",&json!({"bot":bot,"revision":db.bot(bot)?["revision"],"updates":{"skillProjects":[member]}}))?;
+    let setup=json!({"expectedRoot":db.root,"expectedEnvironment":servers::identity(db)?,
+        "root":root,"revision":1,"expectedProject":project["id"],"action":"setup","kind":"git","path":root,"worktreeBasePath":base});
+    let save=json!({"root":root,"revision":1,"expectedProject":project["id"],"members":project["members"],"name":"renamed"});
+    fs::create_dir(root.join(".git"))?;
+    assert!(db.call("project.host",&setup).is_err());
+    assert!(db.call("project.save",&save).is_err());
+    fs::remove_dir(root.join(".git"))?;
+    project_fixture_git(&root)?;
+    assert!(db.call("project.save",&save).is_err());
+    let changed=db.call("project.host",&setup)?;
+    assert_eq!(changed["members"][0]["id"],*member);
+    let reopened=Store::open(&db.root)?;
+    let scan=files::projects(&reopened,&json!({"bot":bot,"projectsOnly":true}))?;
+    assert_eq!(scan["projects"][0]["folder"],json!(root));
+    assert_eq!(scan["projects"][0]["repoId"],*member);
+    let task=json!({"root":root,"expectedProject":project["id"],"revision":2,"branch":"probe-guard"});
+    for replace in [false,true] {
+        let mut called=false;
+        let mut pending=None;
+        let result=projects::task_with_base(db,&task,&mut pending,|src,_,_,_|{
+            let commit=workers::git(src,&["rev-parse","--verify","HEAD"])?;
+            fs::rename(&base,&backup)?;
+            if replace {fs::create_dir(&base)?;}
+            called=true;
+            Ok(commit)
+        });
+        assert!(called && result.is_err() && pending.is_none());
+        assert_eq!(base.exists(),replace);
+        if replace {fs::remove_dir(&base)?;}
+        fs::rename(&backup,&base)?;
+        assert_eq!(fs::read_dir(&base)?.count(),0);
+        assert!(!db.has("SELECT 1 FROM task_folders",[])?);
+        assert!(workers::git(&root,&["rev-parse","--verify","refs/heads/probe-guard"]).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn project_host_deletion_survives_reopen_and_reverse_sync() -> Result<()> {
+    let one=Lab::new()?;
+    let two=Lab::new()?;
+    let a=&one.db;
+    let b=&two.db;
+    let create=|db:&Store| -> Result<V> {
+        let root=db.root.join("team");
+        fs::create_dir(&root)?;
+        Ok(db.call("project.register",&json!({"root":root}))?["project"].clone())
+    };
+    let x=create(a)?;
+    let y=create(b)?;
+    let host=|db:&Store,row:&V,other:&Store,peer:&V,mut change:V| -> Result<V> {
+        change["expectedRoot"]=json!(db.root);
+        change["expectedEnvironment"]=json!(servers::identity(db)?);
+        change["root"]=row["root"].clone();
+        change["expectedProject"]=row["id"].clone();
+        change["revision"]=row["revision"].clone();
+        change["sharedProjectId"]=x["id"].clone();
+        change["peerEnvironment"]=json!(servers::identity(other)?);
+        change["peerProject"]=peer["id"].clone();
+        db.call("project.host",&change)
+    };
+    let edit=|db:&Store,row:&V,action:&str,name:&str| -> Result<V> {
+        Ok(db.call("project.environment",&json!({"action":action,"root":row["root"],
+            "revision":row["revision"],"expectedProject":row["id"],"name":name,"hostEnv":"LOCAL_REFERENCE"}))?["project"].clone())
+    };
+    let left=host(a,&x,b,&y,json!({"action":"link"}))?;
+    let right=host(b,&y,a,&x,json!({"action":"link"}))?;
+    let left=edit(a,&left,"declare","X")?;
+    let sync=|row:&V|json!({"action":"sync","config":{"secretDeclarations":row["config"]["secretDeclarations"]},
+        "declarationIds":row["declarationIds"]});
+    let right=host(b,&right,a,&x,sync(&left))?;
+    let right=edit(b,&right,"bind","X")?;
+    let deleted=edit(a,&left,"remove","X")?;
+    let renamed=a.call("project.save",&json!({"root":deleted["root"],"expectedProject":deleted["id"],
+        "revision":deleted["revision"],"members":deleted["members"],"name":"renamed"}))?;
+    let left=Store::open(&a.root)?.call("project.list",&json!({}))?[0].clone();
+    assert_eq!(left["revision"],renamed["revision"]);
+    let removal=&left["removedDeclarations"]["X"];
+    assert_eq!(removal["targets"][servers::identity(b)?.as_str()],y["id"]);
+    let retry=json!({"action":"sync","config":{"secretDeclarations":{}},
+        "removedDeclarations":{"X":{"id":removal["id"],"previous":removal["previous"]}}});
+    assert!(host(b,&right,a,&x,retry.clone()).is_err());
+    let right=edit(b,&right,"declare","Y")?;
+    let before=projects::get(a,left.s("root"))?;
+    assert!(host(a,&left,b,&y,sync(&right)).is_err());
+    assert_eq!(projects::get(a,left.s("root"))?,before);
+    assert!(before["config"]["secretDeclarations"]["X"].is_null());
+    let right=edit(b,&right,"unbind","X")?;
+    let cleaned=host(b,&right,a,&x,retry.clone())?;
+    assert!(cleaned["config"]["secretDeclarations"]["X"].is_null());
+    assert!(cleaned["config"]["secretDeclarations"]["Y"].is_object());
+    let received=host(a,&left,b,&y,sync(&cleaned))?;
+    assert!(received["config"]["secretDeclarations"]["Y"].is_object());
+    let next=edit(b,&cleaned,"declare","X")?;
+    assert_ne!(next["declarationIds"]["X"],removal["id"]);
+    assert!(host(b,&next,a,&x,retry).is_err());
+    assert_eq!(projects::get(b,next.s("root"))?["declarationIds"]["X"],next["declarationIds"]["X"]);
+    Ok(())
+}
+
+#[test]
+fn project_host_three_way_deletion_and_new_generation() -> Result<()> {
+    let one = Lab::new()?;
+    let two = Lab::new()?;
+    let three = Lab::new()?;
+    let (a,b,c)=(&one.db,&two.db,&three.db);
+    let project=|db:&Store| projects::get(db,db.root.join("team").to_str().unwrap());
+    for db in [a,b,c] {
+        let dir = db.root.join("team");
+        fs::create_dir(&dir)?;
+        db.call("project.register",&json!({"root":dir}))?;
+    }
+    let shared=project(a)?["id"].clone();
+    let write=|db:&Store,other:&Store,mut change:V| -> Result<V> {
+        let row=project(db)?;
+        change["expectedRoot"]=json!(db.root);
+        change["expectedEnvironment"]=json!(servers::identity(db)?);
+        change["root"]=row["root"].clone();
+        change["expectedProject"]=row["id"].clone();
+        change["revision"]=row["revision"].clone();
+        change["sharedProjectId"]=shared.clone();
+        change["peerEnvironment"]=json!(servers::identity(other)?);
+        change["peerProject"]=project(other)?["id"].clone();
+        db.call("project.host",&change)
+    };
+    let edit=|db:&Store,action:&str,name:&str| -> Result<V> {
+        let row=project(db)?;
+        Ok(db.call("project.environment",&json!({"action":action,"root":row["root"],
+            "revision":row["revision"],"expectedProject":row["id"],"name":name,"hostEnv":"ONLY_HERE"}))?["project"].clone())
+    };
+    let sync=|row:&V|json!({"action":"sync","config":{"secretDeclarations":row["config"]["secretDeclarations"]},
+        "declarationIds":row["declarationIds"]});
+    let connections=[(a,b),(b,a),(a,c),(c,a),(b,c),(c,b)];
+    for (dst,src) in connections {write(dst,src,json!({"action":"link"}))?;}
+    let original=edit(a,"declare","X")?;
+    let generation=&original["declarationIds"]["X"];
+    for db in [b,c] {write(db,a,sync(&original))?;}
+    let deleted=edit(a,"remove","X")?;
+    let removal=&deleted["removedDeclarations"]["X"];
+    let retry=json!({"action":"sync","config":{"secretDeclarations":{}},
+        "removedDeclarations":{"X":{"id":removal["id"],"previous":removal["previous"]}}});
+    write(b,a,retry.clone())?;
+    let saved=project(b)?;
+    b.call("project.save",&json!({"root":saved["root"],"revision":saved["revision"],
+        "expectedProject":saved["id"],"name":"renamed","members":saved["members"]}))?;
+    let reopened=Store::open(&b.root)?;
+    let recipient=project(&reopened)?;
+    assert_eq!(recipient["retiredDeclarationIds"]["X"],json!([generation]));
+    assert!(recipient["removedDeclarations"]["X"].is_null());
+    let stale=edit(c,"declare","Y")?;
+    for db in [a,&reopened] {
+        let before=project(db)?;
+        assert!(write(db,c,sync(&stale)).is_err());
+        assert_eq!(project(db)?,before);
+        assert!(before["config"]["secretDeclarations"]["X"].is_null());
+    }
+    write(c,a,retry.clone())?;
+    assert!(project(c)?["config"]["secretDeclarations"]["Y"].is_object());
+    for (dst,src) in connections {write(dst,src,json!({"action":"unlink"}))?;}
+    for db in [a,b,c] {
+        let row=project(db)?;
+        assert!(row["projectPeers"].is_null() && row["removedDeclarations"]["X"].is_null());
+    }
+    let new=edit(c,"declare","X")?;
+    let next=&new["declarationIds"]["X"];
+    assert_ne!(next,generation);
+    for (dst,src) in connections {write(dst,src,json!({"action":"link"}))?;}
+    for db in [a,b] {
+        assert!(write(db,c,sync(&original)).is_err());
+        let accepted=write(db,c,sync(&new))?;
+        assert_eq!(accepted["declarationIds"]["X"],*next);
+        assert_eq!(accepted["retiredDeclarationIds"]["X"],json!([generation]));
+    }
+    assert!(write(b,a,retry.clone()).is_err());
+    edit(b,"bind","X")?;
+    assert!(write(b,a,retry).is_err());
+    assert_eq!(project(b)?["config"]["bindings"]["X"],"ONLY_HERE");
+    let again=edit(b,"remove","X")?;
+    assert_eq!(again["retiredDeclarationIds"]["X"],json!([generation,next]));
+    assert!(write(b,c,sync(&original)).is_err());
+    assert!(write(b,c,sync(&new)).is_err());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn project_host_secondary_kind_keeps_skill_and_other_git_settings() -> Result<()> {
+    let lab=Lab::new()?;
+    let db=&lab.db;
+    let root=db.root.join("first");
+    let second=db.root.join("second");
+    let third=db.root.join("third");
+    fs::create_dir(&second)?;
+    let git_member=|path:&Path,remote:&str| -> Result<V> {
+        fs::create_dir(path)?;
+        project_fixture_git(path)?;
+        workers::git(path,&["remote","add",remote,path.to_str().unwrap()])?;
+        let branch=workers::git(path,&["symbolic-ref","HEAD"])?;
+        Ok(json!({"path":path,"defaultRemote":remote,"baseBranch":branch}))
+    };
+    let first=git_member(&root,"source")?;
+    let last=git_member(&third,"origin")?;
+    let row=db.call("project.save",&json!({"root":root,"revision":0,
+        "members":[first,{"path":second},last]}))?;
+    let member=&row["members"][1]["id"];
+    let bot=lab.a.s("bot");
+    db.call("bot.controls",&json!({"bot":bot,"revision":db.bot(bot)?["revision"],"updates":{"skillProjects":[member]}}))?;
+    let mut change=json!({"action":"memberKind","kind":"git","memberId":member,"memberPath":second,
+        "root":root,"expectedProject":row["id"],"revision":1,
+        "expectedRoot":db.root,"expectedEnvironment":servers::identity(db)?});
+    let before=projects::get(db,row.s("root"))?;
+    fs::create_dir(second.join(".git"))?;
+    assert!(db.call("project.host",&change).is_err());
+    fs::remove_dir(second.join(".git"))?;
+    project_fixture_git(&second)?;
+    for (key,value) in [("memberId",row["members"][0]["id"].clone()),
+        ("memberPath",json!(third)),("kind",json!("folder"))] {
+        let mut invalid=change.clone();
+        invalid[key]=value;
+        assert!(db.call("project.host",&invalid).is_err());
+    }
+    assert_eq!(projects::get(db,row.s("root"))?,before);
+    let upgraded=db.call("project.host",&change)?;
+    assert!(upgraded["members"][1].yes("git"));
+    assert_eq!(upgraded["members"][1]["id"],*member);
+    assert!(db.call("project.host",&change).is_err());
+    change["revision"]=upgraded["revision"].clone();
+    assert!(db.call("project.host",&change).is_err());
+    db.call("project.save",&json!({"root":root,"revision":upgraded["revision"],"expectedProject":row["id"],
+        "name":"renamed","members":upgraded["members"]}))?;
+    let reopened=Store::open(&db.root)?;
+    let stored=projects::get(&reopened,row.s("root"))?;
+    assert_eq!(stored["name"],"renamed");
+    for index in [0,2] {assert_eq!(stored["members"][index],row["members"][index]);}
+    let scan=files::projects(&reopened,&json!({"bot":bot,"projectsOnly":true}))?;
+    assert_eq!(scan["projects"][0]["repoId"],*member);
+    assert_eq!(scan["projects"][0]["folder"],json!(second));
+    Ok(())
+}

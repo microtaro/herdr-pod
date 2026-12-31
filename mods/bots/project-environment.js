@@ -1,7 +1,8 @@
 import { InputState, TextareaState } from "gpui-base";
 import { pickFiles, readTextFile, window as appWindow } from "herdr";
 import { profileOrigin, sameEditor } from "./profile.js";
-import { canDeleteVariable, variableBlur, mergeProjectDraft, finishVariable, dotenv, undoEnvironment, variableName } from "./project-values.js";
+import { projectWarningKey, setProjectWarning, projectInfo } from "./project-values.js";
+import { canDeleteVariable, variableBlur, mergeProjectDraft, finishVariable, dotenv, undoEnvironment, variableName, mirrorProject, sharedHosts } from "./project-values.js";
 import { button, card, clip, field, fill, form, row, small, theme, title } from "./ui.js";
 
 function current(v,d,e) {
@@ -15,6 +16,9 @@ function update(v,d,e,cx,params,done) {
   const origin=profileOrigin(v);
   if (!origin) { e.error="実行先を確認してください。"; return; }
   const ticket=e.pending={};
+  const sharing=params.action==="declare" || params.action==="remove";
+  if (sharing) d.syncSuccess=false;
+  const key=sharing && projectWarningKey(v,d);
   e.error="";
   cx.spawn(async (c)=>{
     try {
@@ -22,13 +26,30 @@ function update(v,d,e,cx,params,done) {
       if (!current(v,d,e)) return;
       const index=v.data.projects.findIndex((p)=>p.root===d.root);
       const old=v.data.projects[index];
-      if (index<0 || result.project.root!==d.root || result.project.revision<old.revision ||
+      if (index<0 || result.project.root!==d.root || result.project.id!==d.id ||
           result.project.id!==old.id) throw Error("設定が変更されました。読み直してください。");
+      if (result.project.revision<old.revision) {
+        if (!sharing) throw Error("設定が変更されました。読み直してください。");
+        const peers=sharedHosts(v,result.project);
+        e.warning=peers.length ? "この実行先に保存後、設定が更新されました。宣言の未送信先　"+
+          peers.map(h=>h.name).join("、")+"。最新の設定で再送してください。" : "";
+        setProjectWarning(v,key,"sync",e.warning);
+        e.pending=false;
+        done?.(c);
+        return;
+      }
       mergeProjectDraft(d,result.project);
       v.data.projects[index]={...result.project,tasks:old.tasks,taskCount:old.taskCount};
       e.vars=result.envVars || {};
       e.secrets=result.secrets;
       e.ready=result.ready;
+      if (sharing) {
+        const failed=await mirrorProject(v,result.project,c);
+        const warning=failed.length ? "この実行先に保存しました。宣言を共有できなかった実行先　"+failed.join("、") : "";
+        setProjectWarning(v,key,"sync",warning);
+        if (!current(v,d,e)) return;
+        e.warning=warning;
+      }
       e.pending=false;
       done?.(c);
     } catch (error) {
@@ -73,6 +94,12 @@ function begin(v,d,e,kind,key="") {
         if (input && !input.trim()) throw Error("実行先の環境変数名を確認してください。");
         if (entry.key) return bind(c);
         update(v,d,e,c,{action:"declare",name},(next)=>{
+          const latest=projectInfo(v,d.root);
+          if (entry.value.value()!==input || entry.name.value().trim().toUpperCase()!==name ||
+              input && (latest.id!==d.id || latest.revision!==d.revision)) {
+            e.error="宣言を保存しました。参照は未設定です。入力を確認してからキャンセルし、最新の設定で関連付けてください。";
+            return;
+          }
           if (!input) return close();
           entry.key=name;
           entry.kind="bind";
@@ -178,6 +205,8 @@ export function environment(v,body,d) {
     }
     if (e.undo && !e.entry && !e.pending) box.child(button("env-undo","元に戻す",(cx)=>update(v,d,e,cx,e.undo,()=>{e.undo=null;})));
     box.child(title("シークレット")).child(small("登録先　"+v.host.name+"　·　"+(e.ready?"準備完了":"未設定の必須項目があります")));
+    const peers=sharedHosts(v,d.baseline);
+    if (peers.length) box.child(small("宣言の追加・削除だけを共有します。共有先　"+peers.map(h=>h.name).join("、")));
     e.secrets.forEach((s,i)=>{
       const item=card().child(small(s.name+"　"+(s.hostEnv||"未設定")+"　"+s.status));
       const actions=row().flex_wrap().child(button("env-bind-"+i,"関連付け",(c)=>choose(c,"bind",s.name)));

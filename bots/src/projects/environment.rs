@@ -67,7 +67,7 @@ fn valid_key(key: &str) -> bool {
         .any(|prefix| upper.starts_with(prefix))
         && !provider::API_KEYS.contains(&upper.as_str())
 }
-fn key(v: &V) -> Result<&str> {
+pub(super) fn key(v: &V) -> Result<&str> {
     let name = v.as_str().context("環境変数名を入力してください")?.trim();
     ensure!(
         valid_key(name) && name == name.to_ascii_uppercase(),
@@ -241,6 +241,7 @@ fn view(project: &V) -> V {
 }
 
 pub fn operate(db: &Store, p: &V) -> Result<V> {
+    offers::owner(p)?;
     let root = p.field("root", 4096)?;
     let mut project = get(db, root)?;
     ensure!(
@@ -318,6 +319,10 @@ pub fn operate(db: &Store, p: &V) -> Result<V> {
             );
             config["secretDeclarations"][name] =
                 json!({"required":p["required"]!=false,"stage":stage});
+            project["declarationIds"][name] = json!(uid());
+            if let Some(removed) = project["removedDeclarations"].as_object_mut() {
+                removed.remove(name);
+            }
         }
         "bind" | "unbind" | "remove" => {
             let name = key(&p["name"])?;
@@ -337,10 +342,19 @@ pub fn operate(db: &Store, p: &V) -> Result<V> {
                     bindings.remove(name);
                 }
                 if action == "remove" {
-                    config["secretDeclarations"]
+                    let previous = config["secretDeclarations"]
                         .as_object_mut()
                         .unwrap()
-                        .remove(name);
+                        .remove(name).unwrap();
+                    let generation = project["declarationIds"].as_object_mut().and_then(|ids|ids.remove(name));
+                    host::retire(&mut project, name, generation.as_ref().unwrap_or(&V::Null))?;
+                    if project["projectPeers"].is_object() {
+                        // Persist the exact declaration and audience with the owner's deletion.
+                        // Even a response lost before the desktop starts sending can be retried.
+                        project["removedDeclarations"][name] = json!({
+                            "previous": previous, "id": generation, "targets":project["projectPeers"]
+                        });
+                    }
                     // A later declaration of the same name cannot inherit a deleted grant.
                     for bot in db.rows("SELECT id,preferences FROM bots WHERE project=?", [root])? {
                         let mut prefs: V = serde_json::from_str(bot.s("preferences"))?;

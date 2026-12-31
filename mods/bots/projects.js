@@ -1,6 +1,7 @@
 import { profileOrigin, sameEditor, skillSelection, skillRows, skillOpener, skillSourcesForHost, scanSkills } from "./profile.js";
 import { environment } from "./project-environment.js";
 import { projectFieldChange, taskSelection, matchesTaskSelection, selectedMembers, toggleRepository, currentProject as current, flushFields, leaveProject, projectInfo } from "./project-values.js";
+import { projectHosts, writeProjectHost, sharedHosts, mirrorProject, mergeProjectDraft, projectWarningKey, setProjectWarning } from "./project-values.js";
 import { InputState } from "gpui-base";
 import { spaces, pickFolder, exec } from "herdr";
 import { hostPath } from "./host.js";
@@ -142,7 +143,7 @@ export function prepareProject(v, root=v.inputs.project.value()) {
   const d=v.projectDraft={
     root:p.root, id:p.id, revision:p.revision, editor:v.editorOrigin, mode:v.mode,
     name:input("プロジェクト名",p.name), instructions:input("例　AGENTS.md",p.instructionsPath || ""),
-    icon:input("文字または絵文字",p.icon||""),color:p.badgeColor,
+    icon:input("文字または絵文字",p.icon||""),color:p.badgeColor ?? null,
     path:input("実行先の絶対パス"), branch:input("ブランチ名"),
     baseline:p, fields:[], pending:new Set(), conflicts:[],
     task:prev?.root===root && prev.id===p.id && prev.editor===v.editorOrigin ? prev.task : null,
@@ -172,9 +173,30 @@ export function prepareProject(v, root=v.inputs.project.value()) {
 
 function draft(v,p,body) {
   const d=v.projectDraft;
+  if (d?.hostSetup?.pending && current(v,d)) {
+    body.child(small("処理中…"));
+    return null;
+  }
+  const key=projectWarningKey(v,p), warnings=v.projectWarnings?.get(key);
+  if (warnings) {
+    for (const message of warnings.values()) body.child(small(message,theme().blocked));
+    body.child(button("project-warning-dismiss","案内を閉じる",()=>{
+      if (v.projectWarnings.get(key)===warnings) v.projectWarnings.delete(key);
+    }));
+  }
   if (d?.root===p.root && d.id===p.id && d.editor===v.editorOrigin &&
-      (d.revision===p.revision || d.environment?.undo || d.environment?.entry || d.saving)) return d;
-  body.child(button("reload-project","設定が変更されました。読み直す",()=>prepareProject(v,p.root)));
+      (d.revision===p.revision || d.environment?.undo || d.environment?.entry || d.environment?.pending || d.saving)) return d;
+  body.child(button("reload-project","設定が変更されました。読み直す",()=>{
+    const latest=projectInfo(v,p.root);
+    if (d && current(v,d) && latest.id && latest.id===d.id && latest.revision>d.revision &&
+        (d.environment || d.hostSetup) && !d.conflicts.length) {
+      if (d.environment?.pending || d.environment?.entry || d.hostSetup?.pending || d.saving) return;
+      mergeProjectDraft(d,latest);
+      d.environment=d.hostSetup=null;
+      return;
+    }
+    prepareProject(v,p.root);
+  }));
   return null;
 }
 
@@ -240,6 +262,7 @@ export function repositories(v,body,page,root=v.inputs.project.value()) {
   if (!d) return;
   // While Undo is available a newer snapshot can contain different rows.
   const p=d.revision===latest.revision ? latest : d.baseline;
+  if (d.hostSetup) return hostSettings(v,body,d,p);
   if (d.conflicts.length) {
     body.child(small("別の画面で同じ項目が変更されました。入力を確認してください。",theme().blocked));
     for (const [i,conflict] of d.conflicts.entries()) {
@@ -304,6 +327,7 @@ export function repositories(v,body,page,root=v.inputs.project.value()) {
       .child(button("member-by-path","追加",(cx)=>append(cx,[d.path.value().trim()]))));
     body.child(menu);
   }
+  if (d.syncSuccess) body.child(small("宣言を共有しました。"));
   if (d.note) body.child(small(d.note));
   if (d.saving) body.child(small("保存中…"));
   else if (d.pending.size) body.child(row()
@@ -337,6 +361,24 @@ export function repositories(v,body,page,root=v.inputs.project.value()) {
   if (page) actions.child(button("open-task","ワークツリーを作成する",(c)=>{if (!leaveProject(v,c,()=>page(v,"task"))) page(v,"task");}));
   body.child(actions);
   if (p.revision) {
+    if (v.mode==="projects" && !d.conflicts.length) {
+      body.child(button("project-host","ホストと作業場所　›",(cx)=>{
+        if (!current(v,d) || d.saving || d.pending.size || d.environment?.entry || d.environment?.pending ||
+            d.mcp?.pending || v.busy || d.revision!==p.revision || projectInfo(v,d.root).revision!==p.revision) return;
+        if (d.instructions.value().trim()!==(p.instructionsPath||"") || d.icon.value().trim()!==(p.icon||"") ||
+            (d.color ?? null)!==(p.badgeColor ?? null) || d.fields.some(f=>projectFieldChange(p,f))) {
+          d.note="先に変更した設定を保存してください。";
+          return;
+        }
+        const state=d.hostSetup={path:input("実行先の絶対パス",p.root),
+          base:input("空欄で既定の場所",p.worktreeBasePath||""),kind:p.members[0].git ? "git":"folder",pending:true};
+        cx.spawn(async c=>{
+          try { state.hosts=await projectHosts(v); }
+          catch(error) { state.error=String(error); }
+          finally { state.pending=false; c.notify(); }
+        });
+      }));
+    }
     if (!d.conflicts.length) environment(v,body,d);
     projectServers(v,body,d);
     body.child(button("project-hidden",p.hiddenAt ? (d.undoHide===p.hiddenAt ? "元に戻す" : "候補に表示") : "候補から隠す",
@@ -393,6 +435,7 @@ export function taskForm(v, body) {
       .child(col(4).flex_1().child(small("実行先")).child(clip(v.host.name))),
   );
   body.child(form("名前", d.branch));
+  if (p.worktreeBasePath) body.child(clip("作業場所の基点　"+p.worktreeBasePath).tooltip(p.worktreeBasePath));
   const git=p.members.filter((m)=>m.git);
   const count=p.members.filter((m,n)=>m.git && rows[n].selected).length;
   const overrides=p.members.filter((m,n)=>m.git && rows[n].selected && rows[n].base.value().trim()!==(m.baseBranch||"")).length;
@@ -608,4 +651,145 @@ export function skillSources(v, panel, profile) {
   if (!count) box.child(small(!scan.projects ? "読み込み中…" : !scan.projects.length ?
     "候補がありません。" : "検索に一致するプロジェクトはありません。"));
   panel.child(box);
+}
+
+function hostSettings(v,body,d,p) {
+  const state=d.hostSetup;
+  const active=()=>current(v,d) && d.hostSetup===state && d.revision===p.revision &&
+    d.id===p.id && !v.busy && !d.saving;
+  body.child(row().child(button("host-back","‹ 戻る",()=>{
+    if (active() && !state.pending) d.hostSetup=null;
+  })).child(title("ホストと作業場所")).child(clip(v.host.name)));
+  if (state.error) body.child(small(state.error,theme().blocked));
+  if (state.pending) return body.child(small("処理中…"));
+  if (!state.hosts) return;
+  const {source,others}=state.hosts;
+  const propose=(label,change,peer)=>()=>{
+    if (change.action!=="setup" && (state.path.value().trim()!==p.root ||
+        state.base.value().trim()!==(p.worktreeBasePath||"") || state.kind!==(p.members[0].git ? "git":"folder"))) {
+      state.error="先にホスト設定を保存してください。";
+      return;
+    }
+    if (active() && !state.pending) state.confirm={label,change,peer};
+  };
+  if (state.confirm) {
+    const confirm=state.confirm, {label,change,peer}=confirm;
+    body.child(small(label)).child(row()
+      .child(button("host-cancel","戻る",()=>{if(!state.pending)state.confirm=null;}))
+      .child(button("host-confirm","確定",(cx)=>{
+        const fresh=projectInfo(v,p.root);
+        if (!active() || state.pending || state.confirm!==confirm || fresh.id!==p.id ||
+            fresh.revision!==p.revision || !source.current()) return;
+        state.pending=true;
+        state.error="";
+        const key=projectWarningKey(v,p), pairing="link-"+change.peerEnvironment;
+        cx.spawn(async c=>{
+          try {
+            const otherChange={action:change.action,sharedProjectId:change.sharedProjectId,
+              peerEnvironment:source.env,peerProject:p.id};
+            if (change.action==="link") {
+              await writeProjectHost(peer.host,peer.project,otherChange);
+              setProjectWarning(v,key,pairing,peer.host.name+" にだけ登録しました。両方の設定を確認してください。");
+              peer.host.panel.reload(c);
+            }
+            if (!active()) return;
+            const saved=change.action==="sync" ? p : await writeProjectHost(source,p,change);
+            if (change.action==="link") setProjectWarning(v,key,pairing,"");
+            let note="ホスト設定を保存しました。", syncSuccess=false;
+            if (change.action==="unlink") {
+              note="この実行先で共有を解除しました。";
+              try {
+                if (!peer?.project) throw Error();
+                await writeProjectHost(peer.host,peer.project,otherChange);
+                peer.host.panel.reload(c);
+              } catch { note+=" 相手側の登録を確認してください。"; }
+            } else if (change.action==="link" || change.action==="sync") {
+              const failed=await mirrorProject(v,saved,c);
+              // Replace the previous attempt, including an automatic sync.
+              setProjectWarning(v,key,"sync",failed.length ? "宣言を共有できなかった実行先　"+failed.join("、") : "");
+              syncSuccess=!failed.length;
+              note="";
+            }
+            if (!active() || !source.current()) return;
+            // A change notification may have already moved this registration,
+            // or a new project may have taken the old root in the meantime.
+            const target=v.data.projects.find(x=>x.root===saved.root);
+            const before=v.data.projects.find(x=>x.root===p.root);
+            if (target?.id===saved.id && target.revision>=saved.revision) {
+              if (target.revision>saved.revision) note+=(note?"　":"")+"別の画面で更新された最新の設定を表示しています。";
+            } else if (before?.id===p.id && before.revision===p.revision &&
+                (!target || target===before)) {
+              v.data.projects=v.data.projects.map(x=>x===before ? saved : x);
+            } else throw Error("設定を読み直してください。");
+            v.projectAdmission.root=saved.root;
+            v.projectDraft=null;
+            prepareProject(v,saved.root);
+            v.projectDraft.syncSuccess=syncSuccess;
+            v.projectDraft.note=note;
+            v.reload(c);
+          } catch(error) {
+            state.error=String(error);
+            state.confirm=null;
+          } finally { state.pending=false; if (!v.closed) c.notify(); }
+        });
+      },"primary")));
+    return;
+  }
+  const kinds=row();
+  for (const [value,label] of [["git","Git"],["folder","フォルダー"]])
+    kinds.child(button("host-"+value,label,()=>{state.kind=value;},state.kind===value ? "selected":"quiet"));
+  body.child(kinds).child(form("初期リポジトリまたはフォルダー",state.path))
+    .child(form("新しい作業場所の基点（既存のフォルダー）",state.base))
+    .child(button("host-save","ホスト設定を保存…",()=>{
+      const path=state.path.value().trim(),worktreeBasePath=state.base.value().trim();
+      const label=v.host.name+" の "+(state.kind==="git"?"Git":"フォルダー")+"　"+path+
+        "　基点　"+(worktreeBasePath||"既定")+"。ファイルは移動しません。"+
+        (path!==p.root || p.members[0].git!==(state.kind==="git") ? "初期リポジトリのリモートとブランチの指定を解除します。":"");
+      propose(label,{action:"setup",kind:state.kind,path,worktreeBasePath})();
+    },"primary"));
+  if (p.members.length>1) body.child(title("他のメンバーの種類"));
+  p.members.slice(1).forEach((member,index)=>{
+    const kind=member.git ? "folder":"git", label=member.git ? "フォルダー":"Git";
+    const change={action:"memberKind",memberId:member.id,memberPath:member.path,kind};
+    const prompt=v.host.name+" の "+member.name+"（"+member.path+"）を "+label+" として登録し直します。"+
+      "このメンバーのリモートとブランチの指定を解除します。ファイルは変更しません。";
+    body.child(row().child(clip(member.name+"　"+(member.git ? "Git":"フォルダー")).tooltip(member.path))
+      .child(fill()).child(button("host-member-"+(index+1),label+" に変更…",propose(prompt,change))));
+  });
+  body.child(title("別の実行先と宣言を共有"))
+    .child(small("同じプロジェクトを選んでください。値・参照先・許可は各実行先で設定します。"));
+  const peers=sharedHosts(v,p);
+  if (peers.length) {
+    body.child(clip("共通 ID　"+p.sharedProjectId).tooltip(p.sharedProjectId));
+    peers.forEach(({env,id,name},i)=>{
+      const host=others.find(h=>h.env===env),project=host?.projects?.find(x=>x.id===id);
+      const paired=project?.sharedProjectId===p.sharedProjectId && project?.projectPeers?.[source.env]===p.id;
+      body.child(row().child(clip(name+"　"+(project?.name||id)+(paired?"":"　未接続"))).child(fill())
+        .child(button("host-unlink-"+i,"解除…",propose(name+" との宣言の共有を解除します。",
+          {action:"unlink",sharedProjectId:p.sharedProjectId,peerEnvironment:env,peerProject:id},
+          paired ? {host,project} : null))));
+    });
+    const removals=Object.entries(p.removedDeclarations || {}).flatMap(([key,r])=>{
+      const targets=peers.filter(h=>r.targets?.[h.env]===h.id).map(h=>h.name);
+      return targets.length ? [key+" → "+targets.join("、")] : [];
+    });
+    const retry=removals.length ? "　削除済みの宣言も照合します。"+removals.join("、") : "";
+    body.child(button("host-sync","宣言を再送…",propose("現在の宣言を送ります。送信先　"+peers.map(h=>h.name).join("、")+retry,{action:"sync"})));
+  }
+  let n=0;
+  for (const host of others) {
+    if (p.projectPeers?.[host.env]) continue;
+    for (const project of host.projects || []) {
+      if (project.sharedProjectId && p.sharedProjectId && project.sharedProjectId!==p.sharedProjectId ||
+          project.projectPeers?.[source.env] && project.projectPeers[source.env]!==p.id) continue;
+      const sharedProjectId=p.sharedProjectId || project.sharedProjectId || p.id;
+      const target=host.name+"　"+project.name;
+      const names=[...peers.map(h=>h.name),host.name].join("、");
+      body.child(button("host-link-"+n++,clip(target),propose(
+        v.host.name+" の "+p.name+" と "+target+"（"+project.root+"）を結び付けます。共通 ID　"+
+        sharedProjectId+"。宣言名・必須の有無・利用段階を共有します。送信先　"+names,
+        {action:"link",sharedProjectId,peerEnvironment:host.env,peerProject:project.id},{host,project})).tooltip(project.root));
+    }
+  }
+  if (!n) body.child(small("登録済みの Windows・WSL に追加できるプロジェクトがありません。"));
 }
