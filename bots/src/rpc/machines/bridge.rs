@@ -149,6 +149,18 @@ fn local_wsl(row: &V, p: &V) -> bool {
         && (p["core"].is_null() || p["core"] == row["id"])
 }
 
+// A separate wsl.exe login may have lost the hc session's HOME or
+// HERDR_BOTS_HOME. Even a rejected machine-link opens and upgrades a store.
+// Do not execute it unless this login already points at the same store.
+const LINK_SCRIPT: &str = r#"
+root=${HERDR_BOTS_HOME-"$HOME/.herdr-bots"}
+[ "$root" = "$1" ] && [ -f "$root/bots.sqlite" ] && [ ! -L "$root/bots.sqlite" ] || exit 1
+[ "$(cd -P "$root" && pwd -P)" = "$1" ] || exit 1
+export HERDR_BOTS_HOME="$1" || exit 1
+shift
+exec "$@"
+"#;
+
 #[derive(Default)]
 struct Route {
     checked: Option<Instant>,
@@ -217,6 +229,10 @@ impl Route {
         }
         let expected: V = serde_json::from_slice(&out.stdout).ok()?;
         let id = expected.field("environment", 128).ok()?;
+        let root = expected.field("root", 4096).ok()?;
+        if !root.starts_with('/') {
+            return None;
+        }
         if let Some(dest) = p["request"]["destination"].as_str()
             && dest != id
         {
@@ -235,8 +251,9 @@ impl Route {
                 "10",
                 "/bin/sh",
                 "-lc",
-                r#"exec "$@""#,
+                LINK_SCRIPT,
                 "pod",
+                root,
                 p.s("cli"),
                 "machine-link",
             ])
@@ -308,6 +325,46 @@ pub(super) fn try_call(p: &V) -> Option<Result<V>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn link_checks_the_hc_store_before_running_the_cli() -> Result<()> {
+        let home = std::env::temp_dir().join(format!("pod link-{}", crate::uid()));
+        let default = home.join(".herdr-bots");
+        let custom = home.join("pod '$HOME'");
+        for path in [&default, &custom] {
+            std::fs::create_dir_all(path)?;
+            std::fs::write(path.join("bots.sqlite"), b"")?;
+        }
+        let check = |expected: &std::path::Path, override_home: Option<&std::path::Path>| -> Result<bool> {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.env_clear().env("HOME", &home);
+            if let Some(path) = override_home {
+                cmd.env("HERDR_BOTS_HOME", path);
+            }
+            let out = cmd.args(["-c", LINK_SCRIPT, "pod"]).arg(expected)
+                .args(["/bin/sh", "-c", r#"printf 'started:%s:%s' "$0" "$HERDR_BOTS_HOME""#, "machine-link"]).output()?;
+            if out.status.success() {
+                assert_eq!(out.stdout, format!("started:machine-link:{}", expected.display()).as_bytes());
+                return Ok(true);
+            }
+            assert_eq!(out.status.code(), Some(1));
+            assert!(out.stdout.is_empty());
+            Ok(false)
+        };
+        assert!(check(&default, None)?);
+        assert!(check(&custom, Some(&custom))?);
+        assert!(!check(&custom, None)?);
+        assert!(!check(&default, Some(&custom))?);
+        std::fs::remove_file(custom.join("bots.sqlite"))?;
+        assert!(!check(&custom, Some(&custom))?);
+        std::os::unix::fs::symlink(default.join("bots.sqlite"), custom.join("bots.sqlite"))?;
+        assert!(!check(&custom, Some(&custom))?);
+        let alias = home.join("alias");
+        std::os::unix::fs::symlink(&default, &alias)?;
+        assert!(!check(&alias, Some(&alias))?);
+        std::fs::remove_dir_all(home)?;
+        Ok(())
+    }
     #[test]
     fn only_connected_local_wsl_route_matches() {
         let p = json!({"machine":"ubuntu","core":"id"});
