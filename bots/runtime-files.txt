@@ -46,6 +46,7 @@ bots/src/group/questions.rs
 bots/src/group/record.rs
 bots/src/homes.rs
 bots/src/items.rs
+bots/src/items/advice.rs
 bots/src/items/answers.rs
 bots/src/items/assign.rs
 bots/src/items/cli.rs
@@ -211,6 +212,7 @@ bots/src/turns.rs
 bots/src/wakeup.rs
 bots/src/wakeup_windows.rs
 bots/src/work.rs
+bots/src/work_intro.rs
 bots/src/worker_cli.rs
 bots/src/workers.rs
 bots/src/workers/rest.rs
