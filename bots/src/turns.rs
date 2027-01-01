@@ -623,6 +623,11 @@ impl Turn<'_> {
         }
         ctx["宛先"] = json!(rooms::destinations(db, c)?.iter().map(|d| json!({"id":d["id"],"title":d["title"],"bot":d["bot"],"name":d["name"],"kind":d["kind"]})).collect::<Vec<_>>());
         let room_history = if c["room"].is_string() {
+            let names = group::context::names(db, c.s("room"))?;
+            ctx["会話"] = names["source_name"].clone();
+            if names["source_name"] != names["group_name"] {
+                ctx["グループ名"] = names["group_name"].clone();
+            }
             if let Some(instruction)=group::inbox::instruction(db,c,m)? {
                 ctx["グループの元の依頼"]=instruction;
             }

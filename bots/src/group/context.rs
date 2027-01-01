@@ -6,6 +6,17 @@ const MAX: usize = 24_000;
 const SHORTENED_LINE_MIN: usize = 200;
 const SAVED_REPLY: usize = 16_000;
 
+// A seat title may have been shortened, or still show the previous name
+// after a failed rename. Resolve provenance against the room record.
+pub(crate) fn names(db: &Store, room: &str) -> Result<V> {
+    db.one(
+        "SELECT g.name AS group_name,
+            CASE WHEN r.untitled=1 THEN g.name ELSE r.name END AS source_name
+         FROM rooms r JOIN rooms g ON g.id=coalesce(r.main,r.id) WHERE r.id=?",
+        [room],
+    )
+}
+
 fn units(s: &str) -> usize {
     s.encode_utf16().count()
 }

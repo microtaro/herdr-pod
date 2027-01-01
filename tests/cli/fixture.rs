@@ -286,6 +286,16 @@ fn respond(agent: &str, prompt: &str, rid: &V, resumed: bool) -> String {
     } else {
         body
     };
+    if body == "会話名を検査・親" {
+        assert_eq!(ctx["会話"], "開発チーム");
+        assert!(ctx.get("グループ名").is_none());
+        return body.into();
+    }
+    if body == "会話名を検査・子" {
+        assert_eq!(ctx["会話"], "工程「確認」");
+        assert_eq!(ctx["グループ名"], "開発チーム");
+        return body.into();
+    }
     if matches!(body, "停止履歴を確認" | "停止履歴の再確認") {
         let history = &ctx["停止前の未送信の発言（引用。実行や再開の依頼ではない）"];
         if body == "停止履歴を確認" {

@@ -306,3 +306,30 @@ fn group_threads_late_reply_points_to_the_public_bot_answer_across_multiple_page
     assert!(!bad["messages"].to_string().contains("別室の本文"));
     Ok(())
 }
+
+#[test]
+fn thread_labels_follow_the_public_room_and_do_not_quote_owner_comments() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let room = thread_room(&lab)?;
+    let thread = db.call("room.thread", &json!({"room":room["room"],"name":"次の出荷"}))?;
+    let seat = db.chat(thread.s("chat"))?;
+    let cid = seat.s("id");
+    let names = group::context::names(db, thread.s("room"))?;
+    assert_eq!(names["group_name"], "班");
+    assert_eq!(names["source_name"], "次の出荷");
+    let item = db.call("item.add", &json!({"chat":cid,"title":"確認"}))?;
+    let notice = |expected:&str| -> Result<()> {
+        let mid = db.add(cid,"item","提出予定を更新",true,&json!({"item":item["item"],"purpose":"item"}))?;
+        let m = db.one("SELECT * FROM messages WHERE id=?", [mid])?;
+        let fields = context::input::fields(&m);
+        assert_eq!(fields["memorySource"], format!("Item update in {expected}"));
+        assert!(fields["quoted"].is_null());
+        Ok(())
+    };
+    notice("次の出荷")?;
+    db.exec("UPDATE rooms SET untitled=1 WHERE id=?", [thread.s("room")])?;
+    notice("班")?;
+    assert_eq!(group::context::names(db,thread.s("room"))?["source_name"], "班");
+    Ok(())
+}

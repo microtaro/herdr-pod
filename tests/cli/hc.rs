@@ -57,6 +57,7 @@ cases!(hc:
     worker,
     group,
     group_close_after_notification_failure,
+    group_thread_context,
     room_mentions_and_recovery,
     group_steer,
     group_steer_refusals,
@@ -1068,6 +1069,16 @@ fn provider_compaction_dialects(t: &Lab) {
         let (_, after) = t.reply(&id, "再開 二回目");
         assert_eq!(before["session"], after["session"]);
         assert_eq!(before["address"], after["address"]);
+    }
+}
+
+fn group_thread_context(t: &Lab) {
+    let bot = t.call("bot.save", json!({"name":"記録係","agent":"codex"}));
+    let group = t.call("room.create", json!({"name":"開発チーム","members":[bot["bot"]]}));
+    let thread = t.call("room.thread", json!({"room":group["room"],"name":"工程「確認」"}));
+    for (room, body) in [(&group, "会話名を検査・親"), (&thread, "会話名を検査・子")] {
+        t.call("room.post", json!({"room":room["room"],"members":[bot["bot"]],"body":body}));
+        t.reply(&room["chat"], body);
     }
 }
 
