@@ -172,7 +172,7 @@ async function connectorView() {
     ["./folders.js","export const beginFolder=()=>{};"],
     ["./preferences.js","export const heights=[];"],
     ["./display.js","export const appearance=()=>({}),setAppearance=()=>{};"],
-    ["./remote-members.js","export const applyGroupInventory=()=>{};"],
+    ["./remote-members.js","export const applyGroupInventory=(data,items)=>Object.assign(data,items);"],
     ["./ui.js",widgets],
     ["gpui-base","export const InputState={};"],
     ["./editor-parts.js","export const page=()=>{};"],
@@ -541,37 +541,99 @@ test("MCP URL mismatch requires reopening, showing login failure, timeout and re
 });
 
 
-test("reconnecting cannot unlink twice during a delayed or failed inventory read",async()=>{
-  const {v,settings,cx,drain,responses}=await connectorView();
+async function accountView() {
+  const view=await connectorView();
+  const {v,responses}=view;
   v.ready=true;
-  v.data.accounts=[{userId:"8",login:"owner",defaultBotId:null}];
+  v.data.accounts=[{userId:"8",login:"owner",defaultBotId:"bot"}];
   v.data.links=[{mod:"github",userId:"8",botId:"bot",total:1,errors:0}];
   v.data.connectionRevisions={"8":"snapshot"};
   const fleet={panels:[v],section:"github",folded:new Set(["github-host-0"])};
   const requests=[];
   v.request=(c,op,p,cb)=>{requests.push([op,p]);cb({ok:true},c);};
-  const reconnect=settings(fleet).get("reconnect-0-0");
-  v.data.connectionRevisions["8"]="changed";
-  reconnect.click(cx);
-  const old=settings(fleet).get("confirm-unlink");
+  responses["bots.connectors.inventory"]=()=>({...v.data,connectionRevisions:{"8":"fresh"}});
+  return {...view,requests,fleet};
+}
+
+test("reconnect refreshes both views without unlinking, including after a failed check",async()=>{
+  const {v,calls,requests,cx,settings,drain,responses,fleet}=await accountView();
+  const inventory=responses["bots.connectors.inventory"];
   responses["bots.connectors.inventory"]=()=>{throw Error("failed inventory");};
-  old.click(cx);old.click(cx);
+  settings(fleet).get("reconnect-0-0").click(cx);
   assert(!settings(fleet).has("confirm-unlink"));
   await drain();
-  assert.match(v.error,/failed inventory/);
-  responses["bots.connectors.inventory"]=()=>v.data;
-  settings(fleet).get("reconnect-reload").click(cx);await drain();
-  assert.match(v.error,/再接続/);
-  old.click(cx);
-  assert.equal(requests.length,1);
-  assert.equal(requests[0][1].connectionRevision,"snapshot");
-  assert.equal(requests[0][1].expectedEnvironment,"host");
-  settings(fleet).get("reconnect-stop").click(cx);
-  assert.equal(fleet.unlink,null);
-  old.click(cx);
-  assert.equal(requests.length,1);
+  assert.match(fleet.reconnect.error,/failed inventory/);
+  assert.equal(v.data.connectionRevisions["8"],"snapshot");
+  responses["bots.connectors.inventory"]=inventory;
+  settings(fleet).get("reconnect-verify").click(cx);
+  await drain();
+  assert.equal(v.data.connectionRevisions["8"],"fresh");
+  assert.equal(v.data.accounts[0].defaultBotId,"bot");
+  assert.equal(fleet.reconnect.user.userId,"8");
+  assert.deepEqual(calls.map(([op])=>op),["bots.github.state","bots.connectors.inventory",
+    "bots.github.state","bots.connectors.inventory"]);
+  assert.equal(calls[0][1].expectedEnvironment,"host");
+  settings(fleet).get("reconnect-done").click(cx);
+  assert(!fleet.reconnect);
+  assert.deepEqual(requests,[]);
 });
 
+test("a different login may add a repository, no old route is deleted or transferred",async()=>{
+  const {v,calls,requests,cx,settings,drain,state,fleet}=await accountView();
+  state.current={userId:"9",login:"other"};
+  settings(fleet).get("reconnect-0-0").click(cx);
+  await drain();
+  assert(!settings(fleet).has("reconnect-done"));
+  const stale=settings(fleet).get("reconnect-bot-bot");
+  settings(fleet).get("reconnect-cancel").click(cx);
+  stale.click(cx);
+  assert.equal(v.mode,"home");
+  settings(fleet).get("reconnect-0-0").click(cx);
+  await drain();
+  settings(fleet).get("reconnect-bot-bot").click(cx);
+  state.current={userId:"10",login:"third"};
+  await drain();
+  assert.match(v.github.error,/アカウントが変わりました/);
+  assert(!v.github.state);
+  assert.equal(v.data.links[0].userId,"8");
+  assert(!calls.some(([op])=>op.includes("unlink") || op.endsWith(".link")));
+  assert.deepEqual(requests,[]);
+});
+
+test("a retry or host switch rejects stale sign-in and inventory results",async()=>{
+  const {v,calls,requests,cx,settings,drain,responses,fleet}=await accountView();
+  settings(fleet).get("reconnect-0-0").click(cx);
+  settings(fleet).get("reconnect-verify").click(cx);
+  responses["bots.github.state"]=()=>({value:{current:null}});
+  await drain();
+  assert.equal(calls.length,1);
+  assert(!settings(fleet).has("reconnect-bot-bot"));
+  responses["bots.github.state"]=()=>({value:{current:{userId:"8",login:"owner"}}});
+  responses["bots.connectors.inventory"]=()=>({...v.data,root:"/other"});
+  settings(fleet).get("reconnect-verify").click(cx);
+  await drain();
+  assert.match(fleet.reconnect.error,/実行先/);
+  assert.equal(v.data.root,"/pod");
+  settings(fleet).get("reconnect-verify").click(cx);
+  v.rpc={};
+  await drain();
+  assert(!settings(fleet).has("reconnect-bot-bot"));
+  assert.deepEqual(requests,[]);
+});
+
+test("only explicitly confirmed unlink sends the captured account revision once",async()=>{
+  const {v,requests,cx,settings,fleet}=await accountView();
+  settings(fleet).get("unlink-0-0").click(cx);
+  const old=settings(fleet).get("confirm-unlink");
+  v.data.connectionRevisions["8"]="changed";
+  old.click(cx);old.click(cx);
+  assert.equal(requests.length,1);
+  assert.equal(requests[0][0],"bots.links.unlink");
+  assert.equal(requests[0][1].userId,"8");
+  assert.equal(requests[0][1].connectionRevision,"snapshot");
+  assert.equal(requests[0][1].expectedEnvironment,"host");
+  assert.equal(fleet.unlink,null);
+});
 
 test("superseded or expired sign-in waits cannot complete or delete a newer ticket",async()=>{
   const {v,cx,gh,drain,responses,memory}=await connectorView();

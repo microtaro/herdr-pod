@@ -229,8 +229,8 @@ function accountGroup(fleet, rows, index) {
     const same=()=>origin && !p.closed && !p.offline && p.rpc===rpc &&
       JSON.stringify(origin)===JSON.stringify(profileOrigin(p));
     const revision=p.data.connectionRevisions?.[userId];
-    const confirm=(reconnect)=>{
-      if (same() && !p.busy) fleet.unlink={panel:p,account,reconnect,origin,rpc,revision,
+    const confirm=()=>{
+      if (same() && !p.busy && !fleet.reconnect) fleet.unlink={panel:p,account,origin,rpc,revision,
         bots:candidates.map((b)=>b.id),names:candidates.filter((b)=>!b.paused).map((b)=>b.name)};
     };
     if (i) box.child(line());
@@ -240,12 +240,16 @@ function accountGroup(fleet, rows, index) {
         button(
           "unlink-" + key,
           "接続を解除",
-          () => confirm(false),
+          confirm,
           "warn",
         ),
       );
     if (p.data.features?.github!==false && !p.busy && same())
-      top.child(button("reconnect-"+key,"再接続",()=>confirm(true)));
+      top.child(button("reconnect-"+key,"再接続",c=>{
+        if (!same() || p.busy || fleet.unlink) return;
+        fleet.reconnect={panel:p,account,origin,rpc};
+        checkGitHubLogin(fleet,c);
+      }));
     box.child(top);
     if (!candidates.length) {
       box.child(small("このアカウントに接続されたボットはありません。"));
@@ -288,64 +292,91 @@ function accountGroup(fleet, rows, index) {
   return block.child(box);
 }
 
+// Reconnecting only reads the identity on this execution host. Keep every
+// saved route until the owner explicitly chooses to remove an account.
+function sameLoginPage(fleet, a) {
+  const p=a.panel;
+  return fleet.reconnect===a && fleet.panels.includes(p) && !p.closed && !p.offline &&
+    p.rpc===a.rpc && p.data.features?.github!==false &&
+    JSON.stringify(profileOrigin(p))===JSON.stringify(a.origin);
+}
+
+function checkGitHubLogin(fleet,cx) {
+  const a=fleet.reconnect;
+  if (!a || !sameLoginPage(fleet,a)) return;
+  const ticket={};
+  a.reading=ticket;
+  a.error="";
+  a.user=null;
+  const active=()=>sameLoginPage(fleet,a) && a.reading===ticket;
+  cx.spawn(async c=>{
+    try {
+      if (!active()) return;
+      const state=await a.rpc.call("bots.github.state",{...a.origin,includeLocal:true});
+      if (!active()) return;
+      const current=state.value?.current;
+      if (!current?.userId || !current.login || state.ok===false)
+        throw Error("実行先で GitHub にサインインしてからもう一度確認してください。");
+      const inventory=await a.rpc.call("bots.connectors.inventory");
+      if (!active()) return;
+      if (inventory.environmentId!==a.origin.expectedEnvironment || inventory.root!==a.origin.expectedRoot ||
+          !Array.isArray(inventory.accounts) || inventory.features?.github===false)
+        throw Error("実行先の接続を確認し、設定を開き直してください。");
+      applyGroupInventory(a.panel.data,inventory);
+      a.user=current;
+      a.known=inventory.accounts.some(u=>u.userId===current.userId);
+    } catch(error) {
+      if (active()) a.error=String(error);
+    } finally {
+      if (a.reading===ticket) a.reading=null;
+      c.notify();
+    }
+  });
+}
+
+function reconnectGitHub(fleet,root,list,t) {
+  const a=fleet.reconnect, p=a.panel;
+  const active=sameLoginPage(fleet,a);
+  const leave=()=>{ if (fleet.reconnect===a) fleet.reconnect=null; };
+  list.child(title(p.host.name+" の GitHub を再接続"))
+    .child(small("@"+a.account.login+" のリポジトリと受信一覧は保持されます。"))
+    .child(small("アカウントを変える場合はこの実行先で gh auth switch または gh auth login を実行し、もう一度確認してください。"))
+    .child(row().child(button("reconnect-cancel","戻る",leave))
+      .when(active,el=>el.child(button("reconnect-verify",a.reading?"確認をやり直す":"接続を確認",c=>{
+        if (fleet.reconnect===a) checkGitHubLogin(fleet,c);
+      },"raised"))));
+  if (!active) list.child(small("実行先が変わりました。接続を確認し、設定を開き直してください。",t.blocked));
+  else if (a.reading) list.child(small("サインイン中のアカウントを確認中…"));
+  else if (a.error) list.child(small(a.error,t.blocked));
+  else if (a.user) {
+    const user=a.user;
+    list.child(small("@"+user.login+" で接続を確認しました。"));
+    if (a.known) list.child(button("reconnect-done","完了",leave,"primary"));
+    const bots=p.data.bots.filter(b=>!b.archived && !b.shareViewer);
+    list.child(small(!bots.length?"リポジトリを追加するには、先に Bot を作成してください。":
+      a.known?"リポジトリを追加する Bot":"新しいアカウントでリポジトリを追加する Bot を選んでください。"));
+    for (const bot of bots) list.child(button("reconnect-bot-"+bot.id,bot.name,c=>{
+      if (!sameLoginPage(fleet,a) || a.user!==user || p.busy ||
+          !p.data.bots.some(b=>b.id===bot.id && !b.archived && !b.shareViewer)) return;
+      fleet.active=p;
+      leave();
+      openGitHub(p,c,"connect",bot.id,{expectedUser:user.userId,back:()=>p.dismiss()});
+    }));
+  }
+  return root.child(list);
+}
+
 function confirmUnlink(fleet, root, list, t) {
   const attempt=fleet.unlink;
-  const { panel:p,account,origin,rpc,reconnect,names,bots }=attempt;
+  const { panel:p,account,origin,rpc,names,bots }=attempt;
   const same=()=>fleet.unlink===attempt && p.rpc===rpc && !p.closed && !p.offline &&
     JSON.stringify(profileOrigin(p))===JSON.stringify(origin);
-  const reread=(c)=>{
-    if (!same() || !attempt.deleted || attempt.reading || attempt.removed) return;
-    attempt.reading=true;
-    p.error="";
-    c.spawn(async(ctx)=>{
-      try {
-        const data=await rpc.call("bots.connectors.inventory");
-        if (!same()) return;
-        if (data.environmentId!==origin.expectedEnvironment || data.root!==origin.expectedRoot)
-          throw Error("接続先を開き直してください。");
-        if (data.accounts.some((a)=>a.userId===account.userId)) throw Error("このアカウントは再接続されています。");
-        attempt.removed=true;
-      } catch(e){if (same()) p.error=String(e);}
-      finally {attempt.reading=false;ctx.notify();}
-    });
-  };
-  if (attempt.deleted && !attempt.removed) {
-    list.child(small(attempt.reading?"解除後の状態を確認中…":p.error || "解除後の接続先を確認してください。"))
-      .child(button("reconnect-stop","取り消す",()=>{if(fleet.unlink===attempt)fleet.unlink=null;}));
-    if (!attempt.reading) list.child(button("reconnect-reload","もう一度確認",reread));
-    return root.child(list);
-  }
-  if (attempt.removed) {
-    list.child(title(p.host.name+" の GitHub を再接続"))
-      .child(small("以前の接続を解除しました。実行先で gh auth login または gh auth switch を実行してください。"))
-      .child(small("「ボットを選ぶ」でリポジトリを登録します。取り消しても以前の接続は戻りません。"))
-      .child(row().child(button("reconnect-cancel","取り消す",()=>{fleet.unlink=null;}))
-        .child(button("reconnect-verify","接続を確認",(c)=>{
-          if (!same() || p.busy) return;
-          p.request(c,"bots.github.state",{...origin,includeLocal:true},(r)=>{
-            if (same()) attempt.user=r.value?.current || null;
-          });
-        })));
-    if (attempt.user) {
-      list.child(small("ボットを選ぶ　@"+attempt.user.login));
-      for (const b of p.data.bots.filter((b)=>!b.archived && !b.shareViewer))
-        list.child(button("reconnect-bot-"+b.id,b.name,(c)=>{
-          if (!same() || p.busy) return;
-          fleet.active=p;
-          fleet.unlink=null;
-          openGitHub(p,c,"connect",b.id,{expectedUser:attempt.user.userId,back:()=>p.dismiss()});
-        }));
-    } else if (attempt.user===null) list.child(small("アカウントを確認できません。",t.blocked));
-    if (p.error) list.child(small(p.error,t.blocked));
-    return root.child(list);
-  }
   return root.child(
     list
       .child(title("GitHub　@" + account.login + " の接続を解除しますか？"))
       .child(small(p.host.name + " のこのアカウントの全リポジトリとの接続と受信一覧を削除します。"))
       .child(small("他の実行先、会話、GitHub 上の投稿と gh のログインは残ります。"))
       .when(!!names.length,(el)=>el.child(small("影響するボット　"+names.join("、"))))
-      .when(reconnect,(el)=>el.child(small("解除後に別のアカウントで接続します。途中で取り消しても以前の接続は戻りません。")))
       .child(
         row()
           .child(
@@ -363,14 +394,12 @@ function confirmUnlink(fleet, root, list, t) {
               "confirm-unlink",
               "接続を解除",
               (c) => {
-                if (!same() || p.busy || attempt.deleted) return;
+                if (!same() || p.busy) return;
                 if (!attempt.revision) {p.error="実行先の Pod を更新して接続を確認してください。";return;}
                 p.request(c,"bots.links.unlink",{source:"github",workspaceId:"github.com",
-                  userId:account.userId,expectedBots:bots,connectionRevision:attempt.revision,...origin},(r,next)=>{
+                  userId:account.userId,expectedBots:bots,connectionRevision:attempt.revision,...origin},r=>{
                   if (!same() || !r.ok) return;
-                  if (!reconnect) {fleet.unlink=null;return;}
-                  attempt.deleted=true;
-                  reread(next);
+                  fleet.unlink=null;
                 });
               },
               "warn",
@@ -698,7 +727,7 @@ export function modSettings(fleet) {
     key = fleet.section;
   const root = col(12).size_full().p(16).text_size(13).bg(t.surface).text_color(t.foreground);
   const head = row().flex_none().child(title("Mods 設定")).child(fill());
-  if (!fleet.unlink && key !== "appearance") {
+  if (!fleet.unlink && !fleet.reconnect && key !== "appearance") {
     const label = "最新の状態を再取得";
     head.child(
       button("settings-refresh", "↻", (c) => {
@@ -723,6 +752,7 @@ export function modSettings(fleet) {
   const list = scroll("mods-settings-" + key)
     .gap(12)
     .pr(6);
+  if (fleet.reconnect) return reconnectGitHub(fleet, root, list, t);
   if (fleet.unlink) return confirmUnlink(fleet, root, list, t);
   const nav = col(5).w(158).flex_none().child(small("Herdr Pod").px(8).py(5));
   for (const [id, label] of pages)
