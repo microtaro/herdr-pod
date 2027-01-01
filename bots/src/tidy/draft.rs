@@ -40,7 +40,7 @@ fn units(text: &str, cap: usize, tail: bool) -> String {
 // Count like JS trim() and UTF-16 slice, including a BOM but not U+0085.
 // Keep the read bounded even when the first/last non-blank is far from
 // the file boundary. Padding in the middle counts, trailing padding does not.
-fn memory_window(mut file: fs::File, cap: usize, tail: bool) -> Result<String> {
+fn memory_window(mut file: fs::File, cap: usize, tail: bool) -> Result<(String, usize)> {
     use std::io::{Read, Seek, SeekFrom};
     let size = file.metadata()?.len();
     let mut remaining = size;
@@ -74,6 +74,9 @@ fn memory_window(mut file: fs::File, cap: usize, tail: bool) -> Result<String> {
             if c.len_utf16() > left {
                 // A later non-blank means any spaces before it were internal.
                 if !memory_whitespace(c) {
+                    // Admission charges the raw units up to cap, even if the
+                    // last unit alone cannot represent the next character.
+                    left = 0;
                     break 'read;
                 }
                 continue;
@@ -86,14 +89,14 @@ fn memory_window(mut file: fs::File, cap: usize, tail: bool) -> Result<String> {
         }
         if remaining == 0 {
             while chars.last().is_some_and(|&c| memory_whitespace(c)) {
-                chars.pop();
+                left += chars.pop().unwrap().len_utf16();
             }
         }
     }
     if tail {
         chars.reverse();
     }
-    Ok(chars.into_iter().collect())
+    Ok((chars.into_iter().collect(), cap - left))
 }
 
 pub fn details(b: &V) -> Result<V> {
@@ -102,7 +105,10 @@ pub fn details(b: &V) -> Result<V> {
     if !dir.is_dir() || dir.is_symlink() {
         return Ok(docs);
     }
-    let mut left = 12000;
+    // Files enter the prompt based on raw trimmed lengths. Formatting
+    // then counts only the text actually shown, without split surrogates.
+    let mut admission = 12_000_usize;
+    let mut left = 12_000_usize;
     let Ok(entries) = fs::read_dir(dir) else {
         return Ok(docs);
     };
@@ -119,21 +125,25 @@ pub fn details(b: &V) -> Result<V> {
         }
         let name = path.file_name().unwrap().to_string_lossy();
         let archive = name == "archive.md";
-        let cap = if archive { 6000 } else { left.min(3000) };
-        if cap == 0 {
+        let cap = if archive { 6000 } else { 3000 };
+        if !archive && admission == 0 {
             continue;
         }
         let Ok(file) = platform::read_regular(&path, true) else {
             continue;
         };
-        let Ok(text) = memory_window(file, cap, archive) else {
+        let Ok((mut text, charge)) = memory_window(file, cap, archive) else {
             continue;
         };
+        if !archive {
+            admission = admission.saturating_sub(charge);
+            if left < cap {
+                text = units(&text, left, false);
+            }
+            left -= text.encode_utf16().count();
+        }
         if text.is_empty() || look::sensitive(&text) {
             continue;
-        }
-        if !archive {
-            left -= text.encode_utf16().count();
         }
         docs[name.as_ref()] = json!(text);
     }

@@ -246,6 +246,31 @@ fn memory_windows_trim_before_budget_and_keep_codepoints() -> Result<()> {
 }
 
 #[test]
+fn memory_topic_admission_counts_the_original_surrogate_pair() -> Result<()> {
+    let lab = Lab::new()?;
+    let bot = lab.db.bot(lab.a.s("bot"))?;
+    let dir = Path::new(bot.s("home")).join("memory");
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("a.md"), "あ".repeat(2999) + "🌿")?;
+    for name in ["b.md", "c.md", "d.md"] {
+        fs::write(dir.join(name), "い".repeat(3000))?;
+    }
+    fs::write(dir.join("e.md"), "末")?;
+    fs::write(dir.join("z.md"), "もう一件")?;
+    fs::write(dir.join("archive.md"), "履歴")?;
+    let files = tidy::details(&bot)?;
+    assert_eq!(files.s("a.md").encode_utf16().count(), 2999);
+    assert!(files.get("e.md").is_none());
+    assert_eq!(files.s("archive.md"), "履歴");
+    fs::write(dir.join("d.md"), "い".repeat(2999))?;
+    fs::write(dir.join("e.md"), "末尾")?;
+    let files = tidy::details(&bot)?;
+    assert_eq!(files.s("e.md"), "末尾");
+    assert!(files.get("z.md").is_none());
+    Ok(())
+}
+
+#[test]
 fn maintenance_limits_schedule_and_priority() -> Result<()> {
     let lab = Lab::new()?;
     let db = &lab.db;
