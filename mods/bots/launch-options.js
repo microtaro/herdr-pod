@@ -290,9 +290,10 @@ export function chooseEffort(v, key, agent, model, effort, cx) {
   return true;
 }
 
-export function permissionRows(v) {
-  const agent = v.agent;
-  return permissionChoices(agent, v.agentOptions?.find((a) => a.agent === agent)?.readOnly !== false);
+export function permissionRows(v, agent = v.agent) {
+  const readable = v.agentOptions?.find((a) => a.agent === agent)?.readOnly;
+  // Only Codex and Claude guarantee this on every host (agents::readable).
+  return permissionChoices(agent, readable ?? (agent === "codex" || agent === "claude"));
 }
 
 export function composerState(ch, b) {

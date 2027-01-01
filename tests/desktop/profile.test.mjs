@@ -8,7 +8,7 @@ import {
   unsentBotDraft, skillSelection, scanSkills, skillRows, skillFolder, skillSourcesForHost, toolStateMatches,
 } from "../../mods/bots/profile.js";
 import {
-  changeControl, finishName, flushPicture, loadPicture, queuePicture, memberChange,
+  changeControl, changeLaunch, finishName, flushPicture, loadPicture, queuePicture, memberChange,
 } from "../../mods/bots/setting-changes.js";
 import { templates } from "../../mods/bots/catalog.js";
 import { firstMessage } from "../../mods/bots/first-message.js";
@@ -129,6 +129,73 @@ test("an offer, manual default agent and explicit Chat default have distinct ref
   refreshChoices(v, "claude");
   assert.equal(v.agent, "claude");
   assert.equal(v.chatDefault, true);
+});
+
+test("profile agent changes reject unsupported permissions even with confirmation skipped", () => {
+  for (const [agent, permission, readOnly] of [
+    ["codex", "accept-edits"], ["agy", "full-access"], ["agy", "auto"], ["agy", "ask"],
+    ["agy", "read"], ["agy", "read", false], ["pi", "standard"], ["aug", "standard"],
+  ]) {
+    const { v, cx, calls } = editor();
+    Object.assign(v.profile, { agent: "claude", model: "saved", effort: "low", permission });
+    Object.assign(v, { agent, permission, effort: "high", skipAgentConfirm: () => true });
+    v.agentOptions = [{ agent, installed: true, readOnly }];
+    v.inputs.model = field("other");
+    changeLaunch(v, cx);
+    assert.match(v.error, /権限/);
+    assert.deepEqual([v.agent, v.inputs.model.value(), v.effort, v.permission], ["claude", "saved", "low", permission]);
+    assert.equal(calls.length, 0);
+  }
+});
+
+test("profile switch rechecks host read support on confirmation and only sends launch fields", async () => {
+  const { v, cx, calls, drain } = editor();
+  Object.assign(v.profile, { agent: "codex", permission: "read" });
+  Object.assign(v, { agent: "pi", permission: "read", effort: "", editorFocus: field() });
+  v.inputs.model = field();
+  v.agentOptions = [{ agent: "pi", installed: true, readOnly: true }];
+  changeLaunch(v, cx);
+  v.agentOptions[0].readOnly = false;
+  v.confirm.save(cx);
+  assert.equal(calls.length, 0);
+  assert.equal(v.agent, "codex");
+  v.agentOptions[0].readOnly = true;
+  v.agent = "pi";
+  changeLaunch(v, cx);
+  v.confirm.save(cx);
+  await drain();
+  assert.deepEqual(calls.map(c => c.p.updates), [{ agent: "pi", launch: null }]);
+  assert.equal(v.profile.permission, "read");
+});
+
+test("switching back to a supported agent restores the saved watch without losing local edits", async () => {
+  for (const on of [true, false]) {
+    const { v, cx, drain } = editor();
+    v.profile.agent = "agy";
+    v.schedule = { lookAround: { on: false } };
+    v.initialSchedule.lookAround = { on: false, focus: "" };
+    v.inputs.lookFocus = field(on ? "" : "local draft");
+    const look = { policy: JSON.stringify({ on, focus: "saved", every: "mornings" }) };
+    v.rpc.call = async () => ({ bot: "a", agent: "codex", revision: 4, look });
+    changeControl(v, cx, { agent: "codex", launch: null });
+    await drain();
+    assert.equal(v.schedule.lookAround.on, on);
+    assert.equal(v.initialSchedule.lookAround.every, "mornings");
+    assert.equal(v.inputs.lookFocus.value(), on ? "saved" : "local draft");
+    assert.deepEqual(v.profile.maintenance.look, look);
+  }
+});
+
+test("elevated creation permissions stay with the selected host and store", () => {
+  for (const permission of ["accept-edits", "auto", "full-access"]) {
+    const a = creation("A");
+    a.permission = permission;
+    rememberCreation(a);
+    for (const target of [creation("B"), creation("A", "claude", ["claude"], "/other")]) {
+      moveCreation(a, target);
+      assert.equal(target.permission, "standard");
+    }
+  }
 });
 
 test("permissions stay visible and incompatible choices require an explicit replacement", () => {

@@ -355,11 +355,17 @@ fn antigravity_variants_share_the_model_pick_scope() -> Result<()> {
     assert_eq!(db.chat(side)?["model"], "neon-low");
     assert_eq!(db.chat(seat.s("id"))?["model"], "neon-low");
     db.exec("UPDATE chats SET session='agy-origin' WHERE id=?", [home])?;
-    profile_launch(
+    let switched = profile_launch(
         db,
         id,
         json!({"agent":"codex","launch":{"model":"new-codex"}}),
     )?;
+    assert!(serde_json::from_str::<V>(switched["look"].s("policy"))?.yes("on"));
+    let job = db.one("SELECT j.* FROM look_policy l JOIN schedules j ON j.id=l.job WHERE l.bot=?", [id])?;
+    assert_eq!(db.chat(home)?["agent"], "agy");
+    assert!(look::due(db, &job, now())?.is_none());
+    assert!(call_owner(db, "local.look", json!({"bot":id})).is_err());
+    assert!(!db.has("SELECT 1 FROM messages WHERE chat=? AND purpose='look'", [home])?);
     set(home, "neon-low")?;
     assert_eq!(db.bot(id)?["agent"], "codex");
     assert_eq!(db.bot(id)?["model"], "new-codex");

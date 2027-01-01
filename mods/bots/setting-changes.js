@@ -1,5 +1,7 @@
 import { sameEditor, profileOrigin, pictureKeys, currentPicture } from "./profile.js";
 import { queueForkChoice, acceptForkChoice } from "./fork-choice.js";
+import { lookSettings } from "./look-actions.js";
+import { permissionRows } from "./launch-options.js";
 
 export function finishName(v, cx, cancel = false) {
   const p = v.profile;
@@ -154,6 +156,15 @@ export function changeControl(v, cx, changes, onSaved) {
           profile.service_tier = result.serviceTier ?? updates.launch?.options.serviceTier ?? null;
           profile.agent = result.agent ?? updates.agent;
         }
+        if (updates.agent && result.look?.policy && !queue.pending.agent) {
+          const saved = lookSettings(result.look);
+          const focus = v.inputs.lookFocus;
+          if (focus.value().trim() === (v.initialSchedule.lookAround.focus || "") && !queue.pending.lookAround?.focus)
+            focus.set_value(saved.focus);
+          v.initialSchedule.lookAround = saved;
+          v.schedule.lookAround = { ...saved, ...queue.pending.lookAround };
+          profile.maintenance = { ...profile.maintenance, look: result.look };
+        }
         for (const key of ["codeWork", "questions"])
           if (key in updates) v[key] = profile[key] = updates[key];
         if ("permission" in updates) profile.permission = result.permission ?? updates.permission ?? "standard";
@@ -275,13 +286,16 @@ export function changeLaunch(v, cx) {
   v.serviceTier = p.service_tier || null;
   v.inputs.model.set_value(p.model || "");
   v.openModels = null;
-  if (
-    (v.permission === "read" && v.agentOptions?.find((a) => a.agent === agent)?.readOnly === false) ||
-    (v.permission === "ask" && !["claude", "codex"].includes(agent))
-  ) {
+  const canSwitch = () => {
+    const mode = v.permission ?? p.permission ?? "standard";
+    // Like provider::permits_switch, don't drop approvals on a move to Pi or Aug.
+    const noApprovals = ["pi", "aug"];
+    if (permissionRows(v, agent).some(([id]) => id === mode) &&
+        (mode === "read" || !noApprovals.includes(agent) || noApprovals.includes(p.agent))) return true;
     v.error = "現在の権限を引き継げない Agent です。権限の設定を確認してください。";
-    return;
-  }
+    return false;
+  };
+  if (!canSwitch()) return;
   const confirm = {
     message: p.name + " の Agent を " + agent + (model ? " · " + model : "") +
       " に切り替えますか？\nホームとグループは次の送信から切り替わり、直近の発言を引き継ぎます。Worker は変更しません。",
@@ -289,7 +303,7 @@ export function changeLaunch(v, cx) {
     yes: "切り替える",
     cancel: "戻る",
     save: (c) => {
-      if (!sameEditor(v) || v.profile !== p) return;
+      if (!sameEditor(v) || v.profile !== p || !canSwitch()) return;
       if (confirm.skip) v.skipAgentConfirm?.(true);
       v.agent = agent;
       v.inputs.model.set_value(model);

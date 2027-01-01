@@ -1556,8 +1556,13 @@ impl Store {
                     catalog::apply(self, &edit, &info, fx)?;
                     row = self.bot(id)?;
                 }
+                let look = if p["updates"].get("agent").is_some() && matches!(row.s("agent"), "claude" | "codex") {
+                    Some(look::summary(self, id)?)
+                } else {
+                    None
+                };
                 return Ok(
-                    json!({"bot":id,"revision":row["revision"],"project":row["project"],"delegate":row.yes("delegate"),
+                    json!({"bot":id,"revision":row["revision"],"project":row["project"],"delegate":row.yes("delegate"),"look":look,
                         "agent":row["agent"],"model":row["model"],"effort":row["effort"],
                         "permission":row["permission"],"serviceTier":row["service_tier"],
                         "projectSecretGrants":serde_json::from_str::<V>(row.s("preferences")).unwrap_or_default()["projectSecretGrants"],

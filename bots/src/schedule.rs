@@ -525,13 +525,22 @@ pub fn save(db: &Store, p: &V) -> Result<i64> {
         "通常の会話を選んでください"
     );
     let kind = p["kind"].as_str().unwrap_or("normal");
-    ensure!(kind != "look" || matches!(chat.s("agent"),"claude" | "codex"),
+    // Look Around belongs to the bot. A live Home may still be using
+    // the previous provider until the owner next sends a message. Both
+    // due() and start() require the Home provider to agree before launch.
+    let policy_agent = if kind == "look" {
+        db.bot(chat.s("bot"))?["agent"].clone()
+    } else {
+        chat["agent"].clone()
+    };
+    let agent = policy_agent.as_str().unwrap_or_default();
+    ensure!(kind != "look" || matches!(agent,"claude" | "codex"),
         "unsupported: 見回りは Claude または Codex を指定してください");
     ensure!(
         kind == "normal"
             || matches!(kind, "look" | "tidy")
                 && chat["kind"] == "home"
-                && agents::readable(chat.s("agent")),
+                && agents::readable(agent),
         "提案・記憶の整理には読み取り専用にできるホームが必要です"
     );
     if let Some(item) = p["item"].as_i64() {
@@ -1386,10 +1395,17 @@ pub fn local_change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> 
         ensure!(src["id"]==p["source"] && src["bot"]==c["bot"],"提案の実行元が無効です");
         return look::propose(db, c.s("bot"), p.n("source"), p);
     }
-    ensure!(op=="local.tidy" || matches!(c.s("agent"),"claude" | "codex"),
+    let configured;
+    let agent = if op == "local.policy" {
+        configured = db.bot(c.s("bot"))?;
+        configured.s("agent")
+    } else {
+        c.s("agent")
+    };
+    ensure!(op=="local.tidy" || matches!(agent,"claude" | "codex"),
         "unsupported: 見回りは Claude または Codex を指定してください");
     ensure!(
-        agents::readable(c.s("agent")),
+        agents::readable(agent),
         "この Agent の読み取り専用実行には bwrap が必要です"
     );
     let saved = db
