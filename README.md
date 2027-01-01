@@ -1,10 +1,8 @@
-# Herdr Pod 0.1.10
+# Herdr Pod 0.1.11
 
 **English** · [日本語](README.ja.md)
 
-**Development version** · `main` changes bot ordering, group recipients, workspaces, permissions and chat recovery. Upgrades with existing data are unverified. For everyday use, choose [0.1.10](https://github.com/microtaro/herdr-pod/tree/v0.1.10).
-
-**New in 0.1.10** · Copy or reply to a message, branch from a bot’s answer, or rewind a chat. Pod now reuses connections from Windows to WSL on the same PC. [Upgrade instructions](https://github.com/microtaro/herdr-pod/blob/v0.1.10/README.md#upgrade-to-0110).
+**New in 0.1.11** · Group replies follow the model and effort you select in Home. Queued messages stay with their original chat when you switch conversations. Back up each host before upgrading a group that spans multiple hosts. [Upgrade instructions](#upgrade-to-0111)
 
 **Give each AI bot a role, bring the team into a group chat and share work in [Herdr Desktop](https://github.com/herdrdev/herdr-app) for Windows.**
 
@@ -33,8 +31,8 @@ The interface runs in Herdr on Windows. Rust and [herdr-core (hc)](https://githu
 
 | Herdr Pod | Orca reference and release date (JST) | What we adopted |
 | --- | --- | --- |
-| [Development](https://github.com/microtaro/herdr-pod/compare/v0.1.10...main) | [1.4.329](https://github.com/stablyai/orca/tree/v1.4.329) · Dec 31, 2026 | [Side chats](https://github.com/stablyai/orca/blob/v1.4.329/src/renderer/src/components/native-chat/composer/pickers/use-native-chat-side-chat-command.ts) keep the question in the composer while a different agent is selected for the next turn. Bot creation distinguishes a proposed setup, a manual choice and the host default. Group seats follow Home model and effort changes. Pausing stops active bot turns. Memory cleanup redistributes the shared text budget, and the folded list respects pinned order after alerts. |
-| [Development](https://github.com/microtaro/herdr-pod/compare/v0.1.10...main) | [1.4.326](https://github.com/stablyai/orca/tree/v1.4.326) · Dec 29, 2026 | Registered hosts exchange receipts for [direct questions and replies](https://github.com/stablyai/orca/blob/v1.4.326/src/main/runtime/rpc/methods/orchestration/federation/peer-mail-methods.ts). [Project sharing](https://github.com/stablyai/orca/blob/v1.4.326/src/main/runtime/repositories/runtime-project-host-setup-controller.ts) covers environment variable declarations only. Configure values and permissions on each host. |
+| [0.1.11](https://github.com/microtaro/herdr-pod/compare/v0.1.10...v0.1.11) · Jan 1, 2027 | [1.4.329](https://github.com/stablyai/orca/tree/v1.4.329) · Dec 31, 2026 | [Side chats](https://github.com/stablyai/orca/blob/v1.4.329/src/renderer/src/components/native-chat/composer/pickers/use-native-chat-side-chat-command.ts) keep the question in the composer while a different agent is selected for the next turn. Bot creation distinguishes a proposed setup, a manual choice and the host default. Group seats follow Home model and effort changes. Pausing stops active bot turns. Memory cleanup redistributes the shared text budget, and the folded list respects pinned order after alerts. Group mentions ignore code and URLs. Worker reports link back to the original request. |
+| [0.1.11](https://github.com/microtaro/herdr-pod/compare/v0.1.10...v0.1.11) · Jan 1, 2027 | [1.4.326](https://github.com/stablyai/orca/tree/v1.4.326) · Dec 29, 2026 | Registered hosts exchange receipts for [direct questions and replies](https://github.com/stablyai/orca/blob/v1.4.326/src/main/runtime/rpc/methods/orchestration/federation/peer-mail-methods.ts). [Project sharing](https://github.com/stablyai/orca/blob/v1.4.326/src/main/runtime/repositories/runtime-project-host-setup-controller.ts) covers environment variable declarations only. Configure values and permissions on each host. |
 | [0.1.10](https://github.com/microtaro/herdr-pod/compare/v0.1.9...v0.1.10) · Dec 31, 2026 | Windows app 1.4.327 and [1.4.326 source](https://github.com/stablyai/orca/tree/v1.4.326) (Dec 29) | Hover over a message to copy or reply. In a one-to-one chat, branch from a bot’s answer or rewind to your own message. Model and reasoning choices in the home chat update the bot. Changes in a project chat apply only to that chat. Pod supplies SOUL.md and MEMORY.md when a session starts and sends updates as they change. WSL connection reuse is specific to Pod. |
 | [0.1.9](https://github.com/microtaro/herdr-pod/compare/v0.1.8...v0.1.9) · Dec 30, 2026 | [1.4.326](https://github.com/stablyai/orca/releases/tag/v1.4.326) · Dec 29, 2026 | Group repositories in a [project](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/workspaces/bot-project-session-context.ts) and check Worker paths and permissions. Updated [session instructions](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/turns/bot-preamble.ts), [context updates between turns](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/turns/bot-turn-context.ts) and [memory upkeep](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/soul-memory/bot-memory-tidy-up.ts). Pod adds per-contact LAN bot sharing, notifications and per-request approval. |
 | [0.1.8](https://github.com/microtaro/herdr-pod/compare/v0.1.7...v0.1.8) · Dec 30, 2026 | Pod-specific fix · Orca 1.4.326 remains the reference | When running on Windows, Pod now locates its bundled executable as the mod initializes. Keyboard shortcuts and the database format are unchanged from 0.1.7. |
@@ -97,9 +95,9 @@ bash scripts/bots-mod.sh --install
 
 Both installers default to `%USERPROFILE%\.config\herdr-app\mods\bots`. They stop if that folder already exists.
 
-### Updating to the development version
+### Upgrade to 0.1.11
 
-On first launch, the development version updates the 0.1.10 database from v64 to v76. Back up the data directory before updating the mod and executable on each host. Update both Windows and WSL for groups spanning the two hosts. To return to 0.1.10, stop the updated runtime and restore the pre-upgrade data directory together with the earlier executable and mod.
+On first launch, 0.1.11 updates the 0.1.10 database from v64 to v76. Back up the data directory before updating the mod and executable on each host. Update both Windows and WSL for groups spanning the two hosts. To return to 0.1.10, stop the updated runtime and restore the pre-upgrade data directory together with the earlier executable and mod.
 
 ### Upgrade from 0.1.8 or earlier
 
@@ -133,7 +131,7 @@ Start a separate thread with **＋** above the group chat. Click the group name 
 
 To see Bots in the sidebar, switch to the `bots` layout. Use the arrows to swap Bots and the usual Spaces and Agents sections. If the installer could not derive that layout from your default, you can still use the Bots tab.
 
-On the development branch, send `/plan` by itself in a personal Claude or Codex chat to enter plan mode without adding a message. Send `/plan identify affected files` to start with a request. Plan mode stays on for that conversation. Select **Plan** in the composer to exit. Queued requests keep the mode they had when submitted.
+Send `/plan` by itself in a personal Claude or Codex chat to enter plan mode without adding a message. Send `/plan identify affected files` to start with a request. Plan mode stays on for that conversation. Select **Plan** in the composer to exit. Queued requests keep the mode they had when submitted.
 
 Select a model first for Codex. Plan mode is unavailable in read-only chats and groups. Changing modes leaves the bot’s permissions unchanged.
 
@@ -154,7 +152,7 @@ Each Git repository gets its own worktree on a branch with the same name. **Plai
 
 To delegate, ask for one Worker per repository in the home chat. Check each proposed path and permission before starting it. Request a fresh proposal if the membership or permissions change. **Ask** starts Codex in read-only mode and routes approval requests to you. Full access requires an explicit selection.
 
-### Share project settings in the development version
+### Share project settings
 
 Save the project, open **ホストと作業場所** (Host and working directory), then select a project on a registered Windows or WSL host. Check the destinations before confirming. Pod shares variable names, whether each variable is required and when it is used. Set values, credentials, permissions and working paths separately on each host. If a destination was offline, reconnect and choose **宣言を再送…** (Resend declarations).
 

@@ -286,7 +286,7 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
 <div class="sky">
   <section class="hero wrap" aria-labelledby="title">
     <div class="intro">
-      <p class="row kicker">Windows 版 Herdr Desktop 用 mod · 0.1.10</p>
+      <p class="row kicker">Windows 版 Herdr Desktop 用 mod · 0.1.11</p>
       <h1 id="title">Herdr に、<br><em>AI のチームを。</em></h1>
       <p class="desc">設計をソラに、実装をリクに、レビューをナギに。ひとつのグループでボット同士が相談し、進行役のミナがみんなの答えをまとめます。</p>
       <div class="intro-links">
@@ -339,6 +339,23 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
     <h2 id="changes-title">更新履歴と Orca Bots との違い</h2>
     <p>今後も Orca Bots の更新を定期的に確認し、Herdr Pod に取り込んだ機能と違いを記録していきます。日付は日本時間です。</p>
   </div>
+  <article class="release">
+    <div class="version">
+      <h3><a href="https://github.com/microtaro/herdr-pod/compare/v0.1.10...v0.1.11">Herdr Pod 0.1.11</a></h3>
+      <time datetime="2027-01-01">2027年1月1日</time>
+    </div>
+    <div class="adopted">
+      <p><a href="https://github.com/stablyai/orca/compare/v1.4.326...v1.4.329">Orca 1.4.326 → 1.4.329</a> のソースを参照（2026年12月31日）</p>
+      <ul>
+        <li>ホームでのモデルと推論レベルの変更をグループにも反映します。プロジェクトの会話には個別の設定が残ります。</li>
+        <li>グループではコードや URL に含まれる @ を宛先から除外します。Worker の報告から元の依頼をたどれます。</li>
+        <li>Claude と Codex の個別の会話で /plan を使えます。送信待ちの依頼は、送信時に選んだ会話とモードを保ちます。</li>
+        <li>ほかの会話から転送された依頼と返答を記憶の整理対象から外します。</li>
+        <li>ホスト間の通信には hc を使います。Orca Cloud のアカウント共有や招待には対応していません。</li>
+        <li><a href="https://github.com/microtaro/herdr-pod/blob/v0.1.11/README.ja.md#0111-への更新">更新方法</a> · 各ホストの更新前にデータをバックアップしてください。</li>
+      </ul>
+    </div>
+  </article>
   <article class="release">
     <div class="version">
       <h3><a href="https://github.com/microtaro/herdr-pod/compare/v0.1.9...v0.1.10">Herdr Pod 0.1.10</a></h3>
@@ -610,7 +627,7 @@ cd herdr-pod
   <div class="below">
     <h3>最初の会話を始める</h3>
     <p>「＋ 新規ボット」で役割の違う二人を作り、「＋ グループチャット」で選びます。宛先を「全員」にしたら、タイマーの最初の画面について二人に聞いてみましょう。</p>
-    <a href="https://github.com/microtaro/herdr-pod/blob/v0.1.10/README.ja.md#記録と権限">保存先や権限について README で確認する ↗</a>
+    <a href="https://github.com/microtaro/herdr-pod/blob/v0.1.11/README.ja.md#記録と権限">保存先や権限について README で確認する ↗</a>
   </div>
 </section>
 <div class="sky">
