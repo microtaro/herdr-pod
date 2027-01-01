@@ -2033,6 +2033,45 @@ fn home_and_side_and_group_model_picks_across_agents() -> Result<()> {
 }
 
 #[test]
+fn sidebar_batch_pause_stops_only_selected_bots_and_resumes_waiting_messages() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let mut current = Vec::new();
+    let mut waiting = Vec::new();
+    for bot in [&lab.a, &lab.b, &lab.c] {
+        let chat = db.chat(bot.s("chat"))?;
+        let message = lab.post(&chat, "current")?;
+        db.exec("UPDATE messages SET delivery='running' WHERE id=?", [message.n("id")])?;
+        current.push(message.n("id"));
+        waiting.push(lab.post(&chat, "next")?.n("id"));
+    }
+    let apply = |action: &str| -> Result<Effects> {
+        let mut fx = Effects::default();
+        let request = json!({"action":action, "entries":[
+            {"kind":"bot","id":lab.a["bot"]},{"kind":"bot","id":lab.b["bot"]}]});
+        db.tx(true, || sidebar::apply(db, &request, &mut fx))?;
+        Ok(fx)
+    };
+    let state = |id| db.one("SELECT delivery,manual_stop FROM messages WHERE id=?", [id]);
+    apply("pause")?;
+    for id in &current[..2] {
+        let row = state(*id)?;
+        assert_eq!(row["delivery"], "failed");
+        assert!(row.yes("manual_stop"));
+    }
+    assert_eq!(state(current[2])?["delivery"], "running");
+    for id in waiting {
+        assert_eq!(state(id)?["delivery"], "queued");
+    }
+    let mut wake = apply("resume")?.wake;
+    wake.sort();
+    let mut expected = vec![lab.a.s("chat"), lab.b.s("chat")];
+    expected.sort();
+    assert_eq!(wake, expected);
+    Ok(())
+}
+
+#[test]
 fn sidebar_ranks_keep_explicit_zero_and_reject_a_stale_position() -> Result<()> {
     let lab = Lab::new()?;
     let id = lab.a.s("bot");

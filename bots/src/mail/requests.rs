@@ -421,9 +421,11 @@ fn readerless(db: &Store, fx: &mut Effects) -> Result<()> {
     Ok(())
 }
 
-// Pausing controls new work. The running reader retains its lease and can
-// finish a handoff. Re-check pending mail even on a repeated resume request.
+// Re-check pending mail even on a repeated resume request.
 pub(crate) fn pause_changed(db:&Store,bot:&str,paused:bool,fx:&mut Effects)->Result<()> {
+    if paused {
+        rooms::stop_paused_bot(db, bot, fx)?;
+    }
     reconcile(db,fx)?;
     if !paused {
         for c in db.rows("SELECT c.id FROM chats c JOIN bots b ON b.id=c.bot WHERE

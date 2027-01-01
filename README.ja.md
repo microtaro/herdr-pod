@@ -32,7 +32,7 @@ Windows版Herdrで Herdr Pod 0.1.0 を撮影しました。会話と仕事は架
 
 | Herdr Pod | 参照した Orca と公開日（日本時間） | 取り込んだところ |
 | --- | --- | --- |
-| [開発版](https://github.com/microtaro/herdr-pod/compare/v0.1.10...main) | [1.4.329](https://github.com/stablyai/orca/tree/v1.4.329) · 2026-12-31 | [分岐時のAgent確認](https://github.com/stablyai/orca/blob/v1.4.329/src/renderer/src/components/native-chat/composer/pickers/use-native-chat-side-chat-command.ts)を反映。別のAgentへ切り替える途中では質問付きの分岐を保留します。Bot作成時は、提案された設定、手動で選んだ設定、接続先の既定を区別します。 |
+| [開発版](https://github.com/microtaro/herdr-pod/compare/v0.1.10...main) | [1.4.329](https://github.com/stablyai/orca/tree/v1.4.329) · 2026-12-31 | [分岐時のAgent確認](https://github.com/stablyai/orca/blob/v1.4.329/src/renderer/src/components/native-chat/composer/pickers/use-native-chat-side-chat-command.ts)を反映。別のAgentへ切り替える途中では質問付きの分岐を保留します。Bot作成時は、提案された設定、手動で選んだ設定、接続先の既定を区別します。 ホームのモデルと推論量をグループにも反映。ボットの一時停止で実行中の応答を停止。記憶整理の文字数を会話間で再配分し、折りたたみ時は要確認の次に固定順を優先。 |
 | [開発版](https://github.com/microtaro/herdr-pod/compare/v0.1.10...main) | [1.4.326](https://github.com/stablyai/orca/tree/v1.4.326) · 2026-12-29 | 登録済みホスト間で、[個別の依頼と返信](https://github.com/stablyai/orca/blob/v1.4.326/src/main/runtime/rpc/methods/orchestration/federation/peer-mail-methods.ts)を受領記録で照合します。[プロジェクトの共有](https://github.com/stablyai/orca/blob/v1.4.326/src/main/runtime/repositories/runtime-project-host-setup-controller.ts)は環境変数の宣言に限ります。値と権限は各ホストで設定します。 |
 | [0.1.10](https://github.com/microtaro/herdr-pod/compare/v0.1.9...v0.1.10) · 2026-12-31 | Windows 実機 1.4.327、ソース [1.4.326](https://github.com/stablyai/orca/tree/v1.4.326)（12月29日公開） | 発言にマウスを重ねてコピーや返信ができます。個別の会話では、ボットの返答から分岐したり、自分の発言まで巻き戻したりできます。 ホームで選んだモデルと推論レベルをボットの設定に反映します。プロジェクトの会話での変更はその会話だけに適用します。 会話開始時に SOUL.md と MEMORY.md を渡し、以降は変更を伝えます。 WSL の通信改善は Pod 独自です。 |
 | [0.1.9](https://github.com/microtaro/herdr-pod/compare/v0.1.8...v0.1.9)　2026-12-30 | [1.4.326](https://github.com/stablyai/orca/releases/tag/v1.4.326)　2026-12-29 | [プロジェクト](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/workspaces/bot-project-session-context.ts)の作業先と Worker の権限を確認し、複数のリポジトリをまとめて扱えます。[会話の開始時に渡す情報](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/turns/bot-preamble.ts)、[ターンごとの差分](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/turns/bot-turn-context.ts)、[記憶の整理](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/soul-memory/bot-memory-tidy-up.ts)を見直しました。Pod 独自の LAN では、相手ごとのボット共有、指名通知と依頼ごとの承認を追加しました。 |
@@ -126,7 +126,8 @@ bash scripts/bots-mod.sh --install
 
 - ボットの右上の歯車から **Agent とモデル** を開き、モデルと下段のスライダーで推論量を選びます。**権限** は設定一覧の次の行です。モデル、権限、プロジェクト、スイッチの変更はその場で保存します。名前や役割などの文章は **保存** で確定します。
 - ホームの入力欄でモデルや推論レベルを変更すると、ボットの既定にも反映されます。サイドチャットでの指定はその会話に、グループではそのスレッドの選択中の1体に適用されます。会話ごとの権限はボットに許可した範囲で変更できます。
-- 歯車から起動設定を変更すると、同じ Agent で開いている通常の会話にも反映されます。ホームの入力欄から同じ Agent のモデルを変えたときは、既存の別の会話やグループの選択を維持します。
+- 歯車から起動設定を変更すると、同じ Agent で開いている通常の会話にも反映されます。ホームでモデルや推論量を変更すると、同じ Agent を使う既存グループのそのボットにも反映されます。ほかの個別会話は元の設定を維持します。
+- ボットを一時停止すると、実行中の会話とグループ内のそのボットの応答が止まります。他のメンバーと独立した Worker は続行します。送信待ちと Worker の報告は再開まで保留され、未読の個別質問と引き継ぎ依頼は打ち切られます。
 - 候補は実行ホストの CLI とアカウントによって異なります。**↻** で再取得するか、モデル ID を直接入力します。新しい会話と Worker でもモデルを選べます。
 
 左欄にも表示したい場合はレイアウト `bots` を選びます。通常のSpaces・AgentsとBotsの上下を矢印で入れ替えられます。標準レイアウトから `bots` を作れなかった場合も、タブで使えます。
@@ -137,7 +138,7 @@ Codex はモデルを指定してください。読み取り専用の会話や�
 
 個別会話で `/side 質問` または `/btw 質問` を送ると、直近の返答から別の会話を開きます。候補を選んだ時点では入力を補完します。別のAgentを指定した場合は、先に通常の発言で切り替えるか、指定を戻してください。更新済みのホストでは、送信前に別の窓で分岐元が変わると下書きを残します。
 
-**1.4.329との主な違い**　Podの受付を一時停止しても、実行中の会話とWorkerは続行します。ホームでモデルを変更しても既存グループには反映されません。カスタムACP Agentの登録には対応していません。
+**1.4.329との違い**　カスタムACP Agentの登録には対応していません。
 
 ## 複数のリポジトリに一度で依頼する
 

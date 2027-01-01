@@ -1332,7 +1332,11 @@ impl Store {
             };
             let publication = self.signal_room(changed_room.as_deref()).and_then(|_| self.journal());
             if let Err(error) = publication {
-                if !closing && !matches!(op, "bot.save" | "bot.controls" | "room.create" | "room.update" | "room.thread" | "local.rename" | "room.post" | "room.delete" | "room.stop" | "local.reset" | "local.adopt" | "local.home" | "chat.queue" | "stop" | "chat.sendChecked" | "chat.sendReferenced" | "chat.setInteractionMode")
+                // A pause has already revoked the old terminal. A failed
+                // notification must not skip the matching stop or resume.
+                let pause = (op == "bot.toggle" && p["field"] == "paused")
+                    || (op == "sidebar.apply" && matches!(p.s("action"), "pause" | "resume"));
+                if !closing && !pause && !matches!(op, "bot.save" | "bot.controls" | "room.create" | "room.update" | "room.thread" | "local.rename" | "room.post" | "room.delete" | "room.stop" | "local.reset" | "local.adopt" | "local.home" | "chat.queue" | "stop" | "chat.sendChecked" | "chat.sendReferenced" | "chat.setInteractionMode")
                     && !(op == "chat.fork" && p["question"].is_string())
                 {
                     return Err(error);

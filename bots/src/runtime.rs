@@ -366,7 +366,17 @@ pub(super) fn interrupted(
     )?;
     Ok(jobs.len())
 }
-fn wake(db: &Store, id: &str, fx: &mut Effects, queued_only: bool, writes: Option<&GroupWrites>, resume: Option<&V>, startup:Option<&V>) -> Result<()> {
+// Read pause and readiness from the same snapshot. A pause cancels the
+// wake itself, so a subsequent Resume cannot turn it into a delivery failure.
+pub(super) fn wake_ready(db: &Store, chat: &V) -> Result<bool> {
+    if matches!(chat.s("kind"), "home" | "chat" | "group") && db.bot(chat.s("bot"))?.yes("paused") {
+        return Ok(false);
+    }
+    db.ready(chat)?;
+    Ok(true)
+}
+
+fn wake(db: &Store, id: &str, fx: &mut Effects, queued_only: bool, writes: Option<&GroupWrites>, resume: Option<&V>, startup:Option<&V>, generation: &mut Option<V>) -> Result<()> {
     ensure!(writes.is_none_or(GroupWrites::owns_database), "グループの保存先が閉じられました");
     let c = db.chat(id)?;
     let group = (writes.is_none() && c["kind"] == "group")
@@ -405,7 +415,8 @@ fn wake(db: &Store, id: &str, fx: &mut Effects, queued_only: bool, writes: Optio
         Ok(true)
     };
     if !can_wake(&c)? || rooms::home_recovery::waiting(db, &c)? || workers::launch_unknown(db,id)? { return Ok(()); }
-    db.ready(&c)?;
+    *generation = Some(c["token"].clone());
+    if !db.tx(false, || wake_ready(db, &c))? { return Ok(()); }
     // The existing listener is bound to this exact hc generation, not a
     // reusable terminal address. Only signal, never send command text here.
     if queued_only
@@ -478,7 +489,7 @@ fn wake(db: &Store, id: &str, fx: &mut Effects, queued_only: bool, writes: Optio
     if let Some(id) = c["parent"].as_str() {
         let mut parent = db.chat(id)?;
         if !terminal(&parent)? {
-            wake(db, id, fx, false, writes,None,None)?;
+            wake(db, id, fx, false, writes,None,None,&mut None)?;
             parent = db.chat(id)?;
             ensure!(terminal(&parent)?, "親の端末を開けません");
         }
@@ -507,11 +518,9 @@ fn wake(db: &Store, id: &str, fx: &mut Effects, queued_only: bool, writes: Optio
         {
             return Ok(false);
         }
-        ensure!(
-            current["token"] == c["token"],
-            "起動中に会話が変更されました"
-        );
-        db.ready(&current)?;
+        if current["token"] != c["token"] || !wake_ready(db, &current)? {
+            return Ok(false);
+        }
         interrupted(db, &c, observed.as_ref(), attempt)?;
         if resume.is_some() && current_request().is_err(){return Ok(false);}
         db.exec("UPDATE chats SET token=? WHERE id=?", params![token, id])?;
@@ -521,6 +530,7 @@ fn wake(db: &Store, id: &str, fx: &mut Effects, queued_only: bool, writes: Optio
         Ok(true)
     })?;
     if !reserved { return Ok(()); }
+    *generation = Some(json!(token));
     current_request()?;
     let opening=if c["kind"]=="home"{
         db.rows("SELECT message FROM current_looks WHERE chat=? AND delivery='queued' AND sent IS NULL",[id])?
@@ -538,7 +548,7 @@ fn wake(db: &Store, id: &str, fx: &mut Effects, queued_only: bool, writes: Optio
                 delivery_transaction(db,writes,fx,|attempt| look::launch_failed(db,id,&token,mid,&e.to_string(),attempt))?;
             }
             if let Some(check)=startup {
-                wake_failed(db,id,&e.to_string(),writes,fx,Some((&token,check)))?;
+                wake_failed(db,id,&e.to_string(),writes,fx,&json!(token),Some(check))?;
             }
             // OS launch failed. A transport error after hc was started is
             // ambiguous and must not automatically repeat the task.
@@ -602,10 +612,10 @@ fn stop_owned(db: &Store, c: &V, writes: Option<&GroupWrites>) -> Result<()> {
     Ok(())
 }
 pub(crate) fn restart_wake(db:&Store,id:&str,writes:&GroupWrites)->Result<()> {
-    wake(db,id,&mut Effects::default(),true,Some(writes),None,None)
+    wake(db,id,&mut Effects::default(),true,Some(writes),None,None,&mut None)
 }
 pub(crate) fn resume_room(db:&Store, p:&V, fx:&mut Effects)->Result<()> {
-    wake(db,p.s("chat"),fx,false,None,Some(p),None)
+    wake(db,p.s("chat"),fx,false,None,Some(p),None,&mut None)
 }
 
 pub(crate) fn stop_room(fx:&mut Effects, result:&mut V,mut cancel:impl FnMut(&V)->Result<()>)->Vec<String>{
@@ -695,12 +705,18 @@ pub(super) fn deliver_group(db: &Store, id: String, writes: &GroupWrites) {
 
 // Only a proven failed spawn reaches this path for restored mail. Once
 // hc has started, a lost reply is not proof that delivery never began.
-pub(super) fn wake_failed(db:&Store,id:&str,error:&str,writes:Option<&GroupWrites>,fx:&mut Effects,startup:Option<(&str,&V)>)->Result<()> {
+pub(super) fn wake_failed(db:&Store,id:&str,error:&str,writes:Option<&GroupWrites>,fx:&mut Effects,generation:&V,startup:Option<&V>)->Result<()> {
     delivery_transaction(db,writes,fx,|attempt|{
         let chat=db.chat(id)?;
         if chat["kind"]=="worker" && dock::closing::pending(db,id)? {return Ok(())}
-        if let Some((token,check))=startup {
-            if check.yes("unknown") || chat["token"]!=token || chat["address"].is_string() ||
+        // Even a spawn or terminal error can arrive after Pause and Resume.
+        // Inspect the generation in the transaction that would fail the queue.
+        if chat["token"] != *generation { return Ok(()); }
+        if matches!(chat.s("kind"), "home" | "chat" | "group") && db.bot(chat.s("bot"))?.yes("paused") {
+            return Ok(());
+        }
+        if let Some(check)=startup {
+            if check.yes("unknown") || chat["address"].is_string() ||
                 !matches!(chat.s("kind"),"home"|"chat") || db.ready(&chat).is_err() ||
                 !restart::wake_mail(db,id,false)? {return Ok(())}
         } else {
@@ -747,10 +763,12 @@ fn flush_inner(db: &Store, fx: Effects, queued_only: bool, writes: Option<&Group
             if !seen.insert(id.clone()) {
                 continue;
             }
-            if let Err(e) = wake(db, &id, &mut extra, queued_only, writes,None,None) {
+            let mut generation = None;
+            if let Err(e) = wake(db, &id, &mut extra, queued_only, writes,None,None,&mut generation) {
                 let error = e.to_string();
-                let result=wake_failed(db,&id,&error,writes,&mut extra,None);
-                if let Err(e) = result {
+                if let Some(token) = generation
+                    && let Err(e) = wake_failed(db,&id,&error,writes,&mut extra,&token,None)
+                {
                     errors.push(e.to_string());
                 }
                 errors.push(error);
@@ -962,7 +980,7 @@ pub(super) fn recover_generation(db:&Store,stalled:Vec<V>,writes:&GroupWrites,st
     for id in fx.wake.drain(..){
         if let Some(check)=startup.get(&id) {
             let mut extra=Effects::default();
-            if let Err(e)=wake(db,&id,&mut extra,true,Some(writes),None,Some(check)){errors.push(e.to_string());}
+            if let Err(e)=wake(db,&id,&mut extra,true,Some(writes),None,Some(check),&mut None){errors.push(e.to_string());}
             normal.extend(extra.wake);
         }else{normal.push(id);}
     }

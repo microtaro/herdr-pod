@@ -2369,7 +2369,7 @@ fn restored_mail_failed_spawn_notifies_once()->Result<()> {
     db.exec("UPDATE chats SET token='current',address=NULL WHERE id=?",[cid])?;
     let writes=runtime::GroupWrites::new(db)?;
     let fail=|token:&str,unknown:bool|runtime::wake_failed(db,cid,"spawn failed",Some(&writes),&mut Effects::default(),
-        Some((token,&json!({"unknown":unknown}))));
+        &json!(token),Some(&json!({"unknown":unknown})));
     fail("old",false)?;
     fail("current",true)?;
     assert!(db.has("SELECT 1 FROM messages WHERE id=? AND delivery='queued'",[mid])?);
@@ -2467,5 +2467,126 @@ fn automation_input_worker_history_hides_internal_card() -> Result<()> {
     assert!(history["messages"].as_array().unwrap().iter().any(|row|row["id"]==mid));
     assert!(!history.to_string().contains("hostInput"));
     assert_eq!(context::input::fields(&db.one("SELECT card FROM messages WHERE id=?",[mid])?)["origin"],"internal-only");
+    Ok(())
+}
+
+#[test]
+fn bot_pause_stops_only_owned_turns_and_resumes_waiting_posts() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let home = lab.a.s("chat");
+    let bot = lab.a.s("bot");
+    let worker = worker(&lab)?;
+    let side = db.new_chat(&db.bot(bot)?, "Side", "chat", &V::Null)?;
+    let idle = db.new_chat(&db.bot(bot)?, "Idle", "chat", &V::Null)?;
+    let seats = lab.room()?;
+    let seat = seats.iter().find(|c| c["bot"] == bot).unwrap();
+    let group = seat.s("id");
+    let room = seat.s("room");
+    let post = |body: &str| db.tx(true, || rooms::change(db, "room.post",
+        &json!({"room":room,"body":body,"members":[bot,lab.b["bot"]],"nonce":body}),
+        &mut Effects::default()));
+    post("最初")?;
+    let waiting = post("次")?;
+    let first = lab.post(&db.chat(home)?, "進行中")?.n("id");
+    let next = lab.post(&db.chat(home)?, "送信待ち")?.n("id");
+    let starting = lab.post(&db.chat(&side)?, "起動待ち")?.n("id");
+    let hold = lab.post(&db.chat(&idle)?, "上限待ち")?.n("id");
+    db.exec("UPDATE messages SET delivery='failed' WHERE id=?", [hold])?;
+    db.exec("UPDATE chats SET retry_at=123,retry_message=? WHERE id=?", params![hold,idle])?;
+    db.exec("INSERT INTO continuations(chat,message,due,requested) VALUES(?,?,123,1)",params![idle,hold])?;
+    db.exec("UPDATE messages SET delivery='running' WHERE id IN (?,?)",params![first,worker["message"]])?;
+    db.exec("INSERT INTO approvals(id,chat,message,created) VALUES('check',?,?,1)",params![home,first])?;
+    db.exec("INSERT INTO streams(chat,message,body) VALUES(?,?,'part')",params![home,first])?;
+    db.exec("UPDATE chats SET token=id,address='old-'||id WHERE id IN (?,?,?,?,?,?)",
+        params![home,side,group,idle,worker["chat"],seats[1]["id"]])?;
+    db.exec("UPDATE chats SET address=NULL WHERE id=?", [&side])?;
+    let writes = runtime::GroupWrites::new(db)?;
+    let (_, _, active) = turns::claim(db, Some(&writes), group, group, &mut false, &mut None)?.unwrap();
+    let toggle = |paused: bool| -> Result<Effects> {
+        let mut fx = Effects::default();
+        db.tx(true, || {
+            db.exec("UPDATE bots SET paused=? WHERE id=?",params![paused,bot])?;
+            mail::requests::pause_changed(db,bot,paused,&mut fx)
+        })?;
+        Ok(fx)
+    };
+    let mut paused = toggle(true)?;
+    assert_eq!(paused.stop.len(), 4);
+    for id in [home, group, &side, &idle] {
+        assert!(db.chat(id)?["token"].is_null());
+        assert!(paused.stop.iter().any(|s| s["id"] == id && s["token"] == id));
+    }
+    assert!(turns::bind_seat(db, &side, &side, "too-late").is_err());
+    assert!(toggle(true)?.stop.is_empty());
+    assert!(!db.tx(false, || runtime::wake_ready(db, &db.chat(group)?))?);
+    runtime::wake_failed(db, group, "paused", None, &mut Effects::default(), &V::Null, None)?;
+    for mid in [first, active.n("id")] {
+        assert!(db.has("SELECT 1 FROM messages WHERE id=? AND delivery='failed' AND manual_stop=1", [mid])?);
+    }
+    assert!(db.has("SELECT 1 FROM approvals WHERE message=? AND state='expired'", [first])?);
+    assert!(!db.has("SELECT 1 FROM streams WHERE message=?", [first])?);
+    assert!(db.has("SELECT 1 FROM continuations WHERE message=?", [hold])?);
+    assert_eq!(db.chat(&idle)?["retry_message"], hold);
+    assert!(db.has("SELECT 1 FROM messages WHERE id=? AND delivery='running'",params![worker["message"]])?);
+    for id in [worker.s("chat"), seats[1].s("id")] {
+        assert_eq!(db.chat(id)?["token"], id);
+    }
+    for mid in [next, starting] {
+        assert!(db.has("SELECT 1 FROM messages WHERE id=? AND delivery='queued'", [mid])?);
+    }
+    assert!(db.has("SELECT 1 FROM messages WHERE chat=? AND root=? AND delivery='queued'",
+        params![group,waiting["message"]])?);
+    let resumed = toggle(false)?;
+    assert!(db.tx(false, || runtime::wake_ready(db, &db.chat(group)?))?);
+    let peer = db.add(&side, "peer", "再開後の伝言", true,
+        &json!({"source":lab.b["chat"],"purpose":"status"}))?;
+    runtime::wake_failed(db, &side, "old launch", None, &mut Effects::default(), &json!(side), None)?;
+    assert!(db.has("SELECT 1 FROM messages WHERE id=? AND delivery='queued' AND error=''", [peer])?);
+    // A delayed failure from the old terminal must not touch this post,
+    // either before or after the replacement terminal reserves its token.
+    for replacement in [V::Null, json!("replacement")] {
+        db.exec("UPDATE chats SET token=? WHERE id=?", params![replacement,group])?;
+        runtime::wake_failed(db, group, "old wake", None, &mut Effects::default(), &json!(group), None)?;
+        assert!(db.has("SELECT 1 FROM messages WHERE chat=? AND root=? AND delivery='queued' AND error=''",
+            params![group,waiting["message"]])?);
+    }
+    for id in [home, group, &side] {
+        assert!(resumed.wake.iter().any(|w| w == id));
+    }
+    db.exec("UPDATE chats SET token='new',address='new-addr' WHERE id=?", [home])?;
+    assert!(turns::claim(db, None, home, home, &mut false, &mut None).is_err());
+    let (_, _, fresh) = turns::claim(db, None, home, "new", &mut false, &mut None)?.unwrap();
+    assert_eq!(fresh["id"], next);
+    let errors = runtime::stop_room(&mut paused, &mut V::Null, |snapshot| {
+        assert_ne!(snapshot["token"], "new");
+        assert_ne!(snapshot["address"], "new-addr");
+        Ok(())
+    });
+    assert!(errors.is_empty());
+    assert_eq!(db.chat(home)?["token"], "new");
+    Ok(())
+}
+
+#[test]
+fn bot_pause_settles_running_handoff_and_drops_only_unread_requests() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let request = |subject: &str| {
+        send(db, json!({"from":lab.a["chat"],"to":"bot:東","type":"handoff","subject":subject}))
+            .map(|r| r.n("message"))
+    };
+    let active = request("実行中")?;
+    let unread = request("未読")?;
+    let home = lab.b.s("chat");
+    let report = db.add(home, "report", "報告", true, &V::Null)?;
+    db.exec("UPDATE messages SET delivery='running',consumed=1 WHERE id=?", [active])?;
+    db.tx(true, || {
+        db.exec("UPDATE bots SET paused=1 WHERE id=?", params![lab.b["bot"]])?;
+        mail::requests::pause_changed(db, lab.b.s("bot"), true, &mut Effects::default())
+    })?;
+    assert!(db.has("SELECT 1 FROM mail_requests WHERE message=? AND outcome='failed'", [active])?);
+    assert!(db.has("SELECT 1 FROM mail_requests WHERE message=? AND outcome='dropped'", [unread])?);
+    assert!(db.has("SELECT 1 FROM messages WHERE id=? AND delivery='queued' AND consumed=0", [report])?);
     Ok(())
 }

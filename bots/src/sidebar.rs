@@ -553,8 +553,8 @@ pub fn apply(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
                     &format!("UPDATE {table} SET {f}=?{rev} WHERE id=? AND {f}<>?"),
                     params![on, id, on],
                 )?;
-                if action == "resume" {
-                    for row in db.rows("SELECT DISTINCT c.id FROM chats c JOIN messages m ON c.id=m.chat WHERE c.bot=? AND m.delivery='queued' AND c.closed=0",[id])?{fx.wake.push(row.s("id").into());}
+                if f == "paused" {
+                    mail::requests::pause_changed(db, id, on, fx)?;
                 }
             }
             "read" | "unread" => {

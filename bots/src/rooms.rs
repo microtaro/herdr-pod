@@ -262,6 +262,47 @@ fn stop_receipt(db: &Store, c: &V, fx: &mut Effects) -> Result<V> {
              "cursor":{"epoch":id,"sequence":row["seq"]},"value":{"cancelled":active,"returned":returned,"withdrawn":withdrawn}}),
     )
 }
+// Revoke the current terminal generation inside the pause transaction. The
+// deferred hc stop checks this snapshot's chat and run labels, even if Resume
+// has since started a replacement. Keep the stop fence and waiting mail intact.
+pub(crate) fn stop_paused_bot(db: &Store, bot: &str, fx: &mut Effects) -> Result<()> {
+    for chat in db.rows(
+        "SELECT * FROM chats c WHERE bot=? AND closed=0 AND kind IN ('home','chat','group')
+         AND (token IS NOT NULL OR EXISTS(
+             SELECT 1 FROM messages WHERE chat=c.id AND delivery='running'))",
+        [bot],
+    )? {
+        let id = chat.s("id");
+        db.exec(
+            "UPDATE chats SET token=NULL,pid=NULL,address=NULL WHERE id=? AND token IS ?",
+            params![id,chat["token"]],
+        )?;
+        if chat["token"].is_string() {
+            fx.stop.push(chat.clone());
+        }
+        // A steer already written to the provider cannot safely be replayed.
+        if chat["kind"] != "group" {
+            db.exec(
+                "UPDATE messages SET delivery='failed',steer=0,finished=?,
+                 error='受領を確認できません。実行結果を確認してください。'
+                 WHERE chat=? AND role='owner' AND delivery='queued' AND steer=2",
+                params![now(),id],
+            )?;
+        }
+        for msg in db.rows("SELECT * FROM messages WHERE chat=? AND delivery='running'", [id])? {
+            let mid = msg.n("id");
+            db.exec("UPDATE messages SET manual_stop=1 WHERE id=?", [mid])?;
+            if msg["purpose"] == "look" && look::defer(db, mid)? {
+                continue;
+            }
+            db.exec("UPDATE queue_live_turns SET state=CASE state WHEN 'pending' THEN 'unknown' ELSE 'ended' END
+                WHERE message=? AND state IN ('pending','ready')", [mid])?;
+            turns::fail_delivery(db, &chat, &msg, "running", "一時停止しました", fx)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn stop(db: &Store, c: &V, fx: &mut Effects) -> Result<()> {
     if c["kind"]=="worker" {
         ensure!(!dock::closing::pending(db,c.s("id"))?,"停止または解放を再確認してください");

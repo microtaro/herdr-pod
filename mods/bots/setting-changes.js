@@ -231,6 +231,8 @@ export function changeControl(v, cx, changes, onSaved) {
   });
 }
 
+export const pausePrompt = "このボットの会話とグループでの応答を停止しますか？ 送信待ちは再開まで保留し、独立した Worker は続行します。";
+
 export function changeSwitch(v, cx, key) {
   const apply = (c) => {
     const value = v.schedule[key];
@@ -240,7 +242,7 @@ export function changeSwitch(v, cx, key) {
   };
   if (key === "paused" && !v.schedule.paused) {
     v.confirm = {
-      message: "受付を一時停止しますか？ 実行中の会話と Worker は続行します。",
+      message: pausePrompt,
       yes: "一時停止",
       cancel: "戻る",
       save: apply,

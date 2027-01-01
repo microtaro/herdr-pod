@@ -22,7 +22,7 @@ import { transferDialog, resumeTransfer } from "./project-transfer.js";
 import { environmentKey } from "./project-environment.js";
 import { canCreate, createProfile, creationFields, cycleFace, discoverImports, enteredHome, importNameChanged, openTemplates, paletteTemplate, profileOrigin,
   sameEditor, sourceName, templateKey, unsentBotDraft } from "./profile.js";
-import { changeControl, finishName, flushPicture, queuePicture } from "./setting-changes.js";
+import { changeControl, finishName, flushPicture, queuePicture, pausePrompt } from "./setting-changes.js";
 import { refreshForkChoices } from "./fork-choice.js";
 import { prepareImport } from "./editor-files.js";
 import { withReply, audienceForDraft, groupPostFields, addressedQuestion } from "./reply.js";
@@ -3377,7 +3377,7 @@ class Panel {
         save,
       };
     } else if (updates.paused) {
-      this.confirm = { message: "受付を一時停止しますか？ 実行中の会話と Worker は続行します。", yes: "一時停止", save };
+      this.confirm = { message: pausePrompt, yes: "一時停止", save };
     } else if (p && (p.agent !== data.agent || p.model !== data.model)) {
       this.confirm = {
         message:
