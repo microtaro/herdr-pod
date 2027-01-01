@@ -165,6 +165,7 @@ pub fn start(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
         );
     }
     let mut warning = None;
+    let mut retry_effort = None;
     if let Some(prior) = p["retryOf"].as_i64() {
         let prev=db.one("SELECT d.*,c.agent,c.agent_effort,c.model,c.cwd FROM dispatches d LEFT JOIN chats c ON c.id=d.worker WHERE d.id=?1 AND d.item=?2
           AND (d.parent=?3 OR (EXISTS(SELECT 1 FROM items i JOIN runs r ON r.id=i.run
@@ -205,7 +206,7 @@ pub fn start(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
                     && models::valid_effort(agent, effort.as_str().unwrap_or("")) {
                     // An explicitly empty selection must not turn into the parent's new model.
                     args["model"] = json!(model.as_str().unwrap_or(""));
-                    args["effort"] = json!(effort.as_str().unwrap_or(""));
+                    retry_effort = Some(effort.as_str().unwrap_or("").to_owned());
                 } else {
                     warning = Some("前回のモデルまたは推論量を利用できないため、既定の設定を使います");
                 }
@@ -268,7 +269,7 @@ pub fn start(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
             "初期化は新しい作業場所を作るときだけ指定できます");
     }
     args["directStart"] = json!(true);
-    let mut out = work::change(db, "worker.start", &args, None, fx)?;
+    let mut out = work::worker(db, "worker.start", &args, None, fx, retry_effort)?;
     if let Some(warning) = warning {
         out["warnings"] = json!([warning]);
     }
@@ -581,8 +582,13 @@ pub fn launch(db: &Store, parent: &V, bot: &V, input: &V, fx: &mut Effects) -> R
     let title = p["displayName"].as_str().unwrap_or(input.s("title"));
     text(title, 400)?;
     let timeout = timeout(p)?;
+    let effort = if p["effort"].is_null() && p["reuse"].is_null() {
+        &input["defaultEffort"]
+    } else {
+        &p["effort"]
+    };
     ensure!(
-        models::valid_effort(input.s("agent"), p.s("effort")),
+        effort.is_null() || effort.as_str().is_some_and(|e| models::valid_effort(input.s("agent"), e)),
         "推論量を確認してください"
     );
     ensure!(
@@ -639,10 +645,10 @@ pub fn launch(db: &Store, parent: &V, bot: &V, input: &V, fx: &mut Effects) -> R
         params![format!("chat.permission/{cid}"), ceiling])?;
     ensure!(provider::permission_rank(provider::settings(&db.chat(&cid)?,bot,&V::Null).s("permission"))
         <= provider::permission_rank(ceiling.as_str().unwrap_or("")), "親の権限を維持できません");
-    if !p["effort"].is_null() {
+    if !effort.is_null() {
         db.exec(
             "UPDATE chats SET agent_effort=? WHERE id=?",
-            params![p["effort"], cid],
+            params![effort, cid],
         )?;
     }
     let body = input.s("body");

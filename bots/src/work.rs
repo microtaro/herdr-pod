@@ -769,7 +769,14 @@ fn permits_auto(db:&Store,chat:&V,origin:&V)->Result<bool>{
         AND NOT EXISTS(SELECT 1 FROM workspaces WHERE chat=c.id)",params![origin,chat])
 }
 
-fn worker(db: &Store, op: &str, p: &V, actor: Option<&V>, fx: &mut Effects) -> Result<V> {
+pub(super) fn worker(
+    db: &Store,
+    op: &str,
+    p: &V,
+    actor: Option<&V>,
+    fx: &mut Effects,
+    retry_effort: Option<String>,
+) -> Result<V> {
     rooms::verify_origin(db,p)?;
     let req = if let Some(id) = p["request"].as_i64() {
         ensure!(actor.is_none(), "提案の承認は所有者だけができます");
@@ -915,9 +922,12 @@ fn worker(db: &Store, op: &str, p: &V, actor: Option<&V>, fx: &mut Effects) -> R
         .filter(|s| !s.is_empty())
         .unwrap_or(parent.s("agent"));
     provider::validate(agent)?;
+    ensure!(p["on"].is_null() && p["onClient"].is_null(),
+        "remote_owner_actions_unsupported: 実行中のホストで操作してください");
+    let fresh = p["retryOf"].is_null() && p["terminal"].is_null() && p["reuse"].is_null();
     let model = args["model"]
         .as_str()
-        .unwrap_or(if agent == parent.s("agent") {
+        .unwrap_or(if fresh && agent == parent.s("agent") {
             parent.s("model")
         } else {
             ""
@@ -926,6 +936,24 @@ fn worker(db: &Store, op: &str, p: &V, actor: Option<&V>, fx: &mut Effects) -> R
         models::valid_model(model),
         "モデル名を確認してください"
     );
+    // Structured workers can retain a chat or retry default without a model.
+    // A caller's explicit effort, however, must have a model to apply to.
+    let requested = if req.is_object() { &inherited } else { p };
+    ensure!(
+        !model.is_empty() || requested["effort"].is_null() || requested["effort"] == "",
+        "推論量を指定するにはモデルを選んでください"
+    );
+    // Keep the proposal's defaults stable across approval, separate from
+    // explicit choices in the launch receipt. Empty means the CLI default.
+    let default_effort = if req.is_object() {
+        inherited.s("defaultEffort").to_owned()
+    } else if let Some(effort) = retry_effort {
+        effort
+    } else if fresh && !nested && agent == parent.s("agent") && model == parent.s("model") {
+        provider::settings(&parent, &bot, &V::Null).s("effort").to_owned()
+    } else {
+        String::new()
+    };
     if let Some(c) = actor {
         ensure!(
             nested || c["id"] == row["chat"],
@@ -937,7 +965,8 @@ fn worker(db: &Store, op: &str, p: &V, actor: Option<&V>, fx: &mut Effects) -> R
         if local_default {
             requested["worktree"] = json!("current");
         }
-        let saved = projects::proposal(db, &bot, &parent, project, &requested)?;
+        let mut saved = projects::proposal(db, &bot, &parent, project, &requested)?;
+        saved["defaultEffort"] = json!(default_effort);
         let auto = saved["outside"] != true
             && !nested
             && workspace.is_none()
@@ -999,6 +1028,7 @@ fn worker(db: &Store, op: &str, p: &V, actor: Option<&V>, fx: &mut Effects) -> R
     {
         options["worktree"] = json!("current");
     }
+    input["defaultEffort"] = json!(default_effort);
     input["options"] = options;
     workers::launch(db, &parent, &bot, &input, fx)
 }
@@ -1115,7 +1145,7 @@ pub fn change(db: &Store, op: &str, p: &V, actor: Option<&V>, fx: &mut Effects) 
         return planning(db, op, p, actor, fx);
     }
     if op.starts_with("worker.") {
-        return worker(db, op, p, actor, fx);
+        return worker(db, op, p, actor, fx, None);
     }
     if op == "item.add" {
         return create(db, p, actor, fx);

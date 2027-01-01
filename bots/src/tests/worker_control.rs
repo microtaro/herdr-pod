@@ -35,6 +35,113 @@ fn assignment(db: &Store, w: &V) -> Result<V> {
 }
 
 #[test]
+fn fresh_worker_inherits_only_matching_chat_effort() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    db.exec(
+        "UPDATE bots SET agent='codex',model='demo',effort='high',permission='standard' WHERE id=?",
+        params![lab.a["bot"]],
+    )?;
+    let bot = db.bot(lab.a.s("bot"))?;
+    let from = db.new_chat(&bot, "個別", "chat", &V::Null)?;
+    db.exec(
+        "INSERT OR REPLACE INTO settings(name,value) VALUES(?,'read')",
+        [format!("chat.permission/{from}")],
+    )?;
+    for (parent, agent, model, effort, expected) in [
+        (Some("low"), None, None, None, "low"),
+        (Some("low"), Some("codex"), Some("demo"), None, "low"),
+        (Some("low"), None, None, Some("medium"), "medium"),
+        (Some("low"), None, Some("other"), None, ""),
+        (Some("low"), Some("claude"), Some("demo"), None, ""),
+        (Some(""), None, None, None, ""),
+        (None, None, None, None, "high"),
+    ] {
+        db.exec("UPDATE chats SET agent_effort=? WHERE id=?", params![parent, from])?;
+        let w = launch(db, json!({"from":from,"spec":"設定の確認","worktree":"current",
+            "agent":agent,"model":model,"effort":effort}))?;
+        let chat = db.chat(w.s("chat"))?;
+        let facts: V = serde_json::from_str(assignment(db, &w)?.s("start_facts"))?;
+        let receipt = &facts["options"]["launch"];
+        assert_eq!(chat["agent_effort"], expected);
+        assert_eq!(chat["model"], model.unwrap_or("demo"));
+        assert_eq!(chat["agent"], agent.unwrap_or("codex"));
+        assert_eq!(receipt["requested"]["effort"], json!(effort));
+        assert_eq!(receipt["effective"]["effort"], json!((!expected.is_empty()).then_some(expected)));
+        assert_eq!(provider::settings(&chat, &bot, &V::Null)["permission"], "read");
+    }
+    assert!(launch(db, json!({"from":from,"spec":"別ホスト","on":"remote"})).is_err());
+    Ok(())
+}
+
+#[test]
+fn explicit_worker_effort_requires_a_resolved_model() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let from = &lab.a["chat"];
+    db.exec("UPDATE chats SET agent='codex',model='',agent_effort='low' WHERE id=?",
+        params![from])?;
+    let reject = |input: V| {
+        let err = launch(db, input).unwrap_err();
+        assert!(err.to_string().contains("推論量を指定するにはモデル"), "{err}");
+    };
+    reject(json!({"from":from,"spec":"モデルなし","effort":"medium"}));
+    assert!(!db.has("SELECT 1 FROM runs", [])?);
+    let first = worker(db, from)?;
+    assert_eq!(first["launch"]["effective"]["effort"], "low");
+    assert!(first["launch"]["effective"]["model"].is_null());
+    db.exec("UPDATE chats SET model='demo' WHERE id=?", params![from])?;
+    reject(json!({"from":from,"spec":"別の Agent","agent":"claude","effort":"medium"}));
+    let d = assignment(db, &first)?;
+    db.exec("UPDATE dispatches SET state='failed',ended=? WHERE id=?", params![now(), d["id"]])?;
+    workers::process_failed(db, &db.chat(first.s("chat"))?, "start_failed")?;
+    db.exec("UPDATE items SET state='planned' WHERE id=?", params![d["item"]])?;
+    let retry = json!({"from":from,"task":d["item"],"retryOf":d["id"],"worktree":"current"});
+    let mut explicit = retry.clone();
+    explicit["effort"] = json!("high");
+    reject(explicit);
+    let next = launch(db, retry)?;
+    assert!(next["launch"]["requested"]["effort"].is_null());
+    assert_eq!(next["launch"]["effective"]["effort"], "low");
+    assert!(next["launch"]["effective"]["model"].is_null());
+    Ok(())
+}
+
+#[test]
+fn worker_defaults_preserve_terminal_retry_and_proposal_choices() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let from = &lab.a["chat"];
+    let terminal = db.new_chat(&db.bot(lab.a.s("bot"))?, "既存", "chat", &V::Null)?;
+    db.exec("UPDATE chats SET agent='codex',model='demo',agent_effort='low' WHERE id=?",
+        params![from])?;
+    db.exec("UPDATE chats SET agent='codex',model='demo',agent_effort='medium' WHERE id=?",
+        params![terminal])?;
+    let w = launch(db, json!({"from":from,"spec":"既存端末","terminal":terminal}))?;
+    assert_eq!(db.chat(w.s("chat"))?["agent_effort"], "medium");
+    let d = assignment(db, &w)?;
+    db.exec("UPDATE dispatches SET state='failed',ended=? WHERE id=?", params![now(), d["id"]])?;
+    workers::process_failed(db, &db.chat(w.s("chat"))?, "start_failed")?;
+    db.exec("UPDATE items SET state='planned' WHERE id=?", params![d["item"]])?;
+    let retry = launch(db, json!({"from":from,"task":d["item"],"retryOf":d["id"],"worktree":"current"}))?;
+    assert_eq!(db.chat(retry.s("chat"))?["agent_effort"], "medium");
+
+    let mut fx = Effects::default();
+    let item = lab.work("item.add", json!({"chat":from,"title":"作業"}), &mut fx)?;
+    let p = json!({"item":item["item"],"title":"担当","body":"確認","worktree":"current"});
+    let actor = db.chat(lab.a.s("chat"))?;
+    let proposal = db.tx(true, || work::change(db, "worker.start", &p, Some(&actor), &mut fx))?;
+    db.exec("UPDATE chats SET agent_effort='high' WHERE id=?", params![from])?;
+    let approved = lab.work("worker.start", json!({"request":proposal["request"]}), &mut fx)?;
+    assert_eq!(db.chat(approved.s("chat"))?["agent_effort"], "low");
+    let item = lab.work("item.add", json!({"chat":from,"title":"次の作業"}), &mut fx)?;
+    let explicit = lab.work("worker.start", json!({"item":item["item"],"title":"担当",
+        "body":"確認","worktree":"current","effort":""}), &mut fx)?;
+    assert_eq!(db.chat(explicit.s("chat"))?["agent_effort"], "");
+    Ok(())
+}
+
+#[test]
 fn launch_scope_and_rejection_are_atomic() -> Result<()> {
     let lab = Lab::new()?;
     let db = &lab.db;
