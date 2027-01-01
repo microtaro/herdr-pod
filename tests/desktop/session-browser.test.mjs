@@ -5,7 +5,15 @@ import { registerHooks } from "node:module";
 // Run the real settings callbacks with native drawing replaced by button capture.
 const ui = "data:text/javascript,"+encodeURIComponent(`
   export const actions=new Map();
-  export const row=()=>new Proxy({},{get:(_,key,w)=>()=>w});
+  const attached=new WeakSet();
+  export const row=()=>new Proxy({},{get:(_,key,w)=>(child)=>{
+    if(attached.has(w))throw Error("Cannot modify an attached Herdr element");
+    if(key==="child" && child && typeof child==="object"){
+      if(attached.has(child))throw Error("Cannot attach a Herdr element twice");
+      attached.add(child);
+    }
+    return w;
+  }});
   export function button(id,label,click){actions.set(id,click);return row();}
   export {row as col,row as card,row as small,row as fill,row as title,row as clip,row as field,row as theme};
 `);
@@ -61,6 +69,10 @@ test("disabled search reads Pod titles only, and enabling or clearing requires e
   assert.ok(!JSON.stringify(x.f.sessionView.page).includes("secret"));
   assert.deepEqual(x.calls.map(c=>c.method),["aiVault.searchStatus","snapshot"]);
   await x.press("history-0-details");
+  loadSource(panel,x.cx,true);
+  await x.finish();
+  assert.equal(panel.sessionSource.edit,"edit");
+  assert.equal(x.f.sessionView.page.hits.length,1);
   await x.press("history-0-save");
   assert.equal(x.calls.at(-1).args.historyDays,7);
   assert.equal(x.f.sessionView.page,null);
@@ -118,6 +130,9 @@ test("a worktree action stays bound to the listed host, chat and removal review"
   await x.press("place-0-cleanup");
   assert.ok(!actions.has("place-0-0-remove"));
   await x.press("place-0-0-review");
+  loadPlaces(p,x.cx,undefined,"",true);
+  await x.finish();
+  assert.ok(actions.has("place-0-0-remove"));
   p.data.root="/changed";
   await x.press("place-0-0-remove");
   assert.ok(x.calls.every(c=>c.method!=="worktree.rm"));

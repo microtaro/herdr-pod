@@ -58,14 +58,16 @@ export function loadSettings(panel, cx) {
           throw Error("予定の保存先が変わりました。");
         Object.assign(panel.data, jobs);
       }
+      const background = panel.ready && !panel.offline && !panel.refreshPage;
+      panel.refreshPage = false;
       applyGroupInventory(panel.data, inventory);
       panel.ready = true;
       panel.offline = false;
       if (panel.mode==="connectors" || panel.mode==="github") resumeGitHub(panel,c);
       panel.inventoryError = "";
       const fleet = panel.fleet;
-      if (fleet.section === "history") loadSource(panel, c);
-      if (fleet.section === "places") loadPlaces(panel, c);
+      if (fleet.section === "history") loadSource(panel, c, background);
+      if (fleet.section === "places") loadPlaces(panel, c, undefined, "", background);
       if (panel.host.primary) {
         fleet.syncServers(inventory.servers, c);
         if (fleet.section === "servers" && !fleet.machines) refreshMachines(fleet, c);
@@ -769,6 +771,7 @@ export function modSettings(fleet) {
         if (key === "servers") refreshMachines(fleet, c);
         for (const p of fleet.panels) {
           p.verified = null;
+          p.refreshPage = key === "history" || key === "places";
           loadSettings(p, c);
         }
       })

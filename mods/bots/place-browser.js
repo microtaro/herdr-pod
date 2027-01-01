@@ -16,7 +16,8 @@ function matches(p,state) {
     bound.expectedRoot===state.origin.expectedRoot;
 }
 
-export function loadPlaces(p,cx,view=p.placeView?.view||"list",notice="") {
+export function loadPlaces(p,cx,view=p.placeView?.view||"list",notice="",background=false) {
+  if (background && p.placeView && matches(p,p.placeView)) return;
   const origin=profileOrigin(p);
   if (p.fleet.section!=="places" || p.offline || !p.ready || !origin || p.placeView?.writing) return;
   const state=p.placeView={rpc:p.rpc,origin,view,notice};
@@ -72,9 +73,9 @@ export function placeBrowser(f,list) {
   for(const [i,p] of f.panels.entries()){
     const s=p.placeView;
     const top=row().flex_wrap().child(clip(p.host.name));
-    list.child(top);
     for(const [view,name] of [["list","一覧"],["cleanup","整理候補"],["report","削除記録"]])
       top.child(button("place-"+i+"-"+view,name,c=>loadPlaces(p,c,view),s?.view===view?"selected":"quiet"));
+    list.child(top);
     if(!s || !matches(p,s)){list.child(small(p.offline?"未接続":"接続先を確認中…"));continue;}
     if(s.error)list.child(small(s.error,theme().blocked));
     if(s.notice)list.child(small(s.notice));

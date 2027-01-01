@@ -42,8 +42,10 @@ function selectedHost(s,hosts) {
   return s.host || (hosts.some(b=>b.status.enabled)?"":hosts[0]?.id);
 }
 
-export function loadSource(p,cx) {
+export function loadSource(p,cx,background=false) {
   if (p.fleet.section!=="history") return;
+  // Ordinary inventory notifications must not close the editor or discard results.
+  if (background && p.sessionSource?.current() && p.sessionSource.status) return;
   const b=binding(p);
   if(!b || p.sessionSource?.saving) return;
   p.sessionSource=b;
