@@ -2590,3 +2590,138 @@ fn bot_pause_settles_running_handoff_and_drops_only_unread_requests() -> Result<
     assert!(db.has("SELECT 1 FROM messages WHERE id=? AND delivery='queued' AND consumed=0", [report])?);
     Ok(())
 }
+
+#[test]
+fn handoff_reports_wait_for_siblings_and_ignore_unrelated_work() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let from = &lab.b["chat"];
+    let request = send(db, json!({"from":lab.a["chat"],"to":"bot:東","type":"handoff","subject":"分担"}))?.n("message");
+    db.exec("UPDATE messages SET delivery='running' WHERE id=?", [request])?;
+    let start = |spec: &str| -> Result<V> {
+        let p = arguments::owner(db, "orchestration.workerStart",
+            json!({"from":from,"spec":spec,"worktree":"current"}))?;
+        db.tx(true, || workers::start(db, &p, &mut Effects::default()))
+    };
+    let first = start("先の仕事")?;
+    let second = start("次の仕事")?;
+    change(db, "local.reply", json!({"chat":from,"message":request,"body":"承知"}))?;
+    let finish = |id: i64, time: i64| -> Result<()> {
+        db.exec("UPDATE messages SET delivery='sent' WHERE id=?", [id])?;
+        db.exec("INSERT INTO timings(message,started,finished) VALUES(?,?,?)",params![id,time-1,time])?;
+        Ok(())
+    };
+    finish(request, 10)?;
+    let other = lab.post(&db.chat(lab.b.s("chat"))?, "別件")?.n("id");
+    db.exec("UPDATE messages SET delivery='running' WHERE id=?", [other])?;
+    let unrelated = start("別件の仕事")?;
+    finish(other, 20)?;
+    assert!(!db.has("SELECT 1 FROM dispatches WHERE id=? AND json_extract(start_facts,'$.handoff') IS NOT NULL",
+        params![unrelated["dispatchId"]])?);
+    let report = |w: &V| -> Result<i64> {
+        let d = db.one("SELECT d.*,i.run FROM dispatches d JOIN items i ON i.id=d.item WHERE d.id=?",
+            params![w["dispatchId"]])?;
+        let payload = json!({"dispatchId":d.n("id").to_string(),"taskId":d.n("item").to_string(),"outcome":"succeeded"});
+        let p = json!({"subject":"結果","body":"完了","payload":payload.to_string()});
+        Ok(db.tx(true, || lifecycle::record(db, &db.chat(w.s("chat"))?, &d,
+            "worker_done", &p, &mut Effects::default()))?.n("message"))
+    };
+    let ended = || -> Result<V> {
+        mail::requests::reconcile(db, &mut Effects::default())?;
+        Ok(db.one("SELECT ended FROM mail_requests WHERE message=?", [request])?["ended"].clone())
+    };
+    finish(report(&second)?, 30)?;
+    assert!(ended()?.is_null());
+    let last = report(&first)?;
+    assert!(ended()?.is_null());
+    finish(last, 40)?;
+    let later = lab.post(&db.chat(lab.b.s("chat"))?, "さらに別件")?.n("id");
+    finish(later, 50)?;
+    db.exec("UPDATE messages SET mail_sender_dispatch=? WHERE id=?", params![second["dispatchId"],last])?;
+    assert!(ended()?.is_null());
+    db.exec("UPDATE messages SET mail_sender_dispatch=? WHERE id=?", params![first["dispatchId"],last])?;
+    let child = send(db, json!({"from":from,"to":"bot:西","type":"question","subject":"確認"}))?.n("message");
+    db.exec("INSERT INTO request_children(child,parent) VALUES(?,?)", params![child,request])?;
+    assert!(ended()?.is_null());
+    change(db, "local.reply", json!({"chat":lab.c["chat"],"message":child,"body":"確認済み"}))?;
+    assert!(ended()?.is_null());
+    db.exec("UPDATE messages SET delivery='sent' WHERE reply_to=? AND role='answer'", [child])?;
+    // The limit notice can be read before the child handoff settles.
+    let held = send(db, json!({"from":from,"to":"bot:西","type":"handoff","subject":"転送"}))?.n("message");
+    db.exec("INSERT INTO request_children(child,parent) VALUES(?,?)", params![held,request])?;
+    db.exec("UPDATE messages SET delivery='running' WHERE id=?", [held])?;
+    let west = lab.c.s("chat");
+    db.exec("UPDATE chats SET retry_message=?,retry_at=? WHERE id=?",params![held,now()+60_000,west])?;
+    let m = db.one("SELECT * FROM messages WHERE id=?", [held])?;
+    let mut fx = Effects::default();
+    turns::fail_delivery(db, &db.chat(west)?, &m, "running", "usage limit", &mut fx)?;
+    assert_eq!(db.exec("UPDATE messages SET delivery='sent' WHERE reply_to=? AND purpose='failed-continues'", [held])?, 1);
+    assert!(ended()?.is_null());
+    db.exec("UPDATE chats SET retry_at=? WHERE id=?", params![now()-1,west])?;
+    limit::tick(db, &mut fx)?;
+    assert!(ended()?.is_null());
+    assert_eq!(db.exec("UPDATE messages SET delivery='sent' WHERE reply_to=? AND role='failure'", [held])?, 1);
+    assert_eq!(ended()?, 40);
+    let retry = json!({"chat":west,"id":held});
+    assert!(rooms::change(db, "message.retry", &retry, &mut fx).is_err());
+    assert!(db.has("SELECT 1 FROM messages WHERE id=? AND outcome='failed' AND delivery='failed'", [held])?);
+    assert_eq!(ended()?, 40);
+    Ok(())
+}
+
+#[test]
+fn limited_handoff_rechecks_cancel_and_reconnect_without_another_turn() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let mut fx = Effects::default();
+    let mut held = Vec::new();
+    for (to, chat) in [("bot:東",lab.b.s("chat")),("bot:西",lab.c.s("chat"))] {
+        let id = send(db, json!({"from":lab.a["chat"],"to":to,"type":"handoff","subject":"確認"}))?.n("message");
+        db.exec("UPDATE messages SET delivery='running' WHERE id=?", [id])?;
+        db.exec("UPDATE chats SET retry_message=?,retry_at=? WHERE id=?",params![id,now()+60_000,chat])?;
+        let m = db.one("SELECT * FROM messages WHERE id=?", [id])?;
+        turns::fail_delivery(db,&db.chat(chat)?,&m,"running","usage limit",&mut fx)?;
+        held.push(id);
+    }
+    let outcome = |id| -> Result<V> {
+        Ok(db.one("SELECT outcome FROM mail_requests WHERE message=?", [id])?["outcome"].clone())
+    };
+    assert_eq!(outcome(held[0])?, "");
+    assert_eq!(outcome(held[1])?, "");
+    limit::schedule(db, "limit.cancel", &json!({"chat":lab.b["chat"],"id":held[0]}))?;
+    mail::requests::reconcile(db, &mut fx)?;
+    assert_eq!(outcome(held[0])?, "failed");
+    assert_eq!(outcome(held[1])?, "");
+    let canceled = json!({"chat":lab.b["chat"],"id":held[0]});
+    assert!(rooms::change(db, "message.retry", &canceled, &mut fx).is_err());
+    assert!(db.has("SELECT 1 FROM messages WHERE id=? AND outcome='failed' AND delivery='failed'", [held[0]])?);
+    db.exec("UPDATE chats SET retry_message=NULL,retry_at=NULL WHERE id=?", params![lab.c["chat"]])?;
+    mail::requests::reconcile(db, &mut fx)?;
+    mail::requests::reconcile(db, &mut fx)?;
+    for id in held {
+        assert_eq!(outcome(id)?, "failed");
+        assert_eq!(db.one("SELECT count(*) AS n FROM messages WHERE reply_to=? AND role='failure'", [id])?.n("n"),1);
+    }
+    Ok(())
+}
+
+#[test]
+fn pending_limit_handoff_can_retry_before_settlement() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let mut fx = Effects::default();
+    let chat = lab.b.s("chat");
+    let id = send(db, json!({"from":lab.a["chat"],"to":"bot:東","type":"handoff","subject":"継続"}))?.n("message");
+    db.exec("UPDATE messages SET delivery='running' WHERE id=?", [id])?;
+    db.exec("UPDATE chats SET retry_message=?,retry_at=? WHERE id=?",params![id,now()+60_000,chat])?;
+    let m = db.one("SELECT * FROM messages WHERE id=?", [id])?;
+    turns::fail_delivery(db, &db.chat(chat)?, &m, "running", "usage limit", &mut fx)?;
+    rooms::change(db, "message.retry", &json!({"chat":chat,"id":id}), &mut fx)?;
+    mail::requests::reconcile(db, &mut fx)?;
+    assert!(db.has("SELECT 1 FROM messages WHERE id=? AND outcome='' AND delivery='queued'", [id])?);
+    change(db, "local.reply", json!({"chat":chat,"message":id,"body":"完了"}))?;
+    mail::requests::reconcile(db, &mut fx)?;
+    assert!(db.has("SELECT 1 FROM mail_requests WHERE message=? AND outcome='answered'", [id])?);
+    assert!(!db.has("SELECT 1 FROM messages WHERE reply_to=? AND role='failure'", [id])?);
+    Ok(())
+}

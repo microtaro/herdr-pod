@@ -1372,6 +1372,12 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
                 params![p["id"], id],
             )?;
             ensure!(!store::chat_goal::guarded(&m), "現在の目標を確認して操作を選び直してください");
+            if m["role"]=="peer" && m["purpose"]=="handoff" && m["source"].is_string() {
+                ensure!(!db.has("SELECT 1 FROM mail_requests WHERE message=? AND
+                    (target<>? OR outcome<>'' OR ended IS NOT NULL)",
+                    params![m["id"],id])?,
+                    "引継ぎの結果が確定したため再送できません。送信元から新しい依頼を送ってください");
+            }
             if m["role"]=="peer" && m["source"].is_null() {
                 ensure!(!db.has("SELECT 1 FROM peer_receipts WHERE message=? AND chat=?
                     AND json_extract(payload,'$.kind')='mail' AND mail_result IS NOT NULL",

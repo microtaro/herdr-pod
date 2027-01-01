@@ -127,6 +127,12 @@ pub fn schedule(db: &Store, op: &str, p: &V) -> Result<V> {
             db.exec(
                 "DELETE FROM continuations WHERE chat=? AND message=?",
                 params![c["id"], id]
+            )? == 1 || db.exec(
+                "UPDATE chats SET retry_message=NULL,retry_at=NULL WHERE id=?1 AND retry_message=?2
+                 AND EXISTS(SELECT 1 FROM request_watches w JOIN messages m ON m.id=w.request
+                     WHERE m.chat=?1 AND m.id=?2 AND m.purpose='handoff' AND m.delivery='failed'
+                       AND m.outcome='' AND w.told=0 AND w.held=1)",
+                params![c["id"], id],
             )? == 1,
             "予約が見つかりません"
         );
@@ -206,7 +212,7 @@ pub fn tick(db: &Store, fx: &mut Effects) -> Result<()> {
         let p=json!({"chat":cid,"id":row["message"]});
         rooms::change(db,"message.retry",&p,fx)?;
     }
-    Ok(())
+    mail::requests::recheck_limits(db, fx)
 }
 
 #[cfg(test)]

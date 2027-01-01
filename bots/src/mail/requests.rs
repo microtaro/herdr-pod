@@ -108,7 +108,10 @@ fn waiting(db: &Store, request: i64) -> Result<bool> {
         JOIN messages child ON child.id=l.child JOIN chats c ON c.id=child.chat
         LEFT JOIN request_watches w ON w.request=child.id
         WHERE l.parent=? AND child.outcome='' AND c.closed=0 AND c.bot IS NOT NULL
-        AND child.delivery NOT IN ('failed','canceled') AND c.stopped<child.root",
+        AND (child.delivery NOT IN ('failed','canceled') OR
+             (parent.purpose='handoff' AND child.purpose='handoff' AND child.delivery='failed'
+              AND w.held=1 AND w.told=0))
+        AND c.stopped<child.root",
         [request],
     )? {
         if child["original"] != "question"
@@ -200,7 +203,25 @@ fn notice(db: &Store, m: &V, owner: bool, fx: &mut Effects) -> Result<()> {
     Ok(())
 }
 
+// The store runs reconciliation both on startup and after a changed write.
+// A canceled or expired hold needs no new turn. A queued retry owns its result.
+pub(crate) fn recheck_limits(db: &Store, fx: &mut Effects) -> Result<()> {
+    for m in db.rows(
+        "SELECT m.* FROM request_watches w JOIN mail_requests r ON r.message=w.request
+         JOIN messages m ON m.id=r.message AND m.chat=r.target JOIN chats c ON c.id=m.chat
+         WHERE w.told=0 AND w.held=1 AND m.purpose='handoff' AND m.delivery='failed'
+           AND m.outcome='' AND r.paused_through IS NULL
+           AND (c.retry_message IS NOT m.id OR coalesce(c.retry_at,0)<=?)
+           AND NOT EXISTS(SELECT 1 FROM continuations WHERE chat=c.id AND message=m.id)",
+        [now()],
+    )? {
+        rooms::answer(db, &db.chat(m.s("chat"))?, &m, m.s("error"), true, fx)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn reconcile(db: &Store, fx: &mut Effects) -> Result<()> {
+    recheck_limits(db, fx)?;
     finish_handoffs(db)?;
     readerless(db, fx)?;
     // Cleanup must not undo a pause, a removal or a change of owner if
@@ -246,6 +267,9 @@ pub(crate) fn reconcile(db: &Store, fx: &mut Effects) -> Result<()> {
             {
                 continue;
             }
+            if m["purpose"] == "handoff" && m["delivery"] == "failed" && m.yes("held") {
+                continue;
+            }
             // Only a forwarded handoff remains open after a silent turn.
             // Questions still follow the watch, work and child checks below.
             if !remote
@@ -268,12 +292,13 @@ pub(crate) fn reconcile(db: &Store, fx: &mut Effects) -> Result<()> {
                 params![m["chat"],id])?>0{
                 fx.wake.push(m.s("chat").to_owned());
             }
-            if busy(db, m.s("chat"))?
-                || (remote || m["purpose"] == "handoff") && workers_busy(db, m.s("chat"))?
+            let reported = m["purpose"] == "handoff" && worker_end(db, m.s("chat"), id)?.is_some();
+            if !reported && (busy(db, m.s("chat"))?
+                || (remote || m["purpose"] == "handoff") && workers_busy(db, m.s("chat"))?)
             {
                 continue;
             }
-            if awaiting_owner(db, m.s("chat"))? {
+            if !reported && awaiting_owner(db, m.s("chat"))? {
                 if db.has("SELECT 1 FROM worker_questions WHERE message=?", [id])? {
                     continue;
                 }
@@ -308,6 +333,43 @@ pub(crate) fn reconcile(db: &Store, fx: &mut Effects) -> Result<()> {
     Ok(())
 }
 
+// The latest turn can be unrelated. Recover only from successful reports
+// received by the original coordinator for every current attempt on this handoff.
+fn worker_end(db: &Store, chat: &str, request: i64) -> Result<Option<i64>> {
+    let result = db.rows(
+        "WITH attempts AS (
+            SELECT d.*,i.run,i.state AS task_state FROM dispatches d JOIN items i ON i.id=d.item
+            WHERE d.parent=?1 AND coalesce(json_extract(d.start_facts,'$.handoff'),d.origin)=?2
+              AND NOT EXISTS(SELECT 1 FROM dispatches n WHERE n.item=d.item AND n.id>d.id)
+         ), reports AS (
+            SELECT d.id,max(t.finished) AS finished FROM attempts d
+            JOIN runs r ON r.id=d.run AND r.chat=?1
+            JOIN messages m ON m.id=json_extract(d.report_data,'$.messageId')
+              AND m.mail_dispatch=d.id AND m.mail_sender_dispatch=d.id AND m.reply_to=d.explicit_message
+              AND m.source=d.worker AND m.chat=?1 AND m.mail_run=r.id AND m.mailbox='run:'||r.id
+              AND m.role='report' AND m.mail_type='worker_done' AND m.consumed=1
+            JOIN messages opener ON opener.chat=?1 AND opener.delivery='sent' AND
+              (opener.id=m.id OR EXISTS(SELECT 1 FROM turn_inputs WHERE opener=opener.id AND message=m.id AND kind='mail'))
+            JOIN timings t ON t.message=opener.id AND t.finished IS NOT NULL
+            WHERE d.state='reported' AND d.ended IS NOT NULL AND d.task_state='done'
+              AND json_extract(d.report_data,'$.provenance')='worker_report'
+              AND json_extract(d.report_data,'$.outcome')='succeeded'
+            GROUP BY d.id
+         )
+         SELECT max(finished) AS finished FROM reports
+         HAVING count(*)=(SELECT count(*) FROM attempts)
+          AND NOT EXISTS(SELECT 1 FROM messages m WHERE m.chat=?1
+            AND m.reply_to IN (SELECT child FROM request_children WHERE parent=?2)
+            AND (m.delivery IN ('queued','running','held') OR m.delivery='saved' AND m.consumed=0))
+          AND NOT EXISTS(SELECT 1 FROM requests WHERE chat=?1 AND origin=?2 AND state='open')
+          AND NOT EXISTS(SELECT 1 FROM approvals WHERE chat=?1 AND message=?2 AND state='open')
+          AND NOT EXISTS(SELECT 1 FROM questions WHERE origin=?1 AND canceled=0 AND answer IS NULL
+            AND item IN (SELECT item FROM attempts))",
+        params![chat, request],
+    );
+    Ok(result?.first().and_then(|row| row["finished"].as_i64()))
+}
+
 // A successfully answered handoff can still have work in its recipient chat.
 // A later successful turn can finish it, but no later turn can move that date.
 fn finish_handoffs(db: &Store) -> Result<()> {
@@ -317,10 +379,17 @@ fn finish_handoffs(db: &Store) -> Result<()> {
         [],
     )? {
         let target = row.s("target");
+        if waiting(db, row.n("message"))? {
+            continue;
+        }
+        if let Some(finished) = worker_end(db, target, row.n("message"))? {
+            db.exec("UPDATE mail_requests SET ended=? WHERE message=? AND ended IS NULL",
+                params![finished,row["message"]])?;
+            continue;
+        }
         if busy(db, target)?
             || awaiting_owner(db, target)?
             || workers_busy(db, target)?
-            || waiting(db, row.n("message"))?
         {
             continue;
         }
@@ -538,6 +607,10 @@ pub(crate) fn failed(
         "UPDATE messages SET error=? WHERE id=?",
         params![format!("{title}。{reason}"), m["id"]],
     )?;
+    if continuing && !refused && m["purpose"] == "handoff" {
+        db.exec("INSERT INTO request_watches(request,held) VALUES(?,1)
+            ON CONFLICT(request) DO UPDATE SET held=1,told=0", params![m["id"]])?;
+    }
     if refused || continuing {
         sender_notice(db, m, purpose, &format!("{title}。{reason}"), fx)?;
         return Ok(true);

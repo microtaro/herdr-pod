@@ -740,13 +740,28 @@ pub fn launch(db: &Store, parent: &V, bot: &V, input: &V, fx: &mut Effects) -> R
     };
     let registration = bound_project.as_deref().and_then(Path::to_str)
         .map(|root| projects::get(db, root)).transpose()?.unwrap_or_default();
-    db.exec(
-        "UPDATE dispatches SET start_facts=? WHERE id=?",
-        params![
-            json!({"reused":p["reuse"].is_string(),"creatorDispatchId":creator,"permission":ceiling,"directStart":p.yes("directStart"),"requestId":p["_mutation"],"setup":setup["state"],"options":options,"boundProject":bound_project,"boundProjectId":registration["id"]}),
-            did
-        ],
-    )?;
+    // Only the handoff being processed can own a fresh dispatch. A retry
+    // belongs to its previous attempt even if a different turn is active.
+    let handoff = if let Some(prior) = p["retryOf"].as_i64() {
+        db.one("SELECT coalesce(json_extract(start_facts,'$.handoff'),origin) AS id
+            FROM dispatches WHERE id=? AND item=?", params![prior,id])?["id"].clone()
+    } else if input["origin"].is_number() {
+        input["origin"].clone()
+    } else if p.yes("directStart") && parent["room"].is_null() {
+        db.one("SELECT CASE WHEN count(*)=1 AND m.role='peer' AND m.purpose='handoff'
+            AND NOT EXISTS(SELECT 1 FROM turn_inputs t WHERE t.opener=m.id AND t.kind='steer')
+            THEN m.id END AS id FROM messages m WHERE m.chat=? AND m.delivery='running'",
+            params![parent["id"]])?["id"].clone()
+    } else {
+        V::Null
+    };
+    let mut facts = json!({"reused":p["reuse"].is_string(),"creatorDispatchId":creator,"permission":ceiling,"directStart":p.yes("directStart"),"requestId":p["_mutation"],"setup":setup["state"],"options":options,"boundProject":bound_project,"boundProjectId":registration["id"]});
+    if handoff.is_number() && db.has("SELECT 1 FROM mail_requests r JOIN messages h ON h.id=r.message
+        WHERE r.message=? AND r.target=? AND h.chat=r.target AND h.purpose='handoff' AND h.consumed=1
+        AND r.outcome IN ('','answered','posted') AND r.ended IS NULL", params![handoff,parent["id"]])? {
+        facts["handoff"] = handoff;
+    }
+    db.exec("UPDATE dispatches SET start_facts=? WHERE id=?", params![facts, did])?;
     if let Some(origin) = origin {
         items::link_worker(db, origin, did, parent.s("id"), title, fx)?;
     }
