@@ -201,6 +201,7 @@ export function admissionDialog(v, close) {
     }));
   } else if (a.step==="review") {
     body.child(small(a.scan.root)).child(small("通常のフォルダーです。配下の Git を選び、まとめて登録できます。"));
+    if (a.scan.truncated) body.child(small("近い階層から100件を表示しています。ほかの場所はフォルダーを絞って検索してください。"));
     a.scan.nested.forEach((path,i)=>body.child(button("nested-"+i,(a.selected.has(path)?"☑ ":"☐ ")+path,()=>{
       if (a.selected.has(path)) a.selected.delete(path); else a.selected.add(path);
     })));

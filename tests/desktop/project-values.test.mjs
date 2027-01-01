@@ -595,7 +595,7 @@ test("declaration mirroring reports individual failures, ignores same IDs withou
 
 async function settingsFixture(v) {
   const {prepareProject,repositories,controls,row,visible}=await projectForms();
-  const cx={spawn(fn){this.job=fn(this);},notify(){}};
+  const cx={async sleep(){},spawn(fn){this.job=fn(this);},notify(){}};
   const open=()=>{
     v.projectDraft=null;
     if (v.backend) v.data.projects=structuredClone(v.backend);
@@ -623,6 +623,26 @@ async function settingsFixture(v) {
   };
   return {open,click,declare,render};
 }
+
+test("folder refresh reports unique additions after saving and skips duplicates on refresh",async()=>{
+  const {v,calls}=hostFixture();
+  const {click,render}=await settingsFixture(v);
+  const save=v.request;
+  const root=v.data.projects[0].root;
+  v.request=(cx,method,p,done)=>{
+    if(method!=="project.inspect")return save(cx,method,p,done);
+    assert.equal(p.root,root);
+    done({root,nested:[root,root+"/new",root+"/new"],truncated:true},cx);
+  };
+  await click("member-add");
+  await click("member-scan");
+  assert.match(render(),/1件のリポジトリを追加しました。.*100件/);
+  assert.deepEqual(v.data.projects[0].members.map(x=>x.path),[root,root+"/new"]);
+  await click("member-add");
+  await click("member-scan");
+  assert.match(render(),/新しい追加先はありません。.*100件/);
+  assert.equal(calls.filter(c=>c.method==="project.save").length,1);
+});
 
 test("project host response adopts an earlier snapshot, preserving newer settings and a reused root",async()=>{
   for (const newer of [false,true]) {

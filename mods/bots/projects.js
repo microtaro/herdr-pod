@@ -93,10 +93,10 @@ export function projectGrants(v,body) {
   });
 }
 
-function save(v,cx,d,members,options={},all=false) {
+function save(v,cx,d,members,options={},all=false,notice="") {
   if (!current(v,d) || v.busy || d.environment?.pending || d.mcp?.pending || d.conflicts?.length) return;
   if (d.saving) {
-    d.afterSave=(c)=>save(v,c,d,members.map((m)=>projectInfo(v,d.root).members.find((x)=>x.path===m.path)||m),options,all);
+    d.afterSave=(c)=>save(v,c,d,members.map((m)=>projectInfo(v,d.root).members.find((x)=>x.path===m.path)||m),options,all,notice);
     return;
   }
   const origin=profileOrigin(v);
@@ -132,6 +132,7 @@ function save(v,cx,d,members,options={},all=false) {
       v.projectDraft=null;
       prepareProject(v,result.root);
     }
+    if (notice && v.projectDraft?.root===result.root) v.projectDraft.note=notice;
   });
 }
 
@@ -279,7 +280,7 @@ export function repositories(v,body,page,root=v.inputs.project.value()) {
       body.child(notice.child(actions));
     }
   }
-  const append=(c,paths)=>{
+  const append=(c,paths,scan=null)=>{
     if (!current(v,d)) return;
     const seen=new Set(p.members.map((m)=>m.path));
     const additions=[];
@@ -291,8 +292,10 @@ export function repositories(v,body,page,root=v.inputs.project.value()) {
       const collision=name && [...p.members,...additions].some((x)=>x.name?.toLowerCase()===name.toLowerCase());
       additions.push({path,...(!collision && name && !/[\\/:*?"<>|]/.test(name) ? {name} : {})});
     }
-    if (additions.length) save(v,c,d,[...p.members,...additions]);
-    else d.note="新しい追加先はありません。";
+    const limit=scan?.truncated ? "　検索は100件で止まりました。" : "";
+    if (additions.length) save(v,c,d,[...p.members,...additions],{},false,
+      scan ? additions.length+"件のリポジトリを追加しました。"+limit : "");
+    else d.note="新しい追加先はありません。"+limit;
   };
   const header=row().child(title("リポジトリとフォルダー")).child(small(String(p.members.length))).child(fill());
   body.child(header.child(button("member-add","＋ 追加",()=>{if (!v.busy) d.add=!d.add;},"raised")));
@@ -314,7 +317,7 @@ export function repositories(v,body,page,root=v.inputs.project.value()) {
         if (!current(v,d) || !profileOrigin(v)) return;
         v.request(cx,"project.inspect",{root,...profileOrigin(v)},(r,c)=>{
           if (!current(v,d) || !d.add || r.root!==root) return;
-          c.spawn(async (next)=>{await next.sleep(0);append(next,r.nested);next.notify();});
+          c.spawn(async (next)=>{await next.sleep(0);if (d.add) append(next,r.nested,r);next.notify();});
         });
       }));
     }

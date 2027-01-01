@@ -123,6 +123,7 @@ bots/src/prompts.rs
 bots/src/proposals.rs
 bots/src/projects.rs
 bots/src/projects/admission.rs
+bots/src/projects/discovery.rs
 bots/src/projects/environment.rs
 bots/src/projects/host.rs
 bots/src/projects/checkout.rs

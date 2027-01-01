@@ -2,6 +2,7 @@
 use super::*;
 pub mod admission;
 mod checkout;
+mod discovery;
 pub mod environment;
 pub mod host;
 
@@ -161,6 +162,26 @@ fn valid_name(s: &str) -> bool {
         && !s.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
         && !s.contains(char::is_control)
 }
+// Automatic labels must also be usable as names in a work folder.
+// Paths and explicitly entered labels are never rewritten.
+fn member_label(leaf: &str, index: usize) -> String {
+    let suffix = if index == 1 { String::new() } else { format!("-{index}") };
+    let mut text = String::new();
+    for ch in leaf.trim_start_matches('.').chars() {
+        if text.len() + ch.len_utf8() + suffix.len() > 140 {
+            break;
+        }
+        if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+            text.push('-');
+        } else {
+            text.push(ch);
+        }
+    }
+    let stem = text.trim_end_matches(['.', ' ']);
+    let stem = if stem.is_empty() { "repo" } else { stem };
+    format!("{stem}{suffix}")
+}
+
 // The owner can select a project-relative instructions file. Never follow a
 // file link or read from a directory that resolves outside the first member.
 fn instruction_text(root: &str, relative: &str) -> Result<String> {
@@ -237,7 +258,8 @@ pub fn change(db: &Store, op: &str, p: &V) -> Result<V> {
         "登録済みです"
     );
     let source = p["members"].as_array().context("作業先がありません")?;
-    ensure!((1..=64).contains(&source.len()), "作業先は1～64件です");
+    // One project folder plus the repositories offered in a complete scan.
+    ensure!((1..=discovery::LIMIT + 1).contains(&source.len()), "作業先は1～101件です");
     let mut members: Vec<V> = vec![];
     for m in source {
         let dir = path(m.s("path"))?;
@@ -246,19 +268,14 @@ pub fn change(db: &Store, op: &str, p: &V) -> Result<V> {
             "初期リポジトリは変更できません"
         );
         let leaf = dir.file_name().unwrap_or_default().to_string_lossy();
-        let proposed = m["name"].as_str().unwrap_or(&leaf);
-        let mut candidate = proposed.to_owned();
-        if m.get("name").is_none() {
-            for i in 2..=65 {
-                if !members
-                    .iter()
-                    .any(|x| x.s("name").to_lowercase() == candidate.to_lowercase())
-                {
-                    break;
-                }
-                candidate = format!("{proposed}-{i}");
-            }
-        }
+        let candidate = if m.get("name").is_none() && !members.is_empty() {
+            (1..=members.len() + 1)
+                .map(|i| member_label(&leaf, i))
+                .find(|label| !members.iter().any(|x| x.s("name").to_lowercase() == label.to_lowercase()))
+                .context("名前が重複しています")?
+        } else {
+            m["name"].as_str().unwrap_or(&leaf).to_owned()
+        };
         let name = candidate.as_str();
         ensure!(
             valid_name(name)

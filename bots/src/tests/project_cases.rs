@@ -1930,3 +1930,55 @@ fn project_host_secondary_kind_keeps_skill_and_other_git_settings() -> Result<()
     assert_eq!(scan["projects"][0]["folder"],json!(second));
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn project_discovery_uses_parent_rules_and_breadth_first_depth() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let root = db.root.join("research");
+    let repo = |name: &str| fs::create_dir_all(root.join(name).join(".git"));
+    for name in [
+        "zeta", "root-linked", ".top", "build", "node_modules", "vendor", "dist", ".hg",
+        "a/alpha", "a/alpha/submodule", "a/keep", "a/drop", "a/.hidden", "a/build",
+        "a/team/demo", "a/team/work", "a/team/generated/g1", "a/team/other/g2",
+        "a/team/deeper/deeper/lost", "a/data7", "a/dataX", "a/日", "a/!exact", "a/#test",
+        "a/Space ", "a/Space", "nested/maybe/also", "nested/also", "zeta/child"
+    ] {
+        repo(name)?;
+    }
+    fs::write(root.join(".gitignore"), "\u{feff}/root-linked\n/a/d*   \n!a/dataX\n!a/data7\n/a/**/generated\n/a/team/demo/\n/nested/**/also\n")?;
+    fs::write(root.join("a/.gitignore"), "!keep\n!dataX\ndata[[:digit:]]\n???\n\\!exact\n\\#test\nSpace\\ \n")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("a"), root.join("link"))?;
+    let scan = db.call("project.inspect", &json!({"root":root}))?;
+    let expected = [".top","root-linked","zeta","a/alpha","a/dataX","a/keep","a/Space","a/team/work","a/team/other/g2"]
+        .map(|name| root.join(name));
+    assert_eq!(scan["nested"],json!(expected));
+    assert_eq!(scan["truncated"],false);
+    let registered=db.call("project.register", &json!({"root":root,"nested":scan["nested"]}))?;
+    let members=registered["project"]["members"].as_array().unwrap();
+    assert_eq!(members.len(),expected.len()+1);
+    assert_eq!(members[1]["path"],json!(root.join(".top")));
+    assert_eq!(members[1]["name"],"top");
+    Ok(())
+}
+
+#[test]
+fn project_discovery_caps_the_nearest_hundred_and_accepts_the_selection() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let root = db.root.join("many");
+    for n in 0..101 {
+        fs::create_dir_all(root.join(format!("r{n:03}/.git")))?;
+    }
+    fs::create_dir_all(root.join("a/inside/.git"))?;
+    let scan = db.call("project.inspect", &json!({"root":root}))?;
+    let children = scan["nested"].as_array().unwrap();
+    assert_eq!(children.len(),100);
+    assert_eq!(children[99],json!(root.join("r099")));
+    assert_eq!(scan["truncated"],true);
+    let saved = db.call("project.register", &json!({"root":root,"nested":children}))?;
+    assert_eq!(saved["project"]["members"].as_array().unwrap().len(),101);
+    Ok(())
+}

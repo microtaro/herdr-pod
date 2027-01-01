@@ -7,49 +7,6 @@ pub(super) fn is_git(dir: &Path) -> bool {
         .is_ok_and(|m| m.is_file() || m.is_dir())
 }
 
-fn scan(root: &Path) -> Result<Vec<PathBuf>> {
-    let mut todo = vec![(root.to_owned(), 0)];
-    let mut repos = vec![];
-    let mut seen = 0usize;
-    while let Some((parent, depth)) = todo.pop() {
-        let entries = match fs::read_dir(&parent) {
-            Ok(entries) => entries,
-            Err(_) if depth > 0 => continue,
-            Err(e) => return Err(e.into()),
-        };
-        for entry in entries.flatten() {
-            seen += 1;
-            ensure!(
-                seen <= 50000,
-                "このフォルダーは大きいため、範囲を絞ってください"
-            );
-            if !entry.file_type().is_ok_and(|t| t.is_dir())
-                || matches!(
-                    entry.file_name().to_str(),
-                    Some(".git" | "node_modules" | "target")
-                )
-            {
-                continue;
-            }
-            let dir = entry.path();
-            if dir.resolved().ok().as_deref() != Some(&dir) || !dir.starts_with(root) {
-                continue;
-            }
-            if is_git(&dir) {
-                repos.push(dir);
-                ensure!(
-                    repos.len() <= 512,
-                    "リポジトリが多いため、範囲を絞ってください"
-                );
-            } else if depth < 8 {
-                todo.push((dir, depth + 1));
-            }
-        }
-    }
-    repos.sort();
-    Ok(repos)
-}
-
 pub fn inspect(db: &Store, p: &V) -> Result<V> {
     rooms::verify_origin(db, p)?;
     if p.yes("capabilities") {
@@ -57,11 +14,11 @@ pub fn inspect(db: &Store, p: &V) -> Result<V> {
     }
     let root = path(p.field("root", 4096)?)?;
     let git = is_git(&root);
-    let children = if git { vec![] } else { scan(&root)? };
+    let (children, truncated) = if git { (vec![], false) } else { discovery::scan(&root)? };
     let worktrees = git
         .then(|| workers::git(&root, &["worktree", "list", "--porcelain"]).ok())
         .flatten();
-    Ok(json!({"root":root,"git":git,"nested":children,"worktrees":worktrees}))
+    Ok(json!({"root":root,"git":git,"nested":children,"truncated":truncated,"worktrees":worktrees}))
 }
 
 // Only remove the metadata just initialized in an empty folder, never a user's checkout.
@@ -193,7 +150,7 @@ pub fn register(db: &Store, p: &V) -> Result<V> {
     if let Some(nested) = p.get("nested") {
         let dirs = nested.as_array().context(" Git の一覧を確認してください")?;
         ensure!(
-            dirs.len() <= 64 && !is_git(&base),
+            dirs.len() <= discovery::LIMIT && !is_git(&base),
             "通常フォルダーのリポジトリを選んでください"
         );
         for child in dirs {
