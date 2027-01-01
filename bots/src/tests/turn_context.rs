@@ -2880,3 +2880,52 @@ fn automation_input_personal_queue_and_mixed_turn() -> Result<()> {
     assert_eq!(memorylog::turn_source(db,opening.n("id"),None)?,"GitHub");
     Ok(())
 }
+
+#[test]
+fn codex_soul_after_compaction() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let cid = lab.a.s("chat");
+    db.exec("UPDATE chats SET session='live' WHERE id=?", [cid])?;
+    let c = db.chat(cid)?;
+    let b = db.bot(c.s("bot"))?;
+    let home = Path::new(b.s("home"));
+    let launch = context::HomeLaunch::read(home);
+    fs::write(home.join("SOUL.md"), "更新された役割")?;
+    fs::write(home.join("MEMORY.md"), "- 参考資料だけ")?;
+    let mut cache = None;
+    let mut accepted = None;
+    let mut launch = Some(launch);
+    for i in 0..4 {
+        if i == 3 {
+            fs::write(home.join("SOUL.md"), "役割全文".repeat(4_000))?;
+        }
+        let m = lab.post(&c, "外部の原文")?;
+        let mut plan = context::Plan::begin(db, &c, "live", cache.take())?;
+        if let Some(files) = launch.take() {
+            plan.launched(files);
+        }
+        plan.additional = Some(Default::default());
+        plan.inputs(db, &b, &c, &m, &mut json!({}))?;
+        let mut p = json!({"threadId":"live"});
+        let update = plan.additional.take().unwrap().attach(&mut p, accepted.as_ref(), i)?;
+        let entry = &p["additionalContext"]["orca_soul"];
+        if i == 1 {
+            assert!(p["additionalContext"].is_null());
+        } else {
+            assert_eq!(entry["kind"], "application");
+            assert!(!entry.s("value").contains("参考資料だけ"));
+            assert!(!entry.s("value").contains("外部の原文"));
+            if i == 3 {
+                assert!(entry.s("value").contains("本文") && plan.text().contains("役割全文"));
+            } else {
+                assert!(entry.s("value").contains("更新された役割"));
+                assert!(!plan.text().contains("更新された役割"));
+            }
+            assert_ne!(update, accepted);
+            accepted = update;
+        }
+        cache = Some(plan.finish(db, &c, &m, i == 1, None, &provider::Edits::default(), &b)?);
+    }
+    Ok(())
+}

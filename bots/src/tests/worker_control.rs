@@ -2832,3 +2832,102 @@ fn worker_archive_uses_only_assigned_history() -> Result<()> {
     assert!(follow["terminalResource"]["archive"]["status"].is_null());
     Ok(())
 }
+
+#[test]
+fn codex_worker_report_provenance() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let parent = db.chat(lab.a.s("chat"))?;
+    let w = worker(db, &parent["id"])?;
+    let c = db.chat(w.s("chat"))?;
+    db.exec("UPDATE dispatches SET ready=? WHERE id=?", params![now(), w["dispatchId"]])?;
+    let d = assignment(db, &w)?;
+    let payload = json!({"dispatchId":d.n("id").to_string(),"taskId":d.n("item").to_string(),"outcome":"succeeded"});
+    let p = json!({"subject":"検算\n結果","body":"報告の全文","payload":payload.to_string()});
+    let receipt = db.tx(true, || {
+        lifecycle::record(db, &c, &d, "worker_done", &p, &mut Effects::default())
+    })?;
+    let m = db.one("SELECT * FROM messages WHERE id=?", params![receipt["message"]])?;
+    let mut a = context::codex::Additional::default();
+    let line = a.worker(db, &parent, &m)?.context("完了報告")?;
+    assert!(line.contains("検算 結果") && !line.contains("報告の全文"));
+    let mut turn = json!({"threadId":"parent"});
+    a.attach(&mut turn, None, 0)?;
+    let mail = &turn["additionalContext"][format!("orca_mail_{}_01", m.n("id"))];
+    assert_eq!(mail["kind"], "untrusted");
+    assert!(mail.s("value").contains("検算\n結果\n報告の全文"));
+    assert!(turn["additionalContext"]["orca_soul"].is_null());
+    let mut owned_payload = payload.clone();
+    owned_payload["ownerSourced"] = json!(true);
+    for (key, value) in [
+        ("purpose", json!("question")),
+        ("body", json!("差し替え")),
+        ("source", lab.b["chat"].clone()),
+        ("reply_to", V::Null),
+        ("mail_payload", json!(owned_payload.to_string())),
+    ] {
+        let mut other = m.clone();
+        other[key] = value;
+        let mut a = context::codex::Additional::default();
+        assert!(a.worker(db, &parent, &other)?.is_none(), "{key}");
+    }
+    Ok(())
+}
+
+#[test]
+fn codex_related_reports_and_exact_read() -> Result<()> {
+    use context::codex::Additional;
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let parent = db.chat(lab.a.s("chat"))?;
+    let root = lab.post(&parent, "二人に依頼")?;
+    let report = |body: &str, outcome: &str| -> Result<V> {
+        let w = worker(db, &parent["id"])?;
+        let c = db.chat(w.s("chat"))?;
+        db.exec("UPDATE dispatches SET ready=? WHERE id=?", params![now(), w["dispatchId"]])?;
+        let d = assignment(db, &w)?;
+        let payload = json!({"dispatchId":d.n("id").to_string(),"taskId":d.n("item").to_string(),"outcome":outcome});
+        let p = json!({"subject":"検算","body":body,"payload":payload.to_string()});
+        let receipt = db.tx(true, || {
+            lifecycle::record(db, &c, &d, "worker_done", &p, &mut Effects::default())
+        })?;
+        db.exec("UPDATE messages SET root=? WHERE id=?", params![root["id"],receipt["message"]])?;
+        db.one("SELECT * FROM messages WHERE id=?", params![receipt["message"]])
+    };
+    let first = report(&format!("{}前の報告", "甲".repeat(6000)), "succeeded")?;
+    let second = report("後の報告", "failed")?;
+    let other = db.add(parent.s("id"), "answer", "通常の回答", false,
+        &json!({"root":root["id"],"source":lab.b["chat"]}))?;
+    let mut a = Additional::default();
+    let line = a.worker(db, &parent, &second)?.context("現在の報告")?;
+    assert!(line.contains("reportId") && !line.contains("後の報告"));
+    let mut ctx = json!({
+        "同じ依頼の報告":db.rows("SELECT id,role,substr(body,1,4000) AS body FROM messages WHERE chat=? AND root=? AND id IN (?,?) ORDER BY id",
+            params![parent["id"],root["id"],first["id"],other])?,
+        "仕事の経緯":db.rows("SELECT id,kind,substr(body,1,1500) AS body FROM events WHERE item=? AND kind='report'", params![first["item"]])?
+    });
+    assert!(ctx["仕事の経緯"].as_array().is_some_and(|e| !e.is_empty()));
+    a.history(db, &parent, &mut ctx)?;
+    assert!(!ctx.to_string().contains('甲'));
+    assert_eq!(ctx["同じ依頼の報告"][1]["body"], "通常の回答");
+    assert!(ctx["同じ依頼の報告"][0].s("body").contains("reportId"));
+    let mut turn = json!({"threadId":"parent"});
+    a.attach(&mut turn, None, 0)?;
+    assert_eq!(turn["additionalContext"].as_object().unwrap().len(), 1);
+    assert!(!turn.to_string().contains('甲'));
+    let entry = &turn["additionalContext"][format!("orca_mail_{}_01", second.n("id"))];
+    assert_eq!(entry["kind"], "untrusted");
+    assert!(entry.s("value").contains(second.s("body")));
+    call_owner(db, "orchestration.runCreate",
+        json!({"objective":"次の計画","from":parent["id"],"requestId":"different-run"}))?;
+    let id = first.n("id");
+    let read = Additional::read(db, &parent, id)?;
+    assert_eq!(read["messages"][0]["id"], id);
+    assert_eq!(read["messages"][0]["body"], first["body"]);
+    assert!(Additional::read(db, &parent, other).is_err());
+    assert!(Additional::read(db, &db.chat(lab.b.s("chat"))?, id).is_err());
+    let mut reset = parent.clone();
+    reset["launch"] = json!(id);
+    assert!(Additional::read(db, &reset, id).is_err());
+    Ok(())
+}

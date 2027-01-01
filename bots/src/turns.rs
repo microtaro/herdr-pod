@@ -208,6 +208,11 @@ impl Turn<'_> {
             let result=db.delivery_tx(self.writes,||{
                 self.valid()?;
                 if op["op"]=="check"{
+                    if !op["reportId"].is_null() {
+                        ensure!(op.yes("all") && !op.yes("peek") && op["ack"].is_null(), "報告の再読には all を指定してください");
+                        let id = op["reportId"].as_i64().context("報告の番号を確認してください")?;
+                        return context::codex::Additional::read(db, &self.c, id);
+                    }
                     return mail::inbox(db,&json!({"chat":self.c["id"],"peek":op.yes("peek"),"all":op.yes("all"),"types":op["types"],"ack":op["ack"],"run":if op["run"]=="run_unbound"{op["run"].clone()}else{V::Null},"limit":op["limit"],"before":op["before"]}),true);
                 }
                 let assignment=self.assignment()?.context("この会話に委任はありません")?;
@@ -531,6 +536,10 @@ impl Turn<'_> {
         }
         let cid = c.s("id");
         let mid = m.n("id");
+        let mail = match &mut plan.additional {
+            Some(a) if original.is_none() && c["room"].is_null() => a.worker(db, c, m)?,
+            _ => None,
+        };
         let mut ctx = json!({"作業場所":c["cwd"],"名前":b["name"],"種類":c["kind"],"プロジェクト":b["project"],"会話":c["title"],"仕事番号":m["item"].as_i64().or(c["item"].as_i64()),"元依頼":m["root"],"依頼ID":mid,"送信元":m["source"],"依頼種別":m["purpose"]});
         ctx["プロジェクト"] = if c["kind"] == "worker" {
             json!(projects::worker_project(db, b, c)?)
@@ -597,7 +606,7 @@ impl Turn<'_> {
         )?);
         ctx["計画"] = json!(db.rows("SELECT r.id,r.title,r.state,g.id AS gate,g.body,g.answer FROM runs r LEFT JOIN gates g ON g.run=r.id WHERE r.chat=? AND r.state!='done' ORDER BY r.id DESC LIMIT 20", [cid])?);
         if let Some(item) = ctx["仕事番号"].as_i64() {
-            ctx["仕事の経緯"] = json!(db.rows("SELECT kind,substr(body,1,1500) AS body FROM events WHERE item=? ORDER BY id DESC LIMIT 20", [item])?);
+            ctx["仕事の経緯"] = json!(db.rows("SELECT id,kind,substr(body,1,1500) AS body FROM events WHERE item=? ORDER BY id DESC LIMIT 20", [item])?);
             ctx["関連資料"] = json!(db.rows("SELECT name,target FROM links WHERE item=?", [item])?);
         }
         if let Some(job) = m["item"].as_i64()
@@ -650,9 +659,19 @@ impl Turn<'_> {
                 ctx["回答をまとめる依頼"]=root["body"].clone();
             }
             ctx["同じ依頼の報告"] = json!(db.rows(
-                "SELECT b.name,m.id,m.reply_to,m.role,substr(req.body,1,5000) AS question,substr(m.body,1,4000) AS body FROM messages m JOIN chats c ON c.id=m.source JOIN bots b ON b.id=c.bot LEFT JOIN messages req ON req.id=m.reply_to AND req.role='peer' AND req.source=m.chat AND req.chat=m.source WHERE m.root=? AND m.chat=? AND m.role IN ('answer','report','failure') ORDER BY m.id DESC LIMIT 32",
-                params![m["root"], cid]
+                "SELECT b.name,m.id,m.reply_to,m.role,substr(req.body,1,5000) AS question,substr(m.body,1,4000) AS body FROM messages m JOIN chats c ON c.id=m.source JOIN bots b ON b.id=c.bot LEFT JOIN messages req ON req.id=m.reply_to AND req.role='peer' AND req.source=m.chat AND req.chat=m.source WHERE m.root=? AND m.chat=? AND m.role IN ('answer','report','failure') AND m.id IS NOT ? ORDER BY m.id DESC LIMIT 32",
+                params![m["root"], cid, mail.as_ref().map(|_| mid)]
             )?);
+        }
+        if let Some(a) = &mut plan.additional
+            && original.is_none() && c["room"].is_null()
+        {
+            a.history(db, c, &mut ctx)?;
+        }
+        if let Some(events) = ctx.get_mut("仕事の経緯").and_then(V::as_array_mut) {
+            for event in events {
+                event.as_object_mut().unwrap().remove("id");
+            }
         }
         if let Some(end) = c["branchEnd"].as_i64() {
             ctx["分岐前の会話（引用。再実行しない）"]=json!(db.rows("SELECT role,body FROM messages WHERE chat=? AND id>? AND id<=? AND role IN ('owner','agent') AND delivery IN ('sent','saved') ORDER BY id",params![cid,c.n("launch"),end])?);
@@ -689,7 +708,7 @@ impl Turn<'_> {
         let body = if matches!(m.s("purpose"), "item" | "reassign") && m["mail_body"].is_string() {
             m.s("mail_body")
         } else {
-            source.s("body")
+            mail.as_deref().unwrap_or_else(|| source.s("body"))
         };
         let words = context::input::words(c.s("agent"), source, body);
         Ok(plan.render(c, m, ctx, &room_history, role, &words))
@@ -1700,6 +1719,9 @@ fn run_turn(
         if !quiet && !command && !c.yes("githubScoped") && c["agent"] == "agy" && c["kind"] != "worker" {
             plan.agy_protocol(turn.protocol()?, live.agy_instructions);
         }
+        if live.codex_additional && !quiet && !c.yes("githubScoped") {
+            plan.additional = Some(context::codex::Additional::default());
+        }
         let body = turn.prompt(original.as_ref(), &mut plan)?;
         match &turn.provider_handoff {
             Some(handoff) if !handoff.text.is_empty() => {
@@ -1730,7 +1752,7 @@ fn run_turn(
     let response = if let Some(note) = &compact {
         live.compact(note, &mut turn)
     } else {
-        live.run(&body, &attachments, &mut turn)
+        live.run(&body, &attachments, &mut turn, plan.additional.take())
     };
     if m["role"]=="owner" && matches!(c.s("kind"), "home"|"chat") {
         db.delivery_tx(writes,|| {

@@ -26,6 +26,7 @@ cases!(hc:
     claude_conversation_plan,
     codex_conversation_plan,
     codex_plan_handover_retry,
+    codex_soul_context,
     background_declared_caller,
     codex_review_notice,
     codex_launch_controls,
@@ -81,6 +82,7 @@ cases!(hc:
     schedule_idempotent_manual_start,
     timer_singleton,
     stopped_history,
+    pause_during_open,
     queue_stop_and_retry,
     queue_interrupt_turn,
     queue_interrupt_switch,
@@ -212,6 +214,52 @@ fn codex_review_notice(t: &Lab) {
     assert_eq!(notes[0]["role"],"notice");
     assert!(text(&notes[0]["body"]).contains("テスト用の拒否"));
     assert!(rows(&result["approvals"]).is_empty());
+}
+
+fn codex_soul_context(t: &Lab) {
+    for version in ["0.175.0", "0.174.0"] {
+        let bot = t.call("bot.save", json!({"name":format!("役割 {version}"),"agent":"codex"}));
+        let chat = &bot["chat"];
+        let profile = t.profile(&bot["bot"]);
+        let home = Path::new(text(&profile["home"]));
+        fs::write(home.join(".pod-soul-context"), version).unwrap();
+        let step = |message: &str| -> V {
+            t.send(chat, message);
+            t.reply(chat, message);
+            let wire = home.join(".pod-soul-wire");
+            let observed: V = serde_json::from_slice(&fs::read(&wire).unwrap()).unwrap();
+            fs::remove_file(wire).unwrap();
+            assert!(text(&observed["body"]).contains(message));
+            observed
+        };
+        fs::write(home.join("SOUL.md"), "SOUL-INITIAL").unwrap();
+        let first = step("最初の役割");
+        assert!(text(&first["launch"]).contains("SOUL-INITIAL"));
+        assert!(first["context"].is_null());
+        fs::write(home.join("SOUL.md"), "SOUL-CHANGED").unwrap();
+        let changed = step("変更後の役割");
+        if version == "0.174.0" {
+            assert!(changed["context"].is_null());
+            assert!(text(&changed["body"]).contains("SOUL-CHANGED"));
+            continue;
+        }
+        let soul = &changed["context"]["orca_soul"];
+        assert_eq!(soul["kind"], "application");
+        assert!(text(&soul["value"]).contains("SOUL-CHANGED"));
+        assert!(text(&soul["value"]).contains("[Sent "));
+        assert!(!text(&changed["body"]).contains("SOUL-CHANGED"));
+        let same = step("役割を維持");
+        assert!(same["context"].is_null());
+        assert!(!text(&same["body"]).contains("SOUL-CHANGED"));
+        let long = "漢".repeat(13_500);
+        fs::write(home.join("SOUL.md"), &long).unwrap();
+        let large = step("長い役割");
+        assert!(text(&large["body"]).contains(&long));
+        let notice = &large["context"]["orca_soul"];
+        assert_eq!(notice["kind"], "application");
+        assert!(text(&notice["value"]).contains("SOUL.md"));
+        assert!(!text(&notice["value"]).contains(&long));
+    }
 }
 
 fn codex_launch_controls(t: &Lab) {
@@ -1709,6 +1757,29 @@ fn deliveries(s: &V, table: &str) -> Vec<String> {
         .iter()
         .map(|m| text(&m["delivery"]).to_owned())
         .collect()
+}
+
+fn pause_during_open(t: &Lab) {
+    let b = t.call("bot.save", json!({"name":"起動中の一時停止","agent":"codex"}));
+    let c = &b["chat"];
+    let marker = path(&t.profile(&b["bot"])["home"]).join(".hold-thread");
+    fs::write(&marker, "").unwrap();
+    t.send(c, "起動中の依頼");
+    until(|| marker.with_extension("waiting").exists().then_some(()));
+    t.send(c, "再開を待つ依頼");
+    let toggle = || t.call("bot.toggle", json!({"bot":b["bot"],"field":"paused"}));
+    toggle();
+    let status = |body: &str| -> String {
+        t.db().query_row("SELECT delivery FROM messages WHERE chat=? AND body=? AND role='owner'",
+            [text(c),body], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(status("起動中の依頼"), "failed");
+    assert_eq!(status("再開を待つ依頼"), "queued");
+    fs::remove_file(marker).unwrap();
+    toggle();
+    let (data, _) = t.reply(c, "再開を待つ依頼");
+    assert_eq!(status("起動中の依頼"), "failed");
+    assert_eq!(rows(&data["messages"]).iter().filter(|m| m["role"] == "agent").count(), 1);
 }
 
 fn stopped_history(t: &Lab) {

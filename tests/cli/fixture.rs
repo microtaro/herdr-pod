@@ -1053,13 +1053,20 @@ pub fn agent(name: &str) {
             }
             "initialize" if name == "codex" => {
                 assert_eq!(params["capabilities"]["experimentalApi"], true);
-                send(json!({"id":id,"result":{}}));
+                let result = match fs::read_to_string(".pod-soul-context") {
+                    Ok(version) => json!({"userAgent":format!("herdr_bots/{version} (mock)")}),
+                    Err(_) => json!({}),
+                };
+                send(json!({"id":id,"result":result}));
             }
             "initialize" | "session/set_model" => send(json!({"id":id,"result":{}})),
             "config/read" => send(json!({"id":id,"result":{"config":{},"origins":{}}})),
             "model/list" => {
                 let models = if Path::new(".pod-launch-controls").is_file() {
-                    json!([{"model":"observed-test-model","supportedReasoningEfforts":["low","medium"],
+                    // The selected turn model and the model reported by thread/start differ.
+                    json!([{"model":"observed-test-model","supportedReasoningEfforts":["xhigh"],
+                        "defaultReasoningEffort":"xhigh","serviceTiers":["priority"]},
+                        {"model":"test-dispatch","supportedReasoningEfforts":["low","medium"],
                         "defaultReasoningEffort":"medium","serviceTiers":[]}])
                 } else {
                     json!([])
@@ -1110,6 +1117,11 @@ pub fn agent(name: &str) {
             "turn/start" => {
                 group_probe("send");
                 let prompt = text(&params["input"][0]["text"]);
+                if Path::new(".pod-soul-context").is_file() {
+                    let wire = json!({"launch":launch_instructions, "body":prompt,
+                        "context":params["additionalContext"]});
+                    fs::write(".pod-soul-wire", wire.to_string()).unwrap();
+                }
                 if prompt.ends_with("/tmp/project/src を確認") {
                     for expected in ["WORKER-SCOPE-PROJECT-A", "WORKER-SCOPE-SKILL-A"] {
                         assert!(launch_instructions.contains(expected), "missing {expected} in {launch_instructions}");
@@ -1127,6 +1139,7 @@ pub fn agent(name: &str) {
                     std::process::exit(0)
                 }
                 if prompt.ends_with("推論を選んだ送信") {
+                    assert_eq!(params["model"], "test-dispatch");
                     assert_eq!(params["effort"], "medium");
                     assert_eq!(params["serviceTierForTurn"], "default");
                 } else if prompt.ends_with("推論を解除した送信") {

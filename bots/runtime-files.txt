@@ -14,6 +14,7 @@ bots/src/cleanup.rs
 bots/src/connectors.rs
 bots/src/context.rs
 bots/src/context/carried.rs
+bots/src/context/codex.rs
 bots/src/context/input.rs
 bots/src/context/notes.rs
 bots/src/context/questions.rs

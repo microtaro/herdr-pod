@@ -49,6 +49,8 @@ pub struct Live {
     pub agy_instructions: bool,
     config: V,
     claude_mode: claude_mode::State,
+    pub(crate) codex_additional: bool,
+    sent_soul: Option<(String, V)>,
     codex_models: Vec<V>,
     codex_options: V,
     codex_tier: String,
@@ -572,6 +574,8 @@ impl Live {
             rx,
             config: config.clone(),
             claude_mode: Default::default(),
+            codex_additional: false,
+            sent_soul: None,
             codex_models: Vec::new(),
             codex_options: V::Null,
             codex_tier: String::new(),
@@ -584,13 +588,14 @@ impl Live {
             client.config.as_object_mut().unwrap().remove("startInPlan");
         }
         if a == "codex" {
-            client.call(
+            let init = client.call(
                 "initialize",
                 // A normal connection may later receive a Plan turn. Codex
                 // negotiates its collaboration options only at initialization.
                 json!({"clientInfo":{"name":"herdr_bots","title":"Herdr Bots","version":"0.1.0"},"capabilities":{"experimentalApi":true}}),
                 sink,
             )?;
+            client.codex_additional = context::codex::supported(init.s("userAgent"));
             client.write(json!({"method":"initialized"}))?;
             let mut p = if config["loginServer"].is_string() {
                 json!({"ephemeral":true,"sandbox":"read-only","approvalPolicy":"never"})
@@ -636,7 +641,12 @@ impl Live {
             if method=="thread/resume" {ensure!(client.session==session,"続行先のセッションが変わりました");}
             client.transcript_path = r["thread"]["path"].as_str().map(PathBuf::from);
             sink.selected_model(r.s("model"));
-            let previous=client.config.as_object_mut().and_then(|values|values.remove("previousCodex")).unwrap_or_default();
+            let mut previous=client.config.as_object_mut().and_then(|values|values.remove("previousCodex")).unwrap_or_default();
+            // A cleared input is distinct from resuming a turn that never had
+            // an override. Do not revive the previous (possibly clamped) value.
+            if effort.is_empty() && !previous.s("requestedEffort").is_empty() {
+                previous["effort"] = V::Null;
+            }
             client.codex_options=policy::codex_report(&r,&previous);
             client.codex_tier = r.s("serviceTier").to_owned();
             if !effort.is_empty() || config["serviceTier"].is_string() || client.codex_options["effort"].is_string() {
@@ -1048,13 +1058,19 @@ impl Live {
                 } else {
                     format!("{command} {note}")
                 };
-                self.run_inner(&input, &[], sink, true)
+                self.run_inner(&input, &[], sink, true, None)
             }
             _ => bail!("この Agent では /compact は使えません"),
         }
     }
-    pub fn run(&mut self, body: &str, images: &[String], sink: &mut impl Sink) -> Result<String> {
-        self.run_inner(body, images, sink, false)
+    pub fn run(
+        &mut self,
+        body: &str,
+        images: &[String],
+        sink: &mut impl Sink,
+        additional: Option<context::codex::Additional>,
+    ) -> Result<String> {
+        self.run_inner(body, images, sink, false, additional)
     }
     fn run_inner(
         &mut self,
@@ -1062,6 +1078,7 @@ impl Live {
         images: &[String],
         sink: &mut impl Sink,
         compact: bool,
+        additional: Option<context::codex::Additional>,
     ) -> Result<String> {
         self.limit = None;
         self.edits = Edits::default();
@@ -1107,7 +1124,8 @@ impl Live {
                 let row=policy::codex_row(&self.codex_models,configured_model,&self.codex_options);
                 let mut p=policy::codex_turn(self.config.s("permission"),configured_model,row,self.config.s("effort"),&self.codex_options);
                 policy::set_codex_mode(&mut p,sink.interaction_mode())?;
-                let applied=json!({"model":p["model"],"effort":p["effort"]});
+                let applied=json!({"model":p["model"],"effort":p["effort"],
+                    "requestedEffort":self.config["effort"]});
                 p["threadId"]=json!(sid);
                 p["input"]=json!(parts);
                 if let Some(tier) = self.config["serviceTier"].as_str() {
@@ -1119,7 +1137,14 @@ impl Live {
                         &self.codex_tier
                     ));
                 }
+                let update = match additional {
+                    Some(a) => a.attach(&mut p, self.sent_soul.as_ref(), now())?,
+                    None => None,
+                };
                 let result = self.call("turn/start", p, sink)?;
+                if update.is_some() {
+                    self.sent_soul = update;
+                }
                 self.codex_options=applied;
                 turn = result["turn"].field("id", 300)?.to_owned();
                 sink.accepted()?;
@@ -1582,7 +1607,7 @@ mod tests {
             "今答えた合言葉だけ、もう一度答えてください。ツール不要。",
         ] {
             sink.stream = false;
-            let answer = live.run(input, &[], &mut sink)?;
+            let answer = live.run(input, &[], &mut sink, None)?;
             println!(
                 "{agent} {} {:.2}s stream={} match={}",
                 live.pid(),
@@ -1602,6 +1627,7 @@ mod tests {
             "先ほどの合言葉だけ答えてください。ツール不要。",
             &[],
             &mut sink,
+            None,
         )?;
         println!(
             "{agent} {} resumed={}",

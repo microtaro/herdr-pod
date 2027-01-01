@@ -3,6 +3,7 @@
 //! infer a delta from a file the provider might not have received.
 use super::*;
 mod carried;
+pub(crate) mod codex;
 pub(crate) mod input;
 mod notes;
 mod questions;
@@ -353,6 +354,7 @@ impl HomeLaunch {
 }
 #[derive(Default)]
 pub struct Plan {
+    pub(crate) additional: Option<codex::Additional>,
     sent: carried::Sent,
     previous: V,
     keys: V,
@@ -614,14 +616,17 @@ impl Plan {
             } else {
                 "所有者の依頼"
             };
-            self.sections.push(format!(
+            let section = format!(
                 "SOUL.md（前の役割を置換。{who}を優先）\n{}",
                 fence(if soul.trim().is_empty() {
                     "(empty)"
                 } else {
                     soul.trim()
                 })
-            ));
+            );
+            if !self.additional.as_mut().is_some_and(|a| a.standing(&section)) {
+                self.sections.push(section);
+            }
         }
         if c["kind"]=="home" && m["source"].is_null() && !input::has_memory_source(m)
             && (person || m["role"]=="owner" && m["purpose"]=="takeover"
