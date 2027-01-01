@@ -141,3 +141,58 @@ test("a completed detail reopens without another RPC even after disconnect", asy
   assert.equal(state.get("two", row).body, "two");
   assert.equal(reads, 2);
 });
+
+test("formatted group addresses keep preview and delivery in sync", () => {
+  const members = [{ id: "a", name: "Aki" }, { id: "b", name: "Beni" }];
+  for (const body of [
+    "**@Aki** 確認",
+    "_**@Aki**_。",
+    "**宛先 @Aki...**",
+    "[@Aki](doc)",
+    "@Aki’s task",
+    "@Aki—start",
+    "@Aki…",
+    "質問 @Aki**です",
+    "設計[@Aki]",
+    "@Aki...",
+    "@Aki–ok",
+  ]) {
+    const audience = groupAudience(body, "b", members);
+    assert.equal(audience.ids.join(""), "a", body);
+    assert.equal(audience.explicit, true, body);
+  }
+  for (const body of [
+    "**@everyone** 確認",
+    "注意 @everyone…",
+    "*@everyone*さん",
+    "**@Aki** と **@Beni**",
+  ]) {
+    const audience = groupAudience(body, "b", members);
+    assert.equal(audience.ids.join(""), "ab", body);
+    assert.equal(audience.explicit, true, body);
+  }
+  for (const body of [
+    "ログ @Aki.js",
+    "ログ @Aki...js",
+    "**@Aki**.js",
+    "メモ @Aki's task",
+    "[@Aki]: doc",
+    "test[@Aki]",
+    "logs/**@everyone**",
+    "note @everyone**",
+    "[@everyone]",
+    "注意 @everyone—check",
+    "**@everyone**—check",
+    "**@everyone*",
+    "**@Aki**x",
+    "`**@Aki**`",
+    "> **@Aki**",
+    "foo)***@everyone***",
+    "id/**@everyone**",
+    "/src[@Aki]",
+  ]) {
+    const audience = groupAudience(body, "b", members);
+    assert.equal(audience.ids.join(""), "b", body);
+    assert.equal(audience.explicit, false, body);
+  }
+});

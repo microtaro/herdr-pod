@@ -39,17 +39,51 @@ fn glued(s: &str) -> bool {
     });
     CJK.is_match(s)
 }
-fn ending(s: &str, reply: bool) -> bool {
-    let mut it = s.chars();
-    let Some(c) = it.next() else {
-        return true;
-    };
+fn punctuation(s: &str, name: bool) -> bool {
+    s.trim_start_matches(['.', '…']).chars().next().is_none_or(|c| {
+        c.is_whitespace() || ",:;!?)".contains(c) || name && matches!(c, '–' | '—')
+    })
+}
+
+// Keep code-like prefixes such as arr[@A] and logs/**@everyone** inert.
+fn markup_open(prefix: &str) -> bool {
+    static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r"[\p{L}\p{N}&&[^\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}]]$"
+    ).unwrap());
+    !prefix.ends_with(['/', ')', ']']) && !WORD.is_match(prefix)
+}
+
+fn ending(mut s: &str, reply: bool, first: bool, prefix: &str) -> bool {
     if reply {
-        return !c.is_alphanumeric() && c != '_';
+        return s.chars().next().is_none_or(|c| !c.is_alphanumeric() && c != '_');
     }
-    c.is_whitespace()
-        || ",:;!?)".contains(c)
-        || c == '.' && it.next().is_none_or(char::is_whitespace)
+    if let Some(left) = prefix.strip_suffix('[')
+        && s.starts_with(']') && !s.starts_with("]:") && markup_open(left)
+    {
+        return true;
+    }
+    if first && let Some(rest) = s.strip_prefix(['\'', '’']).and_then(|r| r.strip_prefix(['s','S'])) {
+        s = rest;
+    }
+    if punctuation(s, true) {
+        return true;
+    }
+    let dots = s.trim_start_matches(['.', '…']);
+    let tail = dots.trim_start_matches(['*', '_']);
+    tail.len() != dots.len() && (punctuation(tail, true) || glued(tail.trim_start_matches(['.', '…'])))
+}
+
+fn everyone_end(prefix: &str, after: &str, reply: bool) -> bool {
+    if reply {
+        return ending(after, true, false, prefix);
+    }
+    if punctuation(after, false) {
+        return true;
+    }
+    let left = prefix.trim_end_matches('*');
+    let stars = &prefix[left.len()..];
+    !stars.is_empty() && markup_open(left)
+        && after.strip_prefix(stars).is_some_and(|s| punctuation(s, false) || glued(s))
 }
 fn blank(input: &str, pattern: &Regex) -> String {
     pattern
@@ -214,7 +248,7 @@ pub fn reach(body: &str, seats: &[V], reply: bool, images: bool, default: bool) 
                 continue;
             }
             longest = longest.max(len);
-            if ending(&rest[len..], reply) {
+            if ending(&rest[len..], reply, first, &plain[..index]) {
                 strong.push((len, id));
             } else if glued(&rest[len..]) {
                 attached.push((len, id));
@@ -229,7 +263,7 @@ pub fn reach(body: &str, seats: &[V], reply: bool, images: bool, default: bool) 
         let broadcast = rest
             .get(..8)
             .is_some_and(|s| s.eq_ignore_ascii_case("everyone"))
-            && (ending(&rest[8..], reply) || longest <= 8 && glued(&rest[8..]));
+            && (everyone_end(&plain[..index], &rest[8..], reply) || longest <= 8 && glued(&rest[8..]));
         let mut targets = Vec::new();
         let len = if let Some(n) = best {
             targets.extend(choices.iter().filter(|(l, _)| *l == n).map(|(_, id)| *id));
@@ -266,4 +300,57 @@ pub fn reach(body: &str, seats: &[V], reply: bool, images: bool, default: bool) 
         "要約する会話を指定してください"
     );
     Ok(out)
+}
+
+#[test]
+fn formatted_personal_mentions() -> Result<()> {
+    let seats = [json!({"id":"a","name":"Aki"}), json!({"id":"b","name":"Beni"})];
+    for body in [
+        "**@Aki** 確認",
+        "_**@Aki**_。",
+        "**宛先 @Aki...**",
+        "[@Aki](doc)",
+        "@Aki’s task",
+        "@Aki—start",
+        "@Aki…",
+        "質問 @Aki**です",
+        "設計[@Aki]",
+        "@Aki...",
+        "@Aki–ok",
+    ] {
+        assert_eq!(reach(body, &seats, false, false, true)?.targets.join(""), "a", "{body}");
+    }
+    for body in [
+        "**@everyone** 確認",
+        "注意 @everyone…",
+        "*@everyone*さん",
+        "**@Aki** と **@Beni**",
+    ] {
+        assert_eq!(reach(body, &seats, false, false, true)?.targets.join(""), "ab", "{body}");
+    }
+    for body in [
+        "ログ @Aki.js",
+        "ログ @Aki...js",
+        "**@Aki**.js",
+        "メモ @Aki's task",
+        "[@Aki]: doc",
+        "test[@Aki]",
+        "logs/**@everyone**",
+        "note @everyone**",
+        "[@everyone]",
+        "注意 @everyone—check",
+        "**@everyone**—check",
+        "**@everyone*",
+        "**@Aki**x",
+        "`**@Aki**`",
+        "> **@Aki**",
+        "foo)***@everyone***",
+        "id/**@everyone**",
+        "/src[@Aki]",
+    ] {
+        assert_eq!(reach(body, &seats, false, false, true)?.targets.join(""), "", "{body}");
+    }
+    let reply = reach("**@everyone** と **@Aki**", &seats, true, false, true)?;
+    assert_eq!(reply.targets, ["a"]);
+    Ok(())
 }

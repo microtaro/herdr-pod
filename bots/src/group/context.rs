@@ -3,6 +3,7 @@
 use super::*;
 
 const MAX: usize = 24_000;
+const SHORTENED_LINE_MIN: usize = 200;
 const SAVED_REPLY: usize = 16_000;
 
 fn units(s: &str) -> usize {
@@ -10,10 +11,14 @@ fn units(s: &str) -> usize {
 }
 
 pub(crate) fn tail(s: &str) -> &str {
+    suffix(s, SAVED_REPLY)
+}
+
+fn suffix(s: &str, limit: usize) -> &str {
     let mut n = 0;
     for (i, ch) in s.char_indices().rev() {
         n += ch.len_utf16();
-        if n > SAVED_REPLY {
+        if n > limit {
             return &s[i + ch.len_utf8()..];
         }
     }
@@ -24,15 +29,74 @@ fn author(row: &V) -> V {
     json!({"kind":"bot","id":row["bot"],"name":row["name"]})
 }
 
-fn fit(lines: &mut Vec<V>, keep: usize) {
-    let mut n = 1;
-    for (i, line) in lines.iter().enumerate().rev() {
-        n += 1 + units(&line.to_string());
-        if n > MAX && i < lines.len() - keep {
-            lines.drain(..=i);
-            break;
+fn shortened_line(line: &V, room: usize) -> Option<String> {
+    if room < SHORTENED_LINE_MIN {
+        return None;
+    }
+    let text = line["text"].as_str()?;
+    // Only the JSON string changes. Include author, images and both quotes in the budget.
+    let fixed = units(&line.to_string()) - units(&serde_json::to_string(text).ok()?);
+    let budget = room.checked_sub(fixed)?;
+    let mut fits = 0;
+    let mut too_long = units(text).min(room) + 1;
+    let mut best = None;
+    while too_long - fits > 1 {
+        let length = (fits + too_long) / 2;
+        let half = length / 2;
+        let mut left = half;
+        let end = text
+            .char_indices()
+            .find_map(|(i, ch)| {
+                if ch.len_utf16() > left {
+                    return Some(i);
+                }
+                left -= ch.len_utf16();
+                None
+            })
+            .unwrap_or(text.len());
+        let cut = format!("{}…{}", &text[..end], suffix(text, half));
+        if units(&serde_json::to_string(&cut).ok()?) <= budget {
+            fits = length;
+            best = Some(cut);
+        } else {
+            too_long = length;
         }
     }
+    // Orca checks the candidate length even if a split surrogate pair was skipped.
+    best.filter(|_| fits >= SHORTENED_LINE_MIN)
+}
+
+fn fit(lines: &mut Vec<V>, keep: usize) {
+    let mut room = MAX - 1;
+    for i in (0..lines.len()).rev() {
+        let size = units(&lines[i].to_string()) + 1;
+        if size > room && i < lines.len() - keep {
+            if let Some(text) = shortened_line(&lines[i], room.saturating_sub(1)) {
+                lines[i]["text"] = V::String(text);
+                lines.drain(..i);
+            } else {
+                lines.drain(..=i);
+            }
+            return;
+        }
+        room = room.saturating_sub(size);
+    }
+}
+
+fn is_shortened(text: &str, full: &str) -> bool {
+    let len = units(text);
+    if len >= units(full) {
+        return false;
+    }
+    let start = (len / 2).saturating_sub(2);
+    let mut at = 0;
+    for (i, ch) in text.char_indices() {
+        if at >= start && ch == '…' {
+            return full.starts_with(&text[..i]) && full.ends_with(&text[i + ch.len_utf8()..]);
+        }
+        at += ch.len_utf16();
+    }
+    false
 }
 
 fn named(lines: &mut Vec<V>, speaker: &V, reply: &str, offset: usize) -> String {
@@ -62,12 +126,23 @@ fn named(lines: &mut Vec<V>, speaker: &V, reply: &str, offset: usize) -> String 
         );
         let line = json!({"author":author(speaker),"text":text});
         if units(&line.to_string()) + 2 <= MAX {
-            let index = lines.iter().position(|v| *v == line).unwrap_or_else(|| {
+            if let Some(index) = lines
+                .iter()
+                .position(|v| v["author"] == line["author"] && v["text"] == line["text"])
+            {
+                let keep = lines.len() - index;
+                fit(lines, keep);
+            } else {
+                // Replace the speaker's shortened reply with the excerpt containing the mention.
+                if lines.first().is_some_and(|v| {
+                    v["author"] == line["author"]
+                        && v["text"].as_str().is_some_and(|s| is_shortened(s, saved))
+                }) {
+                    lines.remove(0);
+                }
                 lines.push(line);
-                lines.len() - 1
-            });
-            let keep = lines.len() - index;
-            fit(lines, keep);
+                fit(lines, 1);
+            }
             return text;
         }
         before /= 2;
@@ -204,4 +279,75 @@ pub(crate) fn original(db: &Store, seat: &V, m: &V) -> Result<Option<V>> {
          WHERE curr.id=? AND curr.chat=? AND c.room=? AND root.sequence IS NOT NULL
          AND NOT EXISTS(SELECT 1 FROM room_turns WHERE message=root.id AND mail_kind IS NOT NULL)",
         params![m["id"],seat["id"],seat["room"]])?.pop())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_shortens_only_the_boundary_line_with_json_escapes() {
+        let log = format!(
+            "@Scout what failed?\n{}disk full",
+            "\"batch\" ok\n".repeat(4_000)
+        );
+        let last = json!({"author":{"kind":"bot","id":"scout","name":"Scout"},"text":"The disk."});
+        let mut lines = vec![
+            json!({"text":"Morning."}),
+            json!({"author":{"kind":"owner"},"text":log}),
+            last.clone(),
+        ];
+        fit(&mut lines, 0);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1], last);
+        assert_eq!(lines[0]["author"], json!({"kind":"owner"}));
+        let text = lines[0]["text"].as_str().unwrap();
+        let (left, right) = text.split_once('…').unwrap();
+        assert!(left.starts_with("@Scout what failed?") && right.ends_with("disk full"));
+        assert_eq!(units(left), units(right));
+        assert!((MAX - 9..=MAX).contains(&units(&json!(lines).to_string())));
+    }
+
+    #[test]
+    fn shortened_line_checks_200_candidate_units_without_splitting_emoji() {
+        let side = "日".repeat(99);
+        let line = json!({"text":format!("{side}😀middle😀{side}"),"images":[{"path":"a"}]});
+        let expected = format!("{side}…{side}");
+        let room = units(&json!({"text":expected,"images":[{"path":"a"}]}).to_string());
+        assert_eq!(shortened_line(&line, room), Some(expected));
+        let ascii = json!({"text":"a".repeat(300)});
+        let base = units(&json!({"text":"…"}).to_string());
+        assert_eq!(shortened_line(&ascii, base + 199), None);
+        assert_eq!(
+            shortened_line(&ascii, base + 200).unwrap().len(),
+            200 + '…'.len_utf8()
+        );
+    }
+
+    #[test]
+    fn fit_preserves_exact_limit_and_required_suffix() {
+        let base = units(&json!([{"text":""}]).to_string());
+        let exact = json!({"text":"x".repeat(MAX - base)});
+        let mut lines = vec![exact.clone()];
+        fit(&mut lines, 0);
+        assert_eq!(lines, vec![exact.clone()]);
+        let mut lines = vec![json!({"text":"old"}), exact.clone(), json!({"text":"new"})];
+        fit(&mut lines, 2);
+        assert_eq!(lines, vec![exact, json!({"text":"new"})]);
+    }
+
+    #[test]
+    fn named_replaces_the_speakers_shortened_reply() {
+        let speaker = json!({"bot":"scout","name":"Scout"});
+        let reply = format!("{}@Forge{}", "\"".repeat(7_000), "\"".repeat(7_000));
+        let mut lines = vec![json!({"author":author(&speaker),"text":reply})];
+        fit(&mut lines, 0);
+        assert!(!lines[0]["text"].as_str().unwrap().contains("@Forge"));
+        let excerpt = named(&mut lines, &speaker, &reply, 7_000);
+        assert!(excerpt.contains("@Forge"));
+        assert_eq!(
+            lines,
+            vec![json!({"author":author(&speaker),"text":excerpt})]
+        );
+    }
 }

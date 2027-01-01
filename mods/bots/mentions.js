@@ -39,14 +39,28 @@ function mentionStarts(text) {
     );
   };
 }
-function boundary(s) {
-  return (
-    !s ||
-    /^[\s,:;!?)，、。：；！？）\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(
-      s,
-    ) ||
-    /^\.(?:\s|$)/.test(s)
-  );
+const glued = (s) => /^[，、。：；！？）\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(s);
+function markupOpen(prefix) {
+  const last = prefix.slice(-2);
+  return /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]$/u.test(last) ||
+    !/[\p{L}\p{N}/)\]]$/u.test(last);
+}
+function boundary(prefix, tail, first, all) {
+  if (all) {
+    const stop = (s) => /^[.…]*(?:$|[\s,:;!?)])/u.test(s);
+    if (stop(tail)) return true;
+    const stars = /\*+$/.exec(prefix)?.[0];
+    if (!stars || !tail.startsWith(stars) || !markupOpen(prefix.slice(0, -stars.length))) return false;
+    const end = tail.slice(stars.length);
+    return stop(end) || glued(end);
+  }
+  if (prefix.endsWith("[") && /^\](?!:)/.test(tail) && markupOpen(prefix.slice(0, -1))) return true;
+  const s = first ? tail.replace(/^['’][sS]/, "") : tail;
+  if (/^[.…]*(?:$|[\s,:;!?)–—])/u.test(s)) return true;
+  const format = /^[.…]*[*_]+[.…]*/u.exec(s);
+  if (!format) return false;
+  const end = s.slice(format[0].length);
+  return !end || /^[\s,:;!?)–—]/u.test(end) || glued(end);
 }
 export const fold = (s) =>
   s
@@ -170,10 +184,16 @@ export function groupAudience(raw, mode, bots, manual = [], hasFiles = false) {
       const first = leading !== null && /^[\s,:!?，、：！？]*$/.test(text.slice(leading, i));
       const source = text.slice(i + 1, i + 180);
       const part = fold(source);
-      const found = roster
+      const spelled = roster
         .map((b) => ({ ...b, normalized: fold(b.name) }))
-        .filter((b) => b.name && part.startsWith(b.normalized) && boundary(part.slice(b.normalized.length)))
+        .filter((b) => b.name && part.startsWith(b.normalized))
         .sort((a, b) => b.normalized.length - a.normalized.length);
+      const longest = spelled.find((b) => b.id !== null)?.normalized.length || 0;
+      const found = spelled.filter((b) => {
+        const tail = part.slice(b.normalized.length);
+        return (b.normalized.length >= longest && glued(tail)) ||
+          boundary(text.slice(0, i), tail, first, b.id === null);
+      });
       const match = found[0];
       if (!match) {
         if (first && /\s/.test(part)) return { invalid: true, ids: [] };
