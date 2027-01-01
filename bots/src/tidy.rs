@@ -834,24 +834,44 @@ pub fn recent(db: &Store, bot: &str, ms: i64) -> Result<Vec<V>> {
     // Use persisted origin and accepted turns. A reply after consuming outside
     // messages isn't evidence that the owner said what that reply contains.
     let since = state::since(db, bot, ms)?;
-    let chats=db.rows("SELECT c.id,c.title,max(m.created) AS stamp FROM chats c JOIN messages m ON m.chat=c.id AND m.id>coalesce(c.launch,0)
-      WHERE c.bot=? AND c.kind IN ('chat','home','group') AND m.created BETWEEN ? AND ?
-        AND m.role='owner' AND m.delivery='sent' AND m.source IS NULL AND m.purpose IN ('','task','owner') AND m.compact IS NULL
-      GROUP BY c.id ORDER BY stamp DESC,c.id LIMIT 20",params![bot,since,ms])?;
+    // The host can store an outside sender on an otherwise ordinary
+    // owner row. Apply the same provenance check to the chat selection,
+    // the opener, the text itself and every steer. An unreadable tag
+    // cannot establish that the owner wrote a message.
+    let personal = |a: &str| format!(
+        "({a}.role='owner' AND {a}.source IS NULL AND {a}.compact IS NULL AND
+          CASE WHEN {a}.card IS NULL THEN 1 WHEN json_valid({a}.card) THEN
+            json_extract({a}.card,'$.hostInput.origin') IS NULL AND
+            coalesce(json_extract({a}.card,'$.hostInput.memorySource'),'')=''
+          ELSE 0 END)"
+    );
+    let owner = personal("m");
+    let opener = personal("q");
+    let steer = personal("s");
+    // Order by the most recent turn (including its answer), then keep
+    // only conversations with an accepted owner input during this window.
+    let chats = db.rows(&format!(
+        "SELECT c.id,c.title,max(m.created) AS stamp FROM chats c
+         JOIN messages m ON m.chat=c.id AND m.id>coalesce(c.launch,0)
+         WHERE c.bot=? AND c.kind IN ('chat','home','group') AND m.created BETWEEN ? AND ?
+           AND (m.delivery='sent' OR (m.role='agent' AND m.delivery='saved'))
+         GROUP BY c.id HAVING max({owner} AND m.delivery='sent' AND m.purpose IN ('','task','owner'))
+         ORDER BY stamp DESC,c.id LIMIT 20"), params![bot,since,ms])?;
     let mut spare = 40_000;
     let mut reserved = Vec::new();
-    let mut stmt = db.conn.prepare_cached(
+    let mut stmt = db.conn.prepare_cached(&format!(
         "SELECT m.role,m.body,m.created FROM messages m JOIN chats c ON c.id=m.chat
           LEFT JOIN messages q ON q.id=m.reply_to AND q.chat=m.chat
           WHERE c.id=?1 AND m.id>coalesce(c.launch,0) AND m.created BETWEEN ?2 AND ?3 AND
-          ((m.role='owner' AND m.delivery='sent' AND m.source IS NULL AND m.purpose IN ('','task','owner') AND m.compact IS NULL)
-           OR (m.role='agent' AND c.kind IN ('home','chat') AND q.id>coalesce(c.launch,0) AND q.role='owner'
-             AND q.source IS NULL AND q.delivery='sent' AND q.purpose IN ('','task','owner') AND q.compact IS NULL
+          (({owner} AND m.delivery='sent' AND m.purpose IN ('','task','owner'))
+           OR (m.role='agent' AND c.kind IN ('home','chat') AND q.id>coalesce(c.launch,0) AND {opener}
+             AND q.delivery='sent' AND q.purpose IN ('','task','owner')
              AND NOT EXISTS(SELECT 1 FROM turn_inputs i LEFT JOIN messages s ON s.id=i.message WHERE i.opener=q.id
-                AND (i.kind!='steer' OR s.id IS NULL OR s.role!='owner' OR s.source IS NOT NULL OR s.purpose!=''))
-             AND NOT EXISTS(SELECT 1 FROM messages s WHERE s.reply_to=q.id AND s.steer=1 AND s.delivery='sent' AND (s.role!='owner' OR s.source IS NOT NULL))))
+                AND (i.kind!='steer' OR s.id IS NULL OR NOT {steer} OR s.purpose!=''))
+             AND NOT EXISTS(SELECT 1 FROM messages s WHERE s.reply_to=q.id AND s.steer=1 AND s.delivery='sent'
+                AND (NOT {steer} OR s.purpose!=''))))
           ORDER BY m.id DESC",
-    )?;
+    ))?;
     for c in chats {
         if spare == 0 {
             break;

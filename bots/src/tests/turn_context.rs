@@ -2929,3 +2929,60 @@ fn codex_soul_after_compaction() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn tidy_recent_omits_tagged_openers_steers_and_their_replies() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let chat = lab.a.s("chat");
+    let input = |text: &str| -> Result<i64> {
+        let id = db.add(chat, "owner", text, true, &V::Null)?;
+        db.exec("UPDATE messages SET delivery='sent' WHERE id=?", [id])?;
+        Ok(id)
+    };
+    let clean = input("owner request")?;
+    db.add(chat, "agent", "owner answer", false, &json!({"reply_to":clean}))?;
+    for tag in [json!({"origin":"card-answer"}), json!({"memorySource":"GitHub"})] {
+        let external = input("not the owner")?;
+        context::input::save(db, chat, external, &tag)?;
+        db.add(chat, "agent", "answer to outside text", false, &json!({"reply_to":external}))?;
+        let mixed = input("ordinary opener")?;
+        let steer = input("outside steer")?;
+        context::input::save(db, chat, steer, &tag)?;
+        db.exec("INSERT INTO turn_inputs VALUES(?,?,'steer')", params![mixed,steer])?;
+        db.add(chat, "agent", "mixed reply", false, &json!({"reply_to":mixed}))?;
+    }
+    let rows = tidy::recent(db, lab.a.s("bot"), now())?;
+    let bodies: Vec<_> = rows.iter().map(|r| r.s("body")).collect();
+    assert_eq!(bodies, ["owner request","owner answer","ordinary opener","ordinary opener"]);
+    Ok(())
+}
+
+#[test]
+fn tidy_recent_orders_by_turn_and_ignores_tagged_only_chats() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let bot = lab.a.s("bot");
+    let home = lab.a.s("chat");
+    let at = now();
+    let add = |cid: &str, text: &str, ms: i64| -> Result<i64> {
+        db.exec("INSERT INTO messages(chat,role,body,created,delivery) VALUES(?,'owner',?,?,'sent')",
+            params![cid,text,ms])?;
+        Ok(db.last())
+    };
+    let first = add(home,"first",at-100)?;
+    for n in 1..=21 {
+        let c = db.call("chat.new", &json!({"bot":bot,"title":n.to_string()}))?;
+        let id = add(c.s("chat"), &n.to_string(), at-50+n)?;
+        if n==21 { context::input::save(db,c.s("chat"),id,&json!({"memorySource":"GitHub"}))?; }
+    }
+    db.exec("INSERT INTO messages(chat,role,body,created,delivery,reply_to) VALUES(?,'agent','newest',?,'saved',?)",
+        params![home,at,first])?;
+    let rows = tidy::recent(db,bot,at)?;
+    assert_eq!(rows[0]["body"],"first");
+    assert_eq!(rows[1]["body"],"newest");
+    assert_eq!(rows[2]["body"],"20");
+    assert_eq!(rows.last().unwrap()["body"],"2");
+    assert_eq!(rows.len(),21);
+    Ok(())
+}
