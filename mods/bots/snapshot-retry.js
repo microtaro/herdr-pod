@@ -3,12 +3,42 @@
 // never wait behind a retry.
 const delays = [2000, 4000, 8000, 16000, 30000];
 const lists = { active: 0, waiting: [] }, trees = { active: 0, waiting: [] };
+// Only the first two jobs of each host may enter the shared tree queue.
+// Release on cancellation as well as completion, including hidden panels.
+const treesByHost = new Map();
+function enqueue(job) {
+  if (job.pool === trees) {
+    const queue = treesByHost.get(job.host) || [];
+    treesByHost.set(job.host, queue);
+    if (queue.push(job) > 2) return;
+  }
+  job.pool.waiting.push(job);
+  pump(job.pool);
+}
+
+function leaveHost(job) {
+  if (job.pool !== trees) return;
+  const queue = treesByHost.get(job.host);
+  const index = queue?.indexOf(job) ?? -1;
+  if (index < 0) return;
+  queue.splice(index, 1);
+  if (!queue.length) treesByHost.delete(job.host);
+  else if (index < 2 && queue.length >= 2) trees.waiting.push(queue[1]);
+}
+
 function pump(pool) {
   while (pool.active < 2 && pool.waiting.length) {
     const job = pool.waiting.shift();
-    if (!job.ready()) continue;
+    if (!job.ready()) {
+      leaveHost(job);
+      continue;
+    }
     pool.active++;
+    let released = false;
     job.run(() => {
+      if (released) return;
+      released = true;
+      leaveHost(job);
       pool.active--;
       pump(pool);
     });
@@ -48,7 +78,10 @@ export function clearSnapshotRetry(panel) {
   const old = panel.snapshotRetry;
   panel.snapshotRetry = null;
   old?.timer?.cancel();
-  if (old?.pool) old.pool.waiting = old.pool.waiting.filter(job => job !== old);
+  if (old?.pool) {
+    old.pool.waiting = old.pool.waiting.filter(job => job !== old);
+    leaveHost(old);
+  }
 }
 
 // A hidden view holds no timer, socket or slot. Its next visible render
@@ -58,7 +91,7 @@ export function scheduleSnapshot(panel, cx, target, error, attempt = 0) {
       attempt >= delays.length || panel.snapshotRetry || panel.reloadPending) return;
   const { pool } = target;
   const job = {
-    pool, target, attempt: attempt + 1, hidden: false,
+    pool, host: panel.host.key, target, attempt: attempt + 1, hidden: false,
     ready() {
       if (panel.snapshotRetry !== job) return false;
       if (!target.current() || target.seq !== panel.seq || panel.loadingKey) {
@@ -72,8 +105,7 @@ export function scheduleSnapshot(panel, cx, target, error, attempt = 0) {
       job.timer = c.timer.after(delay, ctx => {
         job.timer = null;
         job.context = ctx;
-        pool.waiting.push(job);
-        pump(pool);
+        enqueue(job);
       });
     },
     resume(c) {
@@ -86,6 +118,9 @@ export function scheduleSnapshot(panel, cx, target, error, attempt = 0) {
       job.release = release;
       try {
         panel.reload(job.context, false, null, job);
+      } catch (e) {
+        release();
+        throw e;
       } finally {
         if (panel.seq === target.seq) release();
       }

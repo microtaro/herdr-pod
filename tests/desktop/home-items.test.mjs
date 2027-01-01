@@ -479,3 +479,39 @@ test("discovery and the first snapshot after a watch reconnect both retry on the
     assert.equal(h.v.offline,true);
   }
 });
+
+test("only two retries from a single host can claim places ahead of another host", async () => {
+  const homes = ["A","A","A","A","B"].map(key=>{
+    const h=pairedHome();
+    h.v.host.key=key;
+    return h;
+  });
+  for(const h of homes) { await h.fail(); h.tick(2000); }
+  const running=()=>homes.map(h=>h.jobs.length);
+  assert.deepEqual(running(),[1,1,0,0,0]);
+  await homes[0].jobs.shift()();
+  assert.deepEqual(running(),[0,1,0,0,1]);
+  await homes[4].jobs.shift()();
+  assert.deepEqual(running(),[0,1,1,0,0]);
+  await homes[1].jobs.shift()();
+  assert.deepEqual(running(),[0,0,1,1,0]);
+  await homes[2].jobs.shift()();
+  await homes[3].jobs.shift()();
+});
+
+test("a cancelled host wait does not occupy a place or revive on another binding", async () => {
+  const { clearSnapshotRetry } = await import("../../mods/bots/snapshot-retry.js");
+  const homes = ["B","B","A","A","A","A"].map(key=>{
+    const h=pairedHome();
+    h.v.host.key=key;
+    return h;
+  });
+  for(const h of homes) { await h.fail(); h.tick(2000); }
+  clearSnapshotRetry(homes[2].v);
+  clearSnapshotRetry(homes[5].v);
+  await homes[0].jobs.shift()();
+  await homes[1].jobs.shift()();
+  assert.deepEqual(homes.map(h=>h.jobs.length),[0,0,0,1,1,0]);
+  for(const h of homes) if(h.jobs.length) await h.jobs.shift()();
+  assert.deepEqual(homes.map(h=>h.calls.length),[2,2,1,2,2,1]);
+});
