@@ -63,6 +63,20 @@ pub(crate) fn creation_owner(p: &V) -> Result<()> {
 pub(crate) fn frame_owner(frame: &V) -> Result<()> {
     let method = frame.s("method");
     let values = &frame["params"];
+    if method == "bots.chats.search" || method == "search" && values.yes("chatSearch") {
+        // localCaller is checked by call_local, which binds the viewer itself.
+        // Never accept shared-device or plugin identities inside either envelope.
+        let mut origin = frame.clone();
+        if origin["localCaller"].is_string() {
+            origin.as_object_mut().unwrap().remove("localCaller");
+        }
+        owner(&origin)?;
+        return owner(values);
+    }
+    if session_cli::method(method) || place_navigation::method(method) {
+        owner(frame)?;
+        return owner(values);
+    }
     if method.starts_with("project.") || method == "servers.projectRoutes" {
         owner(frame)?;
         // A task's agent names the selected provider, not the caller.

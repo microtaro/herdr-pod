@@ -165,6 +165,23 @@ fn remote_items(db: &Store, bot: &str, out: &mut V) -> Result<()> {
     Ok(())
 }
 
+mod snapshot;
+
+pub(crate) use snapshot::publish;
+
+// For commands which only inspect public projections. Never use for a change.
+pub(crate) fn read_caller(db:&Store,claim:&str)->Result<V> {
+    match super::caller(db,claim) {
+        Ok(c)=>Ok(c),
+        Err(err)=>{
+            let Some((id,_))=claim.split_once('.') else {return Err(err)};
+            let c=db.chat(id)?;
+            let Some(check)=snapshot::fallback(db,&json!({"botId":c["bot"]}),Some(claim),&err) else {return Err(err)};
+            check?;
+            Ok(c)
+        }
+    }
+}
 pub(super) fn run(db: &Store, args: &[String], claim: Option<&str>) -> Result<V> {
     let (method, rest) = match args {
         [verb, rest @ ..] if verb == "asks" => ("bots.asks", rest),
@@ -192,14 +209,14 @@ pub(super) fn run(db: &Store, args: &[String], claim: Option<&str>) -> Result<V>
             .context("会話を確認してください")?;
         p["botId"] = db.chat(id)?["bot"].clone();
     }
-    let mut result = call_local(db, method, p.clone(), claim)?;
-    if list {
-        remote_items(db, p.s("botId"), &mut result)?;
-        // Workspaces in the store may include local launch metadata.
-        for w in result["workspaces"].as_array_mut().into_iter().flatten() {
-            *w = json!({"id":w["id"],"name":w["name"],"agent":if w.yes("closed"){V::Null}else{w["agent"].clone()}});
+    let mut result = if list {
+        match snapshot::live(db, &p, claim) {
+            Ok(v) => v,
+            Err(err) => snapshot::fallback(db, &p, claim, &err).unwrap_or(Err(err))?,
         }
-    }
+    } else {
+        call_local(db, method, p.clone(), claim)?
+    };
     if method == "bots.asks" {
         result = json!({"bot":result["bot"],"asks":result["asks"]})
     }
@@ -208,6 +225,8 @@ pub(super) fn run(db: &Store, args: &[String], claim: Option<&str>) -> Result<V>
     }
     let text = match method {
         "bots.asks" => format_asks(&result, now()),
+        "bots.work.list" if result["asOf"].is_number() => format!(
+            "ターン開始時の一覧（{}）\n{}",response::iso(result.n("asOf"))?,format_work(&result,now())),
         "bots.work.list" => format_work(&result, now()),
         _ if result.yes("forgotten") => {
             "Forgot this conversation's work; its next request starts fresh.".into()

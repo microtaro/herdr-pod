@@ -1,8 +1,8 @@
-# Herdr Pod 0.1.13
+# Herdr Pod 0.1.14
 
 [English](README.md) ・ **日本語**
 
-**0.1.13 の変更** · 個別チャットでスキルを選び、Bot が作成した表や報告書を返答から開けます。別ホストの Worker にも長い依頼文を渡せます。 [更新方法](#0113-への更新)
+**0.1.14 の変更** · 過去の作業を検索し、ホストごとの作業場所から会話を開けます。Worker への依頼と報告の手順も拡充しました。 [更新方法](#0114-への更新)
 
 **Windows版 [Herdr Desktop](https://github.com/herdrdev/herdr-app) で、役割の違うAIボットを同じ会話に招き、仕事を分担できる非公式modです。**
 
@@ -30,6 +30,7 @@ Windows版Herdrで Herdr Pod 0.1.0 を撮影しました。会話と仕事は架
 
 | Herdr Pod | 参照した Orca と公開日（日本時間） | 取り込んだところ |
 | --- | --- | --- |
+| [0.1.14](https://github.com/microtaro/herdr-pod/compare/v0.1.13...v0.1.14) · 2027-01-02 | [1.4.329](https://github.com/stablyai/orca/tree/v1.4.329) · 2026-12-31 | 会話履歴の検索、作業場所の切替と整理、Worker の委任と復旧のガイド。本文検索はホストごとに有効化し、整理は1件ずつ確認します。 |
 | [0.1.13](https://github.com/microtaro/herdr-pod/compare/v0.1.12...v0.1.13) · 2027-01-01 | [1.4.329](https://github.com/stablyai/orca/tree/v1.4.329) · 2026-12-31 | スキルの選択と再検出、Bot と Worker の操作ガイド、個別会話の成果物、別ホストへの委任と状況確認、作業場所と計画の CLI。成果物は静的な HTML の一部を表示します。 |
 | [0.1.12](https://github.com/microtaro/herdr-pod/compare/v0.1.11...v0.1.12) · 2027-01-01 | [1.4.329](https://github.com/stablyai/orca/tree/v1.4.329) · 2026-12-31 | 画像とファイルの貼り付け、別ホストの個別会話への転送、@ 指名、応答の中断、Git 作業ファイルの復元、Windows のフォルダー複数選択、グループの追加回答、Worker の作業先指定と追答、応答中の権限変更。 |
 | [0.1.11](https://github.com/microtaro/herdr-pod/compare/v0.1.10...v0.1.11) · 2027-01-01 | [1.4.329](https://github.com/stablyai/orca/tree/v1.4.329) · 2026-12-31 | [分岐時のAgent確認](https://github.com/stablyai/orca/blob/v1.4.329/src/renderer/src/components/native-chat/composer/pickers/use-native-chat-side-chat-command.ts)を反映。別のAgentへ切り替える途中では質問付きの分岐を保留します。Bot作成時は、提案された設定、手動で選んだ設定、接続先の既定を区別します。 ホームのモデルと推論量をグループにも反映。ボットの一時停止で実行中の応答を停止。記憶整理の文字数を会話間で再配分し、折りたたみ時は要確認の次に固定順を優先。 コードや URL 内の記述をグループの宛先から除外し、Worker の報告を元の依頼に紐づけます。 |
@@ -95,6 +96,10 @@ bash scripts/bots-mod.sh --install
 ```
 
 どちらも既定の配置先は `%USERPROFILE%\.config\herdr-app\mods\bots` です。既に同名のmodがある場合は上書きせずに止まります。
+
+### 0.1.14 への更新
+
+作業を終え、各ホストの[記録](#記録と権限)、実行ファイル、mod を退避します。config.js と hosts.js は残し、画面の mod と各ホストの Pod を更新します。0.1.13 からの更新では DB は v78 のままです。[本文検索](#過去の作業を探す)は初期状態で無効です。有効にすると Pod 以外の対応する会話も索引に保存します。
 
 ### 0.1.13 への更新
 
@@ -216,6 +221,24 @@ herdr-bots orchestration worker-list --include-remote --json
 ### 個別チャットで報告書を開く
 
 Bot に表や報告書をチャットに表示するよう依頼します。返答の下にある表題を選ぶと開閉できます。実行ホストの会話別フォルダーにある 512 KiB までの HTML から、本文や表を静的に表示します。スクリプト、スタイル、画像、外部参照は表示対象外です。
+
+### 過去の作業を探す
+
+**Mods 設定 → 過去の作業** でホストを選びます。初期状態では Pod の会話名だけを検索します。本文検索を有効にすると、そのホストで同じユーザーが使う Codex、Claude、Antigravity の対応形式の履歴から、ユーザーと Agent の発言を索引に保存します。Pod 以外での会話も含みます。ツールの出力は対象外です。
+
+ホスト、プロジェクト、作業場所、Agent を選び、関連度順か新着順で探せます。「有効な全ホスト」では各ホストの検索結果をまとめます。所有者が個別チャットで直接依頼した Bot も、そのホストの索引を検索できます。無効にすると検索を止めます。保存した本文も消すには無効化後に「索引を消去」を選びます。元の会話は残ります。
+
+```sh
+herdr-bots search --index-status --json
+herdr-bots search --query "前回の調査" --agent codex --sort newest --limit 10 --json
+herdr-bots skills get orchestration --references
+```
+
+### 作業場所を確認する
+
+**Mods 設定 → 作業場所** からホストごとの一覧を開き、対象の会話を選べます。切替には、その実行先に接続した Bots 画面が必要です。整理候補には保持する理由も表示します。削除は所有者が対象の1件を確認したときだけ実行し、Git ブランチと会話記録を残します。
+
+最近の作業を `herdr-bots worktree ps --since 7d --json` で探した後は、対象のホストで期間を外した一覧から操作用の ID を確認します。作成と切替の詳細は `herdr-bots skills get pod-cli --reference worktrees` を参照してください。
 
 ## Worker の報告
 

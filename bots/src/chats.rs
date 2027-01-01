@@ -822,6 +822,9 @@ pub fn input(db: &Store, op: &str, p: &mut V) -> Result<()> {
             "SELECT id FROM bots WHERE id=?1 OR name=?1 COLLATE NOCASE",
             [key],
         )?;
+        if op == "bots.chats.search" && rows.is_empty() {
+            bail!("bot_not_found");
+        }
         ensure!(rows.len() == 1, "対象の Bot を選んでください");
         p["bot"] = rows[0]["id"].clone();
     }
@@ -1226,13 +1229,60 @@ pub fn asks(db: &Store, bot: &str) -> Result<V> {
     let questions=db.rows("SELECT q.* FROM questions q JOIN items i ON i.id=q.item WHERE q.answer IS NULL AND q.canceled=0 AND i.bot=? ORDER BY q.id",[bot])?;
     Ok(json!({"bot":b["name"],"asks":asks,"questions":questions}))
 }
+// A provider session's explicit owner is the Pod equivalent of Orca's
+// structuredSession. A matching path on its own never establishes ownership.
+fn indexed_chats(db: &Store, bot: &str, query: &str) -> Result<std::collections::HashSet<String>> {
+    if !session_search::enabled(db) {
+        return Ok(Default::default());
+    }
+    let b = db.bot(bot)?; // Includes the home and its bot.json identity check.
+    let home = b.field("home", 32768)?;
+    let answer = session_search::call(db, "aiVault.searchSessions", &json!({
+        "query":query, "titles":false, "limit":100, "filters":{"scopePaths":[home]}
+    }))?;
+    if answer["kind"] != "results" {
+        return Ok(Default::default());
+    }
+    // Bind identifiers only. Never copy provider text, path or resume hints
+    // into a chat row. Ambiguous, group and other-workspace IDs are ineligible.
+    let hits = answer["hits"].as_array().into_iter().flatten().take(100)
+        .filter(|h| h["evidence"].is_object() && !h.s("sessionId").is_empty())
+        .map(|h| json!([h["agent"],h["sessionId"]])).collect::<Vec<_>>();
+    let rows = db.rows(
+        "WITH identity AS (
+            SELECT DISTINCT value->>0 AS agent,value->>1 AS session FROM json_each(?1)
+         ), owned AS (
+            SELECT min(c.id) AS chat FROM chats c JOIN identity i
+                ON c.agent=i.agent AND c.session=i.session
+            GROUP BY c.agent,c.session HAVING count(*)=1
+         )
+         SELECT c.id FROM owned o JOIN chats c ON c.id=o.chat JOIN bots b ON b.id=c.bot
+         WHERE c.bot=?2 AND b.archived=0 AND b.home=?3 AND c.cwd=b.home
+           AND c.room IS NULL AND c.kind<>'group'",
+        params![hits,bot,home])?;
+    Ok(rows.into_iter().map(|c|c.s("id").to_owned()).collect())
+}
+
 pub fn search(db: &Store, p: &V, bot: &V, legacy: &mut V) -> Result<()> {
     let q = p.s("query").trim().to_lowercase();
     ensure!(q.chars().count() <= 200, "検索語は200文字までです");
     let cap = p["limit"].as_i64().unwrap_or(30).clamp(1, 100) as usize;
-    let rows=db.rows("SELECT c.id,c.title,c.kind,c.parent,c.agent,c.bot,c.closed,c.room,
-        (SELECT d.label FROM dispatches d WHERE d.worker=c.id ORDER BY d.id DESC LIMIT 1) AS label,
-        (SELECT CAST(d.id AS TEXT) FROM dispatches d WHERE d.worker=c.id ORDER BY d.id DESC LIMIT 1) AS dispatchKey,
+    let grouped = p.yes("chatSearch");
+    let indexed = if grouped && p["searchBody"] != false {
+        indexed_chats(db, bot.as_str().context("bot_not_found")?, p.s("query").trim()).unwrap_or_default()
+    } else {
+        Default::default()
+    };
+    // Every task name is searchable. Attribute the hidden worker's own
+    // title, preview and indexed text once per parent, to its newest Dispatch.
+    let mut rows=db.rows("SELECT c.id,c.title,c.kind,coalesce(d.parent,c.parent) AS parent,c.agent,c.bot,c.closed,c.room,
+        CASE WHEN ?4 THEN coalesce(nullif(d.label,''),i.title)
+             ELSE (SELECT label FROM dispatches WHERE worker=c.id ORDER BY id DESC LIMIT 1) END AS label,
+        CASE WHEN ?4 THEN CAST(d.id AS TEXT)
+             ELSE (SELECT CAST(id AS TEXT) FROM dispatches WHERE worker=c.id ORDER BY id DESC LIMIT 1) END AS dispatchKey,
+        d.id IS NOT NULL AND EXISTS(SELECT 1 FROM dispatches newer WHERE newer.worker=c.id
+            AND coalesce(newer.parent,c.parent)=coalesce(d.parent,c.parent)
+            AND (coalesce(newer.created,0),newer.id)>(coalesce(d.created,0),d.id)) AS earlier,
         (SELECT s.title FROM executions e JOIN schedules s ON s.id=e.job WHERE e.chat=c.id AND c.kind='auto' ORDER BY e.id DESC LIMIT 1) AS originName,
         (SELECT substr(m.body,1,200) FROM chat_messages m WHERE m.chat=c.id AND m.role IN ('owner','agent','peer','automation') ORDER BY m.id DESC LIMIT 1) AS preview,
         coalesce((SELECT max(coalesce(m.finished,m.created)) FROM messages m WHERE m.chat=c.id),c.created) AS activity,
@@ -1241,20 +1291,35 @@ pub fn search(db: &Store, p: &V, bot: &V, legacy: &mut V) -> Result<()> {
                  OR EXISTS(SELECT 1 FROM dispatches d WHERE d.parent=c.id AND d.state='waiting') THEN 1
              WHEN EXISTS(SELECT 1 FROM messages m WHERE m.chat=c.id AND m.delivery='running')
                  OR EXISTS(SELECT 1 FROM dispatches d WHERE d.parent=c.id AND d.state='running') THEN 2 ELSE 3 END AS rank,
-        (b.home<>'' AND c.cwd=b.home AND ?3 AND EXISTS(SELECT 1 FROM chat_messages WHERE chat=c.id AND role NOT IN ('copy','tool') AND instr(lower(body),?1)>0)) AS content
-        FROM chats c JOIN bots b ON b.id=c.bot WHERE b.archived=0 AND (?2 IS NULL OR b.id=?2)
-        ORDER BY rank,activity DESC,c.created DESC,c.rowid DESC",params![q,bot,p["searchBody"]!=false])?;
+        CASE WHEN ?3 THEN b.home<>'' AND c.cwd=b.home AND EXISTS(SELECT 1 FROM chat_messages WHERE chat=c.id AND role NOT IN ('copy','tool') AND instr(lower(body),?1)>0) ELSE 0 END AS content
+        FROM chats c JOIN bots b ON b.id=c.bot
+        LEFT JOIN dispatches d ON ?4 AND c.kind='worker' AND d.worker=c.id
+        LEFT JOIN items i ON i.id=d.item AND i.bot=c.bot
+        WHERE b.archived=0 AND (?2 IS NULL OR b.id=?2)
+        ORDER BY rank,activity DESC,c.created DESC,c.rowid DESC,d.created DESC,d.id DESC",
+        params![q,bot,!grouped && p["searchBody"]!=false,grouped])?;
+    let mut earlier = std::collections::HashSet::new();
+    for row in &mut rows {
+        if row.as_object_mut().unwrap().remove("earlier") == Some(json!(1)) {
+            earlier.insert(row.s("dispatchKey").to_owned());
+            row["title"] = row["label"].clone();
+            row["preview"] = V::Null;
+        }
+    }
     // Whole phrase before all words, without mixing title and preview.
+    let score_text = |value:&str| {
+        let text=value.to_lowercase();
+        if text.contains(&q) { 2 } else { u8::from(q.split_whitespace().all(|word|text.contains(word))) }
+    };
     let score = |row: &V| -> u8 {
-        if row.yes("content") { return 2; }
+        if earlier.contains(row.s("dispatchKey")) {return score_text(row.s("label"));}
+        if row.yes("content") || indexed.contains(row.s("id")) { return 2; }
         let origin = match row.s("kind") {
             "home" => "Home ホーム", "auto" => "Automation オートメーション",
             "worker" => "Worker ワーカー", _ => "Side chat サイドチャット",
         };
-        [row.s("title"),row.s("label"),row.s("originName"),row.s("preview"),origin].into_iter().map(|value|{
-            let text=value.to_lowercase();
-            if text.contains(&q) { 2 } else { u8::from(q.split_whitespace().all(|word|text.contains(word))) }
-        }).max().unwrap_or(0)
+        [row.s("title"),row.s("label"),row.s("originName"),row.s("preview"),origin]
+            .into_iter().map(score_text).max().unwrap_or(0)
     };
     let mut workers = std::collections::HashMap::<&str, Vec<(u8,&V)>>::new();
     let mut rooms = std::collections::HashMap::new();
@@ -1526,7 +1591,13 @@ pub fn activity(db: &Store, bot: &str) -> Result<V> {
 // One local request for the host window. A hidden view cannot acknowledge
 // a stale request, and rapid selections leave only the latest target.
 pub fn offer_open(db: &Store, chat: &str) -> Result<V> {
-    let request = json!({"chat":chat,"key":uid(),"expires":now()+20_000});
+    offer_navigation(db, chat, false)
+}
+pub fn offer_navigation(db: &Store, chat: &str, from_worktree: bool) -> Result<V> {
+    let mut request = json!({"chat":chat,"key":uid(),"expires":now()+20_000});
+    if from_worktree {
+        request["worktree"] = json!(true);
+    }
     db.exec(
         "INSERT OR REPLACE INTO settings(name,value) VALUES('ui.open',?)",
         params![request],
@@ -1593,6 +1664,9 @@ pub fn related_pull_requests(db:&Store,c:&V,limit:usize)->Result<Vec<V>> {
 }
 
 pub fn work(db: &Store, bot: &str, active: bool) -> Result<V> {
+    work_projection(db,bot,active,true)
+}
+pub(super) fn work_projection(db: &Store, bot:&str, active:bool, close:bool)->Result<V>{
     let mut workspaces=db.rows("SELECT w.*,c.title,c.closed,c.agent,coalesce(w.space,w.chat) AS id,c.title AS name FROM workspaces w JOIN chats c ON c.id=w.chat WHERE c.bot=? ORDER BY w.created DESC",[bot])?;
     workspaces.retain(|w| !workers::gone(db, w.s("folder")));
     let mut items=db.rows("WITH RECURSIVE origins(dispatch,source) AS (
@@ -1619,6 +1693,7 @@ pub fn work(db: &Store, bot: &str, active: bool) -> Result<V> {
             else {""};
         row.as_object_mut().unwrap().remove("start_issue");
         if reason.is_empty() {return true;}
+        if !close {return false;}
         if let Err(e)=db.exec("INSERT OR IGNORE INTO settings(name,value) VALUES(?,?)",
             params![format!("work.closed/{}",row.s("id")),json!({"reason":reason,"at":now()})]) {
             eprintln!("仕事の終了を次回確認します　{e:#}");

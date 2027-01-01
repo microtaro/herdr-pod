@@ -583,6 +583,7 @@ impl Server {
 
     fn requests(&self, mut input: impl BufRead, tx: Out, key: &str,probes:&machines::Probes) -> Result<()> {
         let mut line = String::new();
+        let mut navigation = None;
         loop {
             line.clear();
             let n = (&mut input).take((LIMIT + 1) as u64).read_line(&mut line)?;
@@ -601,6 +602,10 @@ impl Server {
                 if let Err(e)=check_background(&db,&method,session){tx.send(packet(id,Err(e)))?;continue}
             }
             if let Err(e)=offers::frame_owner(&v){tx.send(packet(id,Err(e)))?;continue}
+            if method=="snapshot" && v["params"].yes("navigationWindow") && navigation.is_none()
+                && v["localCaller"].is_null() && let Ok(db)=self.routes.lock() {
+                navigation=place_navigation::listening(&db).ok();
+            }
             if look::owner_action(&method) || offers::restricted(&method) || matches!(method.as_str(),"bots.offer.answer"|"offer.answer"|"chat.stageAgent"|"chat.configure") {
                 if let Err(e)=offers::owner(&v){tx.send(packet(id,Err(e)))?;continue}
             }

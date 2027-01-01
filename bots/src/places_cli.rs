@@ -1,7 +1,11 @@
-//! Local catalog for repo list / worktree ps. Project settings, terminal handles,
+//! Local catalog for managed worktrees. Project settings, terminal handles,
 //! transcripts and environment values never belong to the listing.
 use super::*;
 use std::collections::BTreeMap;
+
+mod checkout;
+mod cleanup;
+mod recent;
 
 const CREATE: &str = "worktree create --name <branch> (--project <id|name> [--member <id|name>]... | --repo <id|name>) [--bot <id|name>]";
 const SWITCH: &str = "既存の作業場所では worker-start --worktree <workerSelector>、会話を開くには bot chats open <chatId> を使ってください";
@@ -11,13 +15,30 @@ fn parse(args: &[String]) -> Result<V> {
         args.first().map(String::as_str),
         args.get(1).map(String::as_str),
     ) {
-        (Some("repo"), Some("list")) => "list",
+        (Some("repo"), Some("list")) => "repos",
         (Some("worktree"), Some("ps")) => "ps",
+        (Some("worktree"), Some("list")) => "list",
+        (Some("worktree"), Some("activate")) => "activate",
+        (Some("worktree"), Some("rm")) => "rm",
+        (Some("workspace"), Some("cleanup")) => match args.get(2).map(String::as_str) {
+            Some("preview") => "preview",
+            Some("report") => "report",
+            _ => bail!(
+                "workspace cleanup preview または report を指定してください。自動削除は行いません"
+            ),
+        },
         (Some("worktree"), Some("create")) => "create",
-        _ => bail!("repo list、worktree ps、{CREATE} に対応しています。{SWITCH}"),
+        _ => bail!(
+            "repo list、worktree list / ps / activate / rm、{CREATE} に対応しています。{SWITCH}"
+        ),
     };
     let mut flags = json!({"verb":verb,"members":[]});
-    let mut rest = args[2..].iter();
+    let offset = if matches!(verb, "preview" | "report") {
+        3
+    } else {
+        2
+    };
+    let mut rest = args[offset..].iter();
     while let Some(arg) = rest.next() {
         let raw = arg
             .strip_prefix("--")
@@ -26,8 +47,16 @@ fn parse(args: &[String]) -> Result<V> {
             .split_once('=')
             .map_or((raw, None), |(k, v)| (k, Some(v)));
         ensure!(
+            verb != "create" || key != "run-hooks",
+            "直接作成では --run-hooks を使えません。初期化は承認済みの worker-start --setup run、表示依頼は --activate を使ってください"
+        );
+        ensure!(
             matches!(key, "environment" | "json")
                 || verb == "ps" && matches!(key, "since" | "limit")
+                || verb == "list" && matches!(key, "repo" | "limit")
+                || verb == "activate" && matches!(key, "worktree" | "chat")
+                || verb == "preview" && key == "worktree"
+                || verb == "rm" && matches!(key, "worktree" | "confirm")
                 || verb == "create"
                     && matches!(
                         key,
@@ -39,12 +68,15 @@ fn parse(args: &[String]) -> Result<V> {
                             | "host"
                             | "branch"
                             | "base-branch"
+                            | "setup"
+                            | "activate"
+                            | "retry-request"
                     ),
             "未対応の指定です　--{key}。{SWITCH}"
         );
         ensure!(flags[key].is_null(), "--{key} が重複しています");
-        if key == "json" {
-            ensure!(inline.is_none(), "--json に値は不要です");
+        if matches!(key, "json" | "activate") {
+            ensure!(inline.is_none(), "--{key} に値は不要です");
             flags[key] = json!(true);
             continue;
         }
@@ -53,6 +85,9 @@ fn parse(args: &[String]) -> Result<V> {
             .filter(|s| !s.starts_with("--") && !s.trim().is_empty())
             .with_context(|| format!("--{key} に値が必要です"))?;
         match key {
+            "environment" if matches!(verb, "list" | "ps") => {
+                text(value, 256)?;
+            }
             "environment" | "host" => ensure!(
                 value == "local",
                 "このコマンドでは local だけを指定できます"
@@ -71,6 +106,28 @@ fn parse(args: &[String]) -> Result<V> {
             _ => {}
         }
         flags[key] = json!(value);
+    }
+    if verb == "create" {
+        if let Some(id) = flags["retry-request"].as_str() {
+            ensure!(
+                id.len() == 36
+                    && Uuid::parse_str(id)
+                        .is_ok_and(|uuid| uuid.to_string().eq_ignore_ascii_case(id)),
+                "--retry-request は最初の依頼で発行された UUID を指定してください"
+            );
+        }
+        ensure!(
+            flags["setup"].is_null() || matches!(flags.s("setup"), "skip" | "inherit"),
+            "直接作成では初期化を実行できません。--setup skip で作成するか、承認済みの worker-start --setup run を使ってください"
+        );
+        ensure!(
+            flags["setup"] != "inherit" || flags["bot"].is_string(),
+            "初期化の設定を確認するには --bot を指定してください"
+        );
+        ensure!(
+            !flags.yes("activate") || flags["bot"].is_string(),
+            "作成した作業場所を表示するには --bot も指定してください"
+        );
     }
     Ok(flags)
 }
@@ -159,19 +216,58 @@ fn repos(projects: &[V]) -> V {
     json!({"repos":rows})
 }
 
-fn page(mut rows: Vec<V>, flags: &V, time: i64) -> Result<V> {
+// Orca worktree-ps-recent.ts and worktree-ps-format.ts. A pending
+// agent takes precedence over an old timestamp.
+fn active_time(row: &V) -> i64 {
+    row["agents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|a| a.n("updatedAt"))
+        .fold(row.n("lastActivityAt").max(row.n("lastOutputAt")), i64::max)
+}
+
+fn recent(row: &V, after: i64) -> bool {
+    let busy = match row["agents"].as_array() {
+        Some(agents) if !agents.is_empty() => agents.iter().any(|a| a["state"] != "done"),
+        _ => matches!(row.s("status"), "working" | "permission"),
+    };
+    let time = active_time(row);
+    !row.yes("isArchived")
+        && (time >= after || busy || row["lastActivityAt"].is_null() && time == 0)
+}
+
+fn page(rows: Vec<V>, flags: &V, time: i64) -> Result<V> {
+    page_with_ceiling(rows, flags, time, 2000)
+}
+
+fn page_with_ceiling(mut rows: Vec<V>, flags: &V, time: i64, ceiling: usize) -> Result<V> {
     let mut truncated = false;
-    rows.sort_by_key(|r| std::cmp::Reverse(r.n("lastActivityAt")));
+    rows.sort_by_key(|r| std::cmp::Reverse(active_time(r)));
     if let Some(value) = flags["since"].as_str() {
         let after = time.saturating_sub(age(value)?);
-        truncated = rows.len() > 2000;
-        rows.truncate(2000);
-        rows.retain(|r| {
-            !r.yes("isArchived")
-                && (r.n("lastActivityAt") >= after
-                    || r["lastActivityAt"].is_null()
-                    || matches!(r.s("status"), "working" | "permission"))
-        });
+        truncated = rows.len() > ceiling;
+        rows.truncate(ceiling);
+        rows.retain(|r| recent(r, after));
+        // A recent row can be rediscovered by ID on its origin host.
+        // Do not publish a selector until that host lists it directly.
+        for row in &mut rows {
+            for key in ["workerSelector", "address"] {
+                row.as_object_mut().unwrap().remove(key);
+                for agent in row
+                    .get_mut("agents")
+                    .and_then(V::as_array_mut)
+                    .into_iter()
+                    .flatten()
+                {
+                    agent.as_object_mut().unwrap().remove(key);
+                }
+            }
+        }
+    } else {
+        for row in &mut rows {
+            row["address"] = json!(format!("id:{}", row.s("worktreeId")));
+        }
     }
     let total = rows.len();
     if let Some(limit) = flags["limit"].as_str() {
@@ -223,7 +319,8 @@ fn ps(db: &Store, actor: Option<&V>, flags: &V) -> Result<V> {
         max(c.created,coalesce((SELECT max(created) FROM messages WHERE chat=c.id),0)) AS activity,
         EXISTS(SELECT 1 FROM messages WHERE chat=c.id AND delivery='running') AS busy,
         EXISTS(SELECT 1 FROM approvals WHERE chat=c.id AND state='open') AS blocked,
-        f.branch, f.id AS task
+        coalesce(f.branch, (SELECT d.branch FROM dispatches d WHERE d.worker=c.id AND d.worktree=c.cwd AND d.branch<>'' ORDER BY d.id LIMIT 1)) AS branch,
+        f.id AS task
         FROM chats c JOIN bots b ON c.bot=b.id LEFT JOIN task_folders f ON f.path=c.cwd
         WHERE c.kind IN ('chat','worker','home') AND c.room IS NULL AND c.closed=0 AND b.archived=0
         AND c.cwd<>b.home AND c.cwd<>''
@@ -246,6 +343,9 @@ fn ps(db: &Store, actor: Option<&V>, flags: &V) -> Result<V> {
             continue;
         }
         let path = c.s("cwd");
+        if c["kind"] == "worker" && workers::gone(db, path) {
+            continue;
+        }
         let place = places.entry(path.to_owned()).or_insert_with(|| {
             json!({
             "worktreeId":c["task"].as_str().unwrap_or(c.s("id")),"path":path,"displayName":Path::new(path).file_name().and_then(|s|s.to_str()),
@@ -272,11 +372,34 @@ fn ps(db: &Store, actor: Option<&V>, flags: &V) -> Result<V> {
             "done"
         };
         place["agents"].as_array_mut().unwrap().push(
-            json!({"botId":c["bot"],"chatId":c["id"],"workerSelector":format!("id:{}",c.s("id")),
+            json!({"botId":c["bot"],"chatId":c["id"],"kind":c["kind"],"workerSelector":format!("id:{}",c.s("id")),
             "agentType":c["agent"],"state":state,"updatedAt":c["activity"]}),
         );
     }
-    page(places.into_values().collect(), flags, now())
+    let mut rows: Vec<_> = places.into_values().collect();
+    if let Some(key) = flags["repo"].as_str() {
+        let projects = if let Some(c) = actor {
+            assignment(db, c)?.into_iter().collect()
+        } else {
+            current_projects(db, projects::list(db)?)?
+        };
+        let matches = projects
+            .iter()
+            .flat_map(|p| p["members"].as_array().into_iter().flatten())
+            .filter(|m| matches_id(repo_id(m), &m["name"], key))
+            .collect::<Vec<_>>();
+        ensure!(
+            matches.len() == 1,
+            "repo list でリポジトリの ID を確認してください"
+        );
+        let repo = matches[0];
+        let paths=db.rows("SELECT f.path FROM task_folders f,json_each(f.members) m
+            WHERE json_extract(m.value,'$.path')=?1 AND json_extract(m.value,'$.id') IS ?2
+            UNION SELECT worktree AS path FROM dispatches WHERE json_extract(start_facts,'$.helperRepository')=?1",
+            params![repo["path"],repo["id"]])?;
+        rows.retain(|r| r["path"] == repo["path"] || paths.iter().any(|m| m["path"] == r["path"]));
+    }
+    page(rows, flags, now())
 }
 
 fn matches_id(id: &V, name: &V, selector: &str) -> bool {
@@ -290,6 +413,18 @@ fn matches_id(id: &V, name: &V, selector: &str) -> bool {
 }
 
 fn create(db: &Store, flags: &V) -> Result<V> {
+    create_with(db, flags, |id| {
+        // Publish the recovery key separately, before Git changes anything.
+        // Losing the JSON reply must not require a fresh creation attempt.
+        writeln!(
+            io::stderr().lock(),
+            "応答が届かなければ、元のコマンドに --retry-request {id} を付けて再実行してください"
+        )?;
+        Ok(())
+    })
+}
+
+fn create_with(db: &Store, flags: &V, announce: impl FnOnce(&str) -> Result<()>) -> Result<V> {
     let name = flags.field("name", 180).context(CREATE)?;
     let by_project = flags["project"].is_string();
     let wanted = flags["members"].as_array().unwrap();
@@ -352,13 +487,200 @@ fn create(db: &Store, flags: &V) -> Result<V> {
                 .collect::<Vec<_>>()
         );
     }
+    if flags["setup"] == "inherit" {
+        let targets = input["members"]
+            .as_array()
+            .or_else(|| p["members"].as_array())
+            .context(CREATE)?;
+        ensure!(
+            targets.len() == 1
+                && targets[0]["path"] == p["root"]
+                && p["members"][0]["git"] != false
+                && Path::new(p.s("root")).join(".git").exists()
+                && db.bot(input.s("bot"))?["project"] == p["root"],
+            "--setup inherit は担当プロジェクトの先頭の Git リポジトリを1件だけ指定してください"
+        );
+    }
+    let fingerprint = hash(&json!([&input, name, flags["activate"], flags["setup"]]).to_string());
+    // Serialize the receipt and the create across local CLI processes.
+    // A concurrent retry joins the original request, and cannot create on
+    // a missing receipt, even if the creator died after the Git operation.
+    let _guard = runtime::lock(db, "worktree-create")?;
+    if let Some(id) = flags["retry-request"].as_str() {
+        let prior = db
+            .rows(
+                "SELECT value FROM settings WHERE name='worktree.created/'||?",
+                [id],
+            )?
+            .pop()
+            .context(
+                "retry_not_replayable: 作成結果を確認できません。worktree ps で再確認してください",
+            )?;
+        let saved: V = serde_json::from_str(prior.s("value"))?;
+        let result = replay(&saved, &fingerprint, now())?;
+        let row = &result["worktree"];
+        ensure!(
+            db.has(
+                "SELECT 1 FROM task_folders WHERE id=? AND path=? AND branch=?",
+                params![row["worktreeId"], row["path"], row["branch"]]
+            )? && Path::new(row.s("path")).is_dir(),
+            "retry_not_replayable: 作業先を確認できません"
+        );
+        return Ok(result);
+    }
+    let request = Uuid::new_v4().to_string();
+    announce(&request)?;
     let task = db.call("project.task", &input)?;
     let mut row = json!({"worktreeId":task["id"],"branch":task["branch"],"path":task["path"],"projectId":task["projectId"]});
     if let Some(chat) = task["chat"].as_str() {
         row["chatId"] = json!(chat);
         row["workerSelector"] = json!(format!("id:{chat}"));
     }
-    Ok(json!({"worktree":row,"warnings":task["warnings"]}))
+    row["address"] = json!(format!("id:{}", task.s("id")));
+    let mut result = json!({"worktree":row,"warnings":task["warnings"],"requestId":request});
+    let decision = if flags["setup"] == "inherit" {
+        inherited_setup(db,&task).unwrap_or_else(|err|json!({"requested":"inherit","decision":null,
+            "effective":"skip","state":"skipped","warning":format!("作成済み。初期化の設定を確認できませんでした。{err:#}")}))
+    } else {
+        json!({"requested":flags["setup"],"decision":"skip","effective":"skip","state":"skipped"})
+    };
+    if let Some(warning) = decision["warning"].as_str() {
+        result["warnings"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(warning));
+    }
+    result["setup"] = decision;
+    if flags.yes("activate") {
+        let activation = activate(db, &json!({"worktree":row["address"],"chat":row["chatId"]}));
+        result["hostWindow"] = match activation {
+            Ok(response) => response["hostWindow"].clone(),
+            Err(err) => {
+                result["warnings"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!(format!(
+                        "作成済み。表示を依頼できませんでした。{err:#}"
+                    )));
+                json!("unavailable")
+            }
+        };
+    }
+    // A local reply can be replayed after success, never created on retry.
+    let at = now();
+    let saved = json!({"at":at,"fingerprint":fingerprint,"result":&result});
+    if let Err(err)=db.tx(true,||{
+        db.exec("DELETE FROM settings WHERE name GLOB 'worktree.created/*' AND json_extract(value,'$.at')<=?",[at-REPLAY_MS])?;
+        db.exec("INSERT INTO settings(name,value) VALUES('worktree.created/'||?,?)",params![request,saved])?;
+        Ok(())
+    }) {
+        result.as_object_mut().unwrap().remove("requestId");
+        result["warnings"].as_array_mut().unwrap().push(json!(format!("作成済み。再試行の記録を保存できませんでした。{err:#}")));
+    }
+    Ok(result)
+}
+
+// A project.task chat starts in the parent of the actual Git checkout.
+// Do not arm the next turn to run a script there. Ask the Worker planner
+// about the actual checkout, then roll its scheduling write back.
+fn inherited_setup(db: &Store, task: &V) -> Result<V> {
+    let chat = task.field("chat", 128)?;
+    let root = Path::new(task.field("path", 4096)?);
+    let member = &task["members"][0];
+    let checkout = root.join(member.field("name", 140)?);
+    ensure!(
+        member.yes("git")
+            && checkout.parent() == Some(root)
+            && checkout.resolved()? == checkout
+            && checkout.join(".git").is_file(),
+        "Git 作業先を確認してください"
+    );
+    let mut decision = db.tx(true, || {
+        ensure!(
+            db.chat(chat)?["cwd"] == task["path"],
+            "会話の作業先が変わりました"
+        );
+        db.conn.execute_batch("SAVEPOINT setup_preview")?;
+        let plan = setup::plan(db, chat, &checkout, &json!("inherit"), None)?;
+        db.conn
+            .execute_batch("ROLLBACK TO setup_preview; RELEASE setup_preview")?;
+        Ok(plan)
+    })?;
+    decision["decision"] = decision["effective"].clone();
+    if decision["decision"] == "run" {
+        decision["effective"] = json!("skip");
+        decision["state"] = json!("skipped");
+        decision["warning"] = json!(
+            "承認済みの初期化があります。直接作成では実行していません。初期化には Worker の専用作業場所を使ってください"
+        );
+    } else if decision.yes("setupTrustMismatch") {
+        decision["warning"] = json!("未承認または内容が変わった初期化を省略しました");
+    }
+    Ok(decision)
+}
+
+const REPLAY_MS: i64 = 20 * 60_000;
+
+fn replay(saved: &V, fingerprint: &str, time: i64) -> Result<V> {
+    ensure!(
+        saved["fingerprint"] == fingerprint
+            && (0..REPLAY_MS).contains(&time.saturating_sub(saved.n("at")))
+            && saved["result"]["worktree"]["worktreeId"].is_string(),
+        "retry_not_replayable: 作成依頼が異なるか保存期間を過ぎています"
+    );
+    Ok(saved["result"].clone())
+}
+
+fn choice<'a>(catalog: &'a V, p: &V) -> Result<(&'a V, &'a V)> {
+    let address = p.field("worktree", 4100)?;
+    ensure!(
+        address.starts_with("id:") && !matches!(address, "id:" | "id:active" | "id:current"),
+        "worktree ps の address を指定してください。folder:、active、current は使えません"
+    );
+    let mut rows = catalog["worktrees"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["address"] == address);
+    let row = rows.next().context("作業場所を再確認してください")?;
+    ensure!(rows.next().is_none(), "作業場所が一意に決まりません");
+    let mut agents = row["agents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|a| p["chat"].is_null() || a["chatId"] == p["chat"]);
+    let chat = agents
+        .next()
+        .context("この場所の表示できる会話を確認してください")?;
+    ensure!(
+        agents.next().is_none(),
+        "会話が複数あります。worktree ps --json の agents[].chatId を --chat で指定してください"
+    );
+    Ok((row, chat))
+}
+
+fn activate(db: &Store, p: &V) -> Result<V> {
+    let catalog = db.tx(false, || ps(db, None, &V::Null))?;
+    let (row, agent) = choice(&catalog, p)?;
+    let id = agent.field("chatId", 128)?;
+    let cwd = Path::new(row.s("path"));
+    ensure!(
+        cwd.is_dir() && cwd.resolved()? == cwd && db.chat(id)?["cwd"] == row["path"],
+        "作業場所が変わりました"
+    );
+    if !db.has(
+        "SELECT 1 FROM task_folders WHERE id=? AND path=?",
+        params![row["worktreeId"], row["path"]],
+    )? {
+        ensure!(
+            cwd.join(".git").exists(),
+            "通常のフォルダーはサイドバーから開いてください"
+        );
+    }
+    let mut response = crate::place_navigation::request(db, id)?;
+    response["worktreeId"] = row["worktreeId"].clone();
+    response["chatId"] = agent["chatId"].clone();
+    Ok(response)
 }
 
 fn format_text(result: &V) -> String {
@@ -384,14 +706,49 @@ fn format_text(result: &V) -> String {
             .collect::<Vec<_>>()
             .join("\n");
     }
+    if result.yes("removed") {
+        return format!(
+            "作業場所 {} を削除しました。ブランチ {} は残っています",
+            result.s("path"),
+            result.s("branch")
+        );
+    }
+    if let Some(reports) = result["reports"].as_array() {
+        if reports.is_empty() {
+            return "削除記録はありません".into();
+        }
+        return reports
+            .iter()
+            .map(format_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    let window = match result.s("hostWindow") {
+        "requested" => Some("アプリに表示を依頼しました。表示結果は未確認です"),
+        "none" => Some("表示先のウィンドウがありません"),
+        "unavailable" => Some("表示先のウィンドウに接続できませんでした"),
+        _ => None,
+    };
+    if result["worktreeId"].is_string() {
+        return format!(
+            "{}  {}",
+            result.s("worktreeId"),
+            window.unwrap_or("表示結果は未確認です")
+        );
+    }
     let rows = result["worktrees"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_else(|| std::slice::from_ref(&result["worktree"]));
-    if rows.is_empty() {
-        return "作業場所はありません".into();
-    }
     let mut lines = vec![];
+    if let Some(omitted) = result["hostScope"]["omittedHostIds"].as_array()
+        && !omitted.is_empty()
+    {
+        lines.push(format!("一覧を取得できなかった実行先 {}", json!(omitted)));
+    }
+    if rows.is_empty() {
+        lines.push("取得した一覧に作業場所はありません".into());
+    }
     for row in rows {
         let mut line = format!(
             "{}  {}  {}  {}",
@@ -400,13 +757,39 @@ fn format_text(result: &V) -> String {
             row.s("path"),
             row.s("status")
         );
-        if let Some(selector) = row["workerSelector"].as_str() {
-            line.push_str(&format!("  --worktree {selector}"));
+        if let Some(host) = row["hostId"].as_str() {
+            line.push_str(&format!("  host={host}"));
         }
-        if let Some(chat) = row["chatId"].as_str() {
-            line.push_str(&format!("  bot chats open {chat}"));
+        if let Some(address) = row["address"].as_str() {
+            line.push_str(&format!("  address={address}"));
+        }
+        if let Some(blockers) = row["blockers"].as_array() {
+            if let Some(key) = row["confirm"].as_str() {
+                line.push_str(&format!("  confirm={key}"));
+            } else {
+                line.push_str(&format!("  保護中 {}", json!(blockers)));
+            }
+            line.push_str(&format!(
+                "  Task {} Dispatch {} Git {}",
+                row["taskId"], row["dispatchId"], row["git"]
+            ));
+        }
+        // Only a direct local listing offers follow-up operations here.
+        if row["address"].is_string() && matches!(row.s("hostId"), "" | "local") {
+            if let Some(selector) = row["workerSelector"].as_str() {
+                line.push_str(&format!("  --worktree {selector}"));
+            }
+            if let Some(chat) = row["chatId"].as_str() {
+                line.push_str(&format!("  bot chats open {chat}"));
+            }
         }
         lines.push(line);
+    }
+    if let Some(request) = result["requestId"].as_str() {
+        lines.push(format!("requestId={request}"));
+    }
+    if let Some(message) = window {
+        lines.push(message.to_owned());
     }
     if result.yes("truncated") {
         lines.push("一覧は一部のみです".to_owned());
@@ -417,29 +800,97 @@ fn format_text(result: &V) -> String {
     lines.join("\n")
 }
 
+pub(super) fn owner(db: &Store, op: &str, p: &V) -> Result<V> {
+    store::offers::owner(p)?;
+    rooms::verify_origin(db, p)?;
+    ensure!(
+        p["environment"].is_null() || p["environment"] == "local",
+        "指定した実行先を確認してください"
+    );
+    match op {
+        "worktree.ps" | "worktree.list" => {
+            let mut flags = json!({});
+            if let Some(limit) = p.get("limit") {
+                let limit = limit
+                    .as_u64()
+                    .or_else(|| limit.as_str()?.parse().ok())
+                    .filter(|n| *n > 0)
+                    .context("--limit を確認してください")?;
+                flags["limit"] = json!(limit.to_string());
+            }
+            if p.get("since").is_some() {
+                ensure!(op == "worktree.ps", "--since は ps で指定してください");
+                flags["since"] = json!(p.field("since", 64)?);
+            }
+            if p.get("repo").is_some() {
+                ensure!(op == "worktree.list", "--repo は list で指定してください");
+                flags["repo"] = json!(p.field("repo", 4100)?);
+            }
+            db.tx(false, || ps(db, None, &flags))
+        }
+        "worktree.activate" => activate(db, p),
+        "workspace.cleanup.preview" => db.tx(false, || cleanup::preview(db, p)),
+        "workspace.cleanup.report" => db.tx(false, || cleanup::report(db)),
+        "worktree.rm" => {
+            ensure!(
+                p.as_object().is_some_and(|o| o.keys().all(|k| matches!(
+                    k.as_str(),
+                    "worktree"
+                        | "confirm"
+                        | "expectedRoot"
+                        | "expectedEnvironment"
+                        | "environment"
+                        | "verb"
+                        | "json"
+                        | "members"
+                ))),
+                "指定した対象の通常削除だけに対応しています"
+            );
+            cleanup::remove(db, p)
+        }
+        _ => bail!("作業場所の操作を指定してください"),
+    }
+}
+
 pub(super) fn run(db: &Store, args: &[String], claim: Option<&str>) -> Result<V> {
     ensure!(
         claim.is_some() || env::var_os(arguments::SESSION_ENV).is_none(),
         "会話を確認してください"
     );
     let flags = parse(args)?;
-    let output = if flags["verb"] == "create" {
-        ensure!(claim.is_none(), "作業場所の作成は所有者が行ってください");
-        create(db, &flags)?
+    let output = if claim.is_none() && matches!(flags.s("verb"), "list" | "ps") {
+        recent::owner_list(db, &flags)?
+    } else if !matches!(flags.s("verb"), "repos" | "list" | "ps") {
+        ensure!(
+            claim.is_none(),
+            "作業場所の作成・表示切替・整理は所有者が行ってください"
+        );
+        match flags.s("verb") {
+            "create" => create(db, &flags)?,
+            "activate" => owner(db, "worktree.activate", &flags)?,
+            "preview" => owner(db, "workspace.cleanup.preview", &flags)?,
+            "report" => owner(db, "workspace.cleanup.report", &flags)?,
+            "rm" => owner(db, "worktree.rm", &flags)?,
+            _ => bail!("作業場所の操作を確認してください"),
+        }
     } else {
+        ensure!(
+            flags["environment"].is_null() || flags["environment"] == "local",
+            "別の実行先の確認は所有者が行ってください"
+        );
         db.tx(false, || {
             let actor = claim
-                .map(|token| profile_cli::caller(db, token))
+                .map(|token| profile_cli::work::read_caller(db, token))
                 .transpose()?;
             if let Some(c) = &actor {
                 let project = assignment(db, c)?;
-                if flags["verb"] == "list" {
+                if flags["verb"] == "repos" {
                     return Ok(repos(project.as_slice()));
                 }
                 if project.is_none() {
                     return page(vec![], &flags, now());
                 }
-            } else if flags["verb"] == "list" {
+            } else if flags["verb"] == "repos" {
                 return Ok(repos(&current_projects(db, projects::list(db)?)?));
             }
             ps(db, actor.as_ref(), &flags)
@@ -461,12 +912,71 @@ mod tests {
     }
 
     #[test]
+    fn since_uses_the_latest_agent_and_never_leaks_an_address() -> Result<()> {
+        let rows = vec![
+            json!({"worktreeId":"waiting","lastActivityAt":1,"workerSelector":"x",
+                "agents":[{"updatedAt":3,"state":"waiting","workerSelector":"a","address":"a"}]}),
+            json!({"worktreeId":"busy","lastActivityAt":4,"status":"working","agents":[{"state":"done"}]}),
+            json!({"worktreeId":"new","lastActivityAt":1,"agents":[{"state":"done","updatedAt":60_002}]}),
+            json!({"worktreeId":"output","lastOutputAt":2}),
+            json!({"worktreeId":"archived","isArchived":true,"agents":[{"state":"working"}]}),
+        ];
+        let all = page(rows.clone(), &json!({}), 120_000)?;
+        assert_eq!(all["worktrees"][0]["address"], "id:new");
+        let recent = page(rows, &json!({"since":"1m"}), 120_000)?;
+        assert_eq!(recent["totalCount"], 2);
+        assert_eq!(recent["worktrees"][0]["worktreeId"], "new");
+        assert_eq!(recent["worktrees"][1]["worktreeId"], "waiting");
+        for key in ["workerSelector", "address"] {
+            assert!(!recent.to_string().contains(key));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn activation_requires_an_exact_address_and_unambiguous_chat() {
+        let listing =
+            json!({"worktrees":[{"address":"id:x","agents":[{"chatId":"a"},{"chatId":"b"}]}]});
+        for key in [
+            "active", "current", "folder:x", "name:x", "x", "id:y", "id:x",
+        ] {
+            assert!(choice(&listing, &json!({"worktree":key})).is_err());
+        }
+        let (_, chat) = choice(&listing, &json!({"worktree":"id:x","chat":"a"})).unwrap();
+        assert_eq!(chat["chatId"], "a");
+        assert!(choice(&listing, &json!({"worktree":"id:x","chat":"other"})).is_err());
+        for bad in [
+            "worktree rm --force",
+            "worktree create --retry-request damaged-id",
+            "worktree rm --delete-branch",
+            "worktree create --setup run",
+            "worktree create --setup inherit",
+            "worktree create --run-hooks",
+            "workspace cleanup run",
+            "worktree list --since 7d",
+        ] {
+            assert!(parse(&args(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn retry_only_replays_a_matching_unexpired_result() {
+        let saved = json!({"at":10,"fingerprint":"same","result":{"worktree":{"worktreeId":"x"}}});
+        assert_eq!(
+            replay(&saved, "same", 10 + REPLAY_MS - 1).unwrap(),
+            saved["result"]
+        );
+        assert!(replay(&saved, "same", 10 + REPLAY_MS).is_err());
+        assert!(replay(&saved, "other", 11).is_err());
+    }
+
+    #[test]
     fn local_flags_and_recent() {
         for s in [
             "worktree ps --since 1s",
             "worktree ps --limit 0",
             "worktree ps --limit 1 --limit 2",
-            "worktree ps --environment remote",
+            "worktree rm --environment remote",
             "worktree create --name test --activate",
             "repo list --bot other",
             "worktree delete",
@@ -625,12 +1135,46 @@ mod tests {
             );
         }
         assert!(!db.has("SELECT 1 FROM task_folders", [])?);
-        let result = cli(&format!(
+        let command = format!(
             "worktree create --name subject --host local --project {} --member alpha --member {} --bot operator --json",
             project.s("id"),
             project["members"][1].s("id")
+        );
+        let mut announced = String::new();
+        let mut joining = None;
+        let result = create_with(&db, &parse(&args(&command))?, |id| {
+            assert!(!db.has("SELECT 1 FROM task_folders", [])?);
+            announced = id.to_owned();
+            let retry = args(&format!("{command} --retry-request {id}"));
+            let other = root.clone();
+            joining = Some(thread::spawn(move || {
+                run(&Store::open(&other)?, &retry, None)
+            }));
+            Ok(())
+        })?;
+        assert_eq!(result["requestId"], announced);
+        assert_eq!(joining.unwrap().join().unwrap()?, result);
+        assert!(cli(&format!("{command} --retry-request {}", Uuid::new_v4())).is_err());
+        assert!(
+            cli(&format!(
+                "{command} --retry-request {announced} --branch different"
+            ))
+            .is_err()
+        );
+        assert_eq!(
+            db.one("SELECT count(*) AS n FROM task_folders", [])?.n("n"),
+            1
+        );
+        let replay = cli(&format!(
+            "worktree create --name subject --host local --project {} --member alpha --member {} --bot operator --retry-request {} --json",
+            project.s("id"),
+            project["members"][1].s("id"),
+            result.s("requestId")
         ))?;
+        assert_eq!(result, replay);
         let row = &result["worktree"];
+        assert_eq!(cli("worktree list --repo beta --json")?["totalCount"], 1);
+        assert_eq!(cli("worktree list --repo gamma --json")?["totalCount"], 0);
         let path = Path::new(row.s("path"));
         assert!(path.join("alpha/.git").is_file() && path.join("beta/.git").is_file());
         assert!(!path.join("gamma").exists());
@@ -675,6 +1219,24 @@ mod tests {
             .0,
             a
         );
+        let setup_args = json!({"bot":bot["bot"],"source":"local-only","script":"must-never-run","runByDefault":true});
+        let review = setup::settings(&db, &setup_args)?;
+        let mut approved = setup_args.clone();
+        approved["confirm"] = review["confirm"].clone();
+        setup::settings(&db, &approved)?;
+        let created = cli(
+            "worktree create --name inherited --repo alpha --bot operator --setup inherit --activate --json",
+        )?;
+        let setup = &created["setup"];
+        assert_eq!(setup["decision"], "run");
+        assert_eq!(setup["state"], "skipped");
+        assert_eq!(setup["effective"], "skip");
+        assert_eq!(created["hostWindow"], "none");
+        assert!(!created.to_string().contains("must-never-run"));
+        assert!(!db.has(
+            "SELECT 1 FROM workspace_setup WHERE chat=?",
+            params![created["worktree"]["chatId"]]
+        )?);
         db.exec(
             "UPDATE settings SET value='stale' WHERE name='bot.project/'||?",
             params![bot["bot"]],

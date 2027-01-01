@@ -2,7 +2,7 @@
 use super::*;
 use regex::Regex;
 use std::{io::Read, sync::LazyLock};
-mod work;
+pub(crate) mod work;
 
 const MAX: u64 = 512 * 1024;
 const LEFT_OUT: &str = "[line left out: it looked like it held a secret]";

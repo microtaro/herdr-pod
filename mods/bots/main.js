@@ -111,6 +111,7 @@ import { searchPeople } from "./ask-people.js";
 import { github, openGitHub, refreshInbox, resumeGitHub, githubPill } from "./github.js";
 import { connectors, openConnectors } from "./connectors.js";
 import { modSettings, loadSettings } from "./bot-settings.js";
+import { runSearch, clearPage } from "./session-browser.js";
 import { migrateDisplay } from "./display.js";
 import { records } from "./records.js";
 import { loadDocument, renderDocument, watchNotes, saveSoul, noteChanged, leaveNotes } from "./note-tab.js";
@@ -529,6 +530,9 @@ class Panel {
       roomModelSearch: "モデルを検索…",
       customId: "モデル ID を入力",
       projectSearch: "プロジェクトを検索…",
+      vaultQuery: "過去の会話を検索…",
+      placeFilter: "作業場所やブランチを絞り込み…",
+      vaultDays: "すべての期間",
       activitySearch: "このページのアクティビティを検索…",
       customPath: "絶対パス",
       hex: "#b3dbf4",
@@ -683,6 +687,9 @@ class Panel {
           "chatSearch",
           "fileSearch",
           "projectSearch",
+          "vaultQuery",
+          "placeFilter",
+          "vaultDays",
           "activitySearch",
           "groupSearch",
           "groupName",
@@ -711,6 +718,10 @@ class Panel {
           c.notify();
         });
       if (k === "ghUser") input.on("change", (_, c) => searchPeople(this, c));
+      if (k === "vaultQuery") {
+        input.on("change", () => clearPage(this.fleet));
+        input.on("submit", (e,c) => {if (!composing(e)) runSearch(this.fleet,c);});
+      }
       if (k === "folderColor") input.on("change", (_, c) => folderColor(this,c));
       if (k==="jobHour" || k==="jobMinute") wireTime(this,k,input);
       if (k === "job") {
@@ -999,6 +1010,29 @@ class Panel {
       this.host,
       this.host.machine && this.fleet.panels[0]?.host.primary ? this.fleet.panels[0].rpc : null,
     );
+    if (this.host.machine) this.rpc.navigationWindow = this.canReceiveNavigation();
+  }
+
+  canReceiveNavigation() {
+    return !this.fleet.settings && !this.tabs && !this.nav && !this.document && (this.rail || !embedded());
+  }
+
+  async openWorktreeOnInactiveHost(data, seq, cx) {
+    const request = data.open, previous = this.fleet.active;
+    if (!request?.worktree || !this.canReceiveNavigation() || !previous || previous === this ||
+        this.claimKey === request.key || !data.chats.some(c => c.id === request.chat && !c.closed)) return;
+    const intent = shared(sidebarIntent);
+    const available = p => !p.closed && !p.confirm && !p.roomSaving && !p.bindingGroup && !p.editQueue &&
+      !["new","edit","room"].includes(p.mode) && !p.sidebarRequestedChat &&
+      !sidebarRequestCurrent(p.pendingSidebar, intent, p.sidebarScope, Date.now());
+    if (!available(previous) || !available(this)) return;
+    this.claimKey = request.key;
+    const result = await this.rpc.call("focus.claim", request);
+    if (!result.claimed || this.seq !== seq || this.fleet.active !== previous || intent !== shared(sidebarIntent) ||
+        !available(previous) || !available(this) || !this.fleet.panels.includes(this)) return;
+    this.fleet.switchHost(this, cx);
+    if (this.rail) this.openPanel("home", request.chat);
+    else this.select(cx, request.chat);
   }
 
   armWorkerClock(cx) {
@@ -1165,6 +1199,7 @@ class Panel {
         } : undefined;
         reading = true;
         const snapshot = await this.rpc.call("snapshot", {
+          navigationWindow: this.canReceiveNavigation() || undefined,
           ...retry?.target.origin,
           ...(this.groupOpenOrigin && this.groupOpenOrigin.chat === this.cid ? this.groupOpenOrigin.origin : {}),
           ...this.windowOrigin,
@@ -1368,6 +1403,7 @@ class Panel {
         }
         if (!this.active) {
           this.ready = true;
+          if (data.open?.worktree) await this.openWorktreeOnInactiveHost(data,seq,c);
           c.notify();
           return;
         }

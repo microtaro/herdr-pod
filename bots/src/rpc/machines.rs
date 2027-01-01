@@ -59,6 +59,16 @@ fn finish_watch(key: Option<&str>, result: &Result<V>) {
 use crate::local::notes_request;
 
 fn check_relay(frame: &V) -> Result<()> {
+    let op=frame.s("method");
+    if session_cli::method(op) || place_navigation::method(op) {
+        offers::owner(frame)?;
+        offers::owner(&frame["params"])?;
+        if session_cli::changes(op) || place_navigation::changes(op) {
+            frame["params"].field("expectedRoot",LIMIT)?;
+            ensure!(frame.field("destination",128)?==frame["params"].field("expectedEnvironment",128)?,
+                "操作先が登録と一致しません");
+        }
+    }
     ensure!(frame["method"] != "orchestration.workerTranscript", "Worker のログは実行したコンピューターで確認してください");
     ensure!(!matches!(frame.s("method"),"bots.suggest"|"local.suggest"),"提案は見回りの実行先だけで保存できます");
     if look::owner_action(frame.s("method")) || matches!(frame.s("method"),"bots.lookAround.set"|"local.policy"){
@@ -565,7 +575,7 @@ pub(crate) fn check_offer_peers(peers:&[V],destination:Option<&str>)->Result<()>
 // has identified itself. Pin both calls to the same core, even for hosts.js.
 fn check_request_target(p: &mut V) -> Result<()> {
     validate(p)?;
-    if p["request"]["method"]=="project.host" {
+    if p["request"]["method"]=="project.host" || session_cli::changes(p["request"].s("method")) {
         ensure!(p["request"]["destination"].is_string() && p["core"].is_string()
             && servers::project_routes()?.iter().any(|m|m["core"]==p["core"] && m["machine"]==p["machine"]),
             "登録済みの Windows または WSL の直接接続を選んでください");
@@ -580,6 +590,9 @@ fn check_request_target(p: &mut V) -> Result<()> {
     ensure!(request["destination"].is_null() || request["destination"] == expected,
         "接続先が変更されました。もう一度開いてください");
     let target=machine_identity(p)?;
+    if session_cli::method(request.s("method")) {
+        ensure!(target.yes("sessionSearch"), "no-service: 接続先の Pod は履歴検索に未対応です");
+    }
     if request["method"]=="chat.setInteractionMode"
         || params["expectedChat"].get("interactionVersion").is_some() {
         ensure!(target["interactionProtocol"]==1,"計画モードを確認できる Pod に更新してください");
@@ -621,6 +634,68 @@ pub(crate) fn send_checked(target:&V,method:&str,params:V)->Result<V>{
         "request":{"method":method,"params":params,"destination":target["environmentId"]}});
     check_request_target(&mut p)?;
     exec_request(&p)
+}
+
+pub(crate) fn recent_worktrees(target:&V, method:&str, mut params:V,deadline:Option<Instant>)->Result<V>{
+    ensure!(matches!(method, "worktree.ps"|"worktree.list") && params.as_object()
+        .is_some_and(|p|p.keys().all(|k|matches!(k.as_str(),"limit"|"repo"))),"作業場所の一覧だけを指定してください");
+    validate(target)?;
+    if let Some(until)=deadline {
+        // The recent list sends only a count. The execution host checks
+        // destination before reading the catalog. Do not start a second hc.
+        ensure!(method=="worktree.ps" && params.get("repo").is_none() && Instant::now()<until,
+            "最近の作業場所の照会期限を過ぎました");
+        let request=json!({"method":method,"params":params,"destination":target.field("environmentId",128)?});
+        let mut cmd=hc_transport(target);
+        cmd.args(["exec","--on",target.field("core",180)?,"-i","--timeout","1",target.s("cli"),"machine-request"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let (mut child,group)=platform::ProcessGroup::spawn(&mut cmd)?;
+        let mut stdout=child.stdout.take().unwrap();
+        let mut input=child.stdin.take().unwrap();
+        let mut bytes=Vec::new();
+        let status=thread::scope(|scope|->Result<_>{
+            scope.spawn(||->io::Result<()>{
+                let n=stdout.by_ref().take((LIMIT+1) as u64).read_to_end(&mut bytes)?;
+                if n>LIMIT {io::copy(&mut stdout,&mut io::sink())?;}
+                Ok(())
+            });
+            let written=serde_json::to_writer(&mut input,&request);
+            drop(input);
+            loop {
+                match child.try_wait(){
+                    Ok(Some(status))=>{written?;return Ok(status)}
+                    Ok(None) if written.is_ok() && Instant::now()<until=>thread::sleep(Duration::from_millis(5)),
+                    _=>{
+                        group.kill();
+                        let _=child.wait();
+                        bail!("最近の作業場所を期限内に確認できませんでした");
+                    }
+                }
+            }
+        })?;
+        ensure!(bytes.len()<=LIMIT,"作業場所の一覧が大きすぎます");
+        return exec_response(&json!({"request":request,"machine":target["machine"]}),status.success(),&bytes,&[])
+    }
+    let found=machine_identity(target)?;
+    ensure!(found["environment"]==target["environmentId"],"接続先が登録時と異なります");
+    params["expectedEnvironment"]=found["environment"].clone();
+    params["expectedRoot"]=found["root"].clone();
+    servers::send(target,method,params)
+}
+
+pub(crate) fn search(target:&V,method:&str,mut params:V)->Result<V>{
+    ensure!(matches!(method,"aiVault.searchSessions"|"aiVault.searchStatus"),"検索だけを指定してください");
+    validate(target)?;
+    let found=machine_identity(target)?;
+    ensure!(found["environment"]==target["environmentId"],"接続先が登録時と異なります");
+    if !found.yes("sessionSearch") {
+        return Ok(if method=="aiVault.searchStatus" {
+            json!({"enabled":false,"phase":"closed","reason":"no-service","supportedAgents":[]})
+        } else {json!({"kind":"unavailable","reason":"no-service"})});
+    }
+    params["expectedEnvironment"]=found["environment"].clone();
+    params["expectedRoot"]=found["root"].clone();
+    servers::send(target,method,params)
 }
 
 // Probe without the mail body. The caller must re-read its reservations
@@ -944,6 +1019,7 @@ fn receive_frame(db: &Store, mut frame: V) -> Result<V> {
         proposals::runtime_matches(expected,&generation)?;
     }
     if method == "machine.watch" {
+        let _navigation = frame["params"].yes("navigationWindow").then(||place_navigation::listening(db).ok());
         let since = frame["params"].s("since");
         let dir = db.root.join("updates");
         let mut watch = changes::Watch::new(&dir);

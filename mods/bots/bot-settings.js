@@ -1,4 +1,6 @@
 import { projectSettings } from "./project-admission.js";
+import { sessionBrowser, loadSource, clearPage } from "./session-browser.js";
+import { placeBrowser, loadPlaces } from "./place-browser.js";
 import { workChoices, workRow } from "./work-intro.js";
 import { profileOrigin } from "./profile.js";
 import { serversPage, refreshMachines } from "./servers.js";
@@ -62,6 +64,8 @@ export function loadSettings(panel, cx) {
       if (panel.mode==="connectors" || panel.mode==="github") resumeGitHub(panel,c);
       panel.inventoryError = "";
       const fleet = panel.fleet;
+      if (fleet.section === "history") loadSource(panel, c);
+      if (fleet.section === "places") loadPlaces(panel, c);
       if (panel.host.primary) {
         fleet.syncServers(inventory.servers, c);
         if (fleet.section === "servers" && !fleet.machines) refreshMachines(fleet, c);
@@ -417,6 +421,8 @@ const pages = [
   ["servers", "サーバー"],
   ["lan", "LAN の依頼"],
   ["bots", "Bots"],
+  ["history", "過去の作業"],
+  ["places", "作業場所"],
   ["automations", "オートメーション"],
   ["github", "連携"],
 ];
@@ -791,6 +797,9 @@ export function modSettings(fleet) {
         (cx) => {
           if (fleet.savingServer) return;
           fleet.section = id;
+          clearPage(fleet);
+          if (id === "history") for (const p of fleet.panels) loadSource(p,cx);
+          if (id === "places") for (const p of fleet.panels) loadPlaces(p,cx);
           if (id === "servers") refreshMachines(fleet, cx);
           if (id === "lan") loadLan(fleet.panels[0],cx);
         },
@@ -799,6 +808,8 @@ export function modSettings(fleet) {
     );
   const display = appearance();
   if (key === "appearance") appearancePage(list, display, fleet);
+  else if (key === "history") sessionBrowser(fleet,list);
+  else if (key === "places") placeBrowser(fleet,list);
   else if (key === "servers") serversPage(fleet, list);
   else if (key === "lan") lanPage(fleet.panels[0], list);
   else {

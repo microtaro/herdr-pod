@@ -1,8 +1,8 @@
-# Herdr Pod 0.1.13
+# Herdr Pod 0.1.14
 
 **English** · [日本語](README.ja.md)
 
-**New in 0.1.13** · Choose a skill in a private chat, open tables and reports from a bot’s reply, and send long assignments to Workers on other hosts. [Upgrade instructions](#upgrade-to-0113)
+**New in 0.1.14** · Search past work, open a chat from its workspace, and use expanded guides for assigning and reviewing Worker tasks. [Upgrade instructions](#upgrade-to-0114)
 
 **Give each AI bot a role, bring the team into a group chat and share work in [Herdr Desktop](https://github.com/herdrdev/herdr-app) for Windows.**
 
@@ -31,6 +31,7 @@ The interface runs in Herdr on Windows. Rust and [herdr-core (hc)](https://githu
 
 | Herdr Pod | Orca reference and release date (JST) | What we adopted |
 | --- | --- | --- |
+| [0.1.14](https://github.com/microtaro/herdr-pod/compare/v0.1.13...v0.1.14) · Jan 2, 2027 | [1.4.329](https://github.com/stablyai/orca/tree/v1.4.329) · Dec 31, 2026 | Session search, workspace switching and cleanup, and guides to Worker delegation and recovery. Full-text search is opt-in per host. Cleanup requires confirmation for each worktree. |
 | [0.1.13](https://github.com/microtaro/herdr-pod/compare/v0.1.12...v0.1.13) · Jan 1, 2027 | [1.4.329](https://github.com/stablyai/orca/tree/v1.4.329) · Dec 31, 2026 | Skill selection and rediscovery, bot and Worker guides, private chat reports, remote delegation and status checks, plus workspace and plan commands. Reports display a static subset of HTML. |
 | [0.1.12](https://github.com/microtaro/herdr-pod/compare/v0.1.11...v0.1.12) · Jan 1, 2027 | [1.4.329](https://github.com/stablyai/orca/tree/v1.4.329) · Dec 31, 2026 | Image and file paste, cross-host attachments for direct chats, @ mentions, reply interruption, Git file restoration, multi-folder selection on Windows, additional group answers, Worker placement and follow-ups, and permission changes during a reply. |
 | [0.1.11](https://github.com/microtaro/herdr-pod/compare/v0.1.10...v0.1.11) · Jan 1, 2027 | [1.4.329](https://github.com/stablyai/orca/tree/v1.4.329) · Dec 31, 2026 | [Side chats](https://github.com/stablyai/orca/blob/v1.4.329/src/renderer/src/components/native-chat/composer/pickers/use-native-chat-side-chat-command.ts) keep the question in the composer while a different agent is selected for the next turn. Bot creation distinguishes a proposed setup, a manual choice and the host default. Group seats follow Home model and effort changes. Pausing stops active bot turns. Memory cleanup redistributes the shared text budget, and the folded list respects pinned order after alerts. Group mentions ignore code and URLs. Worker reports link back to the original request. |
@@ -96,6 +97,10 @@ bash scripts/bots-mod.sh --install
 ```
 
 Both installers default to `%USERPROFILE%\.config\herdr-app\mods\bots`. They stop if that folder already exists.
+
+### Upgrade to 0.1.14
+
+Finish active work and back up the [data directory](#data-and-permissions), executable and mod on each host. Update the desktop mod and Pod on all hosts together, keeping config.js and hosts.js. The database stays at v78 when upgrading from 0.1.13. [Full-text search](#search-past-work) is off by default. Enabling it also indexes supported conversations outside Pod.
 
 ### Upgrade to 0.1.13
 
@@ -217,6 +222,24 @@ Use `skills get pod-cli --reference worktrees` for workspace selection and `skil
 ### Open a report in a private chat
 
 Ask the bot for a table or report in the chat. Select the title under its reply to expand or collapse the preview. Pod can display static HTML text and tables up to 512 KiB from that conversation's folder on the execution host. Scripts, styles, images and external resources are excluded.
+
+### Search past work
+
+Choose a host in **Mods 設定 → 過去の作業**. Initially, you can search Pod chat names only. Enabling full-text search stores the user's and agent's messages in an index on that host. It covers supported Codex, Claude and Antigravity histories for the same OS user, including conversations outside Pod. Tool output is excluded.
+
+Filter by host, project, workspace or agent and sort by relevance or recency. **有効な全ホスト** combines results from hosts with indexing enabled. A bot can search its host's index on a direct request from its owner in a private chat. Disabling search keeps the index. To remove the indexed text, disable search and choose **索引を消去**. Original histories are preserved.
+
+```sh
+herdr-bots search --index-status --json
+herdr-bots search --query "previous investigation" --agent codex --sort newest --limit 10 --json
+herdr-bots skills get orchestration --references
+```
+
+### Inspect workspaces
+
+Use **Mods 設定 → 作業場所** to find a workspace by host and select a chat. Switching requires a Bots window connected to that host. The cleanup preview explains why a worktree is protected. Only the owner can confirm removal of an individual eligible checkout. The Git branch and chat history remain.
+
+After finding recent activity with `herdr-bots worktree ps --since 7d --json`, list the target host without a time filter to get an actionable ID. See `herdr-bots skills get pod-cli --reference worktrees` for creation and switching.
 
 ## Worker reports
 

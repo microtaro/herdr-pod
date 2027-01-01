@@ -113,6 +113,7 @@ export class MachineRuntime {
     while (!this.stopped) {
       try {
         const frame = await this.call("machine.watch", { since,
+          ...(this.navigationWindow ? {navigationWindow:true} : {}),
           ...(this.target.environmentId ? {watchOfferRuntime:true} : {}) });
         if (this.stopped) return;
         const rev = typeof frame==="string" ? frame : frame.revision;

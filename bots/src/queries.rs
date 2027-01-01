@@ -26,7 +26,21 @@ pub fn search(db: &Store, p: &V) -> Result<V> {
         return Ok(json!({"hits":[],"matches":[],"chats":[],"more":0}));
     }
     let viewer = viewer_bot(db, p)?;
-    if p.yes("chatSearch") && (viewer.is_string() || p["searchBody"]==false) {
+    if p.yes("chatSearch") {
+        // This method returns chat blocks, never raw history or transcript excerpts.
+        rooms::verify_origin(db,p)?;
+        ensure!(db.features()?.bots,"この実行先の Bots はオフです");
+        ensure!(viewer.is_string() && db.has("SELECT 1 FROM bots WHERE id=? AND archived=0",params![viewer])?,
+            "bot_not_found");
+        if ["shared","shareViewer","teammate","teammateId","phone","plugin","pluginId","pairedDeviceId","agentId","botToken","localCaller","workerItem","caller","orchestrationCaller","orchestrationCompatibilityEvidence"]
+            .iter().any(|key| !p[*key].is_null() && p[*key]!=false) {
+            return Ok(json!({"hits":[],"matches":[],"chats":[],"more":0}));
+        }
+        if let Some(id) = p["viewerChat"].as_str() {
+            let actor=db.chat(id)?;
+            ensure!(!actor.yes("closed") && matches!(actor.s("kind"),"home"|"chat") && actor["room"].is_null(),
+                "本人の会話で操作してください");
+        }
         let mut result=json!({"hits":[]});
         chats::search(db,p,&viewer,&mut result)?;
         return Ok(result);

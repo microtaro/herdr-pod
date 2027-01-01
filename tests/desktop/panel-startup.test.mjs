@@ -16,6 +16,7 @@ async function loadPanel() {
         ...loaded,
         format: "module",
         source: 'class View {}\nconst shared = () => null;\nconst sidebarIntent = "bots.sidebarIntent";\n' +
+          'const embedded = () => true, sidebarRequestCurrent = req => !!req;\n' +
           source + "\nexport { Panel };",
       };
     },
@@ -69,6 +70,7 @@ test("first launch requests a snapshot in both the main pane and rail without a 
     for (const groupOpenOrigin of [null, undefined]) {
       const params = await firstSnapshot(Panel, { rail, groupOpenOrigin });
       assert.equal(params.rail, rail);
+      assert.equal(params.navigationWindow, rail || undefined);
       assert.equal(params.persona, !rail);
       assert.equal(params.chat, undefined);
       assert.equal(Object.hasOwn(params, "expectedRoot"), false);
@@ -92,4 +94,32 @@ test("only the selected group chat contributes a saved origin to its snapshot", 
   assert.equal(another.chat, "another-chat");
   assert.equal(Object.hasOwn(another, "expectedRoot"), false);
   assert.equal(Object.hasOwn(another, "expectedEnvironment"), false);
+});
+
+test("only an explicit workspace request can switch hosts and newer navigation wins", async () => {
+  const Panel = await loadPanel();
+  const win = { mode:"home" }, opened=[], claims=[];
+  const fleet = { active:win, switchHost(next){this.active=next;} };
+  const wsl = Object.assign(Object.create(Panel.prototype),{
+    fleet, seq:1, rail:true, mode:"home", openPanel:(mode,id)=>opened.push([mode,id]),
+    rpc:{async call(op,p){claims.push([op,p.key]);return {claimed:true};}}
+  });
+  Object.defineProperties(wsl,{sidebarScope:{value:"wsl"},sidebarRequestedChat:{value:null}});
+  fleet.panels=[win,wsl];
+  const send=(key,worktree=true)=>wsl.openWorktreeOnInactiveHost({
+    open:{key,chat:"ubuntu",worktree},chats:[{id:"ubuntu"}]
+  },1,{});
+  await send("ordinary",false);
+  win.confirm=true;
+  await send("blocked");
+  win.confirm=false;
+  const stale=send("stale");
+  win.pendingSidebar={};
+  await stale;
+  assert.equal(fleet.active,win);
+  win.pendingSidebar=null;
+  await send("ok");
+  assert.equal(fleet.active,wsl);
+  assert.deepEqual(opened,[["home","ubuntu"]]);
+  assert.deepEqual(claims,[["focus.claim","stale"],["focus.claim","ok"]]);
 });

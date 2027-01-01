@@ -8,3 +8,5 @@
 - approval_required なら所有者の確認を待つ。sending は送信中。受領や完了を推測しない。再送前に委任の状態を照合する。接続先に必要な内容だけを渡す。
 
 `POD orchestration worker-list --include-remote --json` は今のページにある委任先の状態を確認する。hostErrors がある行では最終記録と現在の状態を区別する。別ホスト自身の一覧は所有者が `POD orchestration worker-list --on ホスト --json` で照会する。両方の指定は併用できない。別ホストで発行された受付番号は所有者が `POD orchestration request-show --on ホスト --request 受付番号` で確認する。
+
+編集範囲が重なる場合は既存の変更を保持する。期間付きの作業一覧は発見用。接続先を確認し、そのホストで期間指定なしの `POD worktree ps --json` から再利用先を選ぶ。新しい作業場所の作成と初期化は別の判断で、作成が成功しても初期化に失敗した場所を複製しない。

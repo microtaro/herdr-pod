@@ -3169,7 +3169,11 @@ fn import_cards_and_home_rotation(t: &Lab) {
         "bots.chats.search",
         json!({"botId":bot,"query":"二重起動","limit":1}),
     );
-    assert_eq!(found["matches"][0]["chatId"], *old);
+    // A saved import is a Pod history card, not an indexed provider message.
+    assert_eq!(found["matches"], json!([]));
+    let raw = t.call("search", json!({"bot":bot,"query":"二重起動","limit":1}));
+    assert_eq!(raw["hits"][0]["chat"], *old);
+    assert_eq!(raw["matches"][0]["chatId"], *old);
     let focus = |chat: &V| {
         t.call(
             "bots.chats.open",

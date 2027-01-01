@@ -36,7 +36,12 @@ fn chat_list_search_tabs_and_addresses() -> Result<()> {
     let id = words.as_str().unwrap();
     db.add(id, "owner", "old-content", false, &V::Null)?;
     db.add(id, "agent", "reply", false, &V::Null)?;
-    assert_eq!(search("old-content")?["matches"][0]["chatId"], words);
+    // The last preview remains visible. Older text needs the opted-in index.
+    assert_eq!(search("reply")?["matches"][0]["chatId"], words);
+    assert_eq!(search("old-content")?["matches"], json!([]));
+    let raw = call("search", json!({"bot":bot,"query":"old-content"}))?;
+    assert_eq!(raw["matches"][0]["chatId"], words);
+    assert_eq!(raw["hits"][0]["chat"], words);
     let denied = call(
         "bots.chats.search",
         json!({"botId":bot,"person":"other","query":"old-content"}),

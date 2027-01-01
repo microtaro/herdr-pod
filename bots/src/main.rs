@@ -62,6 +62,9 @@ mod models;
 mod package;
 mod peer;
 mod places_cli;
+mod place_navigation;
+mod session_cli;
+mod session_search;
 mod platform;
 mod profile_cli;
 mod operations_cli;
@@ -190,6 +193,9 @@ fn run() -> Result<V> {
     }
     let args = env::args().collect::<Vec<_>>();
     let op = args.get(1).context("操作名が必要です")?.as_str();
+    if matches!(op,"search"|"bots.chats.search"|"bot") || session_cli::method(op) || place_navigation::method(op) {
+        ensure!(env::var_os(arguments::SESSION_ENV).is_none() || env::var(arguments::SESSION_ENV).is_ok(),"会話を確認してください");
+    }
     if env::var(arguments::SESSION_ENV).is_ok_and(|token|token.starts_with("look:")){
         ensure!(op=="look-suggest-mcp" || op=="bot" && args.get(2).is_some_and(|v|v=="suggest"),"見回り中は候補の提案だけができます");
     }
@@ -260,7 +266,11 @@ fn run() -> Result<V> {
         ensure!(token.starts_with("look:"),"見回りの実行元を確認してください");
         return look::cli::serve(&db,&token);
     }
-    if matches!(op, "repo" | "worktree") {
+    if op=="search" && session_cli::is_command(&args[2..]) {
+        return session_cli::run(&db,&args[2..],env::var(arguments::SESSION_ENV).ok().as_deref());
+    }
+    ensure!(!session_cli::changes(op),"検索の有効化と消去は Mods 設定で行ってください");
+    if matches!(op, "repo" | "worktree" | "workspace") {
         return places_cli::run(&db, &args[1..], env::var(arguments::SESSION_ENV).ok().as_deref());
     }
     if op=="automations"{return jobs::cli::run(&db,&args[2..],env::var(arguments::SESSION_ENV).ok().as_deref())}
@@ -289,7 +299,7 @@ fn run() -> Result<V> {
         return Ok(out);
     }
     if op == "machine-id" {
-        return Ok(json!({"environment":servers::identity(&db)?,"root":db.root,"checkedChat":true,"groupUploads":true,"chatUploads":1,"checkedNotes":true,"checkedSchedules":true,"checkedConnectors":true,"offerRuntime":rpc::active_offer_runtime(&db),"offerProtocol":1,"switchProtocol":1,"interactionProtocol":1}));
+        return Ok(json!({"environment":servers::identity(&db)?,"root":db.root,"sessionSearch":true,"checkedChat":true,"groupUploads":true,"chatUploads":1,"checkedNotes":true,"checkedSchedules":true,"checkedConnectors":true,"offerRuntime":rpc::active_offer_runtime(&db),"offerProtocol":1,"switchProtocol":1,"interactionProtocol":1}));
     }
     if matches!(op, "machine-link" | "machine-request" | "runtime" | "runtime-listen") {
         ensure!(env::var_os(arguments::SESSION_ENV).is_none(), "端末の所有者が操作してください");
@@ -404,6 +414,8 @@ fn check_background(db:&Store,op:&str,id:&str)->Result<()>{
 }
 
 fn call_local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Result<V> {
+    if session_cli::method(op) {return session_cli::invoke(db,op,&p,claim);}
+    if place_navigation::method(op) {return place_navigation::owner(db,op,&p,claim);}
     if matches!(op, "orchestration.send" | "orchestration.ask" | "local.mail") {
         ensure!(p["_mailActor"].is_null() && p["_mentionMessage"].is_null(),
             "会話の認証情報は指定できません");
@@ -659,6 +671,8 @@ fn owner_params(db: &Store, op: &str, p: V) -> Result<V> {
 }
 
 fn call_owner(db: &Store, op: &str, p: V) -> Result<V> {
+    if session_cli::method(op) {return session_cli::invoke(db,op,&p,None);}
+    if place_navigation::method(op) {return place_navigation::owner(db,op,&p,None);}
     if op == "chat.useForkRun" {
         let chat = p.field("chat", 128)?;
         let args = json!({"id":p.field("id", 20)?,"from":format!("orca_session_id:{chat}"),

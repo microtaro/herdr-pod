@@ -39,6 +39,7 @@ const TOPICS: &[Topic] = &[
         "github",
         "items",
         "messages",
+        "search",
         "takeover",
         "worktrees"
     ),
@@ -153,6 +154,7 @@ impl Reader {
     }
     fn allows(&self, page: &str) -> bool {
         match (page, self.features.as_ref()) {
+            ("search", _) if self.worker => false,
             ("automations", Some(flags)) => flags.automations,
             ("github", Some(flags)) => flags.automations && flags.github,
             _ => true,
@@ -336,6 +338,41 @@ mod tests {
         let index = get("orca-cli --reference references/bots.md --json", &r)?;
         assert_eq!(index["name"], "pod-cli");
         assert!(index.s("markdown").contains("チャットで進める"));
+        let references = get("orchestration --references --json", &r)?;
+        assert_eq!(
+            references["references"],
+            json!([
+                "coordinator-loop",
+                "low-level-topology",
+                "messaging-and-gates",
+                "parallel-start",
+                "placement-and-remote",
+                "recovery-and-cleanup",
+                "worker-teardown"
+            ])
+        );
+        for page in references["references"].as_array().unwrap() {
+            let guide = get(
+                &format!(
+                    "orchestration --reference {} --json",
+                    page.as_str().unwrap()
+                ),
+                &r,
+            )?;
+            assert_eq!(guide["reference"], *page);
+            assert!(guide.s("markdown").contains("# "));
+        }
+        assert!(
+            get("pod-cli --reference search", &r)?
+                .as_str()
+                .unwrap()
+                .contains("--index-status")
+        );
+        let worker = Reader {
+            worker: true,
+            ..Reader::default()
+        };
+        assert!(get("pod-cli --reference search", &worker).is_err());
         assert!(
             !get("orchestration", &r)?
                 .as_str()
