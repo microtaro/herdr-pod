@@ -67,14 +67,14 @@ fn item_wait_end(db: &Store, job: &V, claimed: bool) -> Result<Option<V>> {
     // Exhausting start retries retires the wait, but never wakes a chat.
     // An admission stamp may precede a confirmed provider start failure.
     let Some(run) = db.rows(
-        "SELECT e.id,e.chat,e.scheduled_for,e.spec
-         FROM executions e JOIN messages m ON m.id=e.message AND m.chat=e.chat
+        concat!("SELECT e.id,e.chat,e.scheduled_for,e.spec
+         FROM executions e JOIN schedules s ON s.id=e.job JOIN messages m ON m.id=e.message AND m.chat=e.chat
          JOIN chats c ON c.id=e.chat LEFT JOIN timings t ON t.message=m.id
          WHERE e.job=? AND c.bot=(SELECT bot FROM chats WHERE id=?) AND e.slot IS NOT NULL
            AND substr(coalesce(e.status,''),1,8)!='skipped_'
            AND (e.ack_at IS NOT NULL OR m.delivery='sent' OR e.status='completed')
            AND coalesce(t.dispatch_failure,'') NOT IN ('transport','refused')
-         ORDER BY e.id DESC LIMIT 1", params![id,job["chat"]])?.pop() else {
+           AND ", wait_run!(), " ORDER BY e.id DESC LIMIT 1"), params![id,job["chat"]])?.pop() else {
         return Ok(None);
     };
     let Ok(spec) = serde_json::from_str::<V>(run.s("spec")) else {
@@ -173,14 +173,15 @@ pub(crate) fn claimed_waits(db: &Store) -> Result<std::collections::HashSet<i64>
 fn claimed(db: &Store, withdrawing: bool) -> Result<std::collections::HashSet<i64>> {
     Ok(db
         .rows(
-            "SELECT s.id FROM schedules s JOIN executions e ON e.job=s.id
+            concat!("SELECT s.id FROM schedules s JOIN executions e ON e.job=s.id
          JOIN messages m ON m.id=e.message LEFT JOIN timings t ON t.message=m.id
          WHERE s.deadline IS NOT NULL AND e.slot IS NOT NULL
            AND substr(coalesce(e.status,''),1,8)!='skipped_'
            AND (NOT ? OR m.delivery IN ('sent','failed') OR (m.delivery='running' AND e.ack_at IS NOT NULL))
+           AND ", wait_run!(), "
          GROUP BY s.id HAVING count(*)>=5 OR
            max(m.delivery!='failed' OR coalesce(t.dispatch_failure,'')!='transport'
-               OR coalesce(e.status,'') NOT IN ('','dispatch_failed'))=1",
+               OR coalesce(e.status,'') NOT IN ('','dispatch_failed'))=1"),
             [withdrawing],
         )?
         .iter()
@@ -191,10 +192,12 @@ fn claimed(db: &Store, withdrawing: bool) -> Result<std::collections::HashSet<i6
 pub(super) fn retire_waits(db: &Store) -> Result<()> {
     db.exec("DELETE FROM settings WHERE name GLOB 'schedule.result/*' AND NOT EXISTS
         (SELECT 1 FROM messages WHERE id=CAST(substr(settings.name,17) AS INTEGER) AND delivery='running')",[])?;
+    // Only runs of this wait can consume it. Removal waits for every run,
+    // including manual runs and work started on the previous schedule.
     for id in claimed_waits(db)? {
         if !db.has(
             "SELECT 1 FROM executions e JOIN messages m ON m.id=e.message
-             WHERE e.job=? AND m.delivery IN ('running','queued','held') AND (e.slot IS NOT NULL OR e.ack_at IS NULL)",
+             WHERE e.job=? AND e.status IS NULL AND m.delivery IN ('running','queued','held')",
             [id],
         )? {
             remove(db, id, true)?;
@@ -205,18 +208,20 @@ pub(super) fn retire_waits(db: &Store) -> Result<()> {
 
 pub(super) fn tick_wait(db: &Store, job: &V, ms: i64, at: i64, fx: &mut Effects) -> Result<()> {
     let id = job.n("id");
+    // Pending and dispatching block a launch regardless of the trigger.
+    // Once admitted, a run blocks removal only (see jobs::receipt::status).
     if db.has(
         "SELECT 1 FROM executions e JOIN messages m ON m.id=e.message
-        WHERE e.job=? AND e.slot IS NULL AND e.status IS NULL AND e.ack_at IS NULL
-        AND m.delivery IN ('running','queued','held')",
+        WHERE e.job=? AND e.status IS NULL AND
+        (m.delivery='held' OR (e.ack_at IS NULL AND m.delivery IN ('running','queued')))",
         [id],
     )? {
         return Ok(());
     }
     let prior = db.rows(
-        "SELECT e.id,e.chat,e.created,e.ack_at,e.status,e.spec,e.scheduled_for,t.started,t.dispatch_failure,m.delivery
-         FROM executions e JOIN messages m ON m.id=e.message LEFT JOIN timings t ON t.message=m.id
-         WHERE e.job=? AND e.slot IS NOT NULL ORDER BY e.id DESC",
+        concat!("SELECT e.id,e.chat,e.created,e.ack_at,e.status,e.spec,e.scheduled_for,t.started,t.dispatch_failure,m.delivery
+         FROM executions e JOIN schedules s ON s.id=e.job JOIN messages m ON m.id=e.message LEFT JOIN timings t ON t.message=m.id
+         WHERE e.job=? AND e.slot IS NOT NULL AND ", wait_run!(), " ORDER BY e.id DESC"),
         [id],
     )?;
     let mut failures = 0;
@@ -495,7 +500,10 @@ pub(crate) fn recover_schedule(db: &Store, ms: i64) -> Result<()> {
             let Some(job)=current.as_ref() else{return Ok(false)};
             if e["slot"].is_null(){return Ok(true)}
             if !job.yes("enabled"){return Ok(false)}
-            if job["deadline"].is_number(){return Ok(true)}
+            if job["deadline"].is_number(){
+                return db.has(concat!("SELECT 1 FROM executions e JOIN schedules s ON s.id=e.job
+                    WHERE e.id=? AND ", wait_run!()), [e.n("id")]);
+            }
             if e.s("slot").starts_with("event-"){
                 return Ok(!too_late(job,ms,e.n("scheduled_for"),0))
             }

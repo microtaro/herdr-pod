@@ -2164,3 +2164,137 @@ fn automation_input_survives_fold_reopen_and_prune() -> Result<()> {
     assert_eq!(memorylog::turn_source(&opened, stored.n("id"), memorylog::origin(&opened,&stored)?)?, "local");
     Ok(())
 }
+
+#[test]
+fn wait_edit_boundary_and_retry() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let job = call_owner(db, "automation.create", bot_job(&lab, "chat")?)?.n("job");
+    db.exec("UPDATE schedules SET created_at=1 WHERE id=?", [job])?;
+    let mid = db.add(lab.a.s("chat"), "automation", "以前の予定", true, &json!({"purpose":"normal"}))?;
+    db.exec("UPDATE messages SET delivery='failed' WHERE id=?", [mid])?;
+    db.exec("INSERT INTO timings(message,dispatch_failure) VALUES(?,'transport')", [mid])?;
+    db.exec("INSERT INTO executions(job,chat,message,slot,created,prompt,spec,scheduled_for)
+        VALUES(?,?,?,'at-1',1,'以前の予定','{}',1)", params![job,lab.a["chat"],mid])?;
+    let before = now();
+    let saved = call_owner(db, "automation.update", json!({"id":job,"updates":{
+        "enabled":true,"dtstart":253370764800000_i64,"once":{"by":before+60000,"since":1}
+    }}))?;
+    let since = saved["automation"]["once"].n("since");
+    assert!((before..=now()).contains(&since));
+    assert_eq!(saved["automation"]["createdAt"], 1);
+    tick(db)?;
+    assert_eq!(db.rows("SELECT id FROM executions WHERE job=?", [job])?.len(), 1);
+    // The last scheduled slot was at the boundary, but started after it.
+    db.exec("UPDATE executions SET scheduled_for=?,created=? WHERE message=?", params![since,since+1,mid])?;
+    db.exec("UPDATE messages SET delivery='sent' WHERE id=?", [mid])?;
+    assert!(!schedule::claimed_waits(db)?.contains(&job));
+    let next = call_owner(db, "automation.update", json!({"id":job,"updates":{
+        "once":{"by":since+120000,"since":since+10000},
+        "bot":{"botId":lab.b["bot"],"runsIn":"chat","resultsTo":"chat"}
+    }}))?;
+    assert_eq!(next["automation"]["once"]["since"], since);
+    assert_eq!(next["automation"]["nextRunAt"], since+120000);
+    tick(db)?;
+    assert!(db.has("SELECT 1 FROM schedules WHERE id=?", [job])?);
+    db.exec("UPDATE executions SET scheduled_for=? WHERE message=?", params![since+1,mid])?;
+    assert!(schedule::claimed_waits(db)?.contains(&job));
+    Ok(())
+}
+
+#[test]
+fn wait_edit_cli_timezone() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let run = |args:&[&str]| jobs::cli::run(db,&args.iter().map(|s|s.to_string()).collect::<Vec<_>>(),None);
+    let saved = run(&["create","--bot",lab.a.s("bot"),"--trigger","daily","--timezone","Asia/Tokyo",
+        "--name","点検","--prompt","報告","--disabled"])?;
+    let id = &saved.n("job").to_string();
+    let future = response::iso(now()+5*86_400_000)?;
+    let wall = future.trim_end_matches('Z');
+    let utc = schedule::deadline(wall,"UTC")?;
+    assert!(run(&["edit","--id",id,"--by",wall]).is_err());
+    let wait = run(&["edit","--id",id,"--trigger","none","--once","--by",wall])?;
+    assert_eq!(wait["automation"]["once"]["by"], utc-9*3_600_000);
+    assert_eq!(wait["automation"]["bot"]["runsIn"], saved["automation"]["bot"]["runsIn"]);
+    let edit = run(&["edit","--id",id,"--once","--by",&format!("{wall}-02:00")])?;
+    assert_eq!(edit["automation"]["once"]["by"], utc+2*3_600_000);
+    assert_eq!(edit["automation"]["once"]["since"], wait["automation"]["once"]["since"]);
+    let edit = run(&["edit","--id",id,"--once","--by",wall,"--timezone","UTC"])?;
+    assert_eq!(edit["automation"]["once"]["by"], utc);
+    assert!(run(&["edit","--id",id,"--once","--by","2020-01-01"]).is_err());
+    let mut p = bot_job(&lab,"chat")?;
+    p["dtstart"] = json!(253370764800000_i64);
+    p["once"] = json!({"by":utc,"since":1});
+    let direct = call_owner(db,"automation.create",p)?;
+    assert!(direct["automation"]["once"].get("since").is_none());
+    let edit = call_owner(db,"automation.update",json!({"id":direct["job"],"updates":{"once":{"by":utc+1,"since":1}}}))?;
+    assert!(edit["automation"]["once"].get("since").is_none());
+    Ok(())
+}
+
+#[test]
+fn wait_edit_event_history() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let owner = lab.a.s("bot");
+    db.exec("INSERT INTO github_accounts(user_id,login) VALUES('101','Ann')",[])?;
+    db.exec("INSERT INTO github_routes(owner,repo_id,repo,bot,handle,created,since) VALUES('101','12','Org/Repo',?,'a','','')",[owner])?;
+    let run = |args:&[&str]| jobs::cli::run(db,&args.iter().map(|s|s.to_string()).collect::<Vec<_>>(),None);
+    let job = run(&["create","--bot",owner,"--name","監視","--prompt","報告","--on","github.comment subject=org/repo#42"])?.n("job");
+    let emit = |key:&str| db.tx(true,||schedule::events::emit(db,&json!({
+        "_eventBot":owner,"_placeId":"github:101:12","_owner":true,"_actorId":"101","_eventRepo":"Org/Repo",
+        "event":"github.comment","key":key,"body":"New text","subject":"org/repo#42","occurredAt":now(),"automationId":job
+    }),&mut Effects::default(),true));
+    assert_eq!(emit("comment:1")?["queued"],1);
+    db.exec("UPDATE schedules SET created_at=1 WHERE id=?",[job])?;
+    let saved = run(&["edit","--id",&job.to_string(),"--once"])?;
+    let since = saved["automation"]["once"].n("since");
+    assert!(since > 1);
+    assert_eq!(saved["automation"]["nextRunAt"],since+7*86_400_000);
+    db.exec("UPDATE executions SET created=?,scheduled_for=? WHERE job=?",params![since,since+1,job])?;
+    assert!(!schedule::claimed_waits(db)?.contains(&job));
+    assert_eq!(emit("comment:2")?["queued"],1);
+    db.exec("UPDATE executions SET created=?,scheduled_for=? WHERE id=(SELECT max(id) FROM executions WHERE job=?)",
+        params![since+1,since,job])?;
+    assert!(schedule::claimed_waits(db)?.contains(&job));
+    assert_eq!(emit("comment:3")?["queued"],0);
+    Ok(())
+}
+
+#[test]
+fn wait_edit_launch_and_retirement_include_all_runs() -> Result<()> {
+    for old_schedule in [true, false] {
+        let lab = Lab::new()?;
+        let db = &lab.db;
+        let id = expired_wait(&lab)?;
+        let run = manual(db, id)?;
+        let mid = db.one("SELECT message FROM executions WHERE id=?", [run.n("execution")])?.n("message");
+        if old_schedule {
+            // The old slot is outside the wait, the deadline is inside it.
+            db.exec("UPDATE schedules SET definition=json_set(definition,'$.once.since',deadline-1)
+                WHERE id=?", [id])?;
+            db.exec("UPDATE executions SET slot='at-1',scheduled_for=1 WHERE message=?", [mid])?;
+        }
+        let deadlines = || db.rows("SELECT message FROM executions WHERE job=? AND slot LIKE 'once-%'", [id]);
+        for state in ["held", "queued", "running"] {
+            db.exec("UPDATE messages SET delivery=? WHERE id=?", params![state,mid])?;
+            tick(db)?;
+            assert!(deadlines()?.is_empty(), "old_schedule={old_schedule}, {state}");
+            assert!(!schedule::claimed_waits(db)?.contains(&id));
+        }
+        // Receipt frees the launch lane but the chat is still working.
+        db.exec("UPDATE executions SET ack_at=? WHERE message=?", params![now(),mid])?;
+        tick(db)?;
+        let launched = deadlines()?;
+        assert_eq!(launched.len(), 1);
+        db.exec("UPDATE messages SET delivery='sent' WHERE id=?", [launched[0].n("message")])?;
+        tick(db)?;
+        assert!(db.has("SELECT 1 FROM schedules WHERE id=?", [id])?);
+        db.exec("UPDATE messages SET delivery='sent' WHERE id=?", [mid])?;
+        tick(db)?;
+        assert!(!db.has("SELECT 1 FROM schedules WHERE id=?", [id])?);
+        assert_eq!(deadlines()?.len(), 1);
+    }
+    Ok(())
+}

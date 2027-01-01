@@ -224,6 +224,9 @@ pub(crate) fn arm(db: &Store, id: i64) -> Result<()> {
     Ok(())
 }
 pub(crate) fn shown(job: &V, ms: i64) -> Result<i64> {
+    if let Some(deadline) = job["deadline"].as_i64() {
+        return Ok(deadline);
+    }
     if !job.yes("enabled") {
         // The public automation record keeps its nominal occurrence when
         // disabled. Never arm the scheduler or change its wake time here.

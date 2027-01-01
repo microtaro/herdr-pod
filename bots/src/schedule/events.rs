@@ -156,8 +156,9 @@ pub(crate) fn emit(db: &Store, p: &V, fx: &mut Effects, github: bool) -> Result<
         // Local free-form subscriptions historically use receipt time.
         let at=if github&&!structured{ms}else{p["occurredAt"].as_i64().unwrap_or(ms)};
         if at<j.n("created_at") || at>ms.saturating_add(60_000){continue}
-        if j["deadline"].is_number() && db.has("SELECT 1 FROM executions WHERE job=? AND slot IS NOT NULL
-            AND coalesce(status,'') NOT LIKE 'skipped_%'",[id])?{continue}
+        if j["deadline"].is_number() && wait_started(db, id, d["once"]["since"].as_i64())? {
+            continue;
+        }
         if db.has("SELECT 1 FROM executions WHERE job=?1 AND slot IS NOT NULL
             AND chat IN (SELECT id FROM chats WHERE bot=?4) AND
             (slot=?2 OR (json_valid(spec) AND (json_extract(spec,'$.event.key')=?3 OR
@@ -197,10 +198,10 @@ pub(crate) fn emit(db: &Store, p: &V, fx: &mut Effects, github: bool) -> Result<
             continue;
         }
         if let Some(subject)=subject && let Some(row)=db.rows(
-            "SELECT e.id,e.spec FROM executions e JOIN messages m ON m.id=e.message WHERE e.job=?
-             AND e.slot IS NOT NULL AND e.status IS NULL AND m.delivery IN ('queued','running','held')
+            concat!("SELECT e.id,e.spec FROM executions e JOIN schedules s ON s.id=e.job JOIN messages m ON m.id=e.message WHERE e.job=?
+             AND ", wait_run!(), " AND e.slot IS NOT NULL AND e.status IS NULL AND m.delivery IN ('queued','running','held')
              AND e.chat IN (SELECT id FROM chats WHERE bot=?)
-             AND json_valid(e.spec) AND json_extract(e.spec,'$.event.subject')=? ORDER BY e.id DESC LIMIT 1",params![id,j["event_bot"],subject])?.pop(){
+             AND json_valid(e.spec) AND json_extract(e.spec,'$.event.subject')=? ORDER BY e.id DESC LIMIT 1"),params![id,j["event_bot"],subject])?.pop(){
             fold(db,&row,&event)?;
             folded+=1;continue
         }

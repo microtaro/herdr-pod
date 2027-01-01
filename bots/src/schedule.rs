@@ -1,5 +1,19 @@
 //! SQLite serializes foreground and optional background ticks. Local time uses the system zone.
 use super::*;
+// A late start from the former schedule still belongs to its old slot.
+// Events instead belong to the wait that was current at receipt time.
+macro_rules! wait_run {
+    ($since:literal) => {
+        concat!(" (", $since, " IS NULL OR CASE WHEN json_type(e.spec,'$.event')='object'
+            THEN e.created ELSE e.scheduled_for END > ", $since, ") ")
+    };
+    () => { wait_run!("json_extract(s.definition,'$.once.since')") };
+}
+pub(super) fn wait_started(db: &Store, id: i64, since: Option<i64>) -> Result<bool> {
+    db.has(concat!("SELECT 1 FROM executions e WHERE e.job=?1 AND e.slot IS NOT NULL
+        AND coalesce(e.status,'') NOT LIKE 'skipped_%' AND ", wait_run!("?2")),
+        params![id, since])
+}
 mod maintenance;
 pub(crate) mod events;
 mod occurrence;

@@ -47,8 +47,9 @@ fn parse(args: &[String], verb: &str) -> Result<(Flags, Vec<String>)> {
                     || (verb != "watch-pr"
                         && matches!(key, "trigger" | "schedule" | "time" | "day" | "on"))
                     || (verb == "edit" && key == "id")
-                    || (verb != "edit" && matches!(key, "item" | "by"))
-                    || (verb == "create" && key == "once")
+                    || key == "by"
+                    || (verb != "edit" && key == "item")
+                    || (verb != "watch-pr" && key == "once")
             }
             _ => false,
         };
@@ -427,9 +428,16 @@ pub(crate) fn run(db: &Store, args: &[String], claim: Option<&str>) -> Result<V>
     ensure!(once || f("by").is_none(), "--by には --once が必要です");
     if once {
         patch["once"] = json!({});
-        target["runsIn"] = json!("chat");
+        if !edit {
+            target["runsIn"] = json!("chat");
+        }
         if let Some(by) = f("by") {
-            patch["once"]["by"] = json!(schedule::deadline(by, f("timezone").unwrap_or(""))?);
+            let zone = f("timezone").unwrap_or_else(|| {
+                if current.yes("timezoneExplicit") { current.s("timezone") } else { "" }
+            });
+            let deadline = schedule::deadline(by, zone)?;
+            ensure!(deadline > now(), "期限には未来の日時を指定してください");
+            patch["once"]["by"] = json!(deadline);
         }
     }
     if verb == "watch-pr" {

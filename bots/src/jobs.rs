@@ -223,6 +223,7 @@ pub fn normalize(db: &Store, op: &str, p: &mut V) -> Result<()> {
         created.field("pluginKey",256)?;
         ensure!(created["endedAt"].is_null() || created["endedAt"].is_i64(),"作成元の終了日時を確認してください");
     }
+    let previous_once = def["once"].clone();
     let previous_target=def["bot"].clone();
     let previous_on=def["on"].clone();
     let saved_precheck=def["precheck"].clone();
@@ -258,6 +259,29 @@ pub fn normalize(db: &Store, op: &str, p: &mut V) -> Result<()> {
                 def[*k] = val.clone();
             }
         }
+    }
+    if patch["once"].is_object() {
+        // An edit may change the deadline, never the host's wait boundary.
+        let mut once = json!({});
+        if let Some(by) = patch["once"].get("by") {
+            once["by"] = by.clone();
+        }
+        if editing {
+            if !previous_once.is_object() {
+                once["since"] = json!(now());
+            } else if previous_once["since"].is_i64() {
+                once["since"] = previous_once["since"].clone();
+            }
+            // Structured event-only rules use a compact local representation.
+            if p["days"] == "event" && previous_on.is_array() && patch.get("days").is_none() {
+                p["days"] = json!("rrule");
+                if !p["rrule"].is_string() {
+                    p["rrule"] = json!("FREQ=DAILY;BYHOUR=0;BYMINUTE=0");
+                }
+                p["reschedule"] = json!(true);
+            }
+        }
+        def["once"] = once;
     }
     ensure!(
         matches!(def.s("workspaceMode"), "" | "existing" | "new_per_run"),
@@ -296,7 +320,9 @@ pub fn normalize(db: &Store, op: &str, p: &mut V) -> Result<()> {
             "一度だけ待つ予定はボット用です。繰り返し予定とは併用できません"
         );
         let by = def["once"].n("by");
-        let created = if editing {
+        let created = if let Some(since) = def["once"]["since"].as_i64() {
+            since
+        } else if editing {
             db.one("SELECT created_at FROM schedules WHERE id=?", [p.n("job")])?
                 .n("created_at")
         } else {
@@ -451,8 +477,8 @@ pub fn save(db: &Store, p: &V) -> Result<V> {
                 // A wait that already fired belongs to its original bot,
                 // including the gap between failed delivery and retry.
                 ensure!(!(row["deadline"].is_number() || p["jobDefinition"]["once"].is_object())
-                    || !db.has("SELECT 1 FROM executions WHERE job=? AND slot IS NOT NULL
-                        AND coalesce(status,'') NOT LIKE 'skipped_%'", [id])?,
+                    || !schedule::wait_started(db, id, p["jobDefinition"]["once"]["since"].as_i64()
+                        .or(definition(row)?["once"]["since"].as_i64()))?,
                     "開始済みの待機は別のボットに変更できません");
                 let mut def = p["jobDefinition"].clone();
                 filters::normalize(db, &mut def, &json!({}), &mut p.clone(), &V::Null)?;
@@ -490,7 +516,8 @@ pub fn save(db: &Store, p: &V) -> Result<V> {
     if def.is_object() {
         let deadline = if def["once"].is_object() {
             let created=db.one("SELECT created_at FROM schedules WHERE id=?",[id])?.n("created_at");
-            Some(def["once"]["by"].as_i64().unwrap_or(created.saturating_add(7*86_400_000)))
+            let made = def["once"]["since"].as_i64().unwrap_or(created);
+            Some(def["once"]["by"].as_i64().unwrap_or(made.saturating_add(7*86_400_000)))
         } else {
             None
         };
