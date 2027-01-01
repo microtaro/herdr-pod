@@ -1,0 +1,3 @@
+# Released discovery stub SHA-256 values. Keep previous entries on update.
+orchestration c9518fbc22a1d1c2fed023851cb5f2079eef4c8a3f9d6946828281c4b5543d7f
+pod-cli 6bd4a0fef158e080126c258d835e61be76b76f48f7174e97779ebd56bed5f2fe

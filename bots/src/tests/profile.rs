@@ -9,6 +9,19 @@ fn invoke(db: &Store, args: &[&str]) -> Result<V> {
 }
 
 #[test]
+fn work_and_asks_cli_scope() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let list = invoke(db, &["work", "list", "--bot", "統括", "--json"])?;
+    assert_eq!(list["botName"], "統括");
+    assert_eq!(list["items"], json!([]));
+    assert!(invoke(db, &["work", "list"]).is_err());
+    assert!(invoke(db, &["work", "forget", "--bot", "統括"]).is_err());
+    assert!(invoke(db, &["asks", "--json"]).is_err());
+    Ok(())
+}
+
+#[test]
 fn profile_creation_is_remembered_per_target_and_device() -> Result<()> {
     let lab = Lab::new()?;
     let db = &lab.db;
@@ -589,7 +602,7 @@ fn profile_skill_failure_restores_links_and_scan_order() -> Result<()> {
     )?;
     change(&root)?;
     let dir = Path::new(db.bot(bot)?.s("home")).join("skills");
-    let link = dir.join("example");
+    let link = catalog::linked_folder(db,&db.bot(bot)?).join("skills/example");
     let saved = platform::link_target(&link)?;
     fs::create_dir(dir.join("private"))?;
     fs::write(dir.join("private/SKILL.md"), "unchanged")?;
@@ -600,9 +613,14 @@ fn profile_skill_failure_restores_links_and_scan_order() -> Result<()> {
     )?;
     assert_eq!(scan["projects"][0]["folder"], json!(project));
     assert_eq!(scan["projects"].as_array().unwrap().len(), 2);
-    db.conn.execute_batch("CREATE TEMP TRIGGER reject_skill BEFORE INSERT ON bot_skill_links BEGIN SELECT RAISE(ABORT,'cancel'); END;")?;
+    // A transaction failure while retiring a pre-separation link restores both roots.
+    let legacy=dir.join("example");
+    platform::symlink(&saved,&legacy)?;
+    db.exec("INSERT INTO bot_skill_links VALUES(?, 'example', ?)",params![bot,saved])?;
+    db.conn.execute_batch("CREATE TEMP TRIGGER reject_skill BEFORE DELETE ON bot_skill_links BEGIN SELECT RAISE(ABORT,'cancel'); END;")?;
     assert!(change(&replacement).is_err());
     assert_eq!(platform::link_target(&link)?, saved);
+    assert_eq!(platform::link_target(&legacy)?, saved);
     assert_eq!(db.call("profile", &lab.a)?["skillProjects"], json!([root]));
     assert_eq!(
         fs::read_to_string(dir.join("private/SKILL.md"))?,
@@ -740,9 +758,11 @@ fn profile_skill_scan_keeps_registered_selection_and_rejects_alias_add() -> Resu
         "revision":db.bot(bot.s("bot"))?["revision"],"updates":{"skillProjects":list}}));
     let scan = || call_owner(db,"bots.skillProjects.scan",
         json!({"botId":bot["bot"],"repoIds":[id,root]}));
-    let link = Path::new(db.bot(bot.s("bot"))?.s("home")).join("skills/sample");
+    let link = catalog::linked_folder(db,&db.bot(bot.s("bot"))?).join("skills/sample");
     assert_eq!(scan()?["projects"].as_array().unwrap().len(), 1);
-    assert!(!link.exists());
+    // A registered Project supplies its members before explicit selection.
+    assert_eq!(link.resolved()?,folder);
+    assert!(!Path::new(db.bot(bot.s("bot"))?.s("home")).join("skills/sample").exists());
     edit(json!([id]))?;
     let rows = scan()?;
     assert_eq!(rows["projects"].as_array().unwrap().len(), 1);
@@ -755,7 +775,8 @@ fn profile_skill_scan_keeps_registered_selection_and_rejects_alias_add() -> Resu
     assert!(edit(json!([id,id])).is_err());
     assert_eq!(db.call("profile", &bot)?["skillProjects"], json!([id]));
     edit(json!([]))?;
-    assert!(!link.exists());
+    // Still provided by the bound Project, even without an explicit selection.
+    assert!(link.exists());
     assert_eq!(db.call("profile", &bot)?["skillProjects"], json!([]));
     assert_eq!(db.bot(bot.s("bot"))?["project_id"], spec["id"]);
     assert!(folder.join("SKILL.md").is_file());

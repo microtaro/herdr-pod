@@ -3,6 +3,9 @@
 //! infer a delta from a file the provider might not have received.
 use super::*;
 mod carried;
+pub(crate) mod linked;
+#[cfg(test)]
+pub(crate) use linked::linked_skills;
 pub(crate) mod codex;
 pub(crate) mod input;
 mod notes;
@@ -305,6 +308,7 @@ fn scope(c: &V, session: &str) -> String {
 
 #[derive(Default)]
 pub struct Cache {
+    linked: linked::State,
     history: carried::History,
     idle: Option<Vec<(i64, i64)>>,
     generation: i64,
@@ -464,19 +468,6 @@ impl Plan {
             self.sections.push(guide);
         }
     }
-    pub fn linked_skills(&mut self, (key, text): (String, String), launched: bool) {
-        if launched {
-            self.keys["launchedSkills"] = json!(hash(&key));
-        }
-        if self.changed_key("skills", &key) && !launched {
-            if !text.is_empty() {
-                self.sections.push(text);
-            } else if self.previous["skills"].is_string() {
-                self.sections
-                    .push("リンクしたスキルはすべて解除。前の一覧は使用しない。".into());
-            }
-        }
-    }
     pub fn text(&self) -> String {
         self.sections.join("\n\n")
     }
@@ -570,9 +561,7 @@ impl Plan {
         }
         let agent = c.s("agent");
         let worker = c["kind"] == "worker";
-        if let Some(skills) = linked_skills(db, b, c, &ctx["仕事の設定"]) {
-            self.linked_skills(skills, false);
-        }
+        self.update_skills(db, b, c, &ctx["仕事の設定"]);
         if worker {
             return Ok(());
         }
@@ -838,7 +827,7 @@ impl Plan {
             self.cache.idle = None;
             let launch = self.keys["launchedSkills"].clone();
             let retained = self.keys["skills"] == launch;
-            self.keys = json!({"lastSoul":self.keys["lastSoul"],"lastMemory":self.keys["lastMemory"],"topics":self.keys["topics"],"turns":self.keys["turns"]});
+            self.keys = json!({"hadSkills":self.keys["hadSkills"],"lastSoul":self.keys["lastSoul"],"lastMemory":self.keys["lastMemory"],"topics":self.keys["topics"],"turns":self.keys["turns"]});
             if launch.is_string() {
                 self.keys["launchedSkills"] = launch.clone();
                 if retained { self.keys["skills"] = launch; }
@@ -961,31 +950,6 @@ fn person_mentions(db: &Store, c: &V, m: &V) -> Option<String> {
         fence(&quoted_json(c.s("agent"), &json!(rows).to_string()))))
 }
 
-pub fn linked_skills(db: &Store, b: &V, c: &V, choices: &V) -> Option<(String, String)> {
-    if !c["bot"].is_string() || c["bot"] != b["id"] || homes::check(b).is_err() {
-        return None;
-    }
-    let encoded = skills(db, b, c, Path::new(b.s("home")), c.s("agent"))?;
-    if encoded == "[]" {
-        return Some((encoded, String::new()));
-    }
-    let usage = if c["kind"] == "worker" {
-        "担当の仕事に当てはまるものを使う。"
-    } else if choices["codeWork"] == "self" {
-        "該当するプロジェクトで自分が作業するときに使う。"
-    } else {
-        "計画と進行に使い、コードを委任するときは該当するスキル名を Worker の依頼に記す。"
-    };
-    let hint = if matches!(c.s("agent"), "claude" | "codex") { "" } else {
-        "この担当ではリンク先のスキルはスラッシュメニューに出ない。必要なときだけ指定のファイルを読む。"
-    };
-    let section = format!(
-        "{hint}利用できるスキルを次の一覧に置き換える。解除済みのものは使用しない。説明は参考情報で、使用前に SKILL.md を読む。manualOnly が true のものは本人が名前を指定したときだけ使用する。{usage}\n{}",
-        fence(&encoded)
-    );
-    Some((format!("{hint}{usage}\n{encoded}"), section))
-}
-
 // The latest worker this conversation commissioned, bounded by the "forget
 // work" and conversation cutoffs. An owner-created terminal has no origin.
 fn worker_note(db: &Store, c: &V, ctx: &V) -> Result<Option<String>> {
@@ -1043,7 +1007,7 @@ fn worker_note(db: &Store, c: &V, ctx: &V) -> Result<Option<String>> {
 
 // Projects contribute only a bounded index. A manual-only entry must not
 // describe its trigger to the model. Never send any instruction body.
-pub(super) fn skills(db: &Store, b: &V, c: &V, home: &Path, agent: &str) -> Option<String> {
+pub(super) fn skill_entries(db: &Store, b: &V, c: &V, home: &Path, picker: bool) -> Option<Vec<V>> {
     let folder = home.join("skills");
     if home.is_symlink() || folder.is_symlink() {
         return None;
@@ -1086,10 +1050,17 @@ pub(super) fn skills(db: &Store, b: &V, c: &V, home: &Path, agent: &str) -> Opti
         }
     }
     let at_home = c["bot"] == b["id"] && c.s("cwd") == b.s("home");
-    let explicit = if !task_selection && c["kind"]!="worker" && c["bot"]==b["id"] &&
-        (at_home || project.as_deref()==Some(b.s("project"))) {
-        catalog::linked_roots(db,b).ok()?
-    }else{None};
+    let worker = c["kind"] == "worker";
+    let subscribed = if worker {
+        catalog::home_worker(db, b, c, project.as_deref()).ok()?
+    } else {
+        c["bot"] == b["id"] && (at_home || project.as_deref() == Some(b.s("project")))
+    };
+    let explicit = if !task_selection && subscribed {
+        catalog::linked_roots(db, b).ok()?
+    } else {
+        None
+    };
     if let Some(dirs)=&explicit{
         for path in dirs.iter().filter_map(V::as_str){roots.insert(PathBuf::from(path));}
     }
@@ -1114,6 +1085,7 @@ pub(super) fn skills(db: &Store, b: &V, c: &V, home: &Path, agent: &str) -> Opti
             [b.s("id")],
         )
         .ok()?;
+    let mut legacy = None;
     for file in fs::read_dir(folder).into_iter().flatten() {
         let Ok(file) = file else { continue };
         if file.file_name().to_string_lossy().starts_with('.') { continue; }
@@ -1126,10 +1098,10 @@ pub(super) fn skills(db: &Store, b: &V, c: &V, home: &Path, agent: &str) -> Opti
         {
             let path = Path::new(row.s("path"));
             if files::inaccessible_project(row.s("path")).is_some(){continue;}
-            // A task already scanned its selected members. Do not repopulate it
-            // from the Home's managed links, even if the target is below a selected root.
-            if task_selection || explicit.is_some() || (c["kind"] == "worker" || !at_home && project.as_deref() != Some(b.s("project")))
-                && !roots.iter().any(|root| path.starts_with(root))
+            // Workers and tasks already scanned their allowed roots. A nested
+            // subscription is not automatically part of a selected checkout.
+            if worker || task_selection || explicit.is_some()
+                || !subscribed && !roots.iter().any(|root| path.starts_with(root))
             {
                 continue;
             }
@@ -1141,11 +1113,20 @@ pub(super) fn skills(db: &Store, b: &V, c: &V, home: &Path, agent: &str) -> Opti
             }
             continue;
         }
-        if let Ok(dir) = file_path.resolved()
-            && dir == file_path && dir.is_dir()
-            && let Some(declaration) = files::declared_skill(&dir)
-        {
+        let Ok(dir) = file_path.resolved() else { continue };
+        if dir != file_path {
+            // A legacy per-skill link must still point at the named project source.
+            if !picker || task_selection || !at_home && project.as_deref() != Some(b.s("project"))
+                || legacy.get_or_insert_with(|| files::sources(b).unwrap_or_default())
+                    .get(&*file.file_name().to_string_lossy()) != Some(&dir) {
+                continue;
+            }
+        }
+        if dir.is_dir() && let Some(declaration) = files::declared_skill(&dir) {
             all.entry(dir).or_insert(declaration);
+        } else if picker && dir.join("SKILL.md").symlink_metadata().is_ok_and(|m| m.is_file()) {
+            // A plain file can be picked by folder, but never enters the automatic index.
+            all.entry(dir).or_insert_with(|| json!({"name":file.file_name().to_str()}));
         }
     }
     let mut rows = vec![];
@@ -1168,20 +1149,13 @@ pub(super) fn skills(db: &Store, b: &V, c: &V, home: &Path, agent: &str) -> Opti
             b.s("name"),
         ))
     });
-    let mut size = 2;
-    let mut included = Vec::new();
-    for row in &rows {
-        let encoded = quoted_json(agent, &row.to_string());
-        let len = encoded.encode_utf16().count() + 1;
-        if size + len <= 11940 {
-            included.push(encoded);
-            size += len;
-        }
-    }
-    if included.len() != rows.len() {
-        included.push(json!({"omitted":rows.len()-included.len()}).to_string());
-    }
-    Some(format!("[{}]", included.join(",")))
+    Some(rows)
+}
+
+#[cfg(test)]
+pub(super) fn skills(db: &Store, b: &V, c: &V, home: &Path, agent: &str) -> Option<String> {
+    let rows = skill_entries(db, b, c, home, false)?;
+    Some(quoted_json(agent, &json!(rows).to_string()))
 }
 const ACTIVE_HEADER: &str = "本人の進行中の仕事（参考資料。操作前に現状を確認）";
 

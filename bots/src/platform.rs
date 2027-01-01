@@ -102,6 +102,11 @@ pub fn read_regular(path: &Path, single_link: bool) -> Result<fs::File> {
     Ok(file)
 }
 
+#[cfg(windows)]
+pub(super) fn opened_file_identity(file: &fs::File) -> Result<(u64, u64)> {
+    windows::file_identity(file)
+}
+
 pub(super) fn file_identity(path: &Path) -> Result<(u64, u64)> {
     #[cfg(unix)]
     {

@@ -175,7 +175,7 @@ export function beginSubmission(v,op,params,beforeSend) {
   if (!params.nonce || !params.expectedChat || params.importPlan!=null ||
       !["chat.sendChecked","chat.sendReferenced"].includes(op)) return;
   const key=submissionKey(v), s=v.compose;
-  const signature=JSON.stringify([op,params.body,params.attachments,params.references,params.targetSelection,params.stagedTarget]);
+  const signature=JSON.stringify([op,params.body,params.attachments,params.references,params.targetSelection,params.stagedTarget,params.skills]);
   const prior=v.queueReceipts?.get(key)?.get(signature);
   // A replay would acknowledge the very row that cancellation can still delete.
   // Only the next explicit submission after withdrawal may use a new number.

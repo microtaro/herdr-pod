@@ -1,6 +1,7 @@
 use super::*;
 pub(super) mod changes;
 pub(crate) mod composer;
+pub(crate) mod chat_skills;
 pub(crate) mod interaction;
 pub(crate) mod chat_goal;
 pub(crate) mod home_permissions;
@@ -549,12 +550,12 @@ impl Store {
             _ => "[]".into(),
         };
         if send && !p.yes("group") && self.has("SELECT 1 FROM chats WHERE id=? AND kind IN ('chat','home') AND room IS NULL",[c])? {
-            queue::capacity(self,c,role=="owner" && p["source"].is_null() && p.s("purpose").is_empty(),0,body,&serde_json::from_str(&attachments)?)?;
+            queue::capacity(self,c,role=="owner" && p["source"].is_null() && p.s("purpose").is_empty(),0,body,&serde_json::from_str(&attachments)?,&p["skills"])?;
         }
         self.exec(
             "INSERT INTO messages(chat,role,body,created,delivery,item,question,source,reply_to,nonce,depth,root,purpose,attachments,steer)
  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            params![c, role, if body.is_empty() && attachments!="[]"{body}else{text(body, if !send || p.yes("group") { 400000 } else if p.yes("batch") { 256 * 1024 } else { 48000 })?}, now(), if send { "queued" } else { "saved" }, p["item"], p["question"], p["source"], p["reply_to"], p["nonce"], p.n("depth"), root, p.s("purpose"), attachments, p.yes("steer")],
+            params![c, role, if body.is_empty() && attachments!="[]"{body}else{text(body, if send && role=="owner" && p["purpose"]=="worker" { worker_cli::SPEC_LIMIT } else if !send || p.yes("group") { 400000 } else if p.yes("batch") { 256 * 1024 } else { 48000 })?}, now(), if send { "queued" } else { "saved" }, p["item"], p["question"], p["source"], p["reply_to"], p["nonce"], p.n("depth"), root, p.s("purpose"), attachments, p.yes("steer")],
         )?;
         let id = self.last();
         if send {
@@ -639,7 +640,13 @@ impl Store {
                 }
             }
         }
+        let can_display_visuals = offers::owner(p).is_ok()
+            && ms.iter().any(|m|m["role"]=="agent" && m.s("body").contains("::orca-visual{"))
+            && !context::github_chat(self,id)?;
         for m in &mut ms {
+            if can_display_visuals && m["role"] == "agent" {
+                visuals::annotate(c, m);
+            }
             if m["role"] == "tool" && m["purpose"] == "automation-result" {
                 jobs::notes::display(self, c, m)?;
             }
@@ -651,6 +658,10 @@ impl Store {
             }
             if let Some(s) = m["card"].as_str() {
                 m["card"] = serde_json::from_str(s)?;
+                if m["role"]=="owner" && c["room"].is_null() && offers::owner(p).is_ok()
+                    && m["card"]["hostInput"]["skills"].is_array() {
+                    m["skills"]=chat_skills::saved(m);
+                }
                 context::input::for_output(m)?;
                 if m["role"] == "system" && m["purpose"] == "tool-added" && m["chat"] == c["id"]
                     && m["card"]["toolAdded"]["bot"] == c["bot"] && let Ok(b) = self.bot(c.s("bot"))
@@ -758,6 +769,7 @@ impl Store {
         out["wslHost"] = json!(servers::wsl());
         out["groupUploads"]=json!(true);
         out["chatUploads"]=json!(1);
+        out["chatSkills"]=json!(1);
         out["mixedPaste"]=json!(cfg!(windows));
         out["rewindFiles"]=json!(1);
         out["groupCompact"]=json!(true);
@@ -954,7 +966,11 @@ impl Store {
                 let allowed=!context::github_chat(self,id)?;
                 if !c.yes("closed") && !p.yes("shareViewer") && p["viewerChat"].is_null(){
                     out["queue"]=queue::snapshot(self,&c)?;
-                    if offers::owner(p).is_ok() && let Some(mode) = interaction::snapshot(self, &c)? {
+                    if offers::owner(p).is_err() {
+                        for card in out["queue"]["cards"].as_array_mut().into_iter().flatten() {
+                            if let Some(fields) = card.as_object_mut() { fields.remove("skills"); }
+                        }
+                    } else if let Some(mode) = interaction::snapshot(self, &c)? {
                         out["composerMode"] = mode;
                     }
                 }
@@ -1016,7 +1032,10 @@ impl Store {
             for row in rows.iter_mut().filter(|row|active.contains(&row.n("id"))) {row["open_work"]=json!(1);}
         }
         if let Some(id) = p["item"].as_i64() {
-            if offers::owner(p).is_ok() {out["itemSkills"]=items::skills::choices(self,id)?;}
+            if offers::owner(p).is_ok() {
+                // A disconnected skill source must not hide the item or its history.
+                out["itemSkills"]=items::skills::choices(self,id).unwrap_or_default();
+            }
             if let Some(n) = p["itemHistoryLimit"].as_i64() {
                 let limit = n.clamp(1, 10000);
                 let mut rows = self.rows("SELECT * FROM events WHERE item=? ORDER BY id DESC LIMIT ?", params![id, limit + 1])?;
@@ -1210,7 +1229,7 @@ impl Store {
                 }
                 Ok(snapshot)
             }),
-            "chat.index" | "chat.earlier" | "chat.rewindCheck" | "chat.rewindResult" | "chat.completions" | "chat.prepareAttachment" =>
+            "chat.index" | "chat.skills" | "chat.visual" | "chat.earlier" | "chat.rewindCheck" | "chat.rewindResult" | "chat.completions" | "chat.prepareAttachment" =>
                 return self.tx(false, || composer::read(self, op, p)),
             "chat.replyTarget" => return self.tx(false, || rooms::reply_target(self, p)),
             "chat.sideStatus" => return self.tx(false, || rooms::side_status(self, p)),
@@ -1445,6 +1464,7 @@ impl Store {
         }
         if self.group_delivery.is_none()
             && (matches!(op, "peer.delegate" | "peer.stopWorker" | "peer.respond")
+                || matches!(op,"worker.start"|"local.worker") && result.s("dispatchId").starts_with("peer:")
                 || op == "room.post" && result["remoteAsks"].is_array())
             && let Err(e) = rpc::start(self)
         {
@@ -2017,12 +2037,9 @@ impl Store {
                 .unwrap()
                 .extend(notes(&dir, false)?.as_object().unwrap().clone());
         }
-        let mut skills = vec![];
-        for f in fs::read_dir(dir.join("skills")).into_iter().flatten().flatten() {
-            if f.path().join("SKILL.md").is_file() {
-                skills.push(f.file_name().to_string_lossy().into_owned())
-            }
-        }
+        let mut skills = files::own_skill_folders(&dir).iter()
+            .filter_map(|d|d.file_name().and_then(|name|name.to_str()).map(str::to_owned))
+            .collect::<Vec<_>>();
         skills.sort();
         b["skills"] = json!(skills);
         Ok(b)

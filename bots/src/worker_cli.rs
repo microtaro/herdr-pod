@@ -1,4 +1,4 @@
-//! Local worker commands use the same durable mutations as the desktop.
+//! Worker commands use the same durable mutations as the desktop.
 //! No host selection or implicit retry may change where an assignment runs.
 use super::*;
 
@@ -100,6 +100,7 @@ pub(super) fn authorize(db: &Store, op: &str, p: &mut V, claim: &str) -> Result<
                     | "orchestration.reset"
                     | "peer.stopWorker"
                     | "peer.delegate"
+                    | "peer.accept"
                     | "peer.respond"
             ),
         "この操作は所有者が行ってください"
@@ -167,8 +168,8 @@ pub(super) fn authorize(db: &Store, op: &str, p: &mut V, claim: &str) -> Result<
             bot.yes("delegate")
                 && matches!(caller.s("kind"), "home" | "chat")
                 && (caller["cwd"] == bot["home"] || caller["cwd"] == bot["project"])
-                && matches!(p.s("worktree"), "" | "current")
-                && ["repo", "terminal", "on", "cwd", "retryOf"]
+                && (p["on"].is_string() || matches!(p.s("worktree"), "" | "current") && p["repo"].is_null())
+                && ["terminal", "cwd", "retryOf"]
                     .iter()
                     .all(|key| p[key].is_null()),
             "Worker の起動を会話内の操作から提案して所有者の承認を受けてください"
@@ -200,7 +201,7 @@ pub(super) fn parse(command: &str, args: &[String]) -> Result<(&'static str, V, 
         let name = flag
             .strip_prefix("--")
             .context("オプションを確認してください")?;
-        if matches!(command,"send"|"reply") && matches!(name,"json"|"full") {continue;}
+        if (launch || matches!(command,"send"|"reply")) && matches!(name,"json"|"full") {continue;}
         if command=="send" && name=="interrupt" {
             ensure!(p["interrupt"].is_null(),"--interrupt が重複しています");
             p["interrupt"]=json!(true);
@@ -231,6 +232,8 @@ pub(super) fn parse(command: &str, args: &[String]) -> Result<(&'static str, V, 
             {
                 name
             }
+            "spec-file" if launch => "specFile",
+            "on" | "environment" if launch => name,
             "task-title" if launch => "taskTitle",
             "display-name" if launch => "displayName",
             "item" if launch => "origin",
@@ -273,6 +276,18 @@ pub(super) fn parse(command: &str, args: &[String]) -> Result<(&'static str, V, 
         };
     }
     if launch {
+        ensure!(p["environment"].is_null() || p["environment"]=="local",
+            "コマンドは --environment local、別ホストの Worker は --on で指定してください");
+        p.as_object_mut().unwrap().remove("environment");
+        if !p["on"].is_null() {
+            ensure!(!keep,"別ホストでの保持は実行先で指定してください");
+            peer::launch::validate(&p)?;
+        }
+        if let Some(path)=p["specFile"].as_str() {
+            ensure!(p["task"].is_null() && p["spec"].is_null(), "--spec-file と --task、--spec は併用できません");
+            p["spec"]=json!(read_spec(path)?);
+            p.as_object_mut().unwrap().remove("specFile");
+        }
         return Ok((START, p, keep));
     }
     if !p["bodyFile"].is_null() {
@@ -390,6 +405,8 @@ fn verify_report(db: &Store, p: &V, result: &V) -> Result<bool> {
 pub(super) fn run(db: &Store, command: &str, args: &[String], claim: Option<&str>) -> Result<V> {
     ensure!(claim.is_none() || !args.iter().any(|arg| matches!(&**arg,"--body-file"|"--file")),
         "会話からの送信では所有者のファイルを指定できません");
+    ensure!(claim.is_none() || !args.windows(2).any(|pair| pair[0]=="--spec-file" && pair[1]!="-"),
+        "会話から依頼文を渡すには --spec-file - と標準入力を使ってください");
     let (op, mut p, keep) = parse(command, args)?;
     if matches!(command,"ask"|"inbox"|"check") {
         return call_local(db,op,p,claim);
@@ -482,4 +499,38 @@ pub(super) fn run(db: &Store, command: &str, args: &[String], claim: Option<&str
         }
     }
     Ok(receipt)
+}
+
+// Same transport budget as the inline spec. Decode the caller's bytes before
+// calculating the durable request hash. File paths never cross a host boundary.
+pub(crate) const SPEC_LIMIT: usize = 20_000 * 64 - 4 * 16_384;
+
+pub(super) fn read_spec(path: &str) -> Result<String> {
+    if path == "-" {
+        use std::io::IsTerminal;
+        ensure!(!std::io::stdin().is_terminal(),"--spec-file - には標準入力で依頼文を渡してください");
+        return decode_spec(std::io::stdin().lock());
+    }
+    ensure!(fs::metadata(path)?.is_file(), "通常のファイルを指定してください");
+    decode_spec(fs::File::open(path)?)
+}
+
+fn decode_spec(reader: impl std::io::Read) -> Result<String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    reader.take((SPEC_LIMIT * 2 + 3) as u64).read_to_end(&mut bytes)?;
+    ensure!(!bytes.starts_with(&[0xff,0xfe,0,0]) && !bytes.starts_with(&[0,0,0xfe,0xff]),
+        "UTF-32 の依頼文は UTF-8 で保存してください");
+    let spec = if bytes.starts_with(&[0xff,0xfe]) || bytes.starts_with(&[0xfe,0xff]) {
+        ensure!(bytes.len()%2==0, "UTF-16 の依頼文を確認してください");
+        let units = bytes[2..].chunks_exact(2).map(|b| {
+            if bytes[0]==0xff { u16::from_le_bytes([b[0],b[1]]) }
+            else { u16::from_be_bytes([b[0],b[1]]) }
+        }).collect::<Vec<_>>();
+        String::from_utf16(&units)?
+    } else {
+        String::from_utf8(bytes.strip_prefix(&[0xef,0xbb,0xbf]).unwrap_or(&bytes).to_vec())?
+    };
+    text(&spec, SPEC_LIMIT)?;
+    Ok(spec)
 }

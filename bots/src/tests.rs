@@ -8,6 +8,7 @@ mod group_turns;
 mod room;
 mod item_cases;
 mod look_cases;
+mod skill_links;
 mod mail_cases;
 mod notes;
 mod profile;
@@ -399,7 +400,8 @@ fn explicit_skills_and_unlinking() -> Result<()> {
     let option = db.call("skills", &b)?["skills"][0].clone();
     let mut p = json!({"name":option["name"],"source":option["source"],"bot":b["bot"],"revision":1,"link":true});
     db.call("skill.link", &p)?;
-    assert_eq!(db.call("profile", &b)?["skills"], json!(["sample"]));
+    assert_eq!(db.call("profile", &b)?["skills"], json!([]));
+    assert_eq!(db.call("skills", &b)?["skills"][0]["linked"], true);
     assert!(db.call("skill.link", &p).is_err());
     p["revision"] = json!(2);
     p["link"] = json!(false);

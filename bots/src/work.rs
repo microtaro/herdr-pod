@@ -818,6 +818,12 @@ pub(super) fn worker(
         }
         return Ok(json!({}));
     }
+    if req.is_object() && op=="worker.start" {
+        let saved:V=serde_json::from_str(req.s("placement_args"))?;
+        if saved["remoteWorker"].is_object() {
+            return peer::launch::approve(db,p,&req,&row,&saved["remoteWorker"]);
+        }
+    }
     let parent = if let Some(c) = actor {
         db.chat(c.s("id"))?
     } else if req.is_object() {
@@ -917,7 +923,9 @@ pub(super) fn worker(
         )
     };
     let title = args.field("title", 400)?;
-    let body = args.field("body", 32000)?;
+    let body = args.field("body", if p.yes("directStart") && (p["spec"].is_string() || row["spec"]==args["body"]) {
+        worker_cli::SPEC_LIMIT
+    } else {32_000})?;
     let agent = args["agent"]
         .as_str()
         .filter(|s| !s.is_empty())

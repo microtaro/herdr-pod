@@ -88,6 +88,8 @@ struct Turn<'a> {
     stopped: Option<context::stopped::History>,
     question_count: Option<(i64, i64)>,
     provider_handoff: Option<context::ProviderHandoff>,
+    visual_section: Option<String>,
+    offline: files::Offline,
     pending_automation: bool,
     waited: bool,
     task_wait: Option<look::Background>,
@@ -430,7 +432,8 @@ impl Turn<'_> {
     // Only the stable protocol participates in live connection reuse.
     fn protocol(&self) -> Result<String> {
         let cli = executable()?;
-        let example = r#"{"op":"item.add","title":"仕事","goal":"完了条件"}"#;
+        let worker = self.c["kind"] == "worker";
+        let example = if worker { r#"{"op":"brief"}"# } else { r#"{"op":"item.add","title":"仕事","goal":"完了条件"}"# };
         #[cfg(unix)]
         let command = format!(
             "'{}' act 'current' '{example}'",
@@ -442,7 +445,12 @@ impl Turn<'_> {
             cli.display().to_string().replace('\'', "''")
         );
         let action = if self.folder.1.is_some() {
-            format!("この会話の実行中だけ使える操作例（受付先は自動解決）\n{command}")
+            let guide = if worker {
+                "skills get orchestration --reference messaging-and-gates"
+            } else {
+                "skills get pod-cli --reference bots で索引を読み、委任時は skills get orchestration"
+            };
+            format!("この会話の実行中だけ使える操作例（受付先は自動解決）\n{command}\n必要なときだけ同じ実行ファイルに {guide} を指定する。許可された端末操作の手順は hc --skill で確認する。")
         } else {
             "この会話では操作コマンドを使用できません。".to_owned()
         };
@@ -512,7 +520,11 @@ impl Turn<'_> {
         } else {
             format!("接続済みの連携の種類 {}", json!(connections))
         };
-        let rules = format!("{}\n\n{who}\n{linked}", catalog::guidance(&choices));
+        let mut rules = format!("{}\n\n{who}\n{linked}", catalog::guidance(&choices));
+        if let Some(section) = &self.visual_section {
+            rules.push_str("\n\n");
+            rules.push_str(section);
+        }
         let rules = if c["kind"]=="group" && c["agent"]!="agy" {
             format!("{rules}\nグループで本人の回答を待つ質問は {{\"op\":\"group.question\",\"question\":\"質問\",\"options\":[\"A\",\"B\"]}} を使える。選択肢は省略できる。回答はグループに投稿されるため、秘密や操作の承認を求めないこと。")
         }else{rules};
@@ -745,6 +757,19 @@ impl Turn<'_> {
     }
 }
 impl Sink for Turn<'_> {
+    fn skill_refs(&self, steer: Option<i64>) -> Result<V> {
+        let m = match steer {
+            Some(id) => self.steer_pending.as_ref().filter(|m| m["id"]==id)
+                .context("追記の対象が変わりました")?,
+            None => &self.m,
+        };
+        let rows=chat_skills::saved(m);
+        if !rows.as_array().is_some_and(|a| !a.is_empty()) {return Ok(V::Null)}
+        ensure!(m["role"]=="owner" && context::input::personal(m)
+            && !self.c.yes("githubScoped") && !self.quiet, "スキルの送信先を確認してください");
+        let options=chat_skills::choices(self.db,&self.c,self.c.s("agent"))?;
+        chat_skills::picked(&options,m.s("body"),&rows)
+    }
     fn running_permission(&self, pid:u32, session:&str) -> Result<Option<String>> {
         self.permission_target(pid,session)
     }
@@ -895,7 +920,8 @@ impl Sink for Turn<'_> {
                     note.accept(self.db, self.opener)?;
                 } else if self.notes.is_none() && self.stopped.is_none() && !self.quiet &&
                     context::owner(&self.c,&self.m) && !self.c.yes("githubScoped") {
-                    files::offline_note(self.db,&self.b,&self.c)?;
+                    files::publish_offline(self.db,&self.b,&self.c,&self.offline)?;
+                    self.offline.clear();
                 }
                 Ok(())
             })?;
@@ -1549,9 +1575,6 @@ fn run_turn(
     }
     if settings["permission"] != "read" {
         mcp::launch_settings(db, b, c, &mut settings)?;
-        if catalog::refresh_links(db,b,c).is_err(){
-            eprintln!("プロジェクトのスキルを再確認できないため、前回のリンクを維持します。");
-        }
     }
     #[cfg(any(windows,test))]
     let _own_skills = files::managed_skills::watch(db,b,c,&settings);
@@ -1581,6 +1604,8 @@ fn run_turn(
         stopped: None,
         question_count: None,
         provider_handoff: None,
+        visual_section: visuals::configure(&db.root, c, &mut settings),
+        offline: Default::default(),
         pending_worker: c["kind"] == "worker" && m["purpose"] == "worker",
         pending_automation: m["role"] == "automation",
         waited: false,
@@ -1649,14 +1674,21 @@ fn run_turn(
         params![mid, now(), reuse, c["kind"]=="worker"],
     ))?;
     let mut launched = None;
+    let mut skill_launch = None;
     ensure!(reuse || !store::chat_goal::guarded(m), "目標の実行先が変わりました。操作を選び直してください");
     if !reuse {
         *slot = None;
         // Codex and Claude rebuild the launch prompt on reopen. ACP can
         // persist it instead, so count it only when session/new accepted it.
-        let preamble = if !quiet && !c.yes("githubScoped") && Turn::system_rules(c) {
+        let guide = if !quiet && !c.yes("githubScoped") {
             let guide = turn.guide()?;
-            let linked = context::linked_skills(db, b, c, &guide.choices);
+            match context::linked::launch(db,b,c,&guide.choices,&mut settings) {
+                Ok(launch)=>skill_launch=Some(launch),
+                Err(_)=>eprintln!("スキルの準備に失敗したため、会話の入力で一覧を再確認します。"),
+            }
+            Some(guide)
+        } else { None };
+        let preamble = if let Some(guide) = guide.filter(|_| Turn::system_rules(c)) {
             let home = Path::new(b.s("home"));
             let files = (c["kind"] != "worker" && homes::check(b).is_ok())
                 .then(|| context::HomeLaunch::read(home));
@@ -1669,13 +1701,13 @@ fn run_turn(
                 };
                 sections.push(files.preamble(b.s("name"), home, &protocol));
             }
-            if let Some((_, text)) = &linked && !text.is_empty() {
-                sections.push(text.clone());
+            if let Some(launch) = &skill_launch && !launch.text.is_empty() {
+                sections.push(launch.text.clone());
             }
             if !guide.project.is_empty() {
                 sections.push(guide.project.clone());
             }
-            launched = Some((files, guide, linked));
+            launched = Some((files, guide));
             (!sections.is_empty()).then(|| sections.join("\n\n"))
         } else {
             None
@@ -1766,8 +1798,18 @@ fn run_turn(
             context::Plan::begin(db, c, &live.session, live.context.take())
         })?
     };
+    if let Some(mut launch)=skill_launch {
+        live.offline=std::mem::take(&mut launch.offline);
+        let delivered=match c.s("agent") {
+            "agy"=>live.agy_instructions,
+            "claude"|"codex"=>c.s("session").is_empty(),
+            _=>false,
+        };
+        plan.skill_launch(launch,delivered,live.roots_refused);
+    }
+    turn.offline=live.offline.clone();
     // On resume the prior receipt still governs in-turn file changes.
-    if let Some((files, guide, linked)) = launched
+    if let Some((files, guide)) = launched
         && (if c["agent"] == "agy" {
             live.agy_instructions
         } else {
@@ -1779,9 +1821,6 @@ fn run_turn(
             if !turn.c.yes("forked") {
                 plan.rules_for(b.s("name"), c.s("agent"), guide.rules, true);
             }
-        }
-        if let Some(linked) = linked {
-            plan.linked_skills(linked, true);
         }
         plan.project_guide(&guide.project, true);
     }
@@ -1888,6 +1927,7 @@ fn run_turn(
         db.signal()?;
         return Ok(());
     }
+    live.offline=std::mem::take(&mut turn.offline);
     let result = match response {
         Err(error)
             if !quiet

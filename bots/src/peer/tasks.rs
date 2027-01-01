@@ -3,7 +3,7 @@ use super::*;
 pub fn worker_rows(db: &Store) -> Result<Vec<V>> {
     let mut rows=db.rows("SELECT request AS requestId,item,member,state,stopped,finished,error,observation,observed,reachable,response IS NOT NULL AS responding,response_error AS responseError FROM peer_questions WHERE item IS NOT NULL AND finished IS NULL ORDER BY rowid DESC",[])?;
     for r in &mut rows {
-        r["member"] = serde_json::from_str(r.s("member"))?;
+        r["member"] = roster::public(serde_json::from_str(r.s("member"))?);
         if r["observation"].is_string() {
             r["observation"] = serde_json::from_str(r.s("observation"))?;
         }
@@ -41,9 +41,14 @@ pub(super) fn reserve(db: &Store, p: &V) -> Result<V> {
         brief
     };
     let envelope = json!({"requestId":request,"origin":servers::identity(db)?,"kind":"worker","answerProtocol":mail::later::PROTOCOL,"botId":member["botId"],"chatSessionId":member["chatSessionId"],"body":mask(db,text(body,48000)?),"title":mask(db,row.s("title"))});
+    enqueue(db,id,&member,&envelope,body)
+}
+
+pub(super) fn enqueue(db:&Store,id:i64,member:&V,envelope:&V,body:&str)->Result<V>{
+    let request=envelope.field("requestId",64)?;
     db.exec(
         "INSERT INTO peer_questions(request,item,address,member,envelope,requested) VALUES(?,?,?,?,?,?)",
-        params![request, id, roster::address(&member), member, envelope,now()],
+        params![request, id, roster::address(member), member, envelope,now()],
     )?;
     db.exec("UPDATE items SET state='working',reason='',snoozed=0,updated=?,revision=revision+1 WHERE id=?",params![now(),id])?;
     work::event(
@@ -51,7 +56,7 @@ pub(super) fn reserve(db: &Store, p: &V) -> Result<V> {
         id,
         "owner",
         "peer.delegated",
-        &format!("{} / {}\n{}", host.s("name"), member.s("name"), body),
+        &format!("{} / {}\n{}", member.s("computer"), member.s("name"), body),
     )?;
     Ok(
         json!({"requestId":request,"dispatchId":format!("peer:{request}"),"item":id,"state":"sending"}),

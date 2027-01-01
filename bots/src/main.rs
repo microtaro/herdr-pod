@@ -42,6 +42,7 @@ mod features;
 mod files;
 mod github;
 mod group;
+mod guides;
 mod homes;
 mod items;
 mod jobs;
@@ -60,8 +61,10 @@ mod mentions;
 mod models;
 mod package;
 mod peer;
+mod places_cli;
 mod platform;
 mod profile_cli;
+mod operations_cli;
 mod proposals;
 mod prompts;
 mod projects;
@@ -86,6 +89,7 @@ mod task_text;
 mod tests;
 mod tidy;
 mod turns;
+mod visuals;
 #[cfg_attr(windows, path = "wakeup_windows.rs")]
 mod wakeup;
 mod work;
@@ -203,6 +207,9 @@ fn run() -> Result<V> {
         println!("Herdr Pod {}", env!("CARGO_PKG_VERSION"));
         return Ok(V::Null);
     }
+    if op == "skills" && matches!(args.get(2).map(String::as_str), Some("list" | "get" | "show" | "installed" | "install" | "update")) {
+        return guides::run(&args[2..]);
+    }
     #[cfg(target_os = "linux")]
     if op == "windows-connect" {
         return servers::connect_windows(&args);
@@ -253,19 +260,33 @@ fn run() -> Result<V> {
         ensure!(token.starts_with("look:"),"見回りの実行元を確認してください");
         return look::cli::serve(&db,&token);
     }
+    if matches!(op, "repo" | "worktree") {
+        return places_cli::run(&db, &args[1..], env::var(arguments::SESSION_ENV).ok().as_deref());
+    }
     if op=="automations"{return jobs::cli::run(&db,&args[2..],env::var(arguments::SESSION_ENV).ok().as_deref())}
     if op == "bot" {
         return profile_cli::run(&db, &args[2..], env::var(arguments::SESSION_ENV).ok().as_deref());
     }
     let command = if op == "orchestration" { &args[2..] } else { &args[1..] };
+    if op == "orchestration" || matches!(op,"worker-start"|"heartbeat"|"worker-done") {
+        ensure!(env::var_os(arguments::SESSION_ENV).is_none() || env::var(arguments::SESSION_ENV).is_ok(),"会話を確認してください");
+    }
     if let Some(name @ ("worker-start" | "heartbeat" | "worker-done" | "send" | "reply" | "ask" | "inbox" | "check")) = command.first().map(String::as_str)
         && (!matches!(name,"send"|"reply"|"ask"|"inbox"|"check") || op == "orchestration") {
         let receipt = worker_cli::run(&db,name,&command[1..],env::var(arguments::SESSION_ENV).ok().as_deref())?;
-        if name == "worker-start" && receipt["state"] != "ready" {
+        if name == "worker-start" && !matches!(receipt["state"].as_str(),Some("ready"|"approval_required"|"sending")) {
             println!("{receipt}");
             std::process::exit(1);
         }
         return Ok(receipt);
+    }
+    if op=="orchestration" {
+        let out=operations_cli::run(&db,&args[2..],env::var(arguments::SESSION_ENV).ok().as_deref())?;
+        if operations_cli::failed(&args[2],&out) {
+            println!("{out}");
+            std::process::exit(1);
+        }
+        return Ok(out);
     }
     if op == "machine-id" {
         return Ok(json!({"environment":servers::identity(&db)?,"root":db.root,"checkedChat":true,"groupUploads":true,"chatUploads":1,"checkedNotes":true,"checkedSchedules":true,"checkedConnectors":true,"offerRuntime":rpc::active_offer_runtime(&db),"offerProtocol":1,"switchProtocol":1,"interactionProtocol":1}));

@@ -1,4 +1,5 @@
 import { ownerMarkup } from "./transcript-index.js";
+import { activeVisual, toggleVisual, visualBody } from "./chat-visuals.js";
 import { readerOverlay, markHit, earlierRow } from "./transcript-reader.js";
 import { openRun } from "./automation-history.js";
 import { scheduleOrigin, stillHere, resendState } from "./automation-actions.js";
@@ -673,7 +674,7 @@ function entries(v, size, waiting = false) {
         m.role === "automation" ? "オートメーション" : actor?.kind === "worker" ? actor.title : b.name;
       const detail = v.room && m.expandable && m.turnId && v.groupTurns.get(groupTurnScope(v), m);
       const expanded = detail?.body !== undefined;
-      const markdown = expanded ? detail.body : m.body;
+      const markdown = expanded ? detail.body : visualBody(m);
       const textView = TextView.markdown(
         "message-" + m.id + "-" + size + (expanded ? "-full" : ""), markdown,
       ).text_size(size).raw_html(false).selectable(true)
@@ -701,13 +702,26 @@ function entries(v, size, waiting = false) {
             .child(div().font_semibold().child(sender))
             .when(m.role !== "agent", el => el.child(small(dateTime(m.created)))),
         )
-        .child(
+        .when(!!markdown, el => el.child(
           div()
             .pl(1)
             .child(
               markHit(v, m, textView, markdown),
             ),
-        );
+        ));
+      if (m.role === "agent" && m.chat === v.cid && !v.room && !v.bot?.shareViewer)
+        for (const [index,item] of (m.visuals || []).entries()) {
+          const state = activeVisual(v,m,index), id = "visual-" + m.id + "-" + index;
+          const label = item.title || item.file;
+          const box = card().gap(5).min_w(0);
+          if (v.offline) box.child(small(label + "　再接続後に表示できます"));
+          else box.child(button(id, clip((state?.failed ? "再読込　" : state ? "▾　" : "›　") + label),
+            cx => toggleVisual(v,cx,m,index)).tooltip(item.file));
+          if (state?.html) box.child(TextView.html(id + "-" + state.revision, state.html)
+            .text_size(size).selectable(true).on_link_click(() => {}));
+          else if (state) box.child(small(state.failed ? "この成果物を読み込めません。" : "読込中…"));
+          group.child(box);
+        }
       if (v.room && m.expandable && m.turnId)
         group.child(
           button("expand-turn-" + m.id, detail ? "折りたたむ" : "返信の全文を表示", (cx) => v.expandGroupTurn(cx, m)),

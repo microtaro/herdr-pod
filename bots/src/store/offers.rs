@@ -68,7 +68,7 @@ pub(crate) fn frame_owner(frame: &V) -> Result<()> {
         // A task's agent names the selected provider, not the caller.
         return if method == "project.task" { owner_fields(values) } else { owner(values) };
     }
-    if matches!(method,"chat.uploadAttachment"|"chat.rewind"|"chat.rewindCheck"|"chat.rewindResult") || restart::method(method)
+    if matches!(method,"chat.visual"|"chat.uploadAttachment"|"chat.rewind"|"chat.rewindCheck"|"chat.rewindResult") || restart::method(method)
         || prompts::method(method)
         || method == "chat.sendReferenced"
         || method == "chat.setInteractionMode"

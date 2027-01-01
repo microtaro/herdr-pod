@@ -3,6 +3,8 @@ use super::*;
 #[cfg(any(windows,test))]
 pub(crate) mod managed_skills;
 mod picture;
+#[cfg(any(windows, test))]
+mod wsl;
 pub(crate) mod chat_upload;
 pub(crate) mod item_upload;
 pub(crate) mod group_upload;
@@ -562,7 +564,13 @@ fn discovery_checks_known_folders_only() -> Result<()> {
 // populate the settings picker. A local repository on that host is scanned there.
 pub(super) fn inaccessible_project(key: &str) -> Option<&'static str> {
     let path = key.replace('\\', "/").to_ascii_lowercase();
-    if path.starts_with("//wsl$/") || path.starts_with("//wsl.localhost/") { return Some("wsl"); }
+    let unc = path.strip_prefix("//?/unc/").or_else(||path.strip_prefix("//"));
+    if let Some(rest) = unc.and_then(|v| v.strip_prefix("wsl$/").or_else(||v.strip_prefix("wsl.localhost/"))) {
+        #[cfg(windows)]
+        return wsl::blocked(rest);
+        #[cfg(not(windows))]
+        { let _ = rest; return Some("wsl"); }
+    }
     if path.starts_with("ssh://") || path.starts_with("ssh:") { return Some("ssh"); }
     if path.starts_with("//") { return Some("remote"); }
     if path.as_bytes().get(1..3) == Some(b":/") {
@@ -603,19 +611,21 @@ pub fn projects(db: &Store, p: &V) -> Result<V> {
         let prefs: V = serde_json::from_str(b.s("preferences")).unwrap_or_default();
         registrations=prefs["skillRegistrations"].clone();
         selected = prefs["skillProjects"].as_array().cloned().unwrap_or_default();
+        let allowed=projects::get(db,b.s("project"))?;
+        let sources=projects::source_members(db,&allowed)?;
         if !p["_probeActor"].is_null() || !p["callerSessionId"].is_null(){
-            let allowed=projects::get(db,b.s("project"))?;
             let permitted=|path:&V| selected.contains(path) || !b.s("project").is_empty() && (
-                path==&b["project"] || path==&allowed["id"] ||
+                path==&b["project"] || path==&allowed["id"] || sources.contains(path) ||
                 allowed["members"].as_array().into_iter().flatten().any(|m|path==&m["id"] || path==&m["path"]));
             ensure!(dirs.iter().all(permitted),"選択済みのプロジェクトを指定してください");
         }
         if !b.s("project").is_empty() {
-            let spec=projects::get(db,b.s("project"))?;
+            let spec=allowed;
             disabled=spec["config"]["disabledSkills"].clone();
             let mut ordered = vec![];
             for path in spec["members"].as_array().into_iter().flatten().map(|m| &m["path"])
                 .chain(std::iter::once(&b["project"]))
+                .chain(sources.iter())
                 .chain(prefs["skillProjects"].as_array().into_iter().flatten())
                 .chain(dirs.iter()) {
                 if !ordered.contains(path) { ordered.push(path.clone()); }
@@ -680,6 +690,8 @@ pub fn projects(db: &Store, p: &V) -> Result<V> {
 // Read declared skill metadata only. A linked directory may point at a
 // shared skill, but the SKILL.md itself must be an ordinary bounded file.
 mod skill;
+mod own_links;
+pub(super) use own_links::{repair_own_links,own_skill_folders};
 pub(super) fn declared_skill(path: &Path) -> Option<V> {
     skill::read(path)
 }
@@ -688,15 +700,12 @@ pub(super) fn declared_skill(path: &Path) -> Option<V> {
 fn walk_skills(
     dir: &Path,
     depth: u8,
-    boundary: &Path,
     synced: Option<&Path>,
     visited: &mut std::collections::BTreeSet<PathBuf>,
     out: &mut Vec<V>,
 ) -> Result<()> {
     let root = dir.resolved()?;
-    if root == boundary
-        || !root.starts_with(boundary)
-        || synced.is_some_and(|p| root.starts_with(p))
+    if synced.is_some_and(|p| root.starts_with(p) && p != root)
         || !visited.insert(root.clone())
     {
         return Ok(());
@@ -710,8 +719,12 @@ fn walk_skills(
     for entry in fs::read_dir(root)? {
         let file = entry?;
         let path = file.path();
+        let name=file.file_name();
+        let name=name.to_string_lossy();
+        if matches!(&*name,"SKILL.md"|".trash"|".staging") ||
+            name.strip_prefix('.').is_some_and(|n|n.rfind(".orca-").is_some_and(|i|i>0)) {continue;}
         if path.is_dir() {
-            walk_skills(&path, depth + 1, boundary, synced, visited, out)?;
+            walk_skills(&path, depth + 1, synced, visited, out)?;
         }
     }
     Ok(())
@@ -731,7 +744,6 @@ pub(super) fn project_skills(root: &Path) -> Result<(V, Vec<V>)> {
         walk_skills(
             &dir,
             0,
-            root,
             synced.as_deref(),
             &mut Default::default(),
             &mut rows,
@@ -744,13 +756,22 @@ pub(super) fn project_skills(root: &Path) -> Result<(V, Vec<V>)> {
     Ok((V::Null, vec![]))
 }
 fn declared_skills(dir: &Path, home: &Path, own: bool) -> Vec<V> {
+    if !own {
+        let mut rows=vec![];
+        if dir.is_dir(){
+            let _=walk_skills(dir,0,None,&mut Default::default(),&mut rows);
+        }
+        rows.sort_by(|a,b|a.s("name").cmp(b.s("name")));
+        return rows;
+    }
     let mut folders = BTreeMap::new();
-    if !dir.resolved().is_ok_and(|path| path.starts_with(home) && (!own || path == dir)) {
+    if !dir.resolved().is_ok_and(|path| path.starts_with(home) && path == dir) {
         return vec![];
     }
     for e in fs::read_dir(dir).into_iter().flatten().flatten() {
         if !e.file_name().to_string_lossy().starts_with('.')
-            && e.path().resolved().is_ok_and(|path| path.starts_with(home) && (!own || path == e.path()))
+            && e.file_type().is_ok_and(|kind|kind.is_dir())
+            && e.path().resolved().is_ok_and(|path| path == e.path())
             && let Some(s) = declared_skill(&e.path())
         {
             folders.insert(s.s("folder").to_owned(), s);
@@ -907,32 +928,40 @@ pub(super) fn item_document(db:&Store,path:&Path,total:&mut usize)->Result<PathB
     Ok(dest)
 }
 
-// Only the owner's accepted turn can publish this status. It is a local
-// journal entry, never a prompt. A busy turn retries the missing row later.
+pub(crate) type Offline = BTreeMap<String, (&'static str, String)>;
+
+pub(crate) fn skill_status(db:&Store,keys:&[String],status_of:impl Fn(&str)->Option<&'static str>)->Result<(Vec<String>,Offline)> {
+    let mut unread=vec![];
+    let mut offline=Offline::new();
+    for key in keys {
+        let registered=if Path::new(key).is_absolute() {None}else{projects::registered_path(db,key)?};
+        let path=registered.as_ref().and_then(|p|p.to_str()).unwrap_or(key);
+        match status_of(path) {
+            Some(status @ ("drive"|"offline"))=>{
+                let name=path.trim_end_matches(['/','\\']).rsplit(['/','\\']).next().unwrap_or("");
+                offline.insert(key.clone(),(status,context::inline(name,80)));
+            }
+            Some("wsl"|"unread"|"stopped")=>unread.push(key.clone()),
+            _=>()
+        }
+    }
+    Ok((unread,offline))
+}
+
+#[cfg(test)]
 pub(super) fn offline_note(db:&Store,b:&V,c:&V)->Result<()> {
     offline_note_with(db,b,c,inaccessible_project)
 }
 
+#[cfg(test)]
 pub(super) fn offline_note_with(db:&Store,b:&V,c:&V,status_of:impl Fn(&str)->Option<&'static str>)->Result<()> {
+    let (_,ids)=skill_status(db,&catalog::effective_skill_ids(db,b)?,status_of)?;
+    publish_offline(db,b,c,&ids)
+}
+
+// Only an accepted owner turn with a free notice row consumes the launch note.
+pub(super) fn publish_offline(db:&Store,b:&V,c:&V,ids:&Offline)->Result<()> {
     if b["id"]!=c["bot"] || c["room"].is_string() || !matches!(c.s("kind"),"home"|"chat") {return Ok(())}
-    let preferences:V=serde_json::from_str(b.s("preferences")).unwrap_or_default();
-    let mut ids=BTreeMap::new();
-    let mut collect=|id:&str| {
-        if let Some(status @ ("drive"|"offline"))=status_of(id) {
-            let name=id.trim_end_matches(['/','\\']).rsplit(['/','\\']).next().unwrap_or("");
-            ids.insert(id.to_owned(),(status,context::inline(name,80)));
-        }
-    };
-    for key in preferences["skillProjects"].as_array().into_iter().flatten().filter_map(V::as_str){
-        collect(key);
-        if let Ok(Some(path))=projects::registered_path(db,key) && let Some(id)=path.to_str(){collect(id);}
-    }
-    if !b.s("project").is_empty() {
-        collect(b.s("project"));
-        if let Ok(spec)=projects::get(db,b.s("project")){
-            for row in spec["members"].as_array().into_iter().flatten(){collect(row.s("path"));}
-        }
-    }
     if ids.is_empty(){return Ok(())}
     let signature=hash(&json!(ids.keys().collect::<Vec<_>>()).to_string());
     let card=json!({"offlineSkills":signature}).to_string();

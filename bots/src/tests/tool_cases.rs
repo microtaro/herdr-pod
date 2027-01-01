@@ -534,7 +534,7 @@ fn tools_skill_refresh_and_boundaries() -> Result<()> {
         source.join("SKILL.md"),
         "---\nname: project\ndescription: linked\n---\n",
     )?;
-    let link = home.join("skills/one-2");
+    let link = catalog::linked_folder(db,&b).join("skills/one");
     assert!(get(&b, &c).unwrap().contains("linked"));
     catalog::refresh_links(db, &b, &c)?;
     assert_eq!(platform::link_target(&link)?, source);
@@ -760,7 +760,7 @@ fn tools_skill_keys_at_resume() -> Result<()> {
     let home = PathBuf::from(db.bot(bot)?.s("home"));
     let root = db.root.join("workspace");
     let source = root.join(".agents/skills/item");
-    let link = home.join("skills/item");
+    let link = catalog::linked_folder(db,&db.bot(bot)?).join("skills/item");
     fs::create_dir_all(&source)?;
     fs::write(
         source.join("SKILL.md"),

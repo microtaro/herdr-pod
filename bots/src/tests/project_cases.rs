@@ -141,7 +141,7 @@ fn audit_worker_proposal_destination() -> Result<()> {
     assert_eq!(profile["project"], json!(a));
     assert_eq!(profile["skillProjects"], json!([a, b]));
     assert!(
-        Path::new(profile.s("home"))
+        catalog::linked_folder(db,&profile)
             .join("skills/shared/SKILL.md")
             .is_file()
     );
@@ -156,7 +156,7 @@ fn audit_worker_proposal_destination() -> Result<()> {
         &json!({"bot":bot,"revision":profile["revision"],"updates":{"skillProjects":[a]}}),
     )?;
     assert!(
-        !Path::new(profile.s("home"))
+        !catalog::linked_folder(db,&profile)
             .join("skills/shared/SKILL.md")
             .exists()
     );
@@ -171,7 +171,7 @@ fn audit_worker_proposal_destination() -> Result<()> {
     assert_eq!(moved["project"], json!(b));
     assert_eq!(moved["skillProjects"], json!([a]));
     assert!(
-        Path::new(moved.s("home"))
+        catalog::linked_folder(db,&moved)
             .join("skills/api/SKILL.md")
             .is_file()
     );
@@ -1042,7 +1042,7 @@ fn project_skill_filter_survives_relink() -> Result<()> {
             &json!({"bot":bot,"revision":db.bot(bot)?["revision"],"updates":updates}),
         )
     };
-    let linked = Path::new(db.bot(bot)?.s("home")).join("skills/data/SKILL.md");
+    let linked = catalog::linked_folder(db,&db.bot(bot)?).join("skills/data/SKILL.md");
     update(json!({"skillProjects":[source]}))?;
     assert!(linked.is_file());
     update(json!({"projectId":spec["id"]}))?;
@@ -1101,7 +1101,7 @@ fn project_skill_filter_survives_relink() -> Result<()> {
         assert!(!index(one.s("chat"))?.contains("nested-only"));
         assert!(index(both.s("chat"))?.contains("nested-only"));
         assert!(index(one.s("chat"))?.contains("local-sample"));
-        assert!(home.join("skills/inside/SKILL.md").is_file());
+        assert!(catalog::linked_folder(db,&current).join("skills/inside/SKILL.md").is_file());
         fs::create_dir_all(root.join(".agents/skills"))?;
         std::os::unix::fs::symlink(&skill, root.join(".agents/skills/alias"))?;
         assert!(!index(one.s("chat"))?.contains("nested-only"));

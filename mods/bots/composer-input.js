@@ -6,7 +6,7 @@ import { nonce } from "./model.js";
 import { closeEdit, lease, saveEdit, queueFor, checkSubmission } from "./queue-model.js";
 import { changeGoal, visibleGoal } from "./chat-goal.js";
 import { composing, enterAction, markdownEdit, releaseEdits } from "./compose-edit.js";
-import { primary, references, selection, composeScope, queueAction, readChats, readPurposes, promptChoices, supportsComposer, dispatchInput, submitChord, keyAction, assign, pick, stopRunning } from "./compose-model.js";
+import { primary, references, selection, composeScope, queueAction, readChats, readPurposes, readSkills, promptChoices, supportsComposer, dispatchInput, submitChord, keyAction, assign, pick, stopRunning } from "./compose-model.js";
 import { cancelTransfers } from "./chat-upload.js";
 import { attachmentReason, longInsertion, prepare } from "./compose-files.js";
 
@@ -112,6 +112,7 @@ export function watchComposer(v,cx) {
   for (const path of v.drafts.state.files) if (!s.attach.has(path)) prepare(v,cx,path);
   if (!supportsComposer(v)) return;
   const text=v.inputs.message.value();
+  readSkills(v,cx);
   if (s.drill) readChats(v,cx,s.drill.bot.id);
   for (const link of text.matchAll(/\]\(bot-chat:([^/()\s]+)\//g))
     if (v.data.bots.some((b)=>b.id===link[1])) readChats(v,cx,link[1]);
@@ -187,7 +188,7 @@ export function suggestions(v,box) {
     s.drill=null; s.index=0; v.inputs.message.focus();
   }));
   if (menu.loading) list.child(small("読み込み中…"));
-  else if (menu.error) list.child(button("prompt-retry","取得できませんでした　再試行",(c)=>readChats(v,c,s.drill.bot.id,true),"warn"));
+  else if (menu.error) list.child(button("prompt-retry","取得できませんでした　再試行",(c)=>s.drill?readChats(v,c,s.drill.bot.id,true):readSkills(v,c,true),"warn"));
   else if (!menu.options.length) list.child(small("一致する会話はありません。"));
   for (const [i,item] of menu.options.entries()) {
     const canOpen=item.bot && !item.remote && !item.chat && !item.unavailable;
@@ -195,8 +196,9 @@ export function suggestions(v,box) {
     if (item.bot) name.child(avatar(item.bot,20));
     name.child(clip(item.name+"　"+(item.unavailable || item.detail || "")));
     if (item.host) name.child(small(item.host).max_w(110).truncate());
-    list.child(row(1).child(button("choice-"+i,name,(c)=>pick(v,c,menu,i),i===menu.index?"selected":"quiet")
-      .flex_1().min_w(0).py(4).opacity(item.unavailable || item.dimmed?0.5:1))
+    const choice=button("choice-"+i,name,(c)=>pick(v,c,menu,i),i===menu.index?"selected":"quiet");
+    if (item.skill) choice.tooltip(item.detail);
+    list.child(row(1).child(choice.flex_1().min_w(0).py(4).opacity(item.unavailable || item.dimmed?0.5:1))
       .when(!!canOpen,(el)=>el.child(button("drill-"+i,"›",(c)=>pick(v,c,menu,i,true)).tooltip("会話を選ぶ"))));
   }
   box.child(list);

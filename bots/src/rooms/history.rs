@@ -276,6 +276,9 @@ pub(super) fn branch(db: &Store, p: &V, rewind: bool, fx: &mut Effects) -> Resul
             "chat":id,"botId":c["bot"],"fileCheckpoint":p["fileCheckpoint"],"expectedEpoch":p["expectedEpoch"],
             "filesRestored":result["filesRestored"],"keptFilesOfUnknownAge":kept}).to_string()])?;
     }
+    if returned["draftSkills"].is_array() {
+        result["draftSkills"]=returned["draftSkills"].take();
+    }
     if returned["draftFiles"].as_array().is_some_and(|files|!files.is_empty()) {
         result["draft"]=returned["draft"].take();
         result["draftFiles"]=returned["draftFiles"].take();

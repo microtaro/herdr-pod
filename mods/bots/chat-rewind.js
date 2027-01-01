@@ -1,10 +1,11 @@
+import { retainedSkills } from "./chat-draft.js";
 import { afterComposition } from "./compose-edit.js";
 import { assign, selection } from "./compose-model.js";
 import { splitReply, withReply } from "./reply.js";
 
 // The existing draft keeps its own reply. Only strip a quote when the reply
 // strip can reproduce exactly the same text on resend.
-export function restorePrompt(state, body, files) {
+export function restorePrompt(state, body, files, skills) {
   const parsed=splitReply(body);
   let reply=state.reply;
   if (!reply && parsed.quote) {
@@ -21,7 +22,8 @@ export function restorePrompt(state, body, files) {
     if (!kept || /^\/(?:new|clear|compact)$/i.test(kept.trim())) text=body;
     else if (kept!==returned && !kept.endsWith("\n\n"+returned)) text=kept+"\n\n"+body;
   }
-  return {...state,body:text,files:[...new Set([...state.files,...files])],...(reply?{reply}:{})};
+  const picks=retainedSkills(text,[...(state.skills || []),...(skills || [])]);
+  return {...state,body:text,...(picks.length?{skills:picks}:{}),files:[...new Set([...state.files,...files])],...(reply?{reply}:{})};
 }
 
 export function rewindTarget(v,m) {
@@ -89,6 +91,7 @@ export function requestRewind(v,cx,m) {
             answer=await Promise.race([rpc.call("chat.rewind",request),deadline]);
             if (restore && answer?.filesRestored!==true || answer?.chat!==params.chat || typeof answer.draft!=="string" ||
                 answer.draft!==(result.draft??m.body) ||
+                JSON.stringify(answer.draftSkills??[])!==JSON.stringify(result.draftSkills??[]) ||
                 JSON.stringify(answer.draftFiles??[])!==JSON.stringify(result.draftFiles??[]))
               throw Object.assign(Error("巻き戻し結果を確認できません。"),{code:"invalid_runtime_response"});
           } catch (error) {
@@ -117,7 +120,7 @@ export function requestRewind(v,cx,m) {
               const files=restored.draftFiles || [];
               try {
                 if (here()) v.drafts.edit(v.inputs.message.value());
-                v.drafts.returnMessage(key,restored.draft??m.body,files,restorePrompt);
+                v.drafts.returnMessage(key,restored.draft??m.body,files,(state,body,paths)=>restorePrompt(state,body,paths,restored.draftSkills));
                 if (here()) {
                   assign(v,v.drafts.state.body);
                   if (same()) v.inputs.message.focus();

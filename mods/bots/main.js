@@ -3535,6 +3535,13 @@ class Panel {
     const state = this.drafts.state;
     const goalScope=!room && state.goal;
     const question = !room && !goalScope && ["home", "chat"].includes(this.chat.kind) ? sideQuestion(raw) : null;
+    if (!room && state.skills?.length && (question!==null || goalScope ||
+        /^\s*\/(?:compact|goal)(?=\s|$)/i.test(raw) ||
+        state.skills.some(row=>/^(?:plan|default)$/i.test(row.name) && raw.split(/\s/,1)[0]==="/"+row.name))) {
+      this.error="この操作にはスキルを付けられません。通常の会話で送ってください。";
+      cx.notify();
+      return;
+    }
     if (this.composerSetup?.saving && (question===null || !this.forkChoices?.has(this.composerSetup))) return;
     const switchError=!room && composerSwitchError(this,raw);
     if (switchError) { this.error=switchError; cx.notify(); return; }
@@ -3627,6 +3634,14 @@ class Panel {
       p.botId=this.chat.bot;
       if (goalScope) p.goalScope=goalScope;
       if (refs.length) p.references=refs;
+      if (!command && state.skills?.length) {
+        if (this.data.chatSkills!==1) {
+          this.error="この実行先ではスキルの選択を送れません。";
+          cx.notify();
+          return;
+        }
+        p.skills=state.skills;
+      }
       if (["home","chat"].includes(this.chat.kind)) {
         const here=selection(this);
         if (!here) { this.error="送信先の会話を選び直してください。"; cx.notify(); return; }

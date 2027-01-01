@@ -245,6 +245,8 @@ pub(super) fn present(db: &Store, op: &str, p: &V, out: &mut V) -> Result<()> {
         "orchestration.workerList" => {
             fleet::list(db, out)?;
         }
+        "orchestration.workerStart" if out["state"]=="approval_required"
+            || out.s("dispatchId").starts_with("peer:") => {}
         "orchestration.workerStart" => {
             let d = dispatch(db, &json!({"id":out["dispatchId"]}))?;
             out["keepOpenByDefault"] = json!(out.yes("keepOpen"));

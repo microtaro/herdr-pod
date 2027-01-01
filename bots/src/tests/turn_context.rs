@@ -489,7 +489,10 @@ fn project_skill_index() -> Result<()> {
     let c = db.chat(id)?;
     let mut bot = db.bot(c.s("bot"))?;
     bot["project"] = json!(a);
-    let text = context::skills(db, &bot, &c, Path::new(bot.s("home")), "codex").unwrap();
+    let mut c=c;
+    c["agent"]=json!("codex");
+    let index = || context::linked_skills(db, &bot, &c, &json!({})).unwrap().1;
+    let text = index();
     assert!(text.encode_utf16().count() <= 12_000);
     for key in [
         "first",
@@ -497,7 +500,7 @@ fn project_skill_index() -> Result<()> {
         "manualOnly",
         "beta-description",
         r"\u0024probe",
-        "omitted",
+        "1 件を省略",
     ] {
         assert!(text.contains(key), "{key} {text}");
     }
@@ -518,9 +521,7 @@ fn project_skill_index() -> Result<()> {
     )?;
     assert_eq!(changed["config"]["disabledSkills"]["off"], true);
     assert!(
-        !context::skills(db, &bot, &c, Path::new(bot.s("home")), "codex")
-            .unwrap()
-            .contains("beta-description")
+        !index().contains("beta-description")
     );
     Ok(())
 }
@@ -539,6 +540,13 @@ fn skill_handover() -> Result<()> {
     fs::write(home.join("SKILL.md"), "instruction-body")?;
     assert_eq!(context::skills(db, &b, &c, Path::new(b.s("home")), "codex").as_deref(), Some("[]"));
     fs::write(home.join("SKILL.md"), "---\nname: check\ndescription: Check docs\n---\ninstruction-body")?;
+    assert!(context::linked_skills(db,&b,&c,&V::Null).unwrap().1.is_empty());
+    let root = db.root.join("source");
+    let linked = root.join(".agents/skills/check");
+    fs::create_dir_all(&linked)?;
+    fs::copy(home.join("SKILL.md"), linked.join("SKILL.md"))?;
+    db.call("bot.controls",&json!({"bot":b["id"],"revision":b["revision"],"updates":{"skillProjects":[root]}}))?;
+    let b=db.bot(c.s("bot"))?;
     let mut cache = None;
     let mut message = |how: &str| -> Result<String> {
         let mut p = context::Plan::begin(db, &c, "skills", cache.take())?;
@@ -556,7 +564,8 @@ fn skill_handover() -> Result<()> {
     worker["kind"] = json!("worker");
     let mut p = context::Plan::begin(db, &worker, "child", None)?;
     p.inputs(db, &b, &worker, &m, &mut json!({}))?;
-    assert!(p.text().contains("担当の仕事に当てはまる"));
+    // A synthetic Worker without a local dispatch must not inherit the Bot's subscriptions.
+    assert!(!p.text().contains("担当の仕事に当てはまる"));
     assert!(!p.text().contains("スキル名を Worker"));
     Ok(())
 }
@@ -2984,5 +2993,55 @@ fn tidy_recent_orders_by_turn_and_ignores_tagged_only_chats() -> Result<()> {
     assert_eq!(rows[2]["body"],"20");
     assert_eq!(rows.last().unwrap()["body"],"2");
     assert_eq!(rows.len(),21);
+    Ok(())
+}
+
+#[test]
+fn linked_skill_recovery() -> Result<()> {
+    let lab=Lab::new()?;
+    let db=&lab.db;
+    let cid=lab.a.s("chat");
+    db.exec("UPDATE chats SET session='linked',agent='codex' WHERE id=?",[cid])?;
+    let c=db.chat(cid)?;
+    let m=lab.post(&c,"確認")?;
+    let root=db.root.join("member");
+    let dir=root.join(".agents/skills/sample");
+    fs::create_dir_all(&dir)?;
+    let write=|value:&str| fs::write(dir.join("SKILL.md"),format!("---\nname: sample\ndescription: {value}\n---\nPRIVATE"));
+    write("first-description")?;
+    let edit=|ids:V|db.call("bot.controls",&json!({"bot":c["bot"],"revision":db.bot(c.s("bot"))?["revision"],"updates":{"skillProjects":ids}}));
+    edit(json!([root]))?;
+    let b=db.bot(c.s("bot"))?;
+    let how=json!({"codeWork":"workers"});
+    let mut settings=json!({"permission":"standard"});
+    let launch=context::linked::launch(db,&b,&c,&how,&mut settings)?;
+    assert_eq!(settings["linkedFolder"],json!(catalog::linked_folder(db,&b)));
+    assert!(!launch.text.contains("description"));
+    let mut p=context::Plan::begin(db,&c,"linked",None)?;
+    p.skill_launch(launch,true,true);
+    p.inputs(db,&b,&c,&m,&mut json!({"仕事の設定":how}))?;
+    assert!(p.text().contains("first-description") && !p.text().contains("PRIVATE"));
+    let mut cache=Some(p.finish(db,&c,&m,false,None,&provider::Edits::default(),&b)?);
+    let mut turn=|how:&str,compact:bool,refuse:bool| -> Result<String> {
+        let b=db.bot(c.s("bot"))?;
+        let mut p=context::Plan::begin(db,&c,"linked",cache.take())?;
+        p.inputs(db,&b,&c,&m,&mut json!({"仕事の設定":{"codeWork":how}}))?;
+        let text=p.text();
+        if refuse {p.refused(db,&c,m.n("id"))?;}
+        else {cache=Some(p.finish(db,&c,&m,compact,None,&provider::Edits::default(),&b)?);}
+        Ok(text)
+    };
+    write("edited-description")?;
+    assert!(!turn("workers",true,false)?.contains("description"));
+    assert!(turn("workers",false,false)?.contains("first-description"));
+    let gone=root.with_extension("gone");
+    fs::rename(&root,&gone)?;
+    assert!(!turn("self",false,false)?.contains("すべて解除"));
+    fs::rename(&gone,&root)?;
+    assert!(turn("self",false,false)?.contains("edited-description"));
+    edit(json!([]))?;
+    assert!(turn("self",false,true)?.contains("すべて解除"));
+    assert!(turn("self",false,false)?.contains("すべて解除"));
+    assert!(!turn("self",false,false)?.contains("すべて解除"));
     Ok(())
 }

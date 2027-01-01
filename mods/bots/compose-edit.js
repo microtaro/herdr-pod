@@ -23,8 +23,9 @@ export function recall(rows, position, text, selection, direction) {
         row.purpose || row.manual_stop && row.delivery==="failed" || row.orcaNotice && !row.tookOver?.goal)) continue;
     const body = (row.text ?? row.body ?? "").trim();
     if (!body) continue;
-    if (prompts.at(-1)?.text === body) prompts.pop();
-    prompts.push({ id: row.id, text: body });
+    const last=prompts.at(-1);
+    if (last?.text===body && JSON.stringify(last.skills)===JSON.stringify(row.skills)) prompts.pop();
+    prompts.push({ id: row.id, text: body, ...(row.skills?.length?{skills:row.skills}:{}) });
   }
   if (!text && direction < 0) return prompts.at(-1);
   if (!position || position.text !== text) return;

@@ -1,6 +1,7 @@
 import { composeScope, selection, queueFor, performQueue, pendingHomeSwitch } from "./queue-model.js";
 export { composeScope, selection } from "./queue-model.js";
 import { nonce } from "./model.js";
+import { stagedAgent } from "./launch-options.js";
 import { goalCapability, goalError } from "./chat-goal.js";
 import { composerMode, modeCommand, modeError, changeMode, canChangeMode } from "./chat-mode.js";
 import { confirmChatWorkerStop } from "./work-view.js";
@@ -166,6 +167,39 @@ export function readPurposes(v,cx) {
   }
 }
 
+function skillTarget(v) {
+  return v.compose.nextAgent?.agent || stagedAgent(v.chat,v.bot)?.agent || v.chat.pending_agent || v.chat.agent;
+}
+
+export function readSkills(v,cx,retry=false) {
+  const s=v.compose, origin=selection(v), input=v.inputs.message;
+  if (!s || !origin || v.data.chatSkills!==1) return;
+  const agent=skillTarget(v), prefix=agent==="codex"?"$":"/", scope=composeScope(v);
+  const match=/(?:^|\s)([$/])([^\s@/$]*)$/.exec(input.value().slice(0,input.selected_range().start));
+  if (!s.focus || v.editQueue || s.composing || s.hidden===input.value() ||
+      v.drafts.state.goal || !match || match[1]!=="/" && match[1]!==prefix ||
+      match[1]==="$" && /^(?:[-0-9(?]|_(?:$|[^\w:-])|(?:PATH|HOME|USER|SHELL|PWD|TMPDIR|TEMP|TMP|LANG|TERM|XDG_CONFIG_HOME)(?![\w:-]))/.test(match[2])) {
+    s.skills=null;
+    return;
+  }
+  if (!retry && s.skills?.scope===scope && s.skills.agent===agent) return;
+  const task=s.skills={scope,agent,prefix,loading:true}, rpc=v.rpc;
+  const current=()=>!v.closed && v.compose===s && s.skills===task && v.rpc===rpc &&
+    composeScope(v)===scope && agent===skillTarget(v);
+  cx.spawn(async c=>{
+    await c.sleep(0);
+    if (!current()) return;
+    try {
+      const result=await rpc.call("chat.skills",{...origin,skillsAgent:agent});
+      if (!current()) return;
+      if (result?.chat!==origin.chat || result.bot!==origin.botId || result.agent!==agent ||
+          result.prefix!==prefix || !Array.isArray(result.entries)) throw Error();
+      task.entries=result.entries;
+    } catch { task.error=true; }
+    if (current()) { task.loading=false; c.notify(); }
+  });
+}
+
 export function promptChoices(v) {
   if (!supportsComposer(v) || !v.compose || v.editQueue || !v.compose.focus || v.compose.paste) return;
   const s = v.compose, input = v.inputs.message, text = input.value();
@@ -173,7 +207,7 @@ export function promptChoices(v) {
   const { start, end } = input.selected_range();
   if (start !== end) return;
   const head = text.slice(0, start);
-  const match = /(?:^|\s)([@/])([^\s@/]*)$/.exec(head);
+  const match = /(?:^|\s)([@/$])([^\s@/$]*)$/.exec(head);
   const at = match && start - 1 - match[2].length;
   if (s.drill && (start < s.drill.start || !head.startsWith(s.drill.head) || head.slice(s.drill.start).includes("\n")))
     s.drill = null;
@@ -205,6 +239,8 @@ export function promptChoices(v) {
       .map(([cmd,detail,row]) => ({ cmd, name:"/" + cmd, detail, goal:cmd==="goal"?goal:null,
         ...(["side","btw"].includes(cmd) ? {completeOnly:true, unavailable} : {}),
         ...(row ? {row,composer:s,scope:composeScope(v)} : {}) }));
+  } else if (match[1]==="$") {
+    options=[];
   } else {
     const q = match[2].toLowerCase();
     options = mentionOptions(v,q);
@@ -212,6 +248,19 @@ export function promptChoices(v) {
     for (const name of s.files?.names || []) {
       if (name.toLowerCase().includes(q)) options.push({ file:name, name, detail:s.files.cwd });
     }
+  }
+  const skills=s.skills;
+  if (!s.drill && skills && (skills.prefix===match[1] || match[1]==="/") && skills.scope===composeScope(v) &&
+      skills.agent===skillTarget(v) && v.data.chatSkills===1 && !v.drafts.state.goal) {
+    const q=match[2].toLowerCase();
+    for (const row of skills.entries || []) {
+      if (!row.name.toLowerCase().includes(q)) continue;
+      const token=skills.prefix+row.name;
+      if (!text.slice(0,from).trim() && /^\/(?:plan|default|goal|side|btw|compact)$/i.test(token)) continue;
+      options.push({name:token,token,detail:row.path,skill:row,source:skills});
+    }
+    loading=skills.loading;
+    error=skills.error;
   }
   if (!options.length && !loading && !error && !s.drill) return;
   return { from, at:start, options, index:Math.min(s.index || 0,Math.max(0,options.length - 1)), text, loading, dispatch, error };
@@ -304,6 +353,15 @@ function commandEnd(menu,cmd) {
 export function pick(v,cx,menu,index,drill=false,run=false) {
   const s=v.compose, item=menu.options[index], input=v.inputs.message;
   if (!item || !s || input.value()!==menu.text || s.key!==v.drafts.key || !supportsComposer(v)) return;
+  if (item.skill) {
+    if (s.skills!==item.source || item.source.scope!==composeScope(v) || s.composing ||
+        item.source.agent!==skillTarget(v) || v.editQueue || v.drafts.state.goal) return;
+    const skills=v.drafts.state.skills || [];
+    if (skills.length>=16 && !skills.some(r=>r.path===item.skill.path)) {
+      v.error="スキルは16件までです。";
+      return;
+    }
+  }
   if (item.key) {
     const current=mentionOptions(v,"").find(row=>row.key===item.key);
     if (!current || item.token!==current.token || item.selectionKey!==current.selectionKey || current.unavailable) {
@@ -348,8 +406,12 @@ export function pick(v,cx,menu,index,drill=false,run=false) {
   }
   const token=item.cmd ? item.name : item.file ? "@"+item.file : item.token || botLink(item.bot,item.chat,v.bot.id);
   const value=menu.text.slice(0,menu.from)+token+(run?"":" ");
-  const end=item.completeOnly ? commandEnd(menu,item.cmd) : menu.at;
+  const end=item.skill ? commandEnd(menu,item.skill.name.toLowerCase()) : item.completeOnly ? commandEnd(menu,item.cmd) : menu.at;
   assign(v,value+menu.text.slice(end),value.length);
+  if (item.skill) {
+    v.drafts.update({skills:[...(v.drafts.state.skills || []),item.skill]});
+    s.skills=null;
+  }
   if (item.remote) (s.remoteMentions ||= new Map()).set(token,item.selectionKey);
   s.index=0;
   s.hidden=input.value();
@@ -448,6 +510,7 @@ export function keyAction(v,key,event,cx,mode) {
     const next=recall(prompts,s.recall,text,range,key==="up"?-1:1);
     if (next) {
       assign(v,next.text);
+      if (next.skills || v.drafts.state.skills) v.drafts.update({skills:next.skills || []});
       s.recall=next;
       s.hidden=next.text;
       return true;

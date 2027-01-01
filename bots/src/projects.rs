@@ -115,6 +115,25 @@ pub fn registered_path(db: &Store, id: &str) -> Result<Option<PathBuf>> {
     ensure!(matches.len() <= 1, "プロジェクトを選び直してください");
     Ok(matches.first().map(|row| PathBuf::from(row.s("path"))))
 }
+// Only a member ID issued by this host can identify a source repository.
+// Standalone records, names, filesystem paths and peer IDs are not registrations.
+// Resolve on every read so removing or moving a member also changes the turn key.
+pub(super) fn source_members(db: &Store, spec: &V) -> Result<Vec<V>> {
+    let Some(ids) = spec["sourceRepoIds"].as_array() else { return Ok(vec![]) };
+    if ids.is_empty() {return Ok(vec![]);}
+    let rows = db.rows(
+        "SELECT s.value AS id FROM json_each(?1) s
+         JOIN pod_projects p JOIN json_each(p.data,'$.members') m
+           ON json_extract(m.value,'$.id')=s.value
+         WHERE s.type='text' AND length(s.value)=32 AND s.value NOT GLOB '*[^0-9a-f]*'
+           AND coalesce(json_extract(m.value,'$.sourceHostId'),'local')='local'
+           AND coalesce(json_extract(m.value,'$.hostId'),'local')='local'
+         GROUP BY s.value ORDER BY min(s.key)",
+        params![spec["sourceRepoIds"]],
+    )?;
+    Ok(rows.into_iter().map(|row|row["id"].clone()).collect())
+}
+
 pub fn list(db: &Store) -> Result<V> {
     let mut out = vec![];
     let mut by_root: std::collections::HashMap<String, Vec<V>> = Default::default();
@@ -354,6 +373,16 @@ pub fn change(db: &Store, op: &str, p: &V) -> Result<V> {
     data["id"] = old["id"]
         .as_str()
         .map_or_else(|| json!(Uuid::new_v4().to_string()), |id| json!(id));
+    if let Some(sources) = p.get("sourceRepoIds") {
+        rooms::verify_origin(db,p)?;
+        let ids = sources.as_array().context("参照する登録先の ID 一覧を指定してください")?;
+        ensure!(ids.len() <= discovery::LIMIT + 1, "参照する登録先が多すぎます");
+        let registered = source_members(db,p)?;
+        ensure!(ids.iter().all(|id|registered.contains(id)), "このホストに登録されたメンバー ID を指定してください");
+        data["sourceRepoIds"] = json!(registered);
+    } else if old["sourceRepoIds"].is_array() {
+        data["sourceRepoIds"] = json!(source_members(db,&old)?);
+    }
     if old["config"].is_object() {
         data["config"] = old["config"].clone();
     }

@@ -29,9 +29,31 @@ function strings(value) {
   return Array.isArray(value) && value.every((s) => typeof s === "string" && s.length > 0);
 }
 
+// Keep explicit choices through edits and reloads. A newly typed token
+// alone never creates a path. The receiving host checks all paths again.
+export function retainedSkills(body, rows) {
+  const picks=[], seen=new Set();
+  if (!Array.isArray(rows)) return picks;
+  for (const item of rows) {
+    const {name,path}=item || {};
+    if (typeof name!=="string" || !name || typeof path!=="string" || !path || seen.has(path)) continue;
+    for (const prefix of ["$","/"]) {
+      const token=prefix+name;
+      let at=body.indexOf(token);
+      while (at>=0 && ((prefix==="/" && at && !/\s/.test(body[at-1])) ||
+          /[\w:-]/.test(body[at+token.length] || ""))) at=body.indexOf(token,at+1);
+      if (at<0) continue;
+      seen.add(path);
+      picks.push({name,path});
+      break;
+    }
+  }
+  return picks;
+}
+
 function decode(raw) {
   if (!raw) return empty();
-  const { body, files, members, revision, reply, goal, chips, responding } = JSON.parse(raw);
+  const { body, files, members, revision, reply, goal, chips, responding, skills } = JSON.parse(raw);
   if (
     typeof body !== "string" ||
     (goal !== undefined && (typeof goal !== "string" || !goal || goal.length>128)) ||
@@ -49,7 +71,8 @@ function decode(raw) {
     Number.isSafeInteger(r.start) && r.start>=0 && typeof r.label==="string" &&
     /^\[(?:Image|貼り付けたテキスト) #\d+\]$/.test(r.label) && body.startsWith(r.label,r.start)).slice(0,20):[];
   const target=responding?.hidden===true || Number.isSafeInteger(responding?.event) && Number.isSafeInteger(responding?.line);
-  return { body, files, members, revision, ...(target?{responding}:{}), ...(refs.length?{chips:refs}:{}), ...(reply ? { reply } : {}), ...(goal ? {goal} : {}) };
+  const picks=retainedSkills(body,skills);
+  return { body, files, members, revision, ...(picks.length?{skills:picks}:{}), ...(target?{responding}:{}), ...(refs.length?{chips:refs}:{}), ...(reply ? { reply } : {}), ...(goal ? {goal} : {}) };
 }
 
 // A newly inserted emoji may share its first or last UTF-16 unit with an old one.
@@ -141,6 +164,11 @@ export class ChatDrafts {
     if (sending && change.files) for (const path of sending.kept)
       if (!change.files.includes(path)) sending.kept.delete(path);
     this.state = { ...this.state, ...change };
+    if (this.state.skills) {
+      const picks=retainedSkills(this.state.body,this.state.skills);
+      if (picks.length) this.state.skills=picks;
+      else delete this.state.skills;
+    }
     this.dirty = true;
     if (!cx || !this.publish) return this.flush();
     if (this.pending) return;
@@ -218,8 +246,10 @@ export class ChatDrafts {
       const {start,right}=insertionRange(state.body,current.body);
       if (start+right!==state.body.length) return {reply};
       const kept=sending?.kept || new Set(state.files);
+      const body=current.body.slice(start,current.body.length-right);
       return {
-        body:current.body.slice(start,current.body.length-right),
+        body,
+        ...(current.skills ? {skills:retainedSkills(body,current.skills)} : {}),
         files:current.files.filter((path)=>!kept.has(path)),
         reply,
         ...(current.goal ? {goal:current.goal===state.goal && current.body===state.body ? undefined : current.goal} : {}),

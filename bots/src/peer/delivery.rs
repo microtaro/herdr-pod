@@ -33,7 +33,7 @@ pub(super) fn accept(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
         "相手のホームが変わりました。メンバーを選び直してください"
     );
     db.ready(&c)?;
-    let body = if p["kind"]=="mail" { "" } else { p.field("body", 800_000)? };
+    let body = if matches!(p.s("kind"),"mail"|"placedWorker") { "" } else { p.field("body", 800_000)? };
     let (message, dispatch) = match p.s("kind") {
         "mail" => (Some(messages::receive(db,p,fx)?),None),
         "question" => {
@@ -47,6 +47,7 @@ pub(super) fn accept(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
             fx.wake.push(cid.to_owned());
             (Some(mid), None)
         }
+        "placedWorker" => (None,Some(launch::receive(db,&c,p,fx)?.n("dispatchId"))),
         "worker" => {
             let out = workers::start(
                 db,
@@ -194,14 +195,40 @@ fn contact(db: &Store, q: &V) -> Result<V> {
     if q.s("request").starts_with("msg_") {
         return relay::contact_mail(db,q,rpc::machines::probe_mail);
     }
+    let envelope: V = serde_json::from_str(q.s("envelope"))?;
+    // Only bind_home can install expectedRoot, and it must commit before
+    // peer.accept. A lost lease before that commit proves nothing was sent.
+    if envelope["kind"]=="placedWorker" && q["started"].is_number() && envelope["expectedRoot"].is_null() {
+        return Ok(json!({"rejected":"委任先の確認中に中断しました。依頼は未送信です","notSent":true}));
+    }
     let member: V = serde_json::from_str(q.s("member"))?;
     let host = match servers::lookup(db, member.s("environmentId")) {
         Ok(h) => h,
         Err(e) if q["started"].is_null() => return Ok(json!({"rejected":e.to_string()})),
         Err(e) => return Err(e),
     };
-    let envelope: V = serde_json::from_str(q.s("envelope"))?;
     ensure!(envelope["kind"]!="mail","連絡の送信番号が不正です");
+    let placed=envelope["kind"]=="placedWorker";
+    if placed {
+        if member["binding"]["route"]!=roster::route(&host)
+            || envelope["expectedEnvironment"]!=host["environmentId"]
+            || envelope["botId"]!=member["botId"] || envelope["requestId"]!=q["request"]
+            || envelope["origin"]!=servers::identity(db)? {
+            if q["started"].is_number(){bail!("委任時の登録先が変わりました");}
+            return Ok(json!({"rejected":"送信先が変更されたため委任を中止しました"}));
+        }
+        if q["started"].is_null() {
+            let prepared=servers::send(&host,"peer.roster",json!({"includeWithoutHome":true}))
+                .and_then(|catalog|launch::bind_home(db,q,&host,&catalog));
+            let frame=match prepared {
+                Ok(frame)=>frame,
+                Err(e)=>return Ok(json!({"rejected":e.to_string()})),
+            };
+            return rpc::machines::send_peer_checked(&host,frame,||launch::active(db,q,&member));
+        }
+        ensure!(!envelope.s("expectedRoot").is_empty() && envelope["expectedRoot"]==member["binding"]["root"],
+            "委任先を確認できないため再送しません");
+    }
     if envelope["kind"]=="question" {
         if member["binding"]["route"]!=roster::route(&host)
             || envelope["expectedEnvironment"]!=host["environmentId"]
@@ -230,7 +257,7 @@ fn contact(db: &Store, q: &V) -> Result<V> {
             params![q["request"],q["post"]])
         };
         if !active()?{return Ok(json!({"rejected":"グループの送信先が変更されたか停止しました"}));}
-        return rpc::machines::send_group_question(&host,envelope,active);
+        return rpc::machines::send_peer_checked(&host,envelope,active);
     }
     if q["started"].is_null() {
         if q["post"].is_number() && !db.has("SELECT 1 FROM peer_questions q JOIN messages m ON m.id=q.post
@@ -242,10 +269,19 @@ fn contact(db: &Store, q: &V) -> Result<V> {
         return servers::send(&host, "peer.accept", envelope);
     }
     let mut p = json!({"requestId":q["request"],"origin":envelope["origin"]});
+    if placed {
+        p["expectedRoot"]=envelope["expectedRoot"].clone();
+        p["expectedEnvironment"]=envelope["expectedEnvironment"].clone();
+    }
+    let send=|method:&str,args:V| if placed {
+        rpc::machines::send_checked(&host,method,args)
+    }else{
+        servers::send(&host,method,args)
+    };
     let method = if q.yes("stopped") && q["item"].is_number() {
         // An older peer cannot prove whether a person kept the terminal.
         // Do not turn an unavailable observation into permission to stop.
-        let mut current = servers::send(&host,"peer.status",p.clone())?;
+        let mut current = send("peer.status",p.clone())?;
         if current.yes("finished") { return Ok(current); }
         if current["observation"]["keepOpen"]!=false {
             current["stopRefused"]=json!(if current["observation"]["keepOpen"]==true {
@@ -266,7 +302,7 @@ fn contact(db: &Store, q: &V) -> Result<V> {
     } else {
         "peer.status"
     };
-    servers::send(&host, method, p)
+    send(method,p)
 }
 
 pub(super) fn settle(db: &Store, q: &V, response: Result<V>) -> Result<()> {
@@ -275,7 +311,7 @@ pub(super) fn settle(db: &Store, q: &V, response: Result<V>) -> Result<()> {
 
 pub(super) fn settle_mail(db: &Store, q: &V, response: Result<V>, pulled:Option<i64>) -> Result<()> {
     let through = pulled.unwrap_or(0);
-    let reachable = response.is_ok();
+    let reachable = response.as_ref().is_ok_and(|r|!r.yes("notSent"));
     let reply = response.unwrap_or_else(|_| json!({}));
     let state = if reply["rejected"].is_string() {
         "failed"
@@ -335,6 +371,11 @@ pub(super) fn settle_mail(db: &Store, q: &V, response: Result<V>, pulled:Option<
         // Neither it nor a late transport error may undo a newer admission.
         if (pulled.is_some() || state=="unknown" && q.s("request").starts_with("msg_"))
             && !relay::current(db,q)? {return Ok(false);}
+        // The original lease may have finished binding the home since this
+        // recovery pass read the unbound envelope. Never fail a possible send.
+        if reply.yes("notSent") && q["started"].is_number() && !db.has(
+            "SELECT 1 FROM peer_questions WHERE request=? AND envelope=?",
+            params![q["request"],q["envelope"]])? {return Ok(false);}
         // A late acknowledgment of A must never clear a pending B.
         if ack && q["item"].is_number() && !db.has(
             "SELECT 1 FROM peer_questions WHERE request=? AND response IS ? AND stopped=0",
@@ -741,5 +782,32 @@ C:\Users\Carol Smith\agent-session-attachments\abc\other.png";
     }
     drop(db);
     fs::remove_dir_all(path)?;
+    Ok(())
+}
+
+#[test]
+fn review_interrupted_before_home_binding() -> Result<()> {
+    let root = env::temp_dir().join(format!("pod-unbound-{}", uid()));
+    let db = Store::open(&root)?;
+    let bot = db.call("bot.save", &json!({"name":"調整"}))?;
+    let item = db.call("item.add", &json!({"chat":bot["chat"],"title":"確認","state":"planned"}))?;
+    let member = json!({"environmentId":"west","botId":"other","computer":"西","name":"他"});
+    let envelope = json!({"kind":"placedWorker","requestId":uid(),"origin":servers::identity(&db)?});
+    db.tx(true, || tasks::enqueue(&db,item.n("item"),&member,&envelope,"確認"))?;
+    assert!(claim(&db)?.unwrap()["started"].is_null());
+    drop(db);
+    let db = Store::open(&root)?;
+    db.exec("UPDATE peer_questions SET due=0", [])?;
+    let recovery = claim(&db)?.unwrap();
+    assert!(recovery["started"].is_number());
+    let result = contact(&db,&recovery)?;
+    assert!(result.yes("notSent"));
+    settle(&db,&recovery,Ok(result))?;
+    let saved = db.one("SELECT state,finished,error FROM peer_questions",[])?;
+    assert!(saved["state"]=="failed" && saved["finished"].is_number() && saved.s("error").contains("未送信"));
+    assert_eq!(db.one("SELECT state FROM items WHERE id=?",params![item["item"]])?["state"],"needs_you");
+    assert!(claim(&db)?.is_none());
+    drop(db);
+    fs::remove_dir_all(root)?;
     Ok(())
 }

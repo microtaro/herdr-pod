@@ -121,7 +121,9 @@ pub fn start(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
             .n("run")
         };
         run = Some(rid);
-        let input = json!({"chat":owner["id"],"_creator":caller["id"],"run":rid,"spec":p["spec"],"title":p["title"],"description":p["body"],"parent":args["parent"],"deps":p["deps"],"displayName":p["taskDisplayName"],"workerTask":true});
+        // The display field is bounded separately. Keep the full assignment in spec and the worker input.
+        let description=task_text::utf16_prefix(p.s("body"),20_000);
+        let input = json!({"chat":owner["id"],"_creator":caller["id"],"run":rid,"spec":p["spec"],"title":p["title"],"description":description,"parent":args["parent"],"deps":p["deps"],"displayName":p["taskDisplayName"],"workerTask":true});
         args["item"] = work::change(db, "item.add", &input, None, fx)?["item"].clone();
         ensure!(db.has("SELECT 1 FROM task_list WHERE id=? AND status='ready'", params![args["item"]])?,
             "task_not_startable: 先行タスクの完了を待ってください");
@@ -146,6 +148,9 @@ pub fn start(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
                     params![task["id"]])?,
             "この仕事は開始できません"
         );
+    }
+    if !p["on"].is_null() {
+        return peer::launch::start(db,&caller,&args,created);
     }
     let mut warning = None;
     let mut retry_effort = None;

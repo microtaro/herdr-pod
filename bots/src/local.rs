@@ -23,7 +23,7 @@ pub fn route(db: &Store, op: &str, p: &V) -> Option<Result<V>> {
         // handlers still exist. The desktop has a separate local scheduler.
         "orchestration.run" | "orchestration.runStop" => {
             return Some(Err(anyhow!(
-                "orchestration_migration_required: reason=command_retired effectsApplied=false requiredContractVersion=1. この計画操作は廃止されています。操作は実行されませんでした。Orca の案内は skills get orchestration --full で確認できます"
+                "orchestration_migration_required: reason=command_retired effectsApplied=false requiredContractVersion=1. この計画操作は廃止されています。操作は実行されませんでした。Pod の案内は skills get orchestration --full で確認できます"
             )));
         }
         "bots.templates.suggest" => {
@@ -482,12 +482,16 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
                     "引継ぎ先が変わりました。もう一度確認してください");
             }
             let closed=chats::close_work(db,cid,"owner_reset")?;
+            let peers=db.exec("INSERT OR IGNORE INTO settings(name,value)
+                SELECT 'work.peer.closed/'||q.request, json_object('at',?2)
+                FROM peer_questions q JOIN items i ON i.id=q.item
+                WHERE i.chat=?1 AND i.personal=0",params![cid,now()])?;
             let n = db.exec("DELETE FROM workspaces WHERE chat=?", [cid])?;
             db.exec(
                 "UPDATE chats SET work_since=(SELECT coalesce(max(id),0) FROM messages) WHERE id=?",
                 [cid],
             )?;
-            Ok(json!({"forgotten":closed>0||n>0}))
+            Ok(json!({"forgotten":closed>0||n>0||peers>0}))
         }
         "local.workerStop" | "local.dockStop" => {
             rooms::verify_origin(db,p)?;

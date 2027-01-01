@@ -607,11 +607,17 @@ fn binding(path: &Path) -> Result<V> {
         "target":platform::link_target(path)?}))
 }
 
+#[cfg(windows)]
+pub(super) fn has_ledger(conn:&Connection,bot:&V)->Result<bool>{
+    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM settings WHERE name=?)",
+        [ledger_key(bot)], |row|row.get(0))?)
+}
+
 pub(crate) fn remember_link(conn: &Connection, home: &Path, id: &str) -> Result<()> {
     let path = home.join(".agents/skills");
     let record = binding(&path)?;
     conn.execute(
-        "INSERT INTO settings VALUES(?,?)",
+        "INSERT OR REPLACE INTO settings VALUES(?,?)",
         params![format!("skills/entry/{id}"), record],
     )?;
     Ok(())

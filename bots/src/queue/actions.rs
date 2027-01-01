@@ -131,10 +131,15 @@ fn edit(db: &Store, c: &V, p: &V, card: &V) -> Result<V> {
             text.trim_start().starts_with('/'),
         )?;
     }
-    capacity(db, chat, true, id, text, &card["attachments"])?;
+    let mut skills = V::Null;
+    if card["skills"].is_array() {
+        skills=chat_skills::retained(text,&card["skills"],&["$","/"])?;
+        context::input::save(db,chat,id,&json!({"skills":skills}))?;
+    }
+    capacity(db, chat, true, id, text, &card["attachments"], &skills)?;
     verify_images(db, files)?;
     db.exec("UPDATE messages SET body=? WHERE id=?", params![text, id])?;
-    Ok(json!({"status":"updated","fingerprint":fingerprint(chat,text,&card["attachments"])}))
+    Ok(json!({"status":"updated","fingerprint":fingerprint_with_skills(chat,text,&card["attachments"],&skills)}))
 }
 
 fn withdraw(db: &Store, card: &V, combined: Option<i64>) -> Result<()> {
@@ -266,13 +271,15 @@ fn combine(db: &Store, c: &V, cards: &[V], nonce: &str, steer: bool) -> Result<i
     }
     verify_images(db, &files)?;
     let text = parts.join("\n\n---\n\n");
+    let picks=cards.iter().flat_map(|m|m["skills"].as_array().into_iter().flatten().cloned()).collect();
+    let skills=chat_skills::retained(&text,&V::Array(picks),&["$","/"])?;
     ensure!(
-        json!([text, files]).to_string().len() <= 256 * 1024,
+        json!([text, files, skills]).to_string().len() <= 256 * 1024,
         "一括送信の本文が大きすぎます"
     );
     let chat = c.s("id");
     let mut params =
-        json!({"batch":true,"body":text,"attachments":files,"steer":steer,"nonce":nonce});
+        json!({"batch":true,"body":text,"attachments":files,"skills":skills,"steer":steer,"nonce":nonce});
     if cards.iter().any(|m| m["agent"].is_string()) {
         params["targetAgent"] = first["groupAgent"].clone();
     }
@@ -281,6 +288,7 @@ fn combine(db: &Store, c: &V, cards: &[V], nonce: &str, steer: bool) -> Result<i
         withdraw(db, row, None)?
     }
     let id = db.add(chat, "owner", &text, true, &params)?;
+    chat_skills::save(db,chat,id,&skills)?;
     db.exec("UPDATE queue_withdrawals SET combined=? WHERE chat=? AND message IN (SELECT value FROM json_each(?))",
         params![id,chat,ids])?;
     record(db, c, &params, id)?;
@@ -359,15 +367,15 @@ fn change_one(db: &Store, c: &V, p: &V, s: &V, fx: &mut Effects) -> Result<V> {
         )?;
         if p["action"] == "send" && delivered {
             let orig = db.one(
-                "SELECT body,attachments FROM messages WHERE chat=? AND id=?",
+                "SELECT body,attachments,card FROM messages WHERE chat=? AND id=?",
                 params![chat, id],
             )?;
             ensure!(
                 p["fingerprint"]
-                    == fingerprint(
+                    == fingerprint_with_skills(
                         chat,
                         orig.s("body"),
-                        &serde_json::from_str(orig.s("attachments"))?
+                        &serde_json::from_str(orig.s("attachments"))?,&chat_skills::saved(&orig)
                     ),
                 "本文が変更されました"
             );

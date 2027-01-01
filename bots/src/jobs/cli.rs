@@ -8,6 +8,10 @@ fn parse(args: &[String], verb: &str) -> Result<(Flags, Vec<String>)> {
     let mut flags = Flags::new();
     let mut on = vec![];
     while let Some(token) = args.next() {
+        if verb=="watch-pr" && !token.starts_with('-') {
+            ensure!(flags.insert("pr".into(),token.into()).is_none(), "PR は1件だけ指定してください");
+            continue;
+        }
         let raw = token
             .strip_prefix("--")
             .context("--オプション名 を指定してください")?;

@@ -2,6 +2,7 @@
 use super::*;
 use regex::Regex;
 use std::{io::Read, sync::LazyLock};
+mod work;
 
 const MAX: u64 = 512 * 1024;
 const LEFT_OUT: &str = "[line left out: it looked like it held a secret]";
@@ -260,6 +261,7 @@ pub fn run(db: &Store, args: &[String], claim: Option<&str>) -> Result<V> {
         .as_str();
     let sub = args.get(1).map(String::as_str);
     match (command, sub) {
+        ("work" | "asks", _) => work::run(db, args, claim),
         ("look-around", Some("set"))=>look::cli::run(db,&args[2..],claim,false),
         ("suggest",_)=>look::cli::run(db,&args[1..],claim,true),
         ("create", _) => {
@@ -526,8 +528,9 @@ fn chat_command(db: &Store, args: &[String], claim: Option<&str>) -> Result<V> {
                 ensure!(p["botId"].is_null() || p["botId"] == bot, "別の担当は指定できません");
                 p["botId"] = bot;
             }
-            "--chat" if matches!(method, "bots.chats.open" | "bots.chats.close") => {
-                let id = iter.next().context("--chat に会話 ID が必要です")?;
+            flag if (flag=="--chat" || !flag.starts_with('-')) && matches!(method, "bots.chats.open" | "bots.chats.close") => {
+                let id = if flag=="--chat" {iter.next().context("--chat に会話 ID が必要です")?}else{key};
+                ensure!(!id.starts_with('-')&&!id.trim().is_empty(), "会話 ID を指定してください");
                 ids.push(if method == "bots.chats.close" { json!(id) } else { arguments::chat(db,id)? });
             }
             _ => bail!("オプションを確認してください　{key}"),

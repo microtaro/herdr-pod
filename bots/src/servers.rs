@@ -1,6 +1,8 @@
 //! The desktop chooses trusted hc aliases. A remote call cannot configure a third computer.
 use super::*;
 mod admission;
+#[cfg(windows)]
+pub(crate) use admission::list_wsl;
 mod install;
 pub(crate) mod roster;
 
@@ -452,7 +454,7 @@ pub fn call(db: &Store, op: &str, p: &V) -> Result<V> {
         }
         "peer.roster" => {
             if p["publicRoster"] == true { return roster::public(db); }
-            let mut roster = json!({"questionProtocol":1,"botsEnabled":db.features()?.bots,"bots":db.rows("SELECT b.id AS botId,b.name,c.id AS chatSessionId,b.face AS avatar,b.agent,b.color AS avatarColor,b.outfit AS avatarOutfit FROM bots b LEFT JOIN chats c ON b.id=c.bot AND c.kind='home' AND c.closed=0 WHERE b.archived=0 AND b.id NOT LIKE 'project:%' AND (c.id IS NOT NULL OR ?1)",[p.yes("includeWithoutHome")])?});
+            let mut roster = json!({"workerPlacement":1,"questionProtocol":1,"botsEnabled":db.features()?.bots,"bots":db.rows("SELECT b.id AS botId,b.name,c.id AS chatSessionId,b.face AS avatar,b.agent,b.color AS avatarColor,b.outfit AS avatarOutfit FROM bots b LEFT JOIN chats c ON b.id=c.bot AND c.kind='home' AND c.closed=0 WHERE b.archived=0 AND b.id NOT LIKE 'project:%' AND (c.id IS NOT NULL OR ?1)",[p.yes("includeWithoutHome")])?});
             if p.yes("includeWithoutHome") {
                 roster["root"] = json!(db.root);
                 roster["environmentId"] = json!(identity(db)?);

@@ -206,7 +206,7 @@ fn distributions(bytes: &[u8]) -> Result<Vec<V>> {
     Ok(rows)
 }
 
-pub(super) fn list_wsl() -> Result<Vec<V>> {
+pub(crate) fn list_wsl() -> Result<Vec<V>> {
     ensure!(cfg!(windows), "Windows の hc から操作してください");
     let out = Command::new("wsl.exe")
         .args(["--list", "--verbose"])

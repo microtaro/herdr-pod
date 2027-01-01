@@ -751,3 +751,106 @@ fn long_paste_is_bound_to_desktop_draft() -> Result<()> {
     assert_eq!(fs::read_to_string(body.split('"').nth(1).unwrap())?,"最初最後");
     Ok(())
 }
+
+#[test]
+fn compose_skill_selection() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let chat = lab.a.s("chat");
+    db.exec("UPDATE chats SET agent='codex',model='known' WHERE id=?", [chat])?;
+    let home = PathBuf::from(db.bot(lab.a.s("bot"))?.s("home"));
+    let dir = home.join("skills/check");
+    fs::create_dir(&dir)?;
+    let path = dir.join("SKILL.md");
+    fs::write(&path,"---\nname: check\ndescription: check\n---\nPrivate body")?;
+    let mut input = super::queue::mode_request(db, chat, 0,
+        json!({"body":"$check, please","nonce":"chosen"}))?;
+    let options = db.call("chat.skills", &input)?;
+    let row = json!({"name":"check","path":path});
+    assert!(options["entries"].as_array().unwrap().contains(&row));
+    assert!(!options.to_string().contains("Private body"));
+    let pi = chat_skills::choices(db,&db.chat(chat)?,"pi")?;
+    assert_eq!(pi["prefix"],"/");
+    assert!(pi["entries"].as_array().unwrap().contains(&json!({"name":"skill:check","path":path})));
+    let send = |p: &V| db.tx(true, || rooms::change(db, "chat.sendChecked", p, &mut Effects::default()));
+    input["skills"] = json!([{"name":"check","path":home.join("other/SKILL.md")}]);
+    assert!(send(&input).is_err());
+    input["skills"] = json!([row,row]);
+    let post = send(&input)?;
+    let m = db.one("SELECT * FROM messages WHERE id=?", [post.n("message")])?;
+    assert_eq!(chat_skills::saved(&m), json!([row]));
+    assert_eq!(db.call("chat.index",&input)?["entries"][0]["skills"],json!([row]));
+    assert_eq!(db.call("snapshot",&json!({"chat":chat}))?["queue"]["cards"][0]["skills"],json!([row]));
+    let hidden=db.call("snapshot",&json!({"chat":chat,"agent":true}))?;
+    assert!(hidden["queue"]["cards"][0]["skills"].is_null());
+    fs::write(home.join("bot.json"),r#"{"id":"foreign"}"#)?;
+    assert!(db.call("chat.skills",&input).is_err());
+    fs::remove_file(home.join("bot.json"))?;
+    fs::remove_file(&path)?;
+    assert!(send(&input)?.yes("replayed"));
+    input["nonce"]=json!("again");
+    assert!(send(&input).is_err());
+    input["body"]=json!("$check-other");
+    let plain=send(&input)?;
+    assert!(chat_skills::saved(&db.one("SELECT * FROM messages WHERE id=?",[plain.n("message")])?).is_null());
+    Ok(())
+}
+
+#[test]
+fn visuals_saved_reply_and_reused_launch() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let chat = lab.a.s("chat");
+    let c = db.chat(chat)?;
+    let body = r#"::orca-visual{file="表.html" title="今月の結果"}"#;
+    let own = db.add(chat, "owner", body, false, &V::Null)?;
+    let mid = db.add(chat, "agent", body, false, &V::Null)?;
+    let other = db.add(lab.b.s("chat"), "agent", body, false, &V::Null)?;
+    let launch = |c: &V| -> Result<V> {
+        let mut settings = json!({"permission":"ask"});
+        let section = visuals::configure(&db.root, c, &mut settings).context("表示用スキル")?;
+        assert!(section.contains("SKILL.md") && section.contains("chat-scratch"));
+        Ok(settings)
+    };
+    let settings = launch(&c)?;
+    let path = Path::new(settings["chatVisuals"].s("folder")).join("表.html");
+    fs::write(&path, "<p>青</p>")?;
+    // Reusable children compare all stable settings, including the scratch directory.
+    let mut resumed = c.clone();
+    resumed["session"] = json!("resumed");
+    assert_eq!(settings, launch(&resumed)?);
+    let other_settings = launch(&db.chat(lab.b.s("chat"))?)?;
+    assert_ne!(settings, other_settings);
+    fs::write(Path::new(other_settings["chatVisuals"].s("folder")).join("表.html"), "別会話")?;
+    for mut blocked in [json!({"permission":"read"}), json!({"quiet":true})] {
+        assert!(visuals::configure(&db.root, &c, &mut blocked).is_none());
+        assert!(blocked["chatVisuals"].is_null());
+    }
+    let p = json!({"expectedEnvironment":servers::identity(db)?,"expectedRoot":db.root,
+        "chat":chat,"botId":lab.a["bot"],"id":mid,"file":"表.html","index":0,
+        "expectedChat":{"agent":c["agent"],"session":c["session"],"launch":c["launch"],"cwd":c["cwd"]}});
+    let snapshot = db.call("snapshot", &lab.a)?;
+    let messages = snapshot["messages"].as_array().context("返答")?;
+    assert!(messages.iter().find(|m|m["id"]==own).unwrap()["visuals"].is_null());
+    let reply = messages.iter().find(|m|m["id"]==mid).unwrap();
+    assert_eq!(reply["body"],body);
+    assert_eq!(reply["visuals"][0],json!({"file":"表.html","title":"今月の結果","line":0}));
+    let read = |p| call_owner(db, "chat.visual", p);
+    let output = read(p.clone())?;
+    assert_eq!(output["html"], "<p>青</p>");
+    assert_eq!(output["chat"],chat);
+    assert_eq!(output["id"],mid);
+    for (key,value) in [
+        ("id",json!(own)), ("id",json!(other)), ("file",json!("other.html")), ("index",json!(1)),
+        ("chat",lab.b["chat"].clone()), ("botId",lab.b["bot"].clone()), ("expectedRoot",json!("/")),
+        ("expectedEnvironment",json!("wrong")), ("expectedChat",V::Null), ("body",json!(body)),
+        ("path",json!(path)), ("shareViewer",json!(true)), ("callerSessionId",json!(chat)),
+    ] {
+        let mut wrong = p.clone();
+        wrong[key] = value;
+        assert!(read(wrong).is_err(),"{key}");
+    }
+    db.exec("DELETE FROM messages WHERE id=?", [mid])?;
+    assert!(read(p).is_err());
+    Ok(())
+}

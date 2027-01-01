@@ -2929,7 +2929,8 @@ fn profile_versions_and_template_selection(t: &Lab) {
     .unwrap();
     t.call("bots.update",json!({"botId":bot,"updates":{"setupEdit":{"agent":"claude","model":"local-b","effort":"medium"},"skillProjects":[t.root.join("project")],"notifications":{"taskComplete":true,"needsPermission":true,"couldNotFinish":true},"itemsStale":"never","sidebarOrder":1,"lookAround":{"on":true,"every":"mornings"},"tidyUp":{"at":"02:30","on":true,"every":"week"}}}));
     let profile = t.profile(bot);
-    assert_eq!(profile["skills"], json!(["review"]));
+    assert_eq!(profile["skills"], json!([]));
+    assert_eq!(profile["skillProjects"], json!([t.root.join("project")]));
     assert_eq!(profile["agent"], "claude");
     assert_eq!(profile["model"], "local-b");
     assert_eq!(picture()["avatarRevision"], before["avatarRevision"]);

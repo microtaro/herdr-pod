@@ -1145,8 +1145,8 @@ fn post(db: &Store, row: &V, p: &V, owner: bool, by: &str, fx: &mut Effects) -> 
                 quote(data.s("text"))
             );
         }
-        if let Some(skills) = p["skills"].as_array() {
-            body.push_str(&format!("\n指定スキル {}", json!(skills)));
+        if owner {
+            body.push_str(&skills::note(&p["skills"]));
         }
         let send = db.ready(&db.chat(cid)?).is_ok();
         let change = if answer {

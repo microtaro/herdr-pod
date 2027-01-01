@@ -1,7 +1,7 @@
 //! Public bot lifecycle and owner preferences. Session credentials stay in the provider.
 use super::*;
-use platform::symlink;
-use std::collections::BTreeMap;
+mod skill_links;
+pub(super) use skill_links::{linked_folder,linked_roots,effective_skill_ids};
 
 fn preferences(row: &V) -> V {
     serde_json::from_str(row.s("preferences")).unwrap_or_else(|_| json!({}))
@@ -1188,124 +1188,53 @@ pub(super) fn skill_path(db:&Store,key:&str,registrations:&V)->Result<Option<Pat
     projects::registered_path(db,key)
 }
 
-// Resolve the stored IDs each time. A deleted registration must never fall
-// through to another registration which happens to reuse its directory.
-pub(super) fn linked_roots(db:&Store,b:&V)->Result<Option<Vec<V>>> {
-    let prefs:V=serde_json::from_str(b.s("preferences"))?;
-    let Some(keys)=prefs["skillProjects"].as_array() else {return Ok(None)};
-    let mut dirs=vec![];
-    for id in keys{
-        let key=id.as_str().context("登録先を確認してください")?;
-        let path=if files::inaccessible_project(key).is_some(){
-            PathBuf::from(key)
-        }else if let Some(path)=skill_path(db,key,&prefs["skillRegistrations"])? {path}
-        else{continue};
-        let raw=path.to_str().context("プロジェクトの場所を確認してください")?;
-        if let Some(state)=files::inaccessible_project(raw){
-            ensure!(state!="wsl","WSL の状態を確認できません");
-            continue;
-        }
-        ensure!(path.is_dir() && path.resolved()?.as_os_str()==path.as_os_str(),"スキルの読み込みを保留しました");
-        let dir=json!(path);
-        if !dirs.contains(&dir){dirs.push(dir);}
+// A peer request also starts a Worker in the receiving Bot's home. Only
+// a local dispatch in this home can inherit this Bot's skill subscriptions.
+pub(super) fn home_worker(db: &Store, b: &V, c: &V, project: Option<&str>) -> Result<bool> {
+    if c["kind"] != "worker" || c["bot"] != b["id"] || c["cwd"] != b["home"]
+        || project.unwrap_or_default() != b.s("project")
+    {
+        return Ok(false);
     }
-    Ok(Some(dirs))
+    db.has(
+        "SELECT 1 FROM dispatches d JOIN chats c ON c.id=d.worker
+         WHERE d.id=(SELECT max(id) FROM dispatches WHERE worker=?1)
+         AND c.kind='worker' AND c.bot=?2 AND c.cwd=?3 AND d.worktree=c.cwd
+         AND c.item=?4 AND d.item=c.item AND d.parent=c.parent
+         AND NOT EXISTS(SELECT 1 FROM peer_receipts WHERE dispatch=d.id)
+         AND NOT EXISTS(SELECT 1 FROM task_folders WHERE path=c.cwd)",
+        params![c["id"], b["id"], b["home"], c["item"]],
+    )
 }
 
+#[cfg(test)]
 pub(super) fn refresh_links(db:&Store,b:&V,c:&V)->Result<()> {
-    if c["kind"]=="worker" || !matches!(c.s("kind"),"home"|"chat") ||
-        c["bot"]!=b["id"] || c["cwd"]!=b["home"] && c["cwd"]!=b["project"] {return Ok(())}
-    if !b.s("preferences").contains("skillProjects"){return Ok(())}
-    db.tx(true,||{
+    refresh_links_with_skills(db,b,c).map(|_|())
+}
+pub(super) fn refresh_links_with_skills(db:&Store,b:&V,c:&V)->Result<Option<skill_links::Rows>> {
+    if !matches!(c.s("kind"),"home"|"chat"|"worker") || c["bot"]!=b["id"] ||
+        c["cwd"]!=b["home"] && (c["kind"]=="worker" || c["cwd"]!=b["project"]) {return Ok(None)}
+    let result=db.tx(true,||{
         let current=db.bot(b.s("id"))?;
         let chat=db.chat(c.s("id"))?;
         ensure!(current["revision"]==b["revision"] && current["home"]==b["home"] && current["preferences"]==b["preferences"] &&
             current["permission"]!="read" && !current.yes("archived") && !current.yes("paused") &&
-            chat["bot"]==b["id"] && !chat.yes("closed") && chat["token"]==c["token"] && chat["cwd"]==c["cwd"] &&
+            chat["bot"]==b["id"] && chat["kind"]==c["kind"] && !chat.yes("closed") && chat["token"]==c["token"] && chat["cwd"]==c["cwd"] &&
             db.features()?.bots,"スキルの反映先が変わりました");
-        if let Some(dirs)=linked_roots(db,&current)? {relink(db,&current,&dirs)?;}
-        Ok(())
-    })
-}
-
-fn relink(db: &Store, b: &V, dirs: &[V]) -> Result<()> {
-    homes::check(b)?;
-    let folder = Path::new(b.s("home")).join("skills");
-    ensure!(
-        folder.is_dir() && !folder.is_symlink(),
-        "スキルの保存先が違います"
-    );
-    let mut wanted = BTreeMap::new();
-    let project = projects::get(db, b.s("project"))?;
-    let disabled = &project["config"]["disabledSkills"];
-    // Use the same declared files as the preview. Keep case collisions
-    // distinct even on a case-insensitive destination.
-    let mut taken = std::collections::BTreeSet::new();
-    let old_rows=db.rows("SELECT name,path FROM bot_skill_links WHERE bot=?",[b.s("id")])?;
-    for entry in fs::read_dir(&folder)? {
-        let file=entry?;
-        let name=file.file_name().to_string_lossy().into_owned();
-        if !old_rows.iter().any(|row|row["name"]==name && platform::link_target(&file.path()).is_ok_and(|target|target==Path::new(row.s("path")))){
-            taken.insert(name.to_lowercase());
+        if chat["kind"] == "worker" {
+            let project = projects::worker_project(db, &current, &chat)?;
+            if !home_worker(db, &current, &chat, project.as_deref())? {
+                return Ok(None);
+            }
         }
-    }
-    let mut visited = std::collections::BTreeSet::new();
-    for d in dirs {
-        for skill in files::project_skills(Path::new(
-            d.as_str().context("プロジェクトを確認してください")?,
-        ))?
-        .1
-        {
-            if disabled[skill.s("name")] == true {
-                continue;
-            }
-            let path = PathBuf::from(skill.s("folder"));
-            if !visited.insert(path.clone()) {
-                continue;
-            }
-            let base = path
-                .file_name()
-                .context("スキル名を確認してください")?
-                .to_string_lossy();
-            let mut name = base.to_string();
-            let mut n = 2;
-            while !taken.insert(name.to_lowercase()) {
-                name = format!("{base}-{n}");
-                n += 1;
-            }
-            wanted.insert(name, path);
+        if let Err(e)=files::repair_own_links(db,&current,&chat) {
+            eprintln!("固有スキルのリンクを整備できませんでした。{e}");
         }
-    }
-    for old in old_rows {
-        let name = old.s("name");
-        let dst = folder.join(name);
-        if platform::link_target(&dst).is_ok_and(|v| v == Path::new(old.s("path"))) {
-            if wanted
-                .get(name)
-                .is_some_and(|v| v == Path::new(old.s("path")))
-            {
-                wanted.remove(name);
-                continue;
-            }
-            platform::unlink_dir(&dst)?;
-            db.skill_edits.borrow_mut().push((dst, PathBuf::from(old.s("path")), false));
-        }
-        db.exec(
-            "DELETE FROM bot_skill_links WHERE bot=? AND name=?",
-            params![b["id"], name],
-        )?;
-    }
-    for (name, source) in wanted {
-        let path = folder.join(&name);
-        ensure!(path.symlink_metadata().is_err(),"スキルの保存先が変わりました");
-        symlink(&source, &path)?;
-        db.skill_edits.borrow_mut().push((path, source.clone(), true));
-        db.exec(
-            "INSERT INTO bot_skill_links VALUES(?,?,?)",
-            params![b["id"], name, source],
-        )?;
-    }
-    Ok(())
+        skill_links::relink(db,&current).map(Some)
+    })?;
+    let Some((failures,rows))=result else{return Ok(None)};
+    ensure!(failures.is_empty(),"一部のスキルをリンクできませんでした。{}",failures.join("、"));
+    Ok(Some(rows))
 }
 pub fn apply(db: &Store, p: &V, info: &V, fx: &mut Effects) -> Result<()> {
     let id = info.s("bot");
@@ -1352,8 +1281,14 @@ pub fn apply(db: &Store, p: &V, info: &V, fx: &mut Effects) -> Result<()> {
             db.exec("UPDATE bots SET paused=? WHERE id=?", params![paused, id])?;
             mail::requests::pause_changed(db,id,paused,fx)?;
         }
-        if let Some(dirs) = p["manageSkills"].as_array() {
-            relink(db, &b, dirs)?;
+        if p["manageSkills"].is_array() || change.get("projectId").is_some() || change.get("project").is_some() {
+            let current=db.bot(id)?;
+            match skill_links::relink(db, &current) {
+                Ok((failures,_)) if failures.is_empty()=>{},
+                Ok((failures,_))=>eprintln!("一部のスキルをリンクできませんでした。{}",failures.join("、")),
+                Err(error) if error.is::<rusqlite::Error>()=>return Err(error),
+                Err(error)=>eprintln!("連携スキルの同期を保留しました。{error}"),
+            }
         }
         if change["lookAround"].is_object() {
             let mut settings = change["lookAround"].clone();
@@ -1555,6 +1490,11 @@ pub(super) fn turn_choices(db: &Store, c: &V, m: &V, opener: i64, p: &V) -> Resu
     work_choices(db, &db.bot(c.s("bot"))?)
 }
 pub fn guidance(choices: &V) -> String {
+    let (code, questions) = guidance_parts(choices);
+    format!("{code}{questions}")
+}
+
+pub(super) fn guidance_parts(choices: &V) -> (&'static str, &'static str) {
     let code = if choices["codeWork"] == "self" {
         "SOUL.md に別の指定がなければ、調査・読み取り・編集・試験を自分で行う。対象プロジェクトを特定し、その作業先の指示と git status、ほかの担当の稼働を先に確認する。本人が委任を明示した場合と別のマシンのプロジェクトでは Worker を使う。稼働中の Worker が担う仕事の続きはその担当に送り、同じ場所を編集しない。本人の指示なくコミットや push をしない。"
     } else {
@@ -1565,5 +1505,5 @@ pub fn guidance(choices: &V) -> String {
     } else {
         "仕事を引き受けたら成果ごとに登録し状態を更新する。会話・試験だけなら不要。判断が必要なら仕事の needs_you に質問と選択肢を残す。回答済みの質問は繰り返さず、残るものだけ尋ねる。進捗は仕事に残す。"
     };
-    format!("{code}{questions}")
+    (code, questions)
 }

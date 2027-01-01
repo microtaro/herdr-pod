@@ -22,7 +22,7 @@ export function displayIndex(rows, query) {
   const q=query.trim() ? fold(query) : "";
   if (!q) return rows.filter((r)=>r.role==="owner" && !r.source && !r.item && !r.purpose &&
     !r.asker && !r.automationRun && !r.orcaNotice && !(r.manual_stop && r.delivery==="failed") && r.body?.trim())
-    .map((r)=>({id:r.id,text:r.body}));
+    .map((r)=>({id:r.id,text:r.body,...(r.skills?.length?{skills:r.skills}:{})}));
   return firstMessage(rows.filter((m)=>m.purpose!=="offer-answer" && m.role!=="copy")).messages.flatMap((row)=>{
     const count=fold(row.body || "").split(q).length-1;
     return count ? [{id:row.id,count}] : [];

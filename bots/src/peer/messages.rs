@@ -113,7 +113,7 @@ fn destination(p: &V) -> Result<()> {
     Ok(())
 }
 
-fn select(db: &Store, p: &V) -> Result<V> {
+pub(crate) fn select(db: &Store, p: &V) -> Result<V> {
     let client = !p["onClient"].is_null();
     let selector = p.field(if client { "onClient" } else { "on" }, 200)?;
     let rows = servers::listed(db)?;
@@ -132,7 +132,7 @@ fn select(db: &Store, p: &V) -> Result<V> {
     Ok(target)
 }
 
-fn direct(db: &Store, cid: &str) -> Result<V> {
+pub(super) fn direct(db: &Store, cid: &str) -> Result<V> {
     let c = db.chat(cid)?;
     db.ready(&c)?;
     ensure!(

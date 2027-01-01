@@ -100,11 +100,8 @@ pub(crate) fn record(db: &Store, mid: i64, event_ids: &[i64]) -> Result<()> {
                         ));
                     }
                 }
-                if let Some(skills) = data["skills"].as_array().filter(|a| !a.is_empty()) {
-                    comment.push_str(&format!(
-                        "\n指定スキル\n{}",
-                        context::fence(&json!(skills).to_string())
-                    ));
+                if event["actor"] == "owner" {
+                    comment.push_str(&skills::note(&data["skills"]));
                 }
                 ("commented", change)
             }

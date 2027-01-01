@@ -1,8 +1,8 @@
-# Herdr Pod 0.1.12
+# Herdr Pod 0.1.13
 
 [English](README.md) ・ **日本語**
 
-**0.1.12 の変更** · Worker が許可された別のリポジトリに作業を委任できます。応答中でも入力欄から権限を変更できます。 [更新方法](#0112-への更新)
+**0.1.13 の変更** · 個別チャットでスキルを選び、Bot が作成した表や報告書を返答から開けます。別ホストの Worker にも長い依頼文を渡せます。 [更新方法](#0113-への更新)
 
 **Windows版 [Herdr Desktop](https://github.com/herdrdev/herdr-app) で、役割の違うAIボットを同じ会話に招き、仕事を分担できる非公式modです。**
 
@@ -30,6 +30,7 @@ Windows版Herdrで Herdr Pod 0.1.0 を撮影しました。会話と仕事は架
 
 | Herdr Pod | 参照した Orca と公開日（日本時間） | 取り込んだところ |
 | --- | --- | --- |
+| [0.1.13](https://github.com/microtaro/herdr-pod/compare/v0.1.12...v0.1.13) · 2027-01-01 | [1.4.329](https://github.com/stablyai/orca/tree/v1.4.329) · 2026-12-31 | スキルの選択と再検出、Bot と Worker の操作ガイド、個別会話の成果物、別ホストへの委任と状況確認、作業場所と計画の CLI。成果物は静的な HTML の一部を表示します。 |
 | [0.1.12](https://github.com/microtaro/herdr-pod/compare/v0.1.11...v0.1.12) · 2027-01-01 | [1.4.329](https://github.com/stablyai/orca/tree/v1.4.329) · 2026-12-31 | 画像とファイルの貼り付け、別ホストの個別会話への転送、@ 指名、応答の中断、Git 作業ファイルの復元、Windows のフォルダー複数選択、グループの追加回答、Worker の作業先指定と追答、応答中の権限変更。 |
 | [0.1.11](https://github.com/microtaro/herdr-pod/compare/v0.1.10...v0.1.11) · 2027-01-01 | [1.4.329](https://github.com/stablyai/orca/tree/v1.4.329) · 2026-12-31 | [分岐時のAgent確認](https://github.com/stablyai/orca/blob/v1.4.329/src/renderer/src/components/native-chat/composer/pickers/use-native-chat-side-chat-command.ts)を反映。別のAgentへ切り替える途中では質問付きの分岐を保留します。Bot作成時は、提案された設定、手動で選んだ設定、接続先の既定を区別します。 ホームのモデルと推論量をグループにも反映。ボットの一時停止で実行中の応答を停止。記憶整理の文字数を会話間で再配分し、折りたたみ時は要確認の次に固定順を優先。 コードや URL 内の記述をグループの宛先から除外し、Worker の報告を元の依頼に紐づけます。 |
 | [0.1.11](https://github.com/microtaro/herdr-pod/compare/v0.1.10...v0.1.11) · 2027-01-01 | [1.4.326](https://github.com/stablyai/orca/tree/v1.4.326) · 2026-12-29 | 登録済みホスト間で、[個別の依頼と返信](https://github.com/stablyai/orca/blob/v1.4.326/src/main/runtime/rpc/methods/orchestration/federation/peer-mail-methods.ts)を受領記録で照合します。[プロジェクトの共有](https://github.com/stablyai/orca/blob/v1.4.326/src/main/runtime/repositories/runtime-project-host-setup-controller.ts)は環境変数の宣言に限ります。値と権限は各ホストで設定します。 |
@@ -94,6 +95,10 @@ bash scripts/bots-mod.sh --install
 ```
 
 どちらも既定の配置先は `%USERPROFILE%\.config\herdr-app\mods\bots` です。既に同名のmodがある場合は上書きせずに止まります。
+
+### 0.1.13 への更新
+
+各ホストの[データ](#記録と権限)、実行ファイル、mod をバックアップしてください。仕事を終えてから画面の mod と各実行先の Pod を一緒に更新し、既存の config.js と hosts.js を引き継ぎます。0.1.12 からの更新ではデータベースは v78 のままです。会話内の操作ガイドを使うためにスキルを別途導入する必要はありません。
 
 ### 0.1.12 への更新
 
@@ -176,6 +181,41 @@ Codex はモデルを指定してください。読み取り専用の会話や�
 本人の個別チャットで「今後はコードを自分で変更して」「質問はこのチャットで聞いて」と頼めます。ボットが設定を保存すると、次の発言から反映します。既存の仕事や稼働中の Worker はそのままです。担当と質問方法はそれぞれ既定に戻せます。実行権限は変わりません。
 
 ボットは、同じ会話で回答待ちの仕事に変更があったとき、仕事の番号と質問の要点を受け取ります。本人が会話で回答したときは、最新の版を読み直して回答を記録するよう案内します。記録されたかは仕事の履歴で確認できます。
+
+## スキルを選ぶ・仕事を任せる
+
+Bot との個別チャットで `/` を入力し、候補からスキルを選びます。Codex では `$` も使えます。選ぶと下書きにファイルの参照が付き、本文から名前を消すと選択が外れます。Codex には利用できるスキルの参照を構造化して渡します。ほかの担当には本文のコマンドで渡します。Bot のホームで働くローカル Worker にも、明示的に連携したプロジェクトのスキルを案内します。
+
+操作ガイドは Bot を動かしている `herdr-bots` 本体に入っています。Herdr の端末操作は `hc --skill` で確認できます。
+
+```sh
+herdr-bots skills list
+herdr-bots skills get pod-cli --reference bots
+herdr-bots skills get orchestration --reference placement-and-remote
+herdr-bots bot work list --bot "受付" --json
+```
+
+登録した別ホストに委任するときは `herdr-bots bot list --json` の同じ行で `server.on` と Bot ID を確認します。Bot からの委任には、委任設定の有効化と送信前の所有者の承認が必要です。再送前に委任番号で状態を確認してください。別ホストでの `new-child` は独立した作業場所になります。
+
+### スキルを調べる・更新する
+
+`herdr-bots skills installed --json` で現在のディレクトリとユーザーのホームから検出したスキルを確認できます。Bot 固有のスキルは連携先のスキルと分けて管理します。起動時に管理対象のリンクを修復し、停止中の WSL にあるプロジェクトは後続のターンで再確認します。
+
+Pod の会話の外でも担当が同梱ガイドを見つけられるようにするには、所有者の端末で変更内容を確認し、`--dry-run` を外して適用します。現在のディレクトリだけが対象なら `--local` を付けます。更新時は未導入のものと編集済みのものを残します。明示的に `--force` で置き換える場合はフォルダーを退避します。ホームへ導入した後は、ローカルでの起動時に配布済みの旧版と確認できたものを自動更新できます。
+
+```sh
+herdr-bots skills install --skill pod-cli --agent codex,claude --dry-run
+herdr-bots skills update --all --dry-run
+herdr-bots repo list --json
+herdr-bots worktree ps --since 7d --limit 20 --json
+herdr-bots orchestration worker-list --include-remote --json
+```
+
+作業場所の選択は `skills get pod-cli --reference worktrees`、計画、仕事、判断待ちの操作は `skills get orchestration --reference coordinator-loop` を参照してください。所有者は `worker-list --on ホスト名` で登録先自身の Worker 一覧を開けます。`--include-remote` は現在のページにある委任先へ状況を問い合わせ、接続に失敗したときも保存済みの行とエラーを返します。
+
+### 個別チャットで報告書を開く
+
+Bot に表や報告書をチャットに表示するよう依頼します。返答の下にある表題を選ぶと開閉できます。実行ホストの会話別フォルダーにある 512 KiB までの HTML から、本文や表を静的に表示します。スクリプト、スタイル、画像、外部参照は表示対象外です。
 
 ## Worker の報告
 

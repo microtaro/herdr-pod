@@ -1,8 +1,8 @@
-# Herdr Pod 0.1.12
+# Herdr Pod 0.1.13
 
 **English** · [日本語](README.ja.md)
 
-**New in 0.1.12** · Workers can delegate to another repository within their assigned scope. You can change permissions from the composer while a reply is in progress. [Upgrade instructions](#upgrade-to-0112)
+**New in 0.1.13** · Choose a skill in a private chat, open tables and reports from a bot’s reply, and send long assignments to Workers on other hosts. [Upgrade instructions](#upgrade-to-0113)
 
 **Give each AI bot a role, bring the team into a group chat and share work in [Herdr Desktop](https://github.com/herdrdev/herdr-app) for Windows.**
 
@@ -31,6 +31,7 @@ The interface runs in Herdr on Windows. Rust and [herdr-core (hc)](https://githu
 
 | Herdr Pod | Orca reference and release date (JST) | What we adopted |
 | --- | --- | --- |
+| [0.1.13](https://github.com/microtaro/herdr-pod/compare/v0.1.12...v0.1.13) · Jan 1, 2027 | [1.4.329](https://github.com/stablyai/orca/tree/v1.4.329) · Dec 31, 2026 | Skill selection and rediscovery, bot and Worker guides, private chat reports, remote delegation and status checks, plus workspace and plan commands. Reports display a static subset of HTML. |
 | [0.1.12](https://github.com/microtaro/herdr-pod/compare/v0.1.11...v0.1.12) · Jan 1, 2027 | [1.4.329](https://github.com/stablyai/orca/tree/v1.4.329) · Dec 31, 2026 | Image and file paste, cross-host attachments for direct chats, @ mentions, reply interruption, Git file restoration, multi-folder selection on Windows, additional group answers, Worker placement and follow-ups, and permission changes during a reply. |
 | [0.1.11](https://github.com/microtaro/herdr-pod/compare/v0.1.10...v0.1.11) · Jan 1, 2027 | [1.4.329](https://github.com/stablyai/orca/tree/v1.4.329) · Dec 31, 2026 | [Side chats](https://github.com/stablyai/orca/blob/v1.4.329/src/renderer/src/components/native-chat/composer/pickers/use-native-chat-side-chat-command.ts) keep the question in the composer while a different agent is selected for the next turn. Bot creation distinguishes a proposed setup, a manual choice and the host default. Group seats follow Home model and effort changes. Pausing stops active bot turns. Memory cleanup redistributes the shared text budget, and the folded list respects pinned order after alerts. Group mentions ignore code and URLs. Worker reports link back to the original request. |
 | [0.1.11](https://github.com/microtaro/herdr-pod/compare/v0.1.10...v0.1.11) · Jan 1, 2027 | [1.4.326](https://github.com/stablyai/orca/tree/v1.4.326) · Dec 29, 2026 | Registered hosts exchange receipts for [direct questions and replies](https://github.com/stablyai/orca/blob/v1.4.326/src/main/runtime/rpc/methods/orchestration/federation/peer-mail-methods.ts). [Project sharing](https://github.com/stablyai/orca/blob/v1.4.326/src/main/runtime/repositories/runtime-project-host-setup-controller.ts) covers environment variable declarations only. Configure values and permissions on each host. |
@@ -95,6 +96,10 @@ bash scripts/bots-mod.sh --install
 ```
 
 Both installers default to `%USERPROFILE%\.config\herdr-app\mods\bots`. They stop if that folder already exists.
+
+### Upgrade to 0.1.13
+
+Back up the [data directory](#data-and-permissions), executable and mod on each host. Finish active work, then update the desktop mod and Pod on each execution host together. Keep your existing config.js and hosts.js. The database stays at v78 when upgrading from 0.1.12. The in-chat guides work without a separate skill installation.
 
 ### Upgrade to 0.1.12
 
@@ -177,6 +182,41 @@ If an automation failed before it started, **Send again** sends its original req
 In a private chat, ask your bot to do its own coding from now on or to ask questions in chat. When the bot saves the preference, it takes effect on the next message. You can reset either choice to its default. Open tasks, running Workers and permissions stay as they are.
 
 When a task awaiting your answer changes, the bot receives its number and a short question in the originating chat. If you answer there, Pod prompts the bot to check the latest version and record the answer. Check the task history to see what it saved.
+
+## Choose a skill or delegate work
+
+In a private bot chat, type `/` and choose a skill. Codex also accepts `$`. Picking an entry associates its file with the draft. Removing the name clears that selection. Codex receives a structured reference when available. Other agents receive the command in the message. A local Worker running in the bot's home can also see skills from explicitly linked projects.
+
+Run these commands with the same `herdr-bots` executable the bot uses. The guides are bundled with it. For native terminal operations, use `hc --skill`.
+
+```sh
+herdr-bots skills list
+herdr-bots skills get pod-cli --reference bots
+herdr-bots skills get orchestration --reference placement-and-remote
+herdr-bots bot work list --bot "My bot" --json
+```
+
+For a Worker on another registered host, look up `server.on` and the bot ID in the same row of `herdr-bots bot list --json`. A bot must have delegation enabled and obtain your approval before dispatch. Check the dispatch ID before retrying. A remote `new-child` creates an independent workspace.
+
+### Find and update guides
+
+`herdr-bots skills installed --json` lists the skills discovered in your current directory and user profile. A bot's own skills stay separate from linked project skills. Pod repairs managed links on startup and checks unavailable WSL projects again on later turns.
+
+To let agents discover the bundled guides outside a Pod chat, preview the changes from your own terminal. Remove `--dry-run` to apply. Add `--local` to target the current directory. Updates skip missing guides and preserve edits. An explicit `--force` backs up a replaced folder. A local runtime can refresh recognized older copies in your user profile after you have installed the guides there.
+
+```sh
+herdr-bots skills install --skill pod-cli --agent codex,claude --dry-run
+herdr-bots skills update --all --dry-run
+herdr-bots repo list --json
+herdr-bots worktree ps --since 7d --limit 20 --json
+herdr-bots orchestration worker-list --include-remote --json
+```
+
+Use `skills get pod-cli --reference worktrees` for workspace selection and `skills get orchestration --reference coordinator-loop` for plans, tasks and decisions. The owner can use `worker-list --on HOST` to list a registered host's own workers. `--include-remote` checks the remote assignments on the current page and reports connection errors alongside the saved entries.
+
+### Open a report in a private chat
+
+Ask the bot for a table or report in the chat. Select the title under its reply to expand or collapse the preview. Pod can display static HTML text and tables up to 512 KiB from that conversation's folder on the execution host. Scripts, styles, images and external resources are excluded.
 
 ## Worker reports
 

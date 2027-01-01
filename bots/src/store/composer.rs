@@ -93,7 +93,7 @@ pub(crate) fn references(db: &Store, c: &V, p: &V) -> Result<Vec<V>> {
 fn index(db: &Store, c: &V, p: &V) -> Result<V> {
     let id = c.s("id");
     let before = p["before"].as_i64().filter(|v| *v > 0).unwrap_or(i64::MAX);
-    let mut rows=db.rows("SELECT id,role,body,source,purpose,item,manual_stop,delivery FROM messages
+    let mut rows=db.rows("SELECT id,role,body,source,purpose,item,manual_stop,delivery,card FROM messages
         WHERE chat=? AND id<? AND role!='copy' AND purpose!='offer-answer'
         AND NOT (role='setup' AND purpose IN ('greeting','greeting-retry'))
         AND NOT (role='tool' AND EXISTS(SELECT 1 FROM messages r WHERE r.id=messages.reply_to
@@ -115,7 +115,10 @@ fn index(db: &Store, c: &V, p: &V) -> Result<V> {
         let body = row.s("body");
         if q.trim().is_empty() {
             if own && !body.trim().is_empty() {
-                entries.push(json!({"id":row["id"],"text":cut(body,32000)}));
+                let mut entry = json!({"id":row["id"],"text":cut(body,32000)});
+                let skills = chat_skills::saved(&row);
+                if skills.is_array() && offers::owner(p).is_ok() { entry["skills"]=skills; }
+                entries.push(entry);
             }
         } else {
             let count = mentions::fold(body).matches(q.as_str()).count();
@@ -201,7 +204,7 @@ pub(crate) fn rewind_check(db: &Store, p: &V) -> Result<V> {
         "作業または確認が終わってから操作してください"
     );
     let row = db.one(
-        "SELECT id,body,attachments FROM messages WHERE id=? AND chat=? AND role='owner'
+        "SELECT id,body,attachments,card FROM messages WHERE id=? AND chat=? AND role='owner'
         AND delivery IN ('sent','saved') AND reply_to IS NULL
         AND NOT EXISTS(SELECT 1 FROM turn_inputs WHERE message=messages.id AND opener!=message)",
         params![mid, chat],
@@ -245,6 +248,7 @@ pub(crate) fn rewind_check(db: &Store, p: &V) -> Result<V> {
             mid,
             row["body"],
             row["attachments"],
+            chat_skills::saved(&row),
             paths,
             c["cwd"],
             c["permission_choice"],
@@ -257,7 +261,7 @@ pub(crate) fn rewind_check(db: &Store, p: &V) -> Result<V> {
         "確認中に会話が変わりました"
     );
     let files=checkpoint::available(db,&c,mid);
-    Ok(json!({"epoch":epoch,"restoreFiles":files.is_some(),"fileCheckpoint":files,"draft":draft,"draftFiles":paths}))
+    Ok(json!({"epoch":epoch,"restoreFiles":files.is_some(),"fileCheckpoint":files,"draft":draft,"draftFiles":paths,"draftSkills":chat_skills::saved(&row)}))
 }
 
 // A paste can exceed the transport's single-frame ceiling. Keep incomplete
@@ -420,6 +424,7 @@ pub(super) fn read(db: &Store, op: &str, p: &V) -> Result<V> {
     let c = selected(db, p)?;
     match op {
         "chat.index" => index(db, &c, p),
+        "chat.visual" => visuals::open(db, &c, p),
         "chat.earlier" => {
             ensure!(p.n("before") > 0, "読込位置を確認してください");
             let mut out = json!({});
@@ -427,6 +432,13 @@ pub(super) fn read(db: &Store, op: &str, p: &V) -> Result<V> {
             Ok(out)
         }
         "chat.rewindCheck" => rewind_check(db, p),
+        "chat.skills" => {
+            offers::owner(p)?;
+            db.ready(&c)?;
+            ensure!(p["expectedChat"].is_object() && !context::github_chat(db, c.s("id"))?,
+                "個別の会話を選び直してください");
+            chat_skills::choices(db, &c, p["skillsAgent"].as_str().unwrap_or(c.s("agent")))
+        }
         "chat.completions" => {
             db.ready(&c)?;
             let cwd = Path::new(c.s("cwd"));

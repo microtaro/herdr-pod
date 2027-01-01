@@ -33,6 +33,8 @@ tests/desktop/pod-example/jsconfig.json
 !/README.md
 !/README.ja.md
 !/bots/templates/*.md
+!/bots/skills/*/SKILL.md
+!/bots/skills/*/references/*.md
 *.tsv
 *.jsonl
 *.zip

@@ -185,6 +185,8 @@ fn listener(db: &Store, allow_start: bool) -> Result<Option<V>> {
         || OFFER_RUNTIME.get().is_some_and(|runtime| runtime["kind"] == "direct");
     if hc_exec {
         cmd.arg("--hc-exec");
+    } else if env::args_os().nth(1).is_some_and(|op| op=="runtime") {
+        cmd.arg("--local-owner");
     }
     #[cfg(windows)]
     {
@@ -647,6 +649,7 @@ impl Server {
 }
 
 pub fn listen(db: Store, hc_exec: bool) -> Result<()> {
+    let refresh=(!hc_exec && env::args_os().nth(2).is_some_and(|a|a=="--local-owner")).then(||db.root.clone());
     let listener = TcpListener::bind((LOOPBACK, 0))?;
     let port = listener.local_addr()?.port();
     let dir = db.root.join("updates");
@@ -679,6 +682,9 @@ pub fn listen(db: Store, hc_exec: bool) -> Result<()> {
         json!({"pid":std::process::id(),"port":port,"identity":server.identity,"token":server.token,"offerRuntime":offer_runtime()})
     );
     io::stdout().flush()?;
+    if let Some(root)=refresh {
+        let _=thread::Builder::new().name("pod-skills".into()).spawn(move||guides::refresh_global(&root));
+    }
     let mut last = Instant::now();
     let mut ping = last;
     loop {

@@ -129,6 +129,8 @@ pub(crate) fn receipt(c: &V, p: &V, op: &str) -> Result<Option<String>> {
         "optionsAgent","goalScope"] {
         data[key]=p[key].clone();
     }
+    // Keep pre-skill receipts readable after an upgrade.
+    if p["skills"].is_array() { data["skills"]=p["skills"].clone(); }
     Ok(Some(hash(&data.to_string())))
 }
 

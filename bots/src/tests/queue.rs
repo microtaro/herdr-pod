@@ -705,9 +705,9 @@ fn queue_limits_and_stale_images() -> Result<()> {
         "immediate"
     );
     let big = "あ".repeat(270000);
-    assert!(crate::queue::capacity(db, chat, false, 0, &big, &V::Null).is_err());
-    crate::queue::capacity(db, chat, true, 0, &big, &V::Null)?;
-    assert!(crate::queue::capacity(db, chat, true, 0, &"\n".repeat(530000), &V::Null).is_err());
+    assert!(crate::queue::capacity(db, chat, false, 0, &big, &V::Null, &V::Null).is_err());
+    crate::queue::capacity(db, chat, true, 0, &big, &V::Null, &V::Null)?;
+    assert!(crate::queue::capacity(db, chat, true, 0, &"\n".repeat(530000), &V::Null, &V::Null).is_err());
     let image = db.root.join("x.png");
     fs::write(&image, b"\x89PNG\r\n\x1a\noriginal")?;
     let a = request(

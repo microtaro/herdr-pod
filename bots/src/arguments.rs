@@ -450,7 +450,7 @@ pub(super) fn local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Resu
     }
     if op.starts_with("orchestration.worker") {
         rooms::verify_origin(db, &p)?;
-        ensure!(p["on"].is_null() && p["onClient"].is_null(),
+        ensure!((op=="orchestration.workerStart" || p["on"].is_null()) && p["onClient"].is_null(),
             "remote_owner_actions_unsupported: 実行中のホストで操作してください");
         if op.starts_with("orchestration.workerDock") {
             session(db, &mut p, "party")?;
@@ -880,7 +880,7 @@ pub(super) fn local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Resu
             }
             copy(&mut p, "id", "item")?;
             if p["note"].is_string() && p["item"].is_null() {
-                p["item"]=db.one("SELECT item FROM dispatches WHERE (worker=?1 OR recipient=?1) AND state='running' ORDER BY id DESC LIMIT 1",params![p["chat"]])?["item"].clone();
+                p["item"]=db.one("SELECT item FROM dispatches WHERE (worker=?1 OR recipient=?1) AND parent IS NOT ?1 AND state='running' ORDER BY id DESC LIMIT 1",params![p["chat"]])?["item"].clone();
             }
             if p["run"].is_number() {
                 ensure!(
@@ -909,7 +909,7 @@ pub(super) fn local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Resu
             }
             if let Some(spec) = p["spec"].as_str() {
                 // Reserve four 16 KiB preamble chunks inside the slowest transport budget.
-                ensure!(!spec.trim().is_empty() && spec.len() <= 20_000 * 64 - 4 * 16_384,
+                ensure!(!spec.trim().is_empty() && spec.len() <= worker_cli::SPEC_LIMIT,
                     "依頼文が空か、起動時の入力上限を超えています");
             }
             for key in ["model", "effort"] {
@@ -929,9 +929,15 @@ pub(super) fn local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Resu
                     || p["item"].is_null() && p["task"].is_null() && p["retryOf"].is_null(),
                 "spec と既存の仕事・再試行は併用できません"
             );
+            ensure!(p["onClient"].is_null() && p["specFile"].is_null()
+                && (p["environment"].is_null() || p["environment"]=="local"),
+                "別ホストの指定は on、ファイルの読み込みは CLI で行ってください");
+            if !p["on"].is_null() {
+                p.field("from",300)?;
+                peer::launch::validate(&p)?;
+            }
             ensure!(
                 [
-                    "on",
                     "crossStoreParent",
                     "adoptTaskId",
                     "botOwner",
@@ -950,7 +956,7 @@ pub(super) fn local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Resu
             }
             if p["item"].is_number() {
                 let row = db.one(
-                    "SELECT chat,title,description FROM items WHERE id=?",
+                    "SELECT chat,title,description,spec FROM items WHERE id=?",
                     params![p["item"]],
                 )?;
                 if p["from"].is_string() {
@@ -962,7 +968,10 @@ pub(super) fn local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Resu
                     p["title"] = row["title"].clone();
                 }
                 if p["body"].is_null() {
-                    p["body"] = if row.s("description").trim().is_empty() {
+                    // description is only a display prefix for a long worker spec.
+                    p["body"] = if !row.s("spec").trim().is_empty() {
+                        row["spec"].clone()
+                    } else if row.s("description").trim().is_empty() {
                         row["title"].clone()
                     } else {
                         row["description"].clone()

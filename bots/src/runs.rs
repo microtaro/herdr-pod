@@ -465,7 +465,7 @@ pub(super) fn progress(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
     let mut current = r["dispatchId"].clone();
     if let Some(c) = p["callerTerminalHandle"].as_str() {
         let who = arguments::chat(db, c)?;
-        let own=db.rows("SELECT id FROM dispatches WHERE item=?1 AND (worker=?2 OR recipient=?2) AND state='running' ORDER BY id DESC LIMIT 1",params![id,who])?.pop();
+        let own=db.rows("SELECT id FROM dispatches WHERE item=?1 AND (worker=?2 OR recipient=?2) AND parent IS NOT ?2 AND state='running' ORDER BY id DESC LIMIT 1",params![id,who])?.pop();
         if p["note"].is_string() {
             let d=own.context("この仕事の進行中の担当ではありません")?;
             ensure!(p["dispatch"].is_null() || p["dispatch"] == d["id"], "委任番号が違います");

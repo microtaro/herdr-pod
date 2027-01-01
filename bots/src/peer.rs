@@ -2,8 +2,11 @@
 //! The origin only polls receipts after an ambiguous delivery. No automatic resend.
 use super::*;
 mod delivery;
+pub(crate) mod launch;
 pub(crate) mod messages;
 mod records;
+mod observations;
+pub(crate) use observations::{observe_workers, worker_observations};
 pub(crate) mod room_mail;
 pub(crate) mod relay;
 pub mod roster;

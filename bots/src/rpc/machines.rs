@@ -81,7 +81,7 @@ fn check_relay(frame: &V) -> Result<()> {
         p.field("expectedRoot",LIMIT)?;
         ensure!(frame["destination"]==p.field("expectedEnvironment",128)?,"操作する実行先を確認してください");
     }
-    if matches!(method,"chat.sendAttachment"|"chat.uploadAttachment"|"chat.cancelAttachment") {
+    if matches!(method,"chat.visual"|"chat.sendAttachment"|"chat.uploadAttachment"|"chat.cancelAttachment") {
         offers::owner(frame)?;
         offers::owner(&frame["params"])?;
         ensure!(frame["destination"]==frame["params"].field("expectedEnvironment",128)?,
@@ -129,7 +129,7 @@ fn check_relay(frame: &V) -> Result<()> {
     }
     ensure!(!matches!(method,"local.tools"|"tools.check"|"tools.cancel"),"接続先のツール設定から操作してください");
     ensure!(!(method=="bots.roster" && frame["params"].yes("allComputers")) &&
-        !(matches!(method,"orchestration.send"|"local.mail"|"orchestration.ask") &&
+        !(matches!(method,"orchestration.send"|"local.mail"|"orchestration.ask"|"orchestration.workerStart"|"local.worker") &&
           (!frame["params"]["on"].is_null() || !frame["params"]["onClient"].is_null())),
         "別のホストへの再転送はできません");
     if matches!(method,"orchestration.send"|"local.mail"|"orchestration.ask") {
@@ -152,7 +152,7 @@ fn check_relay(frame: &V) -> Result<()> {
     let params=&frame["params"];
     let ordinary = method.starts_with("peer.") && (params["kind"]=="mail" || params["mailRecipient"].is_object()
         || params.s("requestId").starts_with("msg_") || params.yes("publicRoster"));
-    if ordinary || matches!(method,"peer.mailPull"|"peer.mailAck") {
+    if ordinary || params["kind"]=="placedWorker" || matches!(method,"peer.mailPull"|"peer.mailAck") {
         offers::owner(frame)?;
         offers::owner(params)?;
         frame.field("destination",128)?;
@@ -647,13 +647,13 @@ pub(crate) fn probe_mail(target:&V,method:&str,route:&V)->Result<impl FnOnce(V)-
 
 // A rejected probe or a withdrawn reservation has sent no question body.
 // Once exec_request starts, transport errors may instead mean an unknown result.
-pub(crate) fn send_group_question(target:&V,params:V,active:impl FnOnce()->Result<bool>)->Result<V>{
+pub(crate) fn send_peer_checked(target:&V,params:V,active:impl FnOnce()->Result<bool>)->Result<V>{
     let mut p=json!({"machine":target["machine"],"core":target["core"],"cli":target["cli"],
         "request":{"method":"peer.accept","params":params,"destination":target["environmentId"]}});
     if let Err(error)=check_request_target(&mut p) {
-        return Ok(json!({"rejected":format!("グループの接続先を確認できません。{error}")}));
+        return Ok(json!({"rejected":format!("接続先を確認できません。{error}")}));
     }
-    if !active()? {return Ok(json!({"rejected":"グループの送信先が変更されたか停止しました"}));}
+    if !active()? {return Ok(json!({"rejected":"送信先が変更されたか停止しました"}));}
     exec_request(&p)
 }
 
@@ -688,6 +688,7 @@ fn exec_request(p: &V) -> Result<V> {
                 "peer.mailPull" => "35",
                 "peer.mailAck" => "15",
                 "peer.roster" if p["request"]["params"].yes("publicRoster") => "4",
+                "peer.workerObservations" => "8",
                 _ => "120",
             },
             exe,
@@ -701,8 +702,8 @@ fn exec_request(p: &V) -> Result<V> {
     // writing the request or reading its response subsequently fails.
     let mut child = match child {
         Ok(child) => child,
-        Err(e) if p["request"]["method"]=="peer.accept" && p["request"]["params"]["kind"]=="mail" =>
-            return Ok(json!({"rejected":format!("連絡を送信していません。hc exec を開始できません。{e}")})),
+        Err(e) if p["request"]["method"]=="peer.accept" && matches!(p["request"]["params"].s("kind"),"mail"|"placedWorker") =>
+            return Ok(json!({"rejected":format!("連絡を送信していません。hc exec を開始できません。{e}"),"notSent":true})),
         Err(e) => return Err(e).context("hc exec を開始できません"),
     };
     let write = serde_json::to_writer(child.stdin.take().unwrap(), &p["request"]);
@@ -879,6 +880,7 @@ fn receive_frame(db: &Store, mut frame: V) -> Result<V> {
                     | "peer.mailPull"
                     | "peer.mailAck"
                     | "peer.status"
+                    | "peer.workerObservations"
                     | "peer.cancel"
                     | "peer.answer"
             ),
@@ -891,6 +893,9 @@ fn receive_frame(db: &Store, mut frame: V) -> Result<V> {
             );
         }
         let p = &frame["params"];
+        if method=="peer.workerObservations" {
+            return Ok(json!({"result":peer::worker_observations(db,p)?}));
+        }
         if matches!(method,"peer.mailPull"|"peer.mailAck") {
             return Ok(json!({"result":peer::relay::receive(db,method,p)?}));
         }

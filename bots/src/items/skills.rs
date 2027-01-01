@@ -12,62 +12,38 @@ pub(crate) fn choices(db: &Store, id: i64) -> Result<V> {
     else {
         return Ok(V::Null);
     };
-    let dir = Path::new(bot.s("home")).join("skills");
-    let mut entries = vec![];
-    if !dir.is_symlink() {
-        for file in fs::read_dir(dir).into_iter().flatten().flatten() {
-            let Some(name) = file.file_name().to_str().map(String::from) else {
-                continue;
-            };
-            let path = file.path().join("SKILL.md");
-            if name.starts_with('.')
-                || name.chars().any(char::is_control)
-                || path.is_symlink()
-                || !path.is_file()
-            {
-                continue;
-            }
-            entries.push(json!({"name":name,"path":path}));
-        }
+    let chat = db.one(
+        "SELECT id FROM chats WHERE bot=? AND kind='home'",
+        [bot.s("id")],
+    )?;
+    let mut result = chat_skills::choices(db, &db.chat(chat.s("id"))?, bot.s("agent"))?;
+    // Comments are scoped to the assigned Bot folder, even when its Home
+    // chat also has access to unlinked project skills.
+    let files: HashSet<_> = fs::read_dir(Path::new(bot.s("home")).join("skills"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .filter_map(|e| e.path().resolved().ok())
+        .map(|dir| dir.join("SKILL.md"))
+        .collect();
+    if let Some(rows) = result["entries"].as_array_mut() {
+        rows.retain(|r| files.contains(Path::new(r.s("path"))));
     }
-    entries.sort_by(|a, b| a.s("name").cmp(b.s("name")));
-    Ok(
-        json!({"item":id,"bot":bot["id"],"prefix":if bot["agent"]=="codex"{"$"}else{"/"},"entries":entries}),
+    result["item"] = json!(id);
+    Ok(result)
+}
+
+pub(super) use chat_skills::picked;
+
+pub(super) fn note(rows: &V) -> String {
+    if !rows.as_array().is_some_and(|a| !a.is_empty()) {
+        return String::new();
+    }
+    format!(
+        "\n本人が指定したスキルを各ファイルから読み込み、その指示に従ってください。\n{}",
+        context::fence(&rows.to_string())
     )
-}
-
-fn names(text: &str, prefix: &str, name: &str) -> bool {
-    let token = format!("{prefix}{name}");
-    text.match_indices(&token).any(|(i, _)| {
-        (prefix != "/"
-            || text[..i]
-                .chars()
-                .next_back()
-                .is_none_or(|c|c=='\u{feff}' || c!='\u{85}' && c.is_whitespace()))
-            && text[i + token.len()..]
-                .chars()
-                .next()
-                .is_none_or(|c| !c.is_ascii_alphanumeric() && !matches!(c, '_' | ':' | '-'))
-    })
-}
-
-pub(super) fn picked(options: &V, text: &str, rows: &V) -> Result<V> {
-    let mut seen = HashSet::new();
-    let mut out = vec![];
-    for skill in rows.as_array().context("スキルを選び直してください")? {
-        let name = skill.field("name", 256)?;
-        let path = skill.field("path", 4096)?;
-        if !names(text, options.s("prefix"), name) || !seen.insert(path) {
-            continue;
-        }
-        let found = options["entries"]
-            .as_array()
-            .and_then(|a| a.iter().find(|r| r["name"] == name && r["path"] == path))
-            .context("スキルを確認できません。選び直してください")?;
-        out.push(found.clone());
-        ensure!(out.len() <= 16, "スキルは16件までです");
-    }
-    Ok(json!(out))
 }
 
 #[test]

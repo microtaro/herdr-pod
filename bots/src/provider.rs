@@ -7,6 +7,7 @@ pub(crate) mod claude_mode;
 mod droid;
 mod edits;
 mod policy;
+pub(crate) mod skills;
 pub(crate) mod turn_interrupt;
 mod live_permission;
 use base64::Engine;
@@ -49,6 +50,8 @@ pub struct Live {
     pub edits: Edits,
     pub compacted: bool,
     pub agy_instructions: bool,
+    pub(crate) roots_refused: bool,
+    pub(crate) offline: files::Offline,
     config: V,
     claude_mode: claude_mode::State,
     group_work: Option<automation::GroupWork>,
@@ -70,6 +73,7 @@ pub enum Approval {
     Session,
 }
 pub trait Sink {
+    fn skill_refs(&self, _steer:Option<i64>) -> Result<V> { Ok(V::Null) }
     fn interaction_mode(&self) -> Option<&str> { None }
     fn tool_approval(&mut self, description: &str, scoped: bool, _plan: bool,
         _waiting: &mut dyn FnMut(&mut dyn Sink)) -> Result<Approval> {
@@ -535,6 +539,8 @@ impl Live {
             let argv = serde_json::from_str::<Vec<String>>(config.s("launchArgs"))?;
             cmd.args(argv);
         }
+        skills::command(&mut cmd,a,&config);
+        visuals::environment(&mut cmd, &config["chatVisuals"]);
         cmd.current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -586,6 +592,8 @@ impl Live {
             edits: Edits::default(),
             compacted: false,
             agy_instructions: false,
+            roots_refused: false,
+            offline: Default::default(),
             seq: 0,
             rx,
             config: config.clone(),
@@ -605,6 +613,10 @@ impl Live {
         if a == "claude" && config.yes("startInPlan") {
             client.config.as_object_mut().unwrap().remove("startInPlan");
         }
+        // Launch-only settings must not invalidate a reusable child.
+        if let Some(keys)=client.config.as_object_mut() {
+            for key in ["linkedFolder","ownSkillFolders","skillArgs","skillEnv"] { keys.remove(key); }
+        }
         if a == "codex" {
             let init = client.call(
                 "initialize",
@@ -615,6 +627,9 @@ impl Live {
             )?;
             client.codex_additional = context::codex::supported(init.s("userAgent"));
             client.write(json!({"method":"initialized"}))?;
+            if let Some(folder)=config["linkedFolder"].as_str() {
+                client.roots_refused = !client.set_skill_roots(Path::new(folder),sink)?;
+            }
             let mut p = if config["loginServer"].is_string() {
                 json!({"ephemeral":true,"sandbox":"read-only","approvalPolicy":"never"})
             } else {codex_policy(mode)};
@@ -1134,6 +1149,9 @@ impl Live {
                 json!({"type":"image","source":{"type":"base64","media_type":mime,"data":data}})
             });
         }
+        if !compact && agent == "codex" {
+            self.append_skills(body,&sink.skill_refs(None)?,&mut parts,sink)?;
+        }
         let mut turn = String::new();
         let mut request = 0;
         sink.submitting()?;
@@ -1240,7 +1258,15 @@ impl Live {
                 && steer.is_none()
                 && let Some((mid, body)) = sink.follow()?
             {
-                steer = Some((self.request("turn/steer", json!({"threadId":sid,"expectedTurnId":turn,"input":[{"type":"text","text":body,"text_elements":[]}]}))?, mid));
+                let Ok(rows) = sink.skill_refs(Some(mid)) else {
+                    // The queued pick disappeared. Let its own turn report the
+                    // failure without interrupting the ongoing response.
+                    sink.steered(mid,false,"")?;
+                    continue;
+                };
+                let mut input = vec![json!({"type":"text","text":body,"text_elements":[]})];
+                self.append_skills(&body,&rows,&mut input,sink)?;
+                steer = Some((self.request("turn/steer", json!({"threadId":sid,"expectedTurnId":turn,"input":input}))?, mid));
             }
             if agent == "claude"
                 && !compact

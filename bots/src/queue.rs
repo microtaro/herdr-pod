@@ -78,7 +78,14 @@ fn body(c: &str, text: &str, attachments: &V) -> V {
     json!({"chat":c,"body":text,"attachments":attachments.as_array().cloned().unwrap_or_default()})
 }
 pub(crate) fn fingerprint(c: &str, text: &str, attachments: &V) -> String {
-    hash(&body(c, text, attachments).to_string())
+    fingerprint_with_skills(c,text,attachments,&V::Null)
+}
+fn fingerprint_with_skills(c:&str,text:&str,attachments:&V,skills:&V) -> String {
+    let mut input = body(c,text,attachments);
+    if skills.as_array().is_some_and(|a|!a.is_empty()) {
+        input["skills"]=skills.clone();
+    }
+    hash(&input.to_string())
 }
 fn settings(c: &V, b: &V) -> (String, String) {
     let options = provider::settings(c, b, &V::Null);
@@ -110,6 +117,7 @@ pub(super) fn capacity(
     skip: i64,
     prompt: &str,
     images: &V,
+    skills: &V,
 ) -> Result<()> {
     let max = if personal {
         1024 * 1024
@@ -117,11 +125,12 @@ pub(super) fn capacity(
         1024 * 1024 - 257 * 1024
     };
     let mut size = body(chat, prompt, images).to_string().len();
-    for row in db.rows("SELECT m.body,m.attachments FROM messages m LEFT JOIN queue_cards q ON q.message=m.id
+    if skills.is_array() { size+=skills.to_string().len(); }
+    for row in db.rows("SELECT m.body,m.attachments,json_extract(m.card,'$.hostInput.skills') AS skills FROM messages m LEFT JOIN queue_cards q ON q.message=m.id
         WHERE m.chat=? AND m.id<>? AND (m.delivery='queued' OR (m.delivery='failed' AND q.paused='stopped'))",
         params![chat,skip])? {
         let attachments:V=serde_json::from_str(row.s("attachments"))?;
-        size+=body(chat,row.s("body"),&attachments).to_string().len();
+        size+=body(chat,row.s("body"),&attachments).to_string().len()+row.s("skills").len();
     }
     ensure!(
         size <= max,
@@ -137,7 +146,7 @@ pub(super) fn previous_input(db: &Store, c: &V, p: &V, receipt: Option<&str>) ->
     let chat = c.s("id");
     if let Some(nonce) = p["nonce"].as_str() {
         text(nonce, 256)?;
-        let key = fingerprint(chat, p.s("body"), &p["attachments"]);
+        let key = fingerprint_with_skills(chat, p.s("body"), &p["attachments"],&p["skills"]);
         if let Some(row) = db
             .rows(
                 "SELECT m.id,m.chat,m.role,m.delivery,m.body,m.attachments,m.interaction_mode,m.interaction_receipt,
@@ -253,7 +262,7 @@ pub(super) fn record(db: &Store, c: &V, p: &V, id: i64) -> Result<V> {
     let busy = pending(db, chat, id)?;
     let another = explicit.is_some_and(|a| a != c.s("agent"));
     let target = running.as_ref().filter(|_| !another).map(|r| r.n("id"));
-    let key = fingerprint(chat, p.s("body"), &p["attachments"]);
+    let key = fingerprint_with_skills(chat, p.s("body"), &p["attachments"],&p["skills"]);
     let admission = if busy { "queued" } else { "immediate" };
     db.exec("INSERT INTO queue_cards(message,settings_hash,permission,agent,target,original_hash,admission,explicit,origin_chat)
         VALUES(?,?,?,?,?,?,?,?,?)",params![id,options,permission,explicit.unwrap_or(c.s("agent")),target,key,admission,explicit.is_some(),chat])?;
@@ -606,9 +615,10 @@ pub(super) fn snapshot(db: &Store, c: &V) -> Result<V> {
         if !own && !automation {
             continue;
         }
-        let fingerprint = fingerprint(chat, m.s("body"), &files);
+        let skills=chat_skills::saved(m);
+        let fingerprint = fingerprint_with_skills(chat, m.s("body"), &files,&skills);
         cards.push(json!({"chat":chat,"id":m["id"],"role":m["role"],"body":if automation {V::Null}else{m["body"].clone()},
-            "attachments":if automation{json!([])}else{files},"interactionMode":m["interaction_mode"],"homeTarget":m["home_target"],
+            "attachments":if automation{json!([])}else{files},"skills":skills,"interactionMode":m["interaction_mode"],"homeTarget":m["home_target"],
             "position":m["position"],"fingerprint":fingerprint,"nonce":if automation {V::Null}else{m["nonce"].clone()},
             "agent":if explicit {m["agent"].clone()} else {V::Null},"groupAgent":group_agent,"another":another,"interrupt":interrupt,"steer":m["steer"],"delivery":m["delivery"],
             "held":m.yes("held"),"editing":m.yes("editing"),"returned":m["paused"]=="stopped",

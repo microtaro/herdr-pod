@@ -35,6 +35,110 @@ fn assignment(db: &Store, w: &V) -> Result<V> {
 }
 
 #[test]
+fn home_worker_linked_skills() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let bot = lab.a.s("bot");
+    let root = db.root.join("project");
+    let linked = root.join("nested");
+    fs::create_dir_all(&linked)?;
+    let spec = db.call(
+        "project.save",
+        &json!({"root":root,"revision":0,"members":[{"path":root}],
+            "config":{"disabledSkills":{"hidden":true}}}),
+    )?;
+    db.call(
+        "bot.controls",
+        &json!({"bot":bot,"revision":db.bot(bot)?["revision"],
+            "updates":{"projectId":spec["id"],"skillProjects":[linked]}}),
+    )?;
+    let b = db.bot(bot)?;
+    let w = worker(db, &lab.a["chat"])?;
+    let local = db.chat(w.s("chat"))?;
+    let away = db.new_chat(&b, "別の作業先", "chat", &json!({"cwd":root}))?;
+    let other = db.chat(worker(db, &json!(away))?.s("chat"))?;
+    let peer = peer::change(
+        db,
+        "peer.accept",
+        &json!({"kind":"worker","origin":"other","requestId":"check",
+            "botId":bot,"chatSessionId":lab.a["chat"],"title":"調査","body":"確認"}),
+        &mut Effects::default(),
+    )?;
+    let remote = db.chat(peer["observation"].s("worker"))?;
+    assert_eq!(local["cwd"], b["home"]);
+    assert_eq!(remote["cwd"], b["home"]);
+    assert_eq!(other["cwd"], json!(root));
+    // The subscription was empty at registration. A Worker can be the
+    // first session to encounter new skills on disk.
+    for (name, manual) in [("demo", false), ("hidden", false), ("named", true)] {
+        let dir = linked.join(".agents/skills").join(name);
+        fs::create_dir_all(&dir)?;
+        fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: trigger-{name}\ndisable-model-invocation: {manual}\n---\nPRIVATE_BODY"),
+        )?;
+    }
+    let link = catalog::linked_folder(db,&b).join("skills/demo");
+    for chat in [&remote, &other] {
+        catalog::refresh_links(db, &b, chat)?;
+        assert!(!link.exists());
+    }
+    let list = |chat: &V| {
+        context::linked_skills(db, &b, chat, &json!({"codeWork":"workers"}))
+            .map(|(_, text)| text)
+            .context("worker skill index")
+    };
+    let section = list(&local)?;
+    assert!(section.contains("担当の仕事に当てはまる"));
+    assert!(section.contains("trigger-demo") && section.contains("named"));
+    assert!(section.contains("manualOnly") && section.contains("SKILL.md"));
+    for omitted in ["trigger-named", "hidden", "PRIVATE_BODY", "スキル名を Worker"] {
+        assert!(!section.contains(omitted));
+    }
+    catalog::refresh_links(db, &b, &local)?;
+    assert_eq!(platform::link_target(&link)?, linked.join(".agents/skills/demo"));
+    assert_eq!(list(&local)?, section);
+    assert!(list(&other)?.is_empty() && list(&remote)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn home_worker_linked_skills_update() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let bot = lab.a.s("bot");
+    let w = worker(db, &lab.a["chat"])?;
+    db.exec("UPDATE chats SET session='live' WHERE id=?", params![w["chat"]])?;
+    let c = db.chat(w.s("chat"))?;
+    let message = db.one("SELECT * FROM messages WHERE id=?", params![w["message"]])?;
+    let source = db.root.join("explicit");
+    let folder = source.join(".claude/skills/example");
+    fs::create_dir_all(&folder)?;
+    fs::write(folder.join("SKILL.md"), "---\nname: example\ndescription: demo\n---\n")?;
+    let project = db.call("project.register", &json!({"root":source}))?;
+    let select = |ids: V| {
+        db.call("bot.controls", &json!({"bot":bot,"revision":db.bot(bot)?["revision"],
+            "updates":{"skillProjects":ids}}))
+    };
+    let turn = || -> Result<String> {
+        let b = db.bot(bot)?;
+        let mut p = context::Plan::begin(db, &c, "live", None)?;
+        p.inputs(db, &b, &c, &message, &mut json!({}))?;
+        let text = p.text();
+        p.finish(db, &c, &message, false, None, &provider::Edits::default(), &b)?;
+        Ok(text)
+    };
+    assert!(turn()?.is_empty());
+    select(json!([project["project"]["id"]]))?;
+    assert!(turn()?.contains("example"));
+    assert!(turn()?.is_empty());
+    select(json!([]))?;
+    assert!(turn()?.contains("すべて解除"));
+    assert!(turn()?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn fresh_worker_inherits_only_matching_chat_effort() -> Result<()> {
     let lab = Lab::new()?;
     let db = &lab.db;

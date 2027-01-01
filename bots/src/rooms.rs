@@ -989,6 +989,17 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
             db.ready(&c)?;
             ensure!(p["botId"].is_null() || p["botId"] == c["bot"], "送信先のボットが変わりました");
             ensure!(c["room"].is_null(), "部屋の宛先を指定してください");
+            let mut normalized;
+            let p = if !p["skills"].is_null() {
+                store::offers::owner(p)?;
+                ensure!(matches!(op,"chat.sendChecked"|"chat.sendReferenced")
+                    && p["expectedChat"].is_object() && p["botId"]==c["bot"]
+                    && !p.yes("firstMessage") && p["importPlan"].is_null()
+                    && !context::github_chat(db,id)?, "個別の会話でスキルを選び直してください");
+                normalized = p.clone();
+                normalized["skills"] = chat_skills::retained(p.s("body"), &p["skills"], &["$","/"])?;
+                &normalized
+            } else { p };
             let receipt=store::interaction::receipt(&c,p,op)?;
             if let Some(signature)=receipt.as_deref() {
                 if let Some(result)=queue::previous_input(db,&c,p,Some(signature))? {
@@ -1048,14 +1059,23 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
                     "宛先の設定が変更されました。選び直してください");
                 ensure!(!db.has("SELECT 1 FROM messages WHERE chat=?", [id])?, "既に使われている会話です。送信先を選び直してください");
             }
-            let data = json!({"item":c["item"],"steer":!goal && p["steer"]!=false,"nonce":nonce,"attachments":p["attachments"]});
+            let mut data = json!({"item":c["item"],"steer":!goal && p["steer"]!=false,"nonce":nonce,"attachments":p["attachments"]});
             let body = if p["body"] == "" && p["attachments"].as_array().is_some_and(|a| !a.is_empty()) {
                 ""
             } else { p.field("body",32000)? };
             let c=if p.get("stagedTarget").is_some() {
                 chats::apply_target(db,&c,p,op)?
             } else {c};
+            if p["skills"].as_array().is_some_and(|a| !a.is_empty()) {
+                let target = p["targetSelection"]["agent"].as_str().or_else(||p["targetAgent"].as_str())
+                    .or_else(||c["pending_agent"].as_str()).unwrap_or(c.s("agent"));
+                let options = chat_skills::choices(db, &c, target)?;
+                let selected = chat_skills::picked(&options, body, &p["skills"])?;
+                ensure!(selected==p["skills"],"担当が変わりました。スキルを選び直してください");
+                data["skills"] = selected;
+            }
             let mid = db.add(id, "owner", body, true, &data)?;
+            chat_skills::save(db,id,mid,&data["skills"])?;
             if matches!(op, "chat.sendChecked" | "chat.sendReferenced") {
                 store::composer::record_files(db,mid,body,input_files,&p["attachments"])?;
             }
@@ -1451,7 +1471,7 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
                 ensure!(!db.has("SELECT 1 FROM messages WHERE chat=?1 AND id<>?2 AND
                     (delivery IN ('queued','running','held') OR (id>?2 AND role='owner' AND delivery IN ('failed','sent')))",
                     params![id,m["id"]])?, "新しい依頼または送信待ちの依頼があります");
-                queue::capacity(db,id,true,m.n("id"),m.s("body"),&serde_json::from_str(m.s("attachments"))?)?;
+                queue::capacity(db,id,true,m.n("id"),m.s("body"),&serde_json::from_str(m.s("attachments"))?,&chat_skills::saved(&m))?;
                 queue::released(db,m.n("id"))?;
                 db.exec("UPDATE chats SET retry_message=NULL,retry_at=NULL WHERE id=? AND retry_message=?",
                     params![id,m["id"]])?;

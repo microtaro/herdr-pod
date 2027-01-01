@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { ChatDrafts, insertionRange } from "../../mods/bots/chat-draft.js";
 import { enterAction, composing, markdownEdit, recall, afterComposition, releaseEdits } from "../../mods/bots/compose-edit.js";
 import { contextUsage, goalCapability, goalObjective, goalError, visibleGoal, changeGoal } from "../../mods/bots/chat-goal.js";
-import { dispatchInput, submitChord, composeScope, references, bytes, pick, botLink, chatChoices, readChats, primary, reordered, promptChoices, queueAction, keyAction, queuedHead, selection, readPurposes, storePaste } from "../../mods/bots/compose-model.js";
+import { dispatchInput, submitChord, composeScope, references, bytes, pick, readSkills, botLink, chatChoices, readChats, primary, reordered, promptChoices, queueAction, keyAction, queuedHead, selection, readPurposes, storePaste } from "../../mods/bots/compose-model.js";
 import { requestRewind, rewindTarget, restorePrompt } from "../../mods/bots/chat-rewind.js";
 import { showLatest, refreshReading, followed, railIndices, displayIndex, filterOutline, stepMatch, matchRange, ownerMarkup, historyLoad } from "../../mods/bots/transcript-index.js";
 import { submitChatDraft } from "../../mods/bots/transcript-actions.js";
@@ -1220,4 +1220,47 @@ test("a client pick keeps the original Home and both registrations",()=>{
   }
   v.compose.remoteMentions.clear();
   assert.equal(selected()[0].picked,false);
+});
+
+test("chat skill picks follow the host, text, draft and recall",async()=>{
+  const v=panel(), jobs=[], cx={spawn:fn=>jobs.push(fn(cx)),sleep:async()=>{},notify(){}};
+  Object.assign(v.inputs.message,{focus(){},set_value:t=>v.drafts.edit(t),set_selected_range(){}});
+  v.data.chatSkills=1;
+  const first={name:"check",path:"/a/SKILL.md"}, second={name:"check",path:"/b/SKILL.md"};
+  v.rpc={async call(method,p) {
+    assert.equal(method,"chat.skills");
+    assert.equal(p.expectedEnvironment,"wsl");
+    return {agent:p.skillsAgent,chat:p.chat,bot:p.botId,prefix:p.skillsAgent==="codex"?"$":"/",entries:[first,second]};
+  }};
+  v.drafts.edit("/ch");
+  readSkills(v,cx);
+  await Promise.all(jobs);
+  assert.equal(promptChoices(v).options[0].name,"$check");
+  v.drafts.edit("$ch");
+  readSkills(v,cx);
+  await Promise.all(jobs);
+  const menu=promptChoices(v);
+  assert.deepEqual(menu.options.map(row=>row.detail),[first.path,second.path]);
+  v.host.key="other";
+  pick(v,cx,menu,0);
+  assert.equal(v.drafts.state.skills,undefined);
+  v.host.key="a";
+  pick(v,cx,menu,1);
+  assert.equal(v.drafts.open("here"),"$check ");
+  assert.deepEqual(v.drafts.state.skills,[second]);
+  v.drafts.edit("$check-more");
+  v.drafts.edit("$check");
+  assert.equal(v.drafts.state.skills,undefined);
+  v.drafts.edit("");
+  v.data.messages=[{id:1,role:"owner",body:"$check",skills:[second]}];
+  keyAction(v,"up",{},cx,"enter");
+  assert.deepEqual(v.drafts.state.skills,[second]);
+  v.chat.agent="claude";
+  v.drafts.edit("/ch");
+  readSkills(v,cx);
+  await Promise.all(jobs);
+  assert.equal(promptChoices(v).options[0].name,"/check");
+  keyAction(v,"tab",{},cx,"enter");
+  assert.equal(v.drafts.state.body,"/check ");
+  assert.deepEqual(v.drafts.state.skills,[first]);
 });
