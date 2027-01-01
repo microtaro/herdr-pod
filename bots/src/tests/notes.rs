@@ -221,6 +221,31 @@ fn maintenance_rebases_reviews_and_preserves_unread_turns() -> Result<()> {
 }
 
 #[test]
+fn memory_windows_trim_before_budget_and_keep_codepoints() -> Result<()> {
+    let lab = Lab::new()?;
+    let bot = lab.db.bot(lab.a.s("bot"))?;
+    let dir = Path::new(bot.s("home")).join("memory");
+    fs::create_dir_all(&dir)?;
+    let pad = "　".repeat(12_007);
+    let head = "先".repeat(2_999);
+    let tail = "尾".repeat(5_999);
+    fs::write(dir.join("a.md"), format!("\u{feff}{pad}{head}🌿後"))?;
+    fs::write(dir.join("b.md"), format!("前{pad}後"))?;
+    fs::write(dir.join("c.md"), format!(" 前後{pad}"))?;
+    fs::write(dir.join("archive.md"), format!("先🌿{tail}{pad}\n"))?;
+    fs::write(dir.join("d.md"), pad)?;
+    fs::write(dir.join("e.md"), "\u{feff}\u{85}本文\u{85}\u{feff}")?;
+    let files = tidy::details(&bot)?;
+    assert_eq!(files.s("e.md"), "\u{85}本文\u{85}");
+    assert_eq!(files.s("a.md"), head);
+    assert_eq!(files.s("b.md"), format!("前{}", "　".repeat(2999)));
+    assert_eq!(files.s("c.md"), "前後");
+    assert_eq!(files.s("archive.md"), tail);
+    assert!(files.get("d.md").is_none());
+    Ok(())
+}
+
+#[test]
 fn maintenance_limits_schedule_and_priority() -> Result<()> {
     let lab = Lab::new()?;
     let db = &lab.db;

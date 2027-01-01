@@ -795,6 +795,11 @@ pub fn busy(db: &Store, id: &str) -> Result<bool> {
 pub fn tick(db: &Store, ms: i64, fx: &mut Effects) -> Result<()> {
     state::tick(db, ms, fx)
 }
+// ECMAScript whitespace for both chat lines and memory file boundaries.
+fn memory_whitespace(c: char) -> bool {
+    c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace())
+}
+
 // Rows arrive newest first. Charge the same labels and separators as Orca
 // 1.4.329 tidyUpChatsText, but keep Pod's structured role and body fields.
 fn speaker_units(role: &str) -> usize {
@@ -885,7 +890,10 @@ pub fn recent(db: &Store, bot: &str, ms: i64) -> Result<Vec<V>> {
             if look::sensitive(&body) {
                 continue;
             }
-            let text = body.split_whitespace().collect::<Vec<_>>().join(" ");
+            let text = body.split(memory_whitespace)
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
             if text.is_empty() {
                 continue;
             }

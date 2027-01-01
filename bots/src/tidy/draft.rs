@@ -37,8 +37,66 @@ fn units(text: &str, cap: usize, tail: bool) -> String {
     }
 }
 
-pub fn details(b: &V) -> Result<V> {
+// Count like JS trim() and UTF-16 slice, including a BOM but not U+0085.
+// Keep the read bounded even when the first/last non-blank is far from
+// the file boundary. Padding in the middle counts, trailing padding does not.
+fn memory_window(mut file: fs::File, cap: usize, tail: bool) -> Result<String> {
     use std::io::{Read, Seek, SeekFrom};
+    let size = file.metadata()?.len();
+    let mut remaining = size;
+    let mut bytes = vec![0u8; cap * 3 + 3];
+    let mut chars = Vec::with_capacity(cap);
+    let mut left = cap;
+    'read: while remaining > 0 {
+        let n = remaining.min(bytes.len() as u64) as usize;
+        let offset = if tail { remaining - n as u64 } else { size - remaining };
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(&mut bytes[..n])?;
+        // Leave a split UTF-8 character for the next read.
+        let mut chunk = &bytes[..n];
+        if n as u64 != remaining {
+            if tail {
+                let skip = chunk.iter().take(3).take_while(|b| **b & 0xc0 == 0x80).count();
+                chunk = &chunk[skip..];
+            } else if let Err(e) = std::str::from_utf8(chunk) {
+                if e.error_len().is_none() {
+                    chunk = &chunk[..e.valid_up_to()];
+                }
+            }
+        }
+        remaining -= chunk.len() as u64;
+        let text = String::from_utf8_lossy(chunk);
+        let mut iter = text.chars();
+        while let Some(c) = if tail { iter.next_back() } else { iter.next() } {
+            if chars.is_empty() && memory_whitespace(c) {
+                continue;
+            }
+            if c.len_utf16() > left {
+                // A later non-blank means any spaces before it were internal.
+                if !memory_whitespace(c) {
+                    break 'read;
+                }
+                continue;
+            }
+            chars.push(c);
+            left -= c.len_utf16();
+            if left == 0 && !memory_whitespace(c) {
+                break 'read;
+            }
+        }
+        if remaining == 0 {
+            while chars.last().is_some_and(|&c| memory_whitespace(c)) {
+                chars.pop();
+            }
+        }
+    }
+    if tail {
+        chars.reverse();
+    }
+    Ok(chars.into_iter().collect())
+}
+
+pub fn details(b: &V) -> Result<V> {
     let dir = Path::new(b.s("home")).join("memory");
     let mut docs = json!({});
     if !dir.is_dir() || dir.is_symlink() {
@@ -52,7 +110,9 @@ pub fn details(b: &V) -> Result<V> {
         .filter_map(Result::ok)
         .map(|f| f.path())
         .collect::<Vec<_>>();
-    names.sort();
+    names.sort_by_cached_key(|p| {
+        p.file_name().unwrap().to_string_lossy().encode_utf16().collect::<Vec<_>>()
+    });
     for path in names {
         if path.is_symlink() || !path.is_file() || path.extension().is_none_or(|s| s != "md") {
             continue;
@@ -63,21 +123,13 @@ pub fn details(b: &V) -> Result<V> {
         if cap == 0 {
             continue;
         }
-        let Ok(mut file) = platform::read_regular(&path, true) else {
+        let Ok(file) = platform::read_regular(&path, true) else {
             continue;
         };
-        if archive
-            && file.metadata().is_ok_and(|meta| meta.len() > 24_000)
-            && file.seek(SeekFrom::End(-24_000)).is_err()
-        {
+        let Ok(text) = memory_window(file, cap, archive) else {
             continue;
-        }
-        let mut bytes = vec![];
-        if file.take(cap as u64 * 4).read_to_end(&mut bytes).is_err() {
-            continue;
-        }
-        let text = units(&String::from_utf8_lossy(&bytes), cap, archive);
-        if text.trim().is_empty() || look::sensitive(&text) {
+        };
+        if text.is_empty() || look::sensitive(&text) {
             continue;
         }
         if !archive {
