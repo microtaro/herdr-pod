@@ -304,7 +304,7 @@ fn identity(
     limit: i64,
 ) -> String {
     let scope = if depth < limit {
-        "再委任は依頼で必要な場合だけ worker.start で提案し、承認を待ってください。"
+        "再委任は依頼で必要な場合だけ行い、このターンの委任条件に従ってください。"
     } else {
         "再委任は階層の上限に達しました。"
     };
@@ -730,17 +730,22 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
             let c = db.chat(cid)?;
             ensure!(c["kind"] != "worker", "Worker に計画を移せません");
             let mut prior = V::Null;
+            let mut changed = false;
             if p["run"].is_number() {
                 let r = db.one("SELECT * FROM runs WHERE id=?", [p.n("run")])?;
                 if r["chat"] != cid {
                     ensure!(!p["from"].is_null(), "計画を引き継ぐ会話を指定してください");
                     prior = r["chat"].clone();
+                    changed = true;
                     move_run(db, p.n("run"), r["chat"].as_str(), cid, mail::delivery::Transfer::Binding, fx)?;
                 }
             }
             let mut out = work::change(db, "run.use", p, None, fx)?;
             if !prior.is_null() {
                 out["previousCoordinator"] = prior;
+            }
+            if changed {
+                mail::later::recovery::restore(db,Some(p.n("run")),None,None,fx)?;
             }
             Ok(out)
         }
@@ -798,6 +803,7 @@ pub fn continue_home(db: &Store, old: &str, next: &str, fx: &mut Effects) -> Res
                 params![next, run],
             )?;
         }
+        mail::later::recovery::restore(db,Some(run),None,None,fx)?;
     }
     Ok(())
 }

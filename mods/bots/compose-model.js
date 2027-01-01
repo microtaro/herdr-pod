@@ -26,12 +26,65 @@ export function botLink(bot, row, own) {
   const id = row && (row.kind !== "home" || own === bot.id) ? "bot-chat:" + bot.id + "/" + row.id : "bot:" + bot.id;
   return "[Bot: " + bot.name.replace(/[\\[\]]/g, "\\$&") + "](" + id + ")";
 }
+function mentionOptions(v, query) {
+  const items=[], seen=new Set();
+  for (const panel of [v,...(v.fleet?.panels || []).filter(p=>p!==v)]) {
+    if (panel.closed || panel.data?.features?.bots===false) continue;
+    const remote=panel!==v, env=panel.data?.environmentId;
+    if (remote && (env===v.data.environmentId || panel.host.environmentId && env!==panel.host.environmentId)) continue;
+    const roster=panel.data?.personalMentions, binding=v.data.offerBindings?.[env];
+    // Going back to the primary desktop requires two existing registrations.
+    // A missing client must never turn into a regular --on selection.
+    const client=remote && panel.host.primary;
+    const origin=v.data.environmentId;
+    const back=client && v.host.machine && v.host.environmentId===origin &&
+      panel.data?.offerBindings?.[origin];
+    if (remote && !client && v.data.personalMentions && !binding) continue;
+    const choices=new Map((roster?.choices || []).map((choice,i)=>[choice.id,{...choice,index:i}]));
+    const labels=v.compose.purposes?.get(JSON.stringify([panel.host.key,env,panel.data?.root]));
+    const bots=[...(panel.data?.bots || [])];
+    if (!remote && roster?.chat===v.cid) bots.sort((a,b)=>
+      (choices.get(a.id)?.index??Infinity)-(choices.get(b.id)?.index??Infinity));
+    for (const bot of bots) {
+      if (bot.archived || bot.shareViewer || !bot.name?.toLowerCase().includes(query)) continue;
+      const key=JSON.stringify([env,bot.id]);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const choice=choices.get(bot.id);
+      const pair=client && back && binding && choice?.clientChat &&
+        v.data.personalMentions?.clientProtocol===1 && roster?.clientProtocol===1
+        ? {client:env,clientChat:choice.clientChat,returnBinding:back} : null;
+      const token=remote && binding && roster?.version===1 && v.data.personalMentions?.version===1 &&
+        (client ? pair && choice.clientToken : choice?.token);
+      const unavailable=bot.paused || choice?.disabled==="Paused" ? "一時停止中" :
+        client && (!binding || !back) ? "両方の端末で接続を登録してください" :
+        remote && (!token || choice?.disabled) ? "この実行先には指名できません" : "";
+      const selectionKey=pair ? JSON.stringify([origin,v.cid,binding,pair]) : binding;
+      items.push({key,bot,name:bot.name,remote,unavailable,token,server:remote?env:null,binding,pair,selectionKey,
+        dimmed:remote && panel.offline,host:remote?panel.host.name:undefined,
+        detail:!remote && bot.id===v.bot.id?"自分の他の会話":labels?.get(bot.id)||bot.purpose||bot.does||bot.role});
+    }
+  }
+  return items;
+}
+
 export function references(body, v) {
+  let choices;
   const refs = [];
   for (const match of body.matchAll(/\[Bot: (?:\\.|[^\]\\\n])+\]\((bot|bot-chat):([^()\s]+)\)/g)) {
     const [bot, chat, extra] = match[2].split("/");
-    if (bot.includes("@") || extra || (match[1] === "bot-chat") !== !!chat)
-      throw Error("別の実行先への指名には対応していません。");
+    if (bot.includes("@")) {
+      choices ||= mentionOptions(v,"");
+      const item=choices.find(row=>row.remote && row.token===match[0]);
+      if (!item || item.unavailable) throw Error(item?.unavailable || "指名した実行先を確認してください。");
+      if (refs.length>=128) throw Error("ボットの指名は128件までです。");
+      const picked=v.compose.remoteMentions?.get(item.token);
+      if (picked && picked!==item.selectionKey) throw Error("実行先の登録が変わりました。指名し直してください。");
+      refs.push({host:item.server,server:item.server,bot:item.bot.id,binding:item.binding,...item.pair,picked:!!picked});
+      continue;
+    }
+    if (extra || (match[1] === "bot-chat") !== !!chat)
+      throw Error("指名した会話を確認してください。");
     const target = v.data.bots.find((b) => b.id === bot);
     if (!target || target.archived || target.shareViewer || target.paused) throw Error("指名したボットが見つからないか、停止中です。");
     if (chat === v.cid || !chat && bot === v.bot.id) throw Error("自分の別の会話を選んでください。");
@@ -154,17 +207,7 @@ export function promptChoices(v) {
         ...(row ? {row,composer:s,scope:composeScope(v)} : {}) }));
   } else {
     const q = match[2].toLowerCase();
-    options = [];
-    for (const panel of [v, ...(v.fleet?.panels || []).filter((p)=>p!==v)]) {
-      const remote = panel !== v;
-      const labels=s.purposes?.get(JSON.stringify([panel.host.key,panel.data?.environmentId,panel.data?.root]));
-      for (const bot of panel.data?.bots || []) {
-        if (bot.archived || bot.shareViewer || !bot.name?.toLowerCase().includes(q)) continue;
-        const unavailable = bot.paused ? "一時停止中" : remote ? panel.offline ? "オフライン" : "この実行先には指名できません" : "";
-        options.push({ bot, name:bot.name, remote, unavailable, host:panel.host.name,
-          detail:!remote && bot.id === v.bot.id ? "自分の他の会話" : labels?.get(bot.id) || bot.purpose || bot.does || bot.role });
-      }
-    }
+    options = mentionOptions(v,q);
     loading = s.files?.loading;
     for (const name of s.files?.names || []) {
       if (name.toLowerCase().includes(q)) options.push({ file:name, name, detail:s.files.cwd });
@@ -174,14 +217,7 @@ export function promptChoices(v) {
   return { from, at:start, options, index:Math.min(s.index || 0,Math.max(0,options.length - 1)), text, loading, dispatch, error };
 }
 
-export function bytes(text) {
-  let count = 0;
-  for (const char of text) {
-    const n = char.codePointAt(0);
-    count += n < 128 ? 1 : n < 2048 ? 2 : n < 65536 ? 3 : 4;
-  }
-  return count;
-}
+export { bytes, storePaste } from "./chat-draft.js";
 export function reordered(files, order) {
   if (new Set(order).size !== order.length || new Set(files).size !== files.length) return files;
   const present = new Set(files), moving = order.filter((f) => present.has(f));
@@ -268,6 +304,13 @@ function commandEnd(menu,cmd) {
 export function pick(v,cx,menu,index,drill=false,run=false) {
   const s=v.compose, item=menu.options[index], input=v.inputs.message;
   if (!item || !s || input.value()!==menu.text || s.key!==v.drafts.key || !supportsComposer(v)) return;
+  if (item.key) {
+    const current=mentionOptions(v,"").find(row=>row.key===item.key);
+    if (!current || item.token!==current.token || item.selectionKey!==current.selectionKey || current.unavailable) {
+      v.error=current?.unavailable || "指名先が変わりました。もう一度選んでください。";
+      return;
+    }
+  }
   if (item.unavailable) { v.error=item.unavailable; return; }
   if (item.row) {
     if (s!==item.composer || composeScope(v)!==item.scope || s.composing || v.editQueue || v.drafts.state.goal) return;
@@ -283,7 +326,7 @@ export function pick(v,cx,menu,index,drill=false,run=false) {
     });
     return;
   }
-  if (item.bot && !item.chat && (drill || item.bot.id===v.bot.id)) {
+  if (item.bot && !item.remote && !item.chat && (drill || item.bot.id===v.bot.id)) {
     s.drill={ bot:item.bot, from:menu.from, start:menu.at, head:menu.text.slice(0,menu.at) };
     s.index=0;
     readChats(v,cx,item.bot.id,true);
@@ -303,10 +346,11 @@ export function pick(v,cx,menu,index,drill=false,run=false) {
     v.error="コマンドを送る前に添付を外してください。";
     return;
   }
-  const token=item.cmd ? item.name : item.file ? "@"+item.file : botLink(item.bot,item.chat,v.bot.id);
+  const token=item.cmd ? item.name : item.file ? "@"+item.file : item.token || botLink(item.bot,item.chat,v.bot.id);
   const value=menu.text.slice(0,menu.from)+token+(run?"":" ");
   const end=item.completeOnly ? commandEnd(menu,item.cmd) : menu.at;
   assign(v,value+menu.text.slice(end),value.length);
+  if (item.remote) (s.remoteMentions ||= new Map()).set(token,item.selectionKey);
   s.index=0;
   s.hidden=input.value();
   s.drill=null;
@@ -380,7 +424,7 @@ export function keyAction(v,key,event,cx,mode) {
       pick(v,cx,menu,menu.index,false,!option.completeOnly);
       return true;
     }
-    if (key==="right" && option?.bot && !option.chat && !option.unavailable && (!text[range.start] || /\s/.test(text[range.start]))) {
+    if (key==="right" && option?.bot && !option.remote && !option.chat && !option.unavailable && (!text[range.start] || /\s/.test(text[range.start]))) {
       pick(v,cx,menu,menu.index,true); return true;
     }
     if (!skip && !key.includes("shift") && (key==="tab" || enter)) {
@@ -427,28 +471,4 @@ export function keyAction(v,key,event,cx,mode) {
     return true;
   }
   return false;
-}
-
-// UTF-16 slices retain complete characters. Even if each code unit needs six
-// bytes in JSON, each request stays below the transport's 8 MiB frame ceiling.
-export async function storePaste(rpc,origin,text,current,progress) {
-  const total=bytes(text);
-  if (!total || total>16*1024*1024) throw Error("貼り付けは16 MiBまでです。");
-  let ticket, offset=0;
-  for (let at=0; at<text.length;) {
-    if (!current()) return;
-    let end=Math.min(at+1024*1024,text.length);
-    if (end<text.length && /[\ud800-\udbff]/.test(text[end-1])) end--;
-    const part=text.slice(at,end);
-    const result=await rpc.call("chat.prepareAttachment",{...origin,text:part,total,ticket,offset});
-    if (!current()) return;
-    offset+=bytes(part);
-    if (offset===total && typeof result?.path==="string" && result.path) return result;
-    if (!result?.ticket || ticket && ticket!==result.ticket || result.offset!==offset)
-      throw Error("貼り付けの受付位置を確認できません。");
-    ticket=result.ticket;
-    progress(Math.floor(offset*100/total));
-    at=end;
-  }
-  throw Error("貼り付けたテキストの保存先を確認できません。");
 }

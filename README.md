@@ -1,8 +1,8 @@
-# Herdr Pod 0.1.11
+# Herdr Pod 0.1.12
 
 **English** · [日本語](README.ja.md)
 
-**New in 0.1.11** · Group replies follow the model and effort you select in Home. Queued messages stay with their original chat when you switch conversations. Back up each host before upgrading a group that spans multiple hosts. [Upgrade instructions](#upgrade-to-0111)
+**New in 0.1.12** · Workers can delegate to another repository within their assigned scope. You can change permissions from the composer while a reply is in progress. [Upgrade instructions](#upgrade-to-0112)
 
 **Give each AI bot a role, bring the team into a group chat and share work in [Herdr Desktop](https://github.com/herdrdev/herdr-app) for Windows.**
 
@@ -31,6 +31,7 @@ The interface runs in Herdr on Windows. Rust and [herdr-core (hc)](https://githu
 
 | Herdr Pod | Orca reference and release date (JST) | What we adopted |
 | --- | --- | --- |
+| [0.1.12](https://github.com/microtaro/herdr-pod/compare/v0.1.11...v0.1.12) · Jan 1, 2027 | [1.4.329](https://github.com/stablyai/orca/tree/v1.4.329) · Dec 31, 2026 | Image and file paste, cross-host attachments for direct chats, @ mentions, reply interruption, Git file restoration, multi-folder selection on Windows, additional group answers, Worker placement and follow-ups, and permission changes during a reply. |
 | [0.1.11](https://github.com/microtaro/herdr-pod/compare/v0.1.10...v0.1.11) · Jan 1, 2027 | [1.4.329](https://github.com/stablyai/orca/tree/v1.4.329) · Dec 31, 2026 | [Side chats](https://github.com/stablyai/orca/blob/v1.4.329/src/renderer/src/components/native-chat/composer/pickers/use-native-chat-side-chat-command.ts) keep the question in the composer while a different agent is selected for the next turn. Bot creation distinguishes a proposed setup, a manual choice and the host default. Group seats follow Home model and effort changes. Pausing stops active bot turns. Memory cleanup redistributes the shared text budget, and the folded list respects pinned order after alerts. Group mentions ignore code and URLs. Worker reports link back to the original request. |
 | [0.1.11](https://github.com/microtaro/herdr-pod/compare/v0.1.10...v0.1.11) · Jan 1, 2027 | [1.4.326](https://github.com/stablyai/orca/tree/v1.4.326) · Dec 29, 2026 | Registered hosts exchange receipts for [direct questions and replies](https://github.com/stablyai/orca/blob/v1.4.326/src/main/runtime/rpc/methods/orchestration/federation/peer-mail-methods.ts). [Project sharing](https://github.com/stablyai/orca/blob/v1.4.326/src/main/runtime/repositories/runtime-project-host-setup-controller.ts) covers environment variable declarations only. Configure values and permissions on each host. |
 | [0.1.10](https://github.com/microtaro/herdr-pod/compare/v0.1.9...v0.1.10) · Dec 31, 2026 | Windows app 1.4.327 and [1.4.326 source](https://github.com/stablyai/orca/tree/v1.4.326) (Dec 29) | Hover over a message to copy or reply. In a one-to-one chat, branch from a bot’s answer or rewind to your own message. Model and reasoning choices in the home chat update the bot. Changes in a project chat apply only to that chat. Pod supplies SOUL.md and MEMORY.md when a session starts and sends updates as they change. WSL connection reuse is specific to Pod. |
@@ -95,6 +96,10 @@ bash scripts/bots-mod.sh --install
 
 Both installers default to `%USERPROFILE%\.config\herdr-app\mods\bots`. They stop if that folder already exists.
 
+### Upgrade to 0.1.12
+
+Back up the [data directory](#data-and-permissions), executable and mod on each host. First launch upgrades the 0.1.11 database from v76 to v78. Update both hosts to transfer attachments and follow up on remote work. To roll back, stop the runtime and restore the matching pre-upgrade backup.
+
 ### Upgrade to 0.1.11
 
 On first launch, 0.1.11 updates the 0.1.10 database from v64 to v76. Back up the data directory before updating the mod and executable on each host. Update both Windows and WSL for groups spanning the two hosts. To return to 0.1.10, stop the updated runtime and restore the pre-upgrade data directory together with the earlier executable and mod.
@@ -125,6 +130,7 @@ Start a separate thread with **＋** above the group chat. Click the group name 
 
 - Click the gear on a bot’s home panel. Open **Agent とモデル** (Agent and model) to choose the model and adjust the effort slider. **権限** (Permissions) is the next row in settings. Changes to the model, permissions, project and switches save immediately. Use **保存** (Save) for text such as the name and role.
 - Choosing a model or reasoning effort in Home also changes the bot’s default. A side chat keeps its own model. In a group, the choice applies to one member in that conversation. Chat permissions stay within the bot’s allowed access.
+- Use the permission icon during a reply or while messages are queued. The choice applies to that chat or the selected group member. Claude receives supported changes immediately. Codex and switches to read-only take effect next turn. Operations already underway continue.
 - Launch settings saved through the gear also apply to open regular conversations on the same agent. Changing the model or effort in Home updates that bot’s seats in existing groups on the same agent. Other individual chats keep their choices.
 - Pausing a bot stops its active conversations and its own group turns. Other members and independent workers keep running. Queued posts and worker reports wait for resume. Unread direct questions and handoffs are dropped.
 - Choices depend on the CLI and account on the execution host. Click **↻** to refresh the list or enter a model ID manually. You can also pick a model for a new chat or Worker.
@@ -149,6 +155,8 @@ In an individual chat, send `/side question` or `/btw question` to branch from t
 > Use the same date format across all three repositories. Report the changes and test results together.
 
 Each Git repository gets its own worktree on a branch with the same name. **Plain folders link to the original files.** Changing membership leaves existing worktrees in place. An optional instructions file is relative to the first repository.
+
+With delegation enabled, a Worker can start a helper in a registered workspace or a new Git worktree on the same host. Helpers inherit the task’s repository selection. To include a repository added later, create a new task workspace and select it there.
 
 To delegate, ask for one Worker per repository in the home chat. Check each proposed path and permission before starting it. Request a fresh proposal if the membership or permissions change. **Ask** starts Codex in read-only mode and routes approval requests to you. Full access requires an explicit selection.
 

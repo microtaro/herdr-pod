@@ -18,6 +18,13 @@ pub(super) fn automatic_message(db:&Store,c:&V)->Result<i64>{
     Ok(rows[0].n("id"))
 }
 
+pub(super) fn bind_helper(db:&Store, caller:&V, p:&mut V)->Result<()> {
+    let ticket=workers::helpers::automatic(db,caller,p)?;
+    p["_delegationMessage"]=ticket["message"].clone();
+    p["_helperTurn"]=ticket;
+    Ok(())
+}
+
 pub(super) fn authorize(db: &Store, op: &str, p: &mut V, claim: &str) -> Result<()> {
     // A peer dispatchShow returns the same record as workerShow.
     if matches!(op, "orchestration.workerRead" | "orchestration.workerShow")
@@ -151,7 +158,9 @@ pub(super) fn authorize(db: &Store, op: &str, p: &mut V, claim: &str) -> Result<
             "Worker の起動は会話から提案してください"
         );
     }
-    if op == START {
+    if op == START && caller["kind"]=="worker" {
+        bind_helper(db,&caller,p)?;
+    } else if op == START {
         p["_delegationMessage"]=json!(automatic_message(db,&caller)?);
         let bot = db.bot(caller.s("bot"))?;
         ensure!(
@@ -167,7 +176,7 @@ pub(super) fn authorize(db: &Store, op: &str, p: &mut V, claim: &str) -> Result<
     }
     if caller["kind"] == "worker" {
         ensure!(
-            op == SEND
+            op == SEND || op == START
                 || op == "orchestration.requestShow"
                 || op == "orchestration.taskUpdate"
                     && p["note"].is_string()
@@ -216,7 +225,7 @@ pub(super) fn parse(command: &str, args: &[String]) -> Result<(&'static str, V, 
                 "retry-request" => "retryRequest",
                 _ => "from",
             },
-            "task" | "spec" | "parent" | "deps" | "agent" | "model" | "effort" | "worktree"
+            "run" | "task" | "spec" | "parent" | "deps" | "agent" | "model" | "effort" | "worktree"
             | "terminal" | "repo" | "name" | "setup" | "comment"
                 if launch =>
             {

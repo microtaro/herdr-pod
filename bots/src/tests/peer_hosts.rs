@@ -786,3 +786,114 @@ fn remote_worker_record_checks_parent_and_masks_output() -> Result<()> {
     )?);
     Ok(())
 }
+
+#[test]
+fn later_worker_answer_requires_ready_negotiated_dispatch_and_intact_first_mail() -> Result<()> {
+    use mail::later::*;
+    let lab=Lab::new()?;
+    let db=&lab.db;
+    let initial=json!({"kind":"worker","botId":lab.a["bot"],"chatSessionId":lab.a["chat"],
+        "title":"確認","body":"調査","origin":"other","requestId":"case","answerProtocol":PROTOCOL});
+    let mut fx=Effects::default();
+    let start=peer::change(db,"peer.accept",&initial,&mut fx)?;
+    let did=start.n("dispatchId");
+    let worker=&start["observation"]["worker"];
+    let ask=mail::change(db,"local.mail",&json!({"chat":worker,"asking":true,"purpose":"question","body":"どちら？"}),&mut fx)?;
+    let mid=ask.n("message");
+    peer::change(db,"peer.answer",&json!({"origin":"other","requestId":"case","message":mid,"body":"甲"}),&mut fx)?;
+    let mut q=db.one("SELECT * FROM worker_questions WHERE message=?",[mid])?;
+    let first=latest(db,&q)?;
+    assert_eq!(first["body"],"甲");
+    assert!(observed(db,did)?.is_none());
+    db.exec("UPDATE dispatches SET ready=? WHERE id=?",params![now(),did])?;
+    let state=observed(db,did)?.unwrap();
+    assert_eq!(state["message"],mid);
+    assert_eq!(state["afterAnswer"],first["id"]);
+    let mut relay=Relay{dispatch:did,generation:state.n("generation"),after:first.n("id")};
+    let generation=Some(relay.generation);
+    assert!(!allowed(db,&q,generation,false,None)?);
+    assert!(allowed(db,&q,generation,false,Some(&relay))?);
+    assert!(!allowed(db,&q,None,false,Some(&relay))?);
+    assert!(allowed(db,&q,Some(relay.generation+1),false,Some(&relay)).is_err());
+    relay.after+=1;
+    assert!(!allowed(db,&q,generation,false,Some(&relay))?);
+    relay.after-=1;
+    db.exec("UPDATE peer_receipts SET payload=json_set(payload,'$.answerProtocol',1) WHERE dispatch=?",[did])?;
+    assert!(observed(db,did)?.is_none());
+    db.exec("UPDATE peer_receipts SET payload=json_set(payload,'$.answerProtocol',2) WHERE dispatch=?",[did])?;
+    db.exec("UPDATE dispatches SET start_facts=json_set(start_facts,'$.closing',1) WHERE id=?",[did])?;
+    assert!(observed(db,did)?.is_none());
+    db.exec("UPDATE dispatches SET start_facts=json_remove(start_facts,'$.closing'),state='reported',
+        ended=?,report_data=? WHERE id=?",params![now(),json!({"outcome":"succeeded"}),did])?;
+    assert!(observed(db,did)?.is_none());
+    q["first_answer"]=V::Null;
+    assert!(latest(db,&q).is_err());
+    q["first_answer"]=first["id"].clone();
+    q["generation"]=V::Null;
+    assert!(!allowed(db,&q,generation,false,Some(&relay))?);
+    Ok(())
+}
+
+#[test]
+fn later_worker_answers_survive_restart_without_replacing_the_first_or_losing_the_next() -> Result<()> {
+    let coordinator=Lab::new()?;
+    let remote=Lab::new()?;
+    let local=&coordinator.db;
+    let peer=&remote.db;
+    let international=linked(local)?;
+    let mut fx=Effects::default();
+    let item=coordinator.work("item.add",json!({"chat":coordinator.a["chat"],
+        "title":"検査","goal":"検算","state":"planned"}),&mut fx)?.n("item");
+    let reserve=json!({"item":item,"environmentId":"east","name":international["name"],
+        "chatSessionId":remote.a["chat"],"botId":remote.a["bot"]});
+    let request=local.tx(true,||peer::change(local,"peer.delegate",&reserve,&mut fx))?["requestId"].clone();
+    let read=|db:&Store|db.one("SELECT * FROM peer_questions WHERE request=?",params![request]);
+    let start:V=serde_json::from_str(read(local)?.s("envelope"))?;
+    assert_eq!(start["answerProtocol"],2);
+    let worker=peer.tx(true,||peer::change(peer,"peer.accept",&start,&mut fx))?;
+    let did=worker.n("dispatchId");
+    peer.exec("UPDATE dispatches SET ready=? WHERE id=?",params![now(),did])?;
+    let asked=peer.tx(true,||mail::change(peer,"local.mail",&json!({"chat":worker["observation"]["worker"],
+        "purpose":"question","asking":true,"body":"実行順は？"}),&mut fx))?;
+    let mid=asked.n("message");
+    peer::settle_test(local,&read(local)?,peer::status(peer,&start))?;
+    let queue=|p:&V|local.tx(true,||peer::change(local,"peer.respond",p,&mut Effects::default()));
+    let submit=|db:&Store,entry:&V|->Result<V> {
+        let mut reply:V=serde_json::from_str(entry.s("response"))?;
+        reply["origin"]=start["origin"].clone();
+        reply["requestId"]=request.clone();
+        db.tx(true,||peer::change(db,"peer.answer",&reply,&mut Effects::default()))
+    };
+    let mut request_body=json!({"requestId":request,"message":mid,"workerEnvironment":"east","body":"甲"});
+    queue(&request_body)?;
+    let initial=read(local)?;
+    let first=submit(peer,&initial)?;
+    assert!(first.yes("responded") && !first.yes("duplicate"));
+    assert!(submit(peer,&initial)?.yes("duplicate"));
+    let saved=peer.one("SELECT * FROM worker_questions WHERE message=?",[mid])?;
+    peer::settle_test(local,&initial,Ok(first.clone()))?;
+    let observation=&first["observation"]["answeredQuestion"];
+    assert_eq!(observation["afterAnswer"],saved["first_answer"]);
+    request_body["body"]=json!("乙");
+    assert!(queue(&request_body).is_err());
+    request_body["afterAnswer"]=observation["afterAnswer"].clone();
+    request_body["generation"]=observation["generation"].clone();
+    queue(&request_body)?;
+    peer::settle_test(local,&initial,Ok(first))?;
+    let next=read(&Store::open(&local.root)?)?;
+    let reconnected=Store::open(&peer.root)?;
+    let sent=submit(&reconnected,&next)?;
+    assert!(sent.yes("responded") && !sent.yes("duplicate"));
+    assert!(submit(&reconnected,&next)?.yes("duplicate"));
+    assert!(submit(&reconnected,&initial).is_err());
+    assert_eq!(peer.one("SELECT * FROM worker_questions WHERE message=?",[mid])?,saved);
+    let mails=peer.rows("SELECT body,mail_thread,mailbox FROM messages WHERE reply_to=? AND role='answer' ORDER BY id",[mid])?;
+    assert_eq!(mails.len(),2);
+    assert_eq!(mails[0]["body"],"甲");
+    assert_eq!(mails[1]["body"],"乙");
+    assert_eq!(mails[1]["mail_thread"],mid.to_string());
+    assert_eq!(mails[1]["mailbox"],format!("dispatch:{did}"));
+    peer::settle_test(local,&next,Ok(sent))?;
+    assert!(read(local)?["response"].is_null());
+    Ok(())
+}

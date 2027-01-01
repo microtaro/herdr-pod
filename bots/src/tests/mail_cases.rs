@@ -248,6 +248,8 @@ fn interrupt_and_link_are_pinned_after_commit() -> Result<()> {
         "UPDATE messages SET delivery='running' WHERE id=?",
         params![w["message"]],
     )?;
+    db.exec("UPDATE chats SET token='active',pid=94,session='worker-test',agent='codex' WHERE id=?",params![w["chat"]])?;
+    db.exec("INSERT INTO queue_live_turns(message,generation,pid,thread,turn) VALUES(?,'mine',94,'worker-test','only')",params![w["message"]])?;
     db.exec("CREATE TRIGGER deny_link BEFORE UPDATE OF question_link ON dispatches BEGIN SELECT raise(ABORT,'could not link'); END",[])?;
     let op = json!({"chat":lab.a["chat"],"target":format!("dispatch:{}",w["dispatchId"]),"subject":"中断して確認","purpose":"status","interrupt":true,"forQuestion":q.to_string()});
     let mut fx = Effects::default();
@@ -258,6 +260,14 @@ fn interrupt_and_link_are_pinned_after_commit() -> Result<()> {
     )?);
     mail::after_send(db, &op, &mut result, &mut fx);
     assert_eq!(result["interrupt"], "stop requested");
+    let current = db.chat(w.s("chat"))?;
+    let running = db.one("SELECT * FROM messages WHERE id=? AND delivery='running'",params![w["message"]])?;
+    assert_eq!(turns::interrupt(db,&current,&running)?, "stop requested");
+    db.exec("UPDATE queue_live_turns SET state='confirmed' WHERE message=? AND state='pending'",params![w["message"]])?;
+    assert_eq!(turns::interrupt(db,&current,&running)?, "stopped current turn");
+    let mut unsupported=current;
+    unsupported["agent"]=json!("agy");
+    assert!(turns::interrupt(db,&unsupported,&running).is_err());
     assert_eq!(result["forQuestion"]["linked"], false);
     assert_eq!(result["warnings"][0]["code"], "question_link_failed");
     assert!(db.has(
@@ -2723,5 +2733,538 @@ fn pending_limit_handoff_can_retry_before_settlement() -> Result<()> {
     mail::requests::reconcile(db, &mut fx)?;
     assert!(db.has("SELECT 1 FROM mail_requests WHERE message=? AND outcome='answered'", [id])?);
     assert!(!db.has("SELECT 1 FROM messages WHERE reply_to=? AND role='failure'", [id])?);
+    Ok(())
+}
+
+#[test]
+fn helper_sender_traces_up_to_eight_creators_while_retaining_dispatch() -> Result<()> {
+    use mail::creator::{own_chat,source};
+    let lab=Lab::new()?;
+    let db=&lab.db;
+    db.exec("INSERT OR REPLACE INTO settings VALUES('worker.preferences','{\"nestedWorkerMaxDepth\":11}')",[])?;
+    let owner=db.chat(lab.a.s("chat"))?;
+    let first=worker(&lab)?;
+    let mut w=first.clone();
+    let resolve=|w:&V|->Result<V>{
+        let d=db.one("SELECT d.*,i.run FROM dispatches d JOIN items i ON i.id=d.item
+            WHERE d.id=?",params![w["dispatchId"]])?;
+        source(db,&d)
+    };
+    for _ in 0..8 {
+        w=child_worker(&lab,&w["chat"])?;
+        let sender=resolve(&w)?;
+        assert_eq!(sender["dispatch"],w["dispatchId"]);
+        assert_eq!(sender["session"],owner["id"]);
+        assert!(own_chat(&sender,&owner,false));
+        assert!(!own_chat(&sender,&owner,true));
+        assert!(!own_chat(&sender,&db.chat(lab.b.s("chat"))?,false));
+    }
+    let ninth=child_worker(&lab,&w["chat"])?;
+    assert_eq!(resolve(&ninth)?["session"],first["chat"]);
+    db.exec("UPDATE dispatches SET start_facts=json_set(start_facts,'$.creatorDispatchId',-1) WHERE id=?",
+        params![ninth["dispatchId"]])?;
+    assert_eq!(resolve(&ninth)?["session"],w["chat"]);
+    db.exec("UPDATE dispatches SET ended=? WHERE id=?",params![now(),ninth["dispatchId"]])?;
+    assert!(resolve(&ninth)?.is_null());
+    Ok(())
+}
+
+#[test]
+fn helper_sender_uses_its_stamp_before_a_later_creator_turn() -> Result<()> {
+    use mail::creator::*;
+    let lab=Lab::new()?;
+    let db=&lab.db;
+    let owner=db.chat(lab.a.s("chat"))?;
+    let first=worker(&lab)?;
+    let w=child_worker(&lab,&first["chat"])?;
+    let id=&w["dispatchId"];
+    let mut d=db.one("SELECT d.*,i.run FROM dispatches d JOIN items i ON i.id=d.item WHERE d.id=?",params![id])?;
+    let sender=source(db,&d)?;
+    let m=db.add(owner.s("id"),"owner","手元で追加",true,&V::Null)?;
+    db.exec("UPDATE messages SET delivery='running' WHERE id=?",[m])?;
+    let opening=turn(db,&sender["session"])?;
+    assert_eq!(for_start(db,&owner,&V::Null)?,json!(["owner"]));
+    db.exec("UPDATE dispatches SET start_facts=json_remove(start_facts,'$.actsFor') WHERE id=?",params![id])?;
+    let chat=db.chat(w.s("chat"))?;
+    assert_eq!(for_start(db,&chat,id)?,json!(["owner"]));
+    let person=json!({"kind":"person","source":"orca","userId":"peer","role":"member","workspaceId":null});
+    db.exec("UPDATE dispatches SET start_facts=json_set(start_facts,'$.actsFor',json(?)) WHERE id=?",
+        params![json!([person]),id])?;
+    assert_eq!(for_start(db,&chat,id)?,json!([person]));
+    d["start_facts"]=json!(json!({"actsFor":["unknown"]}).to_string());
+    assert_eq!(people(db,&sender,&d,&opening,false)?,json!(["unknown"]));
+    assert_eq!(people(db,&json!({}),&d,&opening,false)?,json!(["unknown"]));
+    assert_eq!(people(db,&json!({"terminal":true}),&d,&opening,false)?,json!(["owner"]));
+    assert_eq!(people(db,&V::Null,&V::Null,&V::Null,true)?,json!(["owner"]));
+    let mut relayed=person.clone();
+    relayed["relayed"]=json!(true);
+    let joined=carried(&json!({"askers":["owner"]}),&[json!("owner"),relayed.clone()],&[json!("owner"),json!("unknown")],Some(&person));
+    assert_eq!(joined["askers"],json!([relayed]));
+    assert_eq!(joined["askedBy"],joined["askers"]);
+    assert_eq!(joined["isFor"]["people"],json!([person,"unknown"]));
+    let mut asked=person.clone();
+    asked["asked"]=json!(true);
+    let carried=carried(&json!({"askers":["owner"],"askedBy":["unknown"],"isFor":{"asked":["owner"]}}),&[],&[asked],None);
+    assert_eq!(carried["askedBy"],json!(["unknown"]));
+    assert_eq!(carried["isFor"]["asked"],json!(["owner",person]));
+    assert_eq!(continuation(&d),json!(["unknown"]));
+    assert_eq!(continuation(&json!({"start_facts":"{}"})),json!(["owner"]));
+    Ok(())
+}
+
+#[test]
+fn helper_mail_uses_original_chat_but_names_actual_worker_and_asker() -> Result<()> {
+    let lab=Lab::new()?;
+    let db=&lab.db;
+    let owner=&lab.a["chat"];
+    let opening=db.add(owner.as_str().unwrap(),"automation","調査",true,&json!({"purpose":"normal"}))?;
+    db.exec("UPDATE messages SET delivery='running' WHERE id=?",[opening])?;
+    let w=worker(&lab)?;
+    db.exec("UPDATE messages SET delivery='sent' WHERE id=?",[opening])?;
+    let child=child_worker(&lab,&w["chat"])?;
+    let person=db.add(owner.as_str().unwrap(),"owner","別件",true,&V::Null)?;
+    db.exec("UPDATE messages SET delivery='running' WHERE id=?",[person])?;
+    let message=|to:&str,body:&str|send(db,json!({"from":child["chat"],"to":to,
+        "type":"question","subject":body,"manual":true,"actsFor":["owner"],"carriedAskers":["owner"]}));
+    let direct=message(&format!("orca_session_id:{}",lab.a.s("chat")),"調整役宛")?;
+    let delivered=db.one("SELECT * FROM messages WHERE id=?",params![direct["message"]])?;
+    assert_eq!(delivered["chat"],*owner);
+    assert_eq!(delivered["mail_sender_dispatch"],child["dispatchId"]);
+    assert_eq!(delivered["mailbox"],format!("run:{}",child["run"]["id"]));
+    assert!(!db.has("SELECT 1 FROM mail_requests WHERE message=?",params![direct["message"]])?);
+    let other=db.new_chat(&db.bot(lab.a.s("bot"))?,"別会話","chat",&V::Null)?;
+    for target in [format!("orca_session_id:{other}"),"bot:統括".to_owned(),"bot:東".to_owned()] {
+        let sent=message(&target,&target)?;
+        let row=db.one("SELECT r.requesters,m.mail_sender_dispatch FROM messages m JOIN mail_requests r ON r.message=m.id
+            WHERE m.id=?",params![sent["message"]])?;
+        assert_eq!(serde_json::from_str::<V>(row.s("requesters"))?,json!(["unknown"]));
+        assert_eq!(row["mail_sender_dispatch"],child["dispatchId"]);
+    }
+    Ok(())
+}
+
+#[test]
+fn later_answer_selects_only_the_existing_follow_up_in_the_same_run() -> Result<()> {
+    let lab=Lab::new()?;
+    let db=&lab.db;
+    let worker=worker(&lab)?;
+    let did=worker.n("dispatchId");
+    let question=change(db,"local.mail",json!({"chat":worker["chat"],"purpose":"question",
+        "asking":true,"manual":true,"body":"調査範囲は？"}))?;
+    db.exec("UPDATE dispatches SET state='reported',ended=?,kept=1,report_data=? WHERE id=?",
+        params![now(),json!({"outcome":"succeeded"}),did])?;
+    db.exec("UPDATE dispatches SET start_facts=json_set(start_facts,'$.actsFor',json(?)) WHERE id=?",
+        params![json!(["unknown"]),did])?;
+    let current=|| mail::later::running_successor(db,did);
+    assert_eq!(current()?,None);
+    let next=send(db,json!({"from":lab.a["chat"],"to":format!("dispatch:{did}"),
+        "subject":"続き","type":"dispatch"}))?;
+    let active=next.s("dispatchId").parse::<i64>()?;
+    assert_eq!(current()?,Some(active));
+    assert!(db.has("SELECT 1 FROM dispatches WHERE id=? AND json_extract(start_facts,'$.actsFor[0]')='unknown'",[active])?);
+    let answer=|body:&str|change(db,"local.reply",json!({"chat":lab.a["chat"],"message":question["message"],"body":body}));
+    answer("最初")?;
+    answer("追加")?;
+    assert!(answer("追加")?.yes("duplicate"));
+    let mut resume=json!({"chat":worker["chat"],"asking":true,"resume":question["message"],"timeoutMs":1});
+    assert_eq!(mail::execute(db,"orchestration.ask","local.mail",&mut resume)?["answer"],"最初");
+    resume["compatibilityCliCommand"]=json!("orca");
+    let legacy=mail::execute(db,"orchestration.ask","local.mail",&mut resume)?;
+    assert_eq!(legacy["answer"],"最初");
+    assert!(legacy["legacyCompatibility"]["answerAcknowledgement"].is_null());
+    let ack=json!({"questionId":question.n("message").to_string(),"answerMessageId":legacy["answerMessageId"]});
+    assert!(change(db,"local.check",json!({"chat":worker["chat"],"compatibilityQuestionAck":ack.to_string()})).is_err());
+    assert_eq!(db.one("SELECT count(*) AS n FROM messages WHERE role='answer' AND consumed=0 AND reply_to=?1 AND mail_thread=CAST(?1 AS TEXT)
+        AND mailbox='dispatch:'||?2 AND mail_dispatch=?2",params![question["message"],active])?.n("n"),2);
+    assert!(!db.has("SELECT 1 FROM dispatches WHERE follow_up_of=?",[active])?);
+    db.exec("UPDATE dispatches SET follow_up_of=NULL,retry_of=? WHERE id=?",params![did,active])?;
+    assert_eq!(current()?,None);
+    db.exec("UPDATE dispatches SET follow_up_of=?,retry_of=NULL,ended=? WHERE id=?",params![did,now(),active])?;
+    assert_eq!(current()?,None);
+    Ok(())
+}
+
+fn ask_and_report(lab:&Lab,w:&V,outcome:&str)->Result<V> {
+    let db=&lab.db;
+    let question=change(db,"local.mail",json!({"chat":w["chat"],"purpose":"question",
+        "asking":true,"manual":true,"body":"完了後の確認"}))?;
+    let first=change(db,"local.reply",json!({"chat":lab.a["chat"],"message":question["message"],"body":"初答"}))?;
+    db.exec("UPDATE messages SET delivery='sent',consumed=1 WHERE id=?",params![first["message"]["localId"]])?;
+    let d=db.one("SELECT d.*,i.run FROM dispatches d JOIN items i ON i.id=d.item WHERE d.id=?",params![w["dispatchId"]])?;
+    let payload=json!({"taskId":d.n("item").to_string(),"dispatchId":d.n("id").to_string(),"outcome":outcome});
+    db.tx(true,||lifecycle::record(db,&db.chat(w.s("chat"))?,&d,"worker_done",
+        &json!({"manual":true,"subject":"結果","body":"報告","payload":payload.to_string()}),&mut Effects::default()))?;
+    db.one("SELECT q.*,r.generation AS current FROM worker_questions q JOIN messages m ON m.id=q.message
+        JOIN runs r ON r.id=m.mail_run WHERE q.message=?",params![question["message"]])
+}
+
+#[test]
+fn completed_worker_requires_own_report_and_current_task() -> Result<()> {
+    for status in ["succeeded","failed"] {
+        let lab=Lab::new()?;
+        let db=&lab.db;
+        let w=worker(&lab)?;
+        let q=ask_and_report(&lab,&w,status)?;
+        let current=q.n("current");
+        let eligible=||mail::later::completed(db,&q,&db.chat(lab.a.s("chat"))?,current);
+        assert_eq!(eligible()?,if status=="succeeded" {Some(w.n("dispatchId"))} else {None});
+        assert_eq!(mail::later::completed(db,&q,&db.chat(lab.b.s("chat"))?,current)?,None);
+        assert_eq!(mail::later::completed(db,&q,&db.chat(lab.a.s("chat"))?,current+1)?,None);
+        db.exec("UPDATE items SET state='working' WHERE id=(SELECT item FROM dispatches WHERE id=?)",params![q["dispatch"]])?;
+        assert_eq!(eligible()?,None);
+        db.exec("UPDATE items SET state='done' WHERE id=(SELECT item FROM dispatches WHERE id=?)",params![q["dispatch"]])?;
+        db.exec("UPDATE dispatches SET explicit_message=NULL WHERE id=?",params![q["dispatch"]])?;
+        assert_eq!(eligible()?,None);
+    }
+    Ok(())
+}
+
+#[test]
+fn additional_answer_starts_one_continuation_after_own_success() -> Result<()> {
+    let lab=Lab::new()?;
+    let db=&lab.db;
+    let w=worker(&lab)?;
+    let q=ask_and_report(&lab,&w,"succeeded")?;
+    let answer=|text:&str|change(db,"local.reply",json!({"chat":lab.a["chat"],"message":q["message"],"body":text}));
+    assert!(answer("初答")?.yes("duplicate"));
+    assert!(!db.has("SELECT 1 FROM dispatches WHERE follow_up_of=?",params![q["dispatch"]])?);
+    let first=answer("追加一")?;
+    assert!(answer("追加一")?.yes("duplicate"));
+    answer("追加二")?;
+    let next=db.one("SELECT id FROM dispatches WHERE worker=? AND follow_up_of=?",
+        params![w["chat"],q["dispatch"]])?;
+    assert_eq!(db.one("SELECT count(*) AS n FROM dispatches WHERE worker=?",params![w["chat"]])?.n("n"),2);
+    assert!(db.has("SELECT 1 FROM messages m JOIN worker_inputs i ON i.message=m.id
+        WHERE i.dispatch=?1 AND m.id=?2 AND m.purpose='worker' AND m.role='answer'
+          AND m.body='追加一' AND m.mail_dispatch=?1 AND m.delivery='queued'",
+        params![next["id"],first["message"]["localId"]])?);
+    assert_eq!(db.one("SELECT count(*) AS n FROM messages WHERE role='answer' AND consumed=0
+        AND reply_to=?1 AND mail_thread=CAST(?1 AS TEXT) AND mailbox='dispatch:'||?2",
+        params![q["message"],next["id"]])?.n("n"),2);
+    assert!(db.has("SELECT 1 FROM worker_questions WHERE message=? AND first_answer=? AND generation=?",
+        params![q["message"],q["first_answer"],q["generation"]])?);
+    Ok(())
+}
+
+fn transfer_plan(lab:&Lab,run:i64)->Result<String> {
+    let db=&lab.db;
+    let to=db.new_chat(&db.bot(lab.a.s("bot"))?,"後任","chat",&json!({}))?;
+    let select=arguments::owner(db,"orchestration.runUse",json!({"from":to,"id":run}))?;
+    db.tx(true,||runs::change(db,"local.bind",&select,&mut Effects::default()))?;
+    Ok(to)
+}
+
+fn unplaced_answer(lab:&Lab,fail:bool)->Result<(V,V,V)> {
+    let db=&lab.db;
+    let w=worker(&lab)?;
+    let q=ask_and_report(&lab,&w,"succeeded")?;
+    db.exec("INSERT OR REPLACE INTO settings(name,value) VALUES('resume.settled',?)",
+        params![json!({"generation":"prior","pending":false})])?;
+    let incoming=change(db,"local.reply",json!({"chat":lab.a["chat"],"message":q["message"],"body":"追答"}))?;
+    let answer=db.one("SELECT * FROM messages WHERE id=?",params![incoming["message"]["localId"]])?;
+    assert!(db.has("SELECT 1 FROM dispatches WHERE id=? AND json_extract(start_facts,'$.answerEpoch')='prior'
+        AND json_extract(start_facts,'$.answerQuestion')=?",params![answer["mail_dispatch"],q["message"]])?);
+    if fail {
+        let c=db.chat(w.s("chat"))?;
+        db.tx(true,||{
+            turns::fail_delivery(db,&c,&answer,"queued","端末割当前の起動失敗",&mut Effects::default())?;
+            workers::process_failed(db,&c,"start_failed")
+        })?;
+    }
+    Ok((q,w,answer))
+}
+
+#[test]
+fn answer_recovery_requires_the_current_same_bot_run_binding() ->Result<()> {
+    use mail::later::recovery::select;
+    let lab=Lab::new()?;
+    let db=&lab.db;
+    let w=worker(&lab)?;
+    let q=ask_and_report(&lab,&w,"succeeded")?;
+    let mid=q.n("message");
+    let run=db.one("SELECT mail_run AS id FROM messages WHERE id=?",[mid])?.n("id");
+    let generation=q.n("current");
+    assert!(select(db,mid,Some((lab.a.s("chat"),generation)),None)?.is_some());
+    let next=transfer_plan(&lab,run)?;
+    assert!(select(db,mid,Some((lab.a.s("chat"),generation)),None)?.is_none());
+    assert!(select(db,mid,Some((&next,generation)),None)?.is_none());
+    let current=||select(db,mid,Some((&next,generation+1)),None);
+    let plan=current()?.context("current coordinator")?;
+    assert_eq!(plan.latest,w.n("dispatchId"));
+    assert_eq!(plan.worker,w["chat"]);
+    assert_eq!(plan.leader,next);
+    assert_eq!(plan.generation,generation+1);
+    assert!(plan.unread.is_empty() && !plan.cut && !plan.older_sender);
+    let prior=db.one("SELECT start_facts FROM dispatches WHERE id=?",params![q["dispatch"]])?;
+    db.exec("UPDATE dispatches SET start_facts=json_set(start_facts,'$.permission','invalid') WHERE id=?",params![q["dispatch"]])?;
+    assert!(current()?.is_none());
+    db.exec("UPDATE dispatches SET start_facts=json_set(start_facts,'$.permission','read') WHERE id=?",params![q["dispatch"]])?;
+    assert!(current()?.is_none());
+    db.exec("UPDATE dispatches SET start_facts=? WHERE id=?",params![prior["start_facts"],q["dispatch"]])?;
+    assert!(current()?.is_some());
+    db.exec("UPDATE run_bindings SET generation=generation+1 WHERE run=?",[run])?;
+    assert!(current()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn answer_recovery_requires_proof_that_no_agent_was_placed()->Result<()> {
+    use mail::later::recovery::select;
+    for failed in [false,true] {
+        let lab=Lab::new()?;
+        let db=&lab.db;
+        let (q,w,answer)=unplaced_answer(&lab,failed)?;
+        let mid=q.n("message");
+        let did=answer.n("mail_dispatch");
+        let current=||select(db,mid,None,Some("fresh"));
+        let selected=current()?.context("failed before placement")?;
+        assert_eq!(selected.latest,did);
+        assert_eq!(selected.cut,!failed);
+        assert_eq!(selected.unread,vec![answer.n("id")]);
+        if !failed {assert!(select(db,mid,None,Some("prior"))?.is_none());}
+        db.exec("UPDATE chats SET address='was-placed' WHERE id=?",params![w["chat"]])?;
+        assert!(current()?.is_none());
+        db.exec("UPDATE chats SET address=NULL WHERE id=?",params![w["chat"]])?;
+        db.exec("UPDATE dispatches SET start_facts=json_set(start_facts,'$.terminal','placed') WHERE id=?",[did])?;
+        assert!(current()?.is_none());
+        db.exec("UPDATE dispatches SET start_facts=json_remove(start_facts,'$.terminal'),start_issue='unconfirmed' WHERE id=?",[did])?;
+        assert!(current()?.is_none());
+        db.exec("UPDATE dispatches SET start_issue=NULL WHERE id=?",[did])?;
+        assert!(current()?.is_some());
+        db.exec("UPDATE messages SET consumed=1 WHERE id=?",params![answer["id"]])?;
+        assert!(current()?.is_none());
+        db.exec("UPDATE messages SET consumed=0 WHERE id=?",params![answer["id"]])?;
+        db.exec("UPDATE dispatches SET follow_up_of=NULL,retry_of=? WHERE id=?",params![q["dispatch"],did])?;
+        assert!(current()?.is_none());
+    }
+    Ok(())
+}
+
+fn unread_from_creator(lab:&Lab)->Result<(V,V,V)> {
+    let db=&lab.db;
+    db.exec("UPDATE chats SET address='coord',token='then',pid=38 WHERE id=?",params![lab.a["chat"]])?;
+    let parent=worker(lab)?;
+    db.exec("UPDATE bots SET delegate=1 WHERE id=?",params![lab.a["bot"]])?;
+    db.exec("UPDATE chats SET pid=41,address='parent',token='live' WHERE id=?",params![parent["chat"]])?;
+    db.exec("UPDATE messages SET delivery='running' WHERE id=?",params![parent["message"]])?;
+    let caller=db.chat(parent.s("chat"))?;
+    workers::accept(db,&caller,parent.n("message"))?;
+    let p=arguments::owner(db,"orchestration.workerStart",json!({"from":parent["chat"],"spec":"補助","worktree":"current"}))?;
+    let child=db.tx(true,||workers::start(db,&p,&mut Effects::default()))?;
+    db.exec("UPDATE messages SET delivery='sent' WHERE id=?",params![child["message"]])?;
+    let d=db.one("SELECT d.*,i.run FROM dispatches d JOIN items i ON i.id=d.item WHERE d.id=?",params![child["dispatchId"]])?;
+    let before=send(db,json!({"from":parent["chat"],"to":format!("dispatch:{}",d["id"]),
+        "subject":"追加作業","type":"status","body":"見直し","manual":true}))?;
+    let question=change(db,"local.mail",json!({"chat":child["chat"],"purpose":"question","asking":true,
+        "target":format!("run:{}",d["run"]),"manual":true,"body":"調整役に確認"}))?;
+    let answer=change(db,"local.reply",json!({"chat":lab.a["chat"],"message":question["message"],"body":"同じ条件で"}))?;
+    let payload=json!({"taskId":d["item"].to_string(),"dispatchId":d["id"].to_string(),"outcome":"succeeded"});
+    // The terminal disappeared. The Run and its coordinator chat remain.
+    db.exec("UPDATE chats SET address=NULL,token=NULL,pid=NULL WHERE id=?",params![lab.a["chat"]])?;
+    db.tx(true,||lifecycle::record(db,&db.chat(child.s("chat"))?,&d,"worker_done",
+        &json!({"manual":true,"subject":"結果","body":"済み","payload":payload.to_string()}),&mut Effects::default()))?;
+    Ok((parent,child,json!({"question":question["message"],"earlier":before["message"],"answer":answer["message"]["localId"]})))
+}
+
+#[test]
+fn answer_recovery_uses_only_the_oldest_live_delegated_creator_if_fenced()->Result<()> {
+    use mail::later::recovery::select;
+    let lab=Lab::new()?;
+    let db=&lab.db;
+    let (parent,child,mail)=unread_from_creator(&lab)?;
+    let current=||select(db,mail.n("question"),None,None);
+    let selected=current()?.context("prior creator")?;
+    assert!(selected.older_sender);
+    assert_eq!(selected.latest,child.n("dispatchId"));
+    assert_eq!(selected.unread,vec![mail.n("earlier"),mail.n("answer")]);
+    db.exec("UPDATE chats SET stopped=? WHERE id=?",params![mail["question"],lab.a["chat"]])?;
+    assert!(current()?.is_none());
+    db.exec("UPDATE chats SET stopped=0 WHERE id=?",params![lab.a["chat"]])?;
+    assert!(current()?.is_some());
+    db.exec("UPDATE messages SET consumed=1 WHERE id=?",params![mail["earlier"]])?;
+    assert!(current()?.is_none());
+    db.exec("UPDATE messages SET consumed=0 WHERE id=?",params![mail["earlier"]])?;
+    db.exec("UPDATE chats SET token='recycled' WHERE id=?",params![parent["chat"]])?;
+    assert!(current()?.is_none());
+    db.exec("UPDATE chats SET token='live' WHERE id=?",params![parent["chat"]])?;
+    db.exec("UPDATE bots SET delegate=0 WHERE id=?",params![lab.a["bot"]])?;
+    assert!(current()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn answer_recovery_restarts_unplaced_mail_once_after_reopen()->Result<()> {
+    for failed in [false,true] {
+        let lab=Lab::new()?;
+        let (q,w,answer)=unplaced_answer(&lab,failed)?;
+        let db=&Store::open(&lab.db.root)?;
+        let epoch=crate::restart::begin(db)?;
+        let mut fx=Effects::default();
+        for _ in 0..2 {
+            db.tx(true,||mail::later::recovery::restore(db,None,None,Some(&epoch),&mut fx))?;
+        }
+        assert_eq!(fx.wake,vec![w.s("chat").to_owned()]);
+        let next=db.one("SELECT * FROM dispatches WHERE follow_up_of=? AND state='running' AND ended IS NULL",
+            params![answer["mail_dispatch"]])?;
+        assert!(db.has("SELECT 1 FROM dispatches WHERE id=? AND state='failed' AND exit_reason='start_failed'",
+            params![answer["mail_dispatch"]])?);
+        assert!(db.has("SELECT 1 FROM messages WHERE id=?1 AND mail_dispatch=?2 AND mailbox='dispatch:'||?2
+            AND delivery='queued' AND consumed=0 AND role='answer' AND body='追答'",params![answer["id"],next["id"]])?);
+        let reply=|body:&str|change(db,"local.reply",json!({"chat":lab.a["chat"],"message":q["message"],"body":body}));
+        assert!(reply("追答")?.yes("duplicate"));
+        reply("もう一点")?;
+        assert_eq!(db.one("SELECT count(*) AS n FROM messages WHERE role='answer' AND mail_dispatch=? AND consumed=0",params![next["id"]])?.n("n"),2);
+        assert!(db.has("SELECT 1 FROM worker_questions WHERE message=? AND first_answer=?",
+            params![q["message"],q["first_answer"]])?);
+        assert!(!db.has("SELECT 1 FROM dispatches WHERE follow_up_of=?",params![next["id"]])?);
+        assert_eq!(mail::later::running_successor(db,q.n("dispatch"))?,Some(next.n("id")));
+        db.exec("UPDATE dispatches SET start_facts=json_remove(start_facts,'$.answerMovedTo') WHERE id=?",
+            params![answer["mail_dispatch"]])?;
+        assert_eq!(mail::later::running_successor(db,q.n("dispatch"))?,None);
+    }
+    Ok(())
+}
+
+#[test]
+fn answer_recovery_transfers_only_the_new_assignment_to_the_successor()->Result<()> {
+    for unread in [false,true] {
+        let lab=Lab::new()?;
+        let db=&lab.db;
+        let w=worker(&lab)?;
+        let q=ask_and_report(&lab,&w,"succeeded")?;
+        let run=db.one("SELECT mail_run AS id FROM messages WHERE id=?",params![q["message"]])?.n("id");
+        if unread {
+            db.exec("UPDATE messages SET delivery='queued',consumed=0 WHERE id=?",params![q["first_answer"]])?;
+        }
+        let next=transfer_plan(&lab,run)?;
+        let reply=|from:&str,body:&str|change(db,"local.reply",json!({"chat":from,"message":q["message"],"body":body}));
+        assert!(reply(lab.a.s("chat"),"前の調整役").is_err());
+        assert_eq!(db.has("SELECT 1 FROM dispatches WHERE follow_up_of=?",params![q["dispatch"]])?,unread);
+        if !unread {
+            db.exec("INSERT OR REPLACE INTO settings(name,value) VALUES('chat.permission/'||?,'read')",[&next])?;
+        }
+        reply(&next,"二番目")?;
+        let d=db.one("SELECT * FROM dispatches WHERE follow_up_of=? AND state='running'",params![q["dispatch"]])?;
+        assert_eq!(d["parent"],next);
+        if !unread {
+            let c=db.chat(w.s("chat"))?;
+            assert_eq!(provider::settings(&c,&db.bot(c.s("bot"))?,&V::Null)["permission"],"read");
+        }
+        assert_eq!(db.chat(w.s("chat"))?["parent"],next);
+        assert!(db.has("SELECT 1 FROM dispatches WHERE id=? AND parent=? AND state='reported' AND worktree=?",
+            params![q["dispatch"],lab.a["chat"],d["worktree"]])?);
+        reply(&next,"三番目")?;
+        assert_eq!(db.one("SELECT count(*) AS n FROM messages WHERE role='answer' AND mail_dispatch=? AND consumed=0",
+            params![d["id"]])?.n("n"),if unread {3} else {2});
+        assert!(!db.has("SELECT 1 FROM dispatches WHERE follow_up_of=?",params![d["id"]])?);
+    }
+    Ok(())
+}
+
+#[test]
+fn answer_recovery_routes_unread_mail_via_a_still_delegated_creator()->Result<()> {
+    let lab=Lab::new()?;
+    let db=&lab.db;
+    let (parent,child,mail)=unread_from_creator(&lab)?;
+    let mut fx=Effects::default();
+    db.tx(true,||mail::later::recovery::restore(db,None,Some(child.s("chat")),None,&mut fx))?;
+    assert_eq!(fx.wake,vec![child.s("chat").to_owned()]);
+    let next=db.one("SELECT * FROM dispatches WHERE worker=? AND follow_up_of=? AND parent=?
+        AND json_extract(start_facts,'$.creatorDispatchId')=? AND state='running'",
+        params![child["chat"],child["dispatchId"],parent["chat"],parent["dispatchId"]])?;
+    let queued=db.rows("SELECT id FROM messages WHERE chat=? AND delivery='queued' AND consumed=0 ORDER BY coalesce(queue_pos,id),id",
+        params![child["chat"]])?;
+    assert_eq!(queued.len(),3);
+    assert_eq!(queued[1]["id"],mail["earlier"]);
+    assert_eq!(queued[2]["id"],mail["answer"]);
+    assert!(db.has("SELECT 1 FROM worker_inputs WHERE dispatch=? AND message=?",params![next["id"],queued[0]["id"]])?);
+    assert!(db.chat(lab.a.s("chat"))?["address"].is_null());
+    Ok(())
+}
+
+#[test]
+fn answer_recovery_holds_unknown_launch_and_notifies_once()->Result<()> {
+    for evidence in ["answerAllocated","terminal"] {
+        let lab=Lab::new()?;
+        let db=&lab.db;
+        let (_q,w,answer)=unplaced_answer(&lab,false)?;
+        let did=answer.n("mail_dispatch");
+        db.exec("UPDATE dispatches SET start_facts=json_set(start_facts,?,1) WHERE id=?",
+            params![format!("$.{evidence}"),did])?;
+        let mut fx=Effects::default();
+        for _ in 0..2 {
+            db.tx(true,||mail::later::recovery::restore(db,None,None,Some("fresh"),&mut fx))?;
+        }
+        assert!(fx.wake.is_empty());
+        assert!(workers::launch_unknown(db,w.s("chat"))?);
+        assert!(!db.has("SELECT 1 FROM dispatches WHERE follow_up_of=?",[did])?);
+        assert!(db.has("SELECT 1 FROM messages WHERE id=? AND consumed=0 AND mail_dispatch=?",
+            params![answer["id"],did])?);
+        assert_eq!(db.one("SELECT count(*) AS n FROM messages WHERE purpose='worker-mail-held'
+            AND chat=? AND mail_dispatch=? AND mailbox='run:'||mail_run AND consumed=0",
+            params![lab.a["chat"],did])?.n("n"),1);
+    }
+    Ok(())
+}
+
+#[test]
+fn answer_recovery_requires_new_mail_after_reporting_the_same_unread_batch()->Result<()> {
+    let lab=Lab::new()?;
+    let db=&lab.db;
+    let (q,w,answer)=unplaced_answer(&lab,true)?;
+    let mut fx=Effects::default();
+    db.tx(true,||mail::later::recovery::restore(db,None,None,Some("fresh"),&mut fx))?;
+    let next=db.one("SELECT d.*,i.message FROM dispatches d JOIN worker_inputs i ON i.dispatch=d.id
+        WHERE d.follow_up_of=?",params![answer["mail_dispatch"]])?;
+    db.exec("UPDATE messages SET delivery='sent' WHERE id=?",params![next["message"]])?;
+    let payload=json!({"taskId":next["item"].to_string(),"dispatchId":next["id"].to_string(),"outcome":"succeeded"});
+    let report=change(db,"local.mail",json!({"chat":w["chat"],"type":"worker_done","manual":true,
+        "subject":"完了","body":"報告","payload":payload.to_string()}))?;
+    assert!(report.yes("settled"));
+    assert!(!db.has("SELECT 1 FROM dispatches WHERE follow_up_of=?",params![next["id"]])?);
+    assert!(db.has("SELECT 1 FROM messages WHERE id=? AND consumed=0 AND delivery='saved' AND mail_dispatch=?",
+        params![answer["id"],next["id"]])?);
+    assert!(db.has("SELECT 1 FROM messages WHERE purpose='worker-mail-held' AND mail_dispatch=?",
+        params![next["id"]])?);
+    change(db,"local.reply",json!({"chat":lab.a["chat"],"message":q["message"],"body":"追加の訂正"}))?;
+    let active=db.one("SELECT id FROM dispatches WHERE follow_up_of=? AND ended IS NULL",params![next["id"]])?;
+    db.exec("UPDATE chats SET token='worker' WHERE id=?",params![w["chat"]])?;
+    let claim=||->Result<V>{
+        let (_,_,m)=turns::claim(db,None,w.s("chat"),"worker",&mut false,&mut None)?.context("queued input")?;
+        db.exec("UPDATE messages SET delivery='sent' WHERE id=?",params![m["id"]])?;
+        Ok(m)
+    };
+    assert_eq!(claim()?["purpose"],"worker");
+    assert_eq!(claim()?["id"],answer["id"]);
+    let newest=claim()?;
+    assert_eq!(newest["body"],"追加の訂正");
+    assert_eq!(newest["mail_dispatch"],active["id"]);
+    assert!(!db.has("SELECT 1 FROM dispatches WHERE follow_up_of=?",params![active["id"]])?);
+    Ok(())
+}
+
+#[test]
+fn answer_recovery_checks_workspace_and_retries_only_after_the_owner_repairs_it()->Result<()> {
+    let lab=Lab::new()?;
+    let db=&lab.db;
+    let w=worker(&lab)?;
+    let q=ask_and_report(&lab,&w,"succeeded")?;
+    let original=db.chat(w.s("chat"))?;
+    let run=db.one("SELECT mail_run AS id FROM messages WHERE id=?",params![q["message"]])?.n("id");
+    db.exec("UPDATE messages SET delivery='queued',consumed=0 WHERE id=?",params![q["first_answer"]])?;
+    db.exec("UPDATE chats SET cwd='moved' WHERE id=?",params![w["chat"]])?;
+    let next=transfer_plan(&lab,run)?;
+    assert!(!db.has("SELECT 1 FROM dispatches WHERE follow_up_of=?",params![q["dispatch"]])?);
+    assert_eq!(db.chat(w.s("chat"))?["parent"],lab.a["chat"]);
+    assert!(db.has("SELECT 1 FROM messages WHERE id=? AND consumed=0 AND delivery='saved'",params![q["first_answer"]])?);
+    db.exec("UPDATE chats SET cwd=? WHERE id=?",params![original["cwd"],w["chat"]])?;
+    db.exec("UPDATE chats SET token='serve' WHERE id=?",params![w["chat"]])?;
+    let (worker,_,m)=turns::claim(db,None,w.s("chat"),"serve",&mut false,&mut None)?.context("continued")?;
+    assert_eq!(worker["parent"],next);
+    assert_eq!(worker["cwd"],original["cwd"]);
+    assert_eq!(m["purpose"],"worker");
+    assert!(db.has("SELECT 1 FROM dispatches d JOIN messages m ON m.mail_dispatch=d.id
+        WHERE m.id=? AND m.delivery='queued' AND d.follow_up_of=? AND d.item=?",
+        params![q["first_answer"],q["dispatch"],worker["item"]])?);
     Ok(())
 }

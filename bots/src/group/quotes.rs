@@ -144,7 +144,7 @@ pub(crate) fn reserve(db: &Store, mid: i64, reply: Option<&str>) -> Result<()> {
     if let Some(text) = reply {
         serves["text"] = json!(words(text, 0));
         serves["from"] = json!({"id":row["speaker_id"],"name":row["speaker_name"],"operationId":row["source_operation"]});
-    } else if matches!(row.s("role"), "notice" | "peer") {
+    } else if matches!(row.s("role"), "notice" | "peer" | "woken") {
         if let Some(s) = row["serves"].as_str() {
             serves = serde_json::from_str(s)?;
         } else if matches!(row.s("src"), "owner" | "copy")

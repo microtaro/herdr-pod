@@ -553,3 +553,157 @@ fn restore_provider_handle_only_before_new_provider_starts() -> Result<()> {
     assert!(db.chat(id)?["session"].is_null());
     Ok(())
 }
+
+#[test]
+fn busy_chat_permission_is_local() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let home = lab.a.s("chat");
+    let seats = lab.room()?;
+    let seat = seats.iter().find(|v| v["bot"] == lab.a["bot"]).unwrap().s("id");
+    let peer = lab.b.s("chat");
+    let other = db.chat(peer)?["permission_choice"].clone();
+    for (id, state) in [(home, "running"), (seat, "queued")] {
+        if id == seat {
+            db.exec("UPDATE chats SET model='still-in-use' WHERE id=?", [seat])?;
+        }
+        let c = db.chat(id)?;
+        let mid = db.add(id, "owner", "処理を維持", true, &V::Null)?;
+        db.exec("UPDATE messages SET delivery=? WHERE id=?", params![state, mid])?;
+        let mut pick = json!({"chat":id, "permission":"ask", "expected":compose_expected(db,id)?});
+        if id == seat {
+            pick["room"] = c["room"].clone();
+            pick["groupRevision"] = db.one("SELECT revision FROM rooms WHERE id=?", [c.s("room")])?["revision"].clone();
+        }
+        for (key, value) in [("agent", c["agent"].clone()), ("callerSessionId", json!("agent")),
+                             ("permission", json!("full-access"))] {
+            let mut mixed = pick.clone();
+            mixed[key] = value;
+            assert!(db.call("chat.configure", &mixed).is_err(), "{key}");
+        }
+        db.call("chat.configure", &pick)?;
+        assert_eq!(db.chat(id)?["permission_choice"], "ask");
+        assert_eq!(db.chat(id)?["model"], c["model"]);
+        assert_eq!(db.chat(peer)?["permission_choice"], other);
+        assert!(db.call("chat.configure", &pick).is_err());
+        pick["expected"] = compose_expected(db, id)?;
+        pick["permission"] = V::Null;
+        db.call("chat.configure", &pick)?;
+        assert_eq!(db.chat(id)?["permission_choice"], c["permission_choice"]);
+        assert_eq!(db.one("SELECT delivery FROM messages WHERE id=?", [mid])?["delivery"], state);
+    }
+    Ok(())
+}
+
+#[test]
+fn permission_defaults_and_individual_picks() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let bot = lab.a.s("bot");
+    let home = lab.a.s("chat");
+    let global = |patch: V| -> Result<V> {
+        let mut p = patch;
+        p["expectedEnvironment"] = json!(servers::identity(db)?);
+        p["expectedRoot"] = json!(db.root);
+        if p.get("expected").is_none() {
+            p["expected"] = store::home_permissions::defaults(db)?;
+        }
+        db.call("mods.permissionDefaults", &p)
+    };
+    let mode = |id:&str| -> Result<V> {
+        let c = db.chat(id)?;
+        Ok(provider::settings(&c, &db.bot(c.s("bot"))?, &V::Null)["permission"].clone())
+    };
+    let entries = || -> Result<V> {
+        Ok(catalog::record(db,&lab.a["bot"])?["homePermissionFollowed"].clone())
+    };
+    let configure = |mode: V| db.call("chat.configure",&json!({
+        "chat":home,"permission":mode,"expected":compose_expected(db,home)?
+    }));
+    let initial = store::home_permissions::defaults(db)?;
+    assert!(global(json!({"agentPermissionDefault":"full-access"})).is_err());
+    assert!(global(json!({"agentPermissionOverrides":{"codex":"auto"}})).is_err());
+    global(json!({"agentPermissionDefault":"ask"}))?;
+    assert!(global(json!({"agentPermissionDefault":"own","expected":initial})).is_err());
+    assert_eq!(mode(home)?, "ask");
+    let seats = lab.room()?;
+    let seat = seats.iter().find(|v|v["bot"]==bot).unwrap().s("id");
+    assert_eq!(mode(seat)?, "ask");
+    assert_eq!(entries()?[seat], "ask");
+    configure(json!("ask"))?;
+    global(json!({"agentPermissionOverrides":{"codex":"own"}}))?;
+    assert_eq!(entries()?[home], "picked");
+    assert_eq!(mode(home)?, "ask");
+    assert_eq!(mode(seat)?, "standard");
+    db.tx(true,||store::home_permissions::follow_all(db))?;
+    assert_eq!(entries()?[home], "picked");
+    configure(V::Null)?;
+    assert_eq!(entries()?[home], "own");
+    assert_eq!(mode(home)?, "standard");
+    global(json!({"agentPermissionDefault":null,"nativeChatPermissionMode":"ask"}))?;
+    assert_eq!(mode(home)?, "ask");
+    assert_eq!(mode(seat)?, "ask");
+    db.exec("UPDATE chats SET closed=1 WHERE id=?", [seat])?;
+    profile_launch(db,bot,json!({"permission":"ask"}))?;
+    global(json!({"nativeChatPermissionMode":"own"}))?;
+    assert_eq!(mode(home)?, "ask");
+    profile_launch(db,bot,json!({"permission":null}))?;
+    assert!(entries()?[seat].is_null());
+    assert_eq!(mode(home)?, "standard");
+    assert_eq!(mode(seat)?, "ask");
+    global(json!({"agentPermissionDefault":"ask","agentPermissionOverrides":{}}))?;
+    let replacement = db.call("local.reset", &json!({"chat":home,"bot":bot}))?;
+    let new_home = replacement.s("chat");
+    assert_eq!(entries()?[new_home], "ask");
+    let adopted = db.new_chat(&db.bot(bot)?, "採用先", "chat", &V::Null)?;
+    db.call("local.adopt", &json!({"chat":new_home,"bot":bot,"next":adopted}))?;
+    global(json!({"agentPermissionDefault":"own"}))?;
+    assert_eq!(mode(&adopted)?, "standard");
+    db.call("chat.configure",&json!({"chat":adopted,"permission":"ask","expected":compose_expected(db,&adopted)?}))?;
+    let again = db.call("local.reset", &json!({"chat":adopted,"bot":bot}))?;
+    assert_eq!(entries()?[again.s("chat")], "picked");
+    assert_eq!(mode(again.s("chat"))?, "ask");
+    Ok(())
+}
+
+#[test]
+fn stricter_agent_default_applies_before_first_use() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let seats = lab.room()?;
+    db.call("mods.permissionDefaults", &json!({
+        "expectedEnvironment":servers::identity(db)?, "expectedRoot":db.root,
+        "expected":store::home_permissions::defaults(db)?,
+        "agentPermissionOverrides":{"claude":"ask"},
+    }))?;
+    let first = lab.a.s("chat");
+    let second = lab.b.s("chat");
+    db.call("chat.configure",&json!({
+        "chat":second, "permission":"standard", "expected":compose_expected(db,second)?
+    }))?;
+    for b in [&lab.a, &lab.b] {
+        profile_launch(db, b.s("bot"), json!({"agent":"claude","launch":null}))?;
+        assert_eq!(db.chat(b.s("chat"))?["agent"],"claude");
+        let id=seats.iter().find(|s|s["bot"]==b["bot"]).unwrap().s("id");
+        let mut seat = db.chat(id)?;
+        assert_eq!(seat["agent"], "codex");
+        db.tx(true,||chats::follow_group_member(db,&mut seat,&db.bot(b.s("bot"))?))?;
+        assert_eq!(seat["agent"],"claude");
+        assert_eq!(seat["permission_choice"],"ask");
+    }
+    let snapshot = db.call("snapshot",&json!({"chat":first}))?;
+    let chat = |id:&str| snapshot["chats"].as_array().unwrap().iter().find(|c|c["id"]==id).unwrap();
+    assert_eq!(chat(first)["permission_choice"], "ask");
+    assert_eq!(chat(first)["permission_follow"], "ask");
+    assert_eq!(chat(second)["permission_choice"], "standard");
+    assert_eq!(chat(second)["permission_follow"], "picked");
+    profile_launch(db, lab.a.s("bot"), json!({"agent":"codex","launch":null}))?;
+    assert_eq!(db.chat(first)?["permission_choice"], "ask");
+    db.tx(true,||store::home_permissions::follow_all(db))?;
+    assert_eq!(db.chat(first)?["permission_choice"], "ask");
+    db.call("chat.configure",&json!({
+        "chat":first, "permission":null, "expected":compose_expected(db,first)?
+    }))?;
+    assert!(db.chat(first)?["permission_choice"].is_null());
+    Ok(())
+}

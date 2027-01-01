@@ -1,5 +1,5 @@
 import { InputState } from "gpui-base";
-import { pickFolder } from "herdr";
+import { browseFolders, folderLocations } from "./project-folders.js";
 import { hostPath } from "./host.js";
 import { profileOrigin, sameEditor } from "./profile.js";
 import { matchesProject } from "./project-values.js";
@@ -80,6 +80,7 @@ function run(v,a,cx,op,data,after) {
 function checkGit(v,a,cx) {
   run(v,a,cx,"project.inspect",{ capabilities:true },(r) => {
     a.git = !!r.git;
+    a.folderLocations = !!r.folderLocations;
     a.kind = r.git ? "git" : "folder";
   });
 }
@@ -121,21 +122,48 @@ function inspect(v,a,cx) {
   } catch (e) { a.error=String(e); }
 }
 
-function browse(v,a,cx) {
-  if (a.saving || v.host.machine || !current(v,a)) return;
-  const step=a.step;
-  const attempt = a.attempt = {};
-  cx.spawn(async (c) => {
+function browse(v,a,cx,dropped) {
+  browseFolders(v,a,cx,dropped,{current,inspect,complete});
+}
+
+function wslPanel(v,location) {
+  const target=location.target;
+  if(!target?.connected || v.mode!=="projects" || v.fleet.fixed)return;
+  return v.fleet.panels.find(p=>p!==v && !p.busy && !p.closed && !p.offline && p.ready &&
+    !p.popup && !p.confirm && p.mode==="home" && p.data.wslHost && profileOrigin(p) &&
+    p.host.core===target.core && p.host.machine===target.machine && p.host.cli===target.cli &&
+    p.host.environmentId===target.environmentId && p.data.environmentId===target.environmentId);
+}
+
+function openWslFolder(v,a,cx) {
+  if(!current(v,a) || a.step!=="wsl" || a.saving || v.busy)return;
+  const picked=a.location, panel=wslPanel(v,picked), rpc=panel?.rpc;
+  if(!panel)return;
+  const origin=profileOrigin(panel), ticket=a.saving=a.attempt={};
+  const active=()=>current(v,a) && a.step==="wsl" && a.attempt===ticket && v.fleet.active===v;
+  cx.spawn(async c=>{
     try {
-      const dir = await pickFolder({ prompt:step==="start" ? "プロジェクトを追加" : "親フォルダーを選択" });
-      if (dir && current(v,a) && step===a.step && attempt===a.attempt) {
-        a.path.set_value(hostPath(dir,v.host));
-        if (step==="start") inspect(v,a,c);
-      }
-    } catch (e) {
-      if (current(v,a)) a.error=String(e);
-    }
-    c.notify();
+      const [checked]=await folderLocations(a,[picked.path]);
+      if(!active())return;
+      if(checked.linux!==picked.linux || wslPanel(v,checked)!==panel || panel.rpc!==rpc ||
+         JSON.stringify(profileOrigin(panel))!==JSON.stringify(origin))
+        throw Error("実行先が変わりました。フォルダーを選び直してください。");
+      const projects=await rpc.call("project.list",origin);
+      if(!active())return;
+      if(wslPanel(v,checked)!==panel || panel.rpc!==rpc || JSON.stringify(profileOrigin(panel))!==JSON.stringify(origin))
+        throw Error("WSL の接続を確認してください。");
+      v.fleet.activate(panel,c);
+      if(v.fleet.active!==panel)throw Error("実行先の切り替えを確認してください。");
+      a.step="manage";
+      panel.data.projects=projects;
+      projectSettings(panel,c);
+      const next=panel.projectAdmission;
+      if(!next || !current(panel,next))return;
+      next.step="start";
+      next.path.set_value(checked.linux);
+      inspect(panel,next,c);
+    } catch(error) { if(active())a.error=String(error); }
+    finally { if(a.saving===ticket)a.saving=false; if(!v.closed)c.notify(); }
   });
 }
 
@@ -188,8 +216,21 @@ export function admissionDialog(v, close) {
       });
     }
     if (a.note) panel.child(small(a.note));
+  } else if (a.step==="wsl") {
+    const location=a.location;
+    body.child(title(location.distro+" のフォルダーです")).child(small(location.linux));
+    if(wslPanel(v,location))
+      body.child(button("project-wsl",location.distro+" で開く",c=>openWslFolder(v,a,c),"primary"));
+    else body.child(small("WSL で使うには、接続先のプロジェクト管理でこのパスを開いてください。"));
+    body.child(button("project-win","Windows で開く",c=>{
+      if(!current(v,a) || a.saving || v.busy || a.step!=="wsl")return;
+      a.step="start";inspect(v,a,c);
+    }));
   } else if (a.step==="start") {
-    if (!v.host.machine) body.child(button("browse-folder","フォルダーを選択…",(cx)=>browse(v,a,cx),"primary"));
+    if (!v.host.machine) body.child(col(3)
+      .child(button("browse-folder","フォルダーを選択…",(cx)=>browse(v,a,cx),"primary"))
+      .child(small("ここに複数のフォルダーをドロップできます。"))
+      .on_drop((event,c)=>browse(v,a,c,event.paths)));
     body.child(row().child(field(a.path).flex_1()).child(button("check-folder","開く",(cx)=>inspect(v,a,cx))));
     if (a.git) body.child(button("project-clone","URL から複製",()=>{
       if (a.saving) return;

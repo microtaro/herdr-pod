@@ -306,7 +306,8 @@ fn dispatch(db: &Store, p: &V) -> Result<V> {
         OR EXISTS(SELECT 1 FROM messages WHERE mail_dispatch=d.id AND role='peer' AND purpose='question' AND outcome='')) AS pending_input,
       (EXISTS(SELECT 1 FROM approvals WHERE chat=d.worker AND state='open')
         OR EXISTS(SELECT 1 FROM gates WHERE task=i.id AND answer IS NULL)) AS pending_approval,
-      (SELECT id FROM dispatches creator WHERE creator.worker=d.parent AND creator.created<=d.created ORDER BY id DESC LIMIT 1) AS creator
+      coalesce(json_extract(d.start_facts,'$.creatorDispatchId'),
+          (SELECT id FROM dispatches creator WHERE creator.worker=d.parent AND creator.id<d.id ORDER BY id DESC LIMIT 1)) AS creator
       FROM dispatches d JOIN items i ON i.id=d.item LEFT JOIN chats c ON c.id=d.worker WHERE (?1 IS NULL OR d.id=?1) AND (?2 IS NULL OR d.worker=?2) ORDER BY d.id DESC LIMIT 1",
       params![p["id"],p["worker"]])
 }

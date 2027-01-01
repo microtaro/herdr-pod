@@ -4,10 +4,15 @@ use super::*;
 mod delivery;
 pub(crate) mod messages;
 mod records;
+pub(crate) mod room_mail;
 pub(crate) mod relay;
 pub mod roster;
 mod tasks;
 pub use delivery::start;
+#[cfg(test)]
+pub(crate) fn settle_test(db:&Store,q:&V,response:Result<V>)->Result<()> {
+    delivery::settle(db,q,response)
+}
 pub(crate) use delivery::sending;
 pub use records::{remote_operation, worker_cards};
 pub use tasks::worker_rows;
@@ -20,21 +25,26 @@ pub(crate) fn context_asks(db: &Store, mid: i64) -> Result<Vec<V>> {
 }
 fn group_asks(db: &Store, mid: i64, context: bool) -> Result<Vec<V>> {
     let mut result = vec![];
-    for row in db.rows("SELECT request,member,state,answer,error,stopped,finished,answer_after FROM peer_questions WHERE post=? ORDER BY rowid",[mid])? {
+    for row in db.rows("SELECT request,member,state,answer,error,stopped,finished,answer_after,room_cut,room_position,room_placed,room_local FROM peer_questions WHERE post=? ORDER BY rowid",[mid])? {
         let mut ask=roster::public(serde_json::from_str(row.s("member"))?);
         ask["requestId"]=row["request"].clone();
         ask["state"]=row["state"].clone();
         if row["state"]=="sent" && row["finished"].is_number() && (row["answer"].is_string() || row["error"].is_string()){
             ask["answeredAt"]=row["finished"].clone();
         }
+        if row["room_position"].is_number(){
+            ask["mailOrder"]=row["room_position"].clone();
+            ask["placedAt"]=row["room_placed"].clone();
+            ask["lastLocal"]=row["room_local"].clone();
+        }
         if row["answer_after"].is_number(){
             ask["answerAfter"]=row["answer_after"].clone();
         }
         if row["answer"].is_string(){
-            let body=row.s("answer");
+            let body=silence::text(row.s("answer"));
             let kept=if context {group::context::tail(body)} else {group::pages::head(body,16_000)};
             ask["reply"]=json!({"kind":"answer","text":kept});
-            if kept.len()!=body.len(){ask["reply"]["truncated"]=json!(true);}
+            if row.yes("room_cut") || kept.len()!=body.len(){ask["reply"]["truncated"]=json!(true);}
         }
         if row["error"].is_string(){
             ask["error"]=row["error"].clone();
@@ -42,6 +52,22 @@ fn group_asks(db: &Store, mid: i64, context: bool) -> Result<Vec<V>> {
         }
         if row.yes("stopped"){ask["stopped"]=json!(true);}
         result.push(ask);
+        for extra in db.rows("SELECT * FROM peer_room_answers WHERE request=? ORDER BY sequence",params![row["request"]])? {
+            let body=silence::text(extra.s("body"));
+            if body.trim().is_empty(){continue}
+            let kept=if context {group::context::tail(body)} else {group::pages::head(body,16_000)};
+            let mut follow=roster::public(serde_json::from_str(row.s("member"))?);
+            follow["state"]=json!("unknown");
+            follow["requestId"]=extra["id"].clone();
+            follow["inReplyTo"]=row["request"].clone();
+            follow["answerAfter"]=extra["after_post"].clone();
+            follow["answeredAt"]=extra["received"].clone();
+            follow["placedAt"]=extra["placed"].clone();
+            follow["lastLocal"]=extra["last_local"].clone();
+            follow["mailOrder"]=extra["position"].clone();
+            follow["reply"]=json!({"kind":"answer","text":kept,"truncated":extra.yes("truncated") || kept.len()!=body.len()});
+            result.push(follow);
+        }
     }
     Ok(result)
 }
@@ -115,7 +141,8 @@ pub fn reserve(
                 String::new()
             }
         );
-        let envelope = json!({"requestId":request,"origin":servers::identity(db)?,"kind":"question","homeOnceClosed":true,"expectedRoot":member["binding"]["root"],"expectedEnvironment":member["environmentId"],"botId":member["botId"],"chatSessionId":member["chatSessionId"],"body":prompt});
+        let envelope = json!({"requestId":request,"origin":servers::identity(db)?,"kind":"question","roomProtocol":1,
+            "roomAddress":room_mail::room_address(&servers::identity(db)?,room.s("id")),"homeOnceClosed":true,"expectedRoot":member["binding"]["root"],"expectedEnvironment":member["environmentId"],"botId":member["botId"],"chatSessionId":member["chatSessionId"],"body":prompt});
         db.exec("INSERT INTO peer_questions(request,post,address,member,envelope,state,error,finished) VALUES(?,?,?,?,?,?,?,?)",
             params![request,mid,key,member,envelope,state,error,compact.then(now)])?;
     }

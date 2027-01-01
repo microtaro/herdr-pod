@@ -10,8 +10,9 @@ fn eligible(db: &Store, c: &V, to: &V) -> Result<bool> {
 }
 
 pub(super) fn prepare(db: &Store, c: &V, to: &V, worker: &V, p: &V, kind: &str) -> Result<V> {
-    let turn=db.rows("SELECT id,root,role,purpose,source,card FROM messages WHERE chat=? AND delivery='running' ORDER BY id LIMIT 1",[c.s("id")])?
-        .pop().unwrap_or_default();
+    let origin=creator::source(db,worker)?;
+    let session=if worker["id"].is_number() { &origin["session"] } else { &c["id"] };
+    let turn=creator::turn(db,session)?;
     let key = if worker["id"].is_number() {
         Some(format!("dispatch:{}", worker["id"]))
     } else {
@@ -53,33 +54,8 @@ pub(super) fn prepare(db: &Store, c: &V, to: &V, worker: &V, p: &V, kind: &str) 
         .map(str::to_owned)
         .or(key)
         .unwrap_or_else(|| format!("send:{}", uid()));
-    let mut requesters = vec![];
-    for parent in &parents {
-        if let Ok(previous) = serde_json::from_str::<Vec<V>>(parent.s("requesters")) {
-            for identity in previous {
-                if !requesters.contains(&identity) {
-                    requesters.push(identity);
-                }
-            }
-        }
-    }
-    // Include all inputs to this turn. A remote question uses an owner-shaped
-    // row for delivery, but carries no proof of the local owner's identity.
-    if db.has("SELECT 1 FROM messages m WHERE (m.id=?1 OR m.id IN
-            (SELECT message FROM turn_inputs WHERE opener=?1)) AND
-            (m.purpose IN ('remote','github') OR (m.role IN ('owner','copy') AND m.source IS NOT NULL))",
-            params![turn["id"]])? && !requesters.contains(&json!("unknown")) {
-        requesters.push(json!("unknown"));
-    }
-    if requesters.is_empty() {
-        requesters.push(json!(if turn["role"] == "owner" && context::input::personal(&turn)
-            || p["_mailActor"].is_null() && turn.is_null()
-        {
-            "owner"
-        } else {
-            "unknown"
-        }));
-    }
+    let base=creator::people(db,&origin,worker,&turn,p["_mailActor"].is_null() && !p.yes("_pairedMail"))?;
+    let requesters=creator::carried(&json!({"askers":base}),&[],&[],None)["askers"].take();
     let target = db.bot(to.s("bot"))?;
     Ok(
         json!({"sendKey":send_key,"rootKey":root_key,"root":root,"depth":depth,

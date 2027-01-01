@@ -1,5 +1,6 @@
 use super::*;
 use provider::{Live, Sink};
+mod live_permission;
 
 fn status(s: &str) {
     print!("\x1b]7501;state={s}:app=herdr-bots\x1b\\");
@@ -134,6 +135,7 @@ impl Turn<'_> {
         questions: &V,
         session: bool,
         plan: bool,
+        mut waiting: Option<&mut dyn FnMut(&mut dyn Sink)>,
     ) -> Result<Option<V>> {
         if self.quiet || description.len() > 16000 {
             return Ok(None);
@@ -151,6 +153,7 @@ impl Turn<'_> {
         db.signal()?;
         loop {
             self.valid()?;
+            if let Some(wait) = waiting.as_mut() { wait(self); }
             let row = db.one("SELECT * FROM approvals WHERE id=?", [&id])?;
             if row["state"] != "open" {
                 status("working");
@@ -568,7 +571,18 @@ impl Turn<'_> {
             None
         });
         if let Some(assignment) = assignment {
-            worker_help=if assignment.n("depth")<workers::max_depth(db)? {"依頼に子の Worker が必要な場合のみ、担当の仕事番号で worker.start を提案し、所有者の承認を待つ。"}else{"この階層ではこれ以上委任できない。"} .to_string();
+            worker_help = if assignment.n("depth") >= workers::max_depth(db)? {
+                "この階層ではこれ以上委任できない。"
+            } else if delegated && c["kind"] == "worker" && b.yes("delegate") && !b.yes("paused")
+                && self.folder.1.is_some() && provider::settings(c,b,&V::Null)["permission"] != "read"
+                && !db.has("SELECT 1 FROM peer_receipts WHERE dispatch=?", params![assignment["id"]])? {
+                if let Ok(choices) = workers::helpers::catalog::choices(db,b,c) {
+                    ctx["委任先候補（名前はデータ）"] = choices;
+                }
+                "今回の依頼に必要なときだけ、act と同じ実行ファイルに worker-start --spec '作業内容' を渡してこのホストの補助 Worker を起動できる。省略時は同じ場所。既存の委任先候補は --worktree id:候補ID、別の Git 作業場所を作るには --worktree new-child --repo id:候補ID を追加する。親を持たない場所は new-top-level。ID がなければ候補名を使う。委任範囲外は worker.start で提案して所有者の承認を待つ。"
+            } else {
+                "依頼に子の Worker が必要な場合のみ、担当の仕事番号で worker.start を提案し、所有者の承認を待つ。"
+            }.to_string();
             worker_help.push_str("\n指示の再確認は {\"op\":\"brief\"}、進捗の報告は {\"op\":\"progress\",\"note\":\"現在の状況\"}。未読の確認は {\"op\":\"check\",\"peek\":true}。");
             if delegated
                 && let Some(input) = db
@@ -731,11 +745,18 @@ impl Turn<'_> {
     }
 }
 impl Sink for Turn<'_> {
+    fn running_permission(&self, pid:u32, session:&str) -> Result<Option<String>> {
+        self.permission_target(pid,session)
+    }
+    fn permission_result(&mut self, pid:u32, session:&str, selected:&str, applied:bool, deferred:bool) -> Result<bool> {
+        self.record_permission(pid,session,selected,applied,deferred)
+    }
     fn interaction_mode(&self) -> Option<&str> {
         self.m["interaction_mode"].as_str()
     }
-    fn plan_approval(&mut self, description: &str, scoped: bool) -> Result<provider::Approval> {
-        Ok(match self.prompt_owner(description,&V::Null,scoped,true)? {
+    fn tool_approval(&mut self, description: &str, scoped: bool, plan: bool,
+        waiting: &mut dyn FnMut(&mut dyn Sink)) -> Result<provider::Approval> {
+        Ok(match self.prompt_owner(description,&V::Null,scoped,plan,Some(waiting))? {
             Some(r) if r.yes("for_session") => provider::Approval::Session,
             Some(_) => provider::Approval::Once,
             None => provider::Approval::Deny,
@@ -829,6 +850,14 @@ impl Sink for Turn<'_> {
     }
     fn claude_usage(&mut self, frame: &V, session: &str) {
         self.usage.claude(frame, session);
+    }
+    fn group_notify(&self) -> Option<String> {
+        (self.c["kind"]=="group").then(||self.c.s("token").to_owned())
+    }
+    fn group_task_origin(&self) -> Option<(i64,String)> {
+        (!self.quiet && self.c["kind"]=="group" && self.m["operation"].is_string()
+            && (matches!(self.m.s("role"),"owner"|"copy") || self.m["purpose"]=="mention"))
+            .then(||(self.m.n("id"),self.m.s("operation").to_owned()))
     }
     fn wait_for_background(&self) -> bool {
         !self.quiet && self.m["role"] == "automation"
@@ -949,30 +978,40 @@ impl Sink for Turn<'_> {
                     data["session"]=self.db.chat(&cid)?["session"].clone();
                     self.db.exec("INSERT OR REPLACE INTO settings(name,value) VALUES('chat.appliedCodex/'||?,?)",params![cid,data])?;
                 }
+                "claudePermission" if !self.quiet && self.c["agent"]=="claude"
+                    && matches!(self.c.s("kind"),"home"|"chat") && !self.c.yes("githubScoped") => {
+                    self.db.exec("UPDATE provider_turns SET settings=json_set(settings,'$.permission',?)
+                        WHERE message=? AND chat=? AND generation=? AND released IS NULL",
+                        params![body,self.opener,cid,self.c["token"]])?;
+                }
                 "modelFallback" if !self.quiet && self.c["agent"]=="claude" && matches!(self.c.s("kind"),"home"|"chat")=>{
                     let mut data:V=serde_json::from_str(body)?;
                     data["session"]=self.db.chat(&cid)?["session"].clone();
                     self.db.exec("INSERT OR REPLACE INTO settings(name,value) VALUES('chat.fallback/'||?,?)",params![cid,data])?;
                 }
-                "claudeReady" => {
-                    if !self.quiet && self.m["role"]=="owner" && matches!(self.c.s("kind"), "chat"|"home") {
+                "claudeReady" | "checkpoint" if !self.quiet && (self.c["kind"]=="worker"
+                    || self.m["role"]=="owner" && matches!(self.c.s("kind"),"chat"|"home")) => {
+                    let (agent, thread, turn) = if kind=="claudeReady" {
                         self.db.exec("UPDATE queue_cards SET ready_pid=(SELECT pid FROM chats WHERE id=? AND agent='claude') WHERE message=?",params![cid,mid])?;
-                    }
-                }
-                "checkpoint" => {
-                    if !self.quiet
-                        && self.m["role"] == "owner"
-                        && matches!(self.c.s("kind"), "chat" | "home")
-                    {
-                        self.db.exec(
-                            "INSERT OR REPLACE INTO settings(name,value) VALUES('chat.turn/'||?,?)",
-                            params![mid, body],
-                        )?;
+                        ("claude",self.db.chat(&cid)?["session"].clone(),json!(body))
+                    } else {
+                        if self.c["kind"]!="worker" {
+                            self.db.exec(
+                                "INSERT OR REPLACE INTO settings(name,value) VALUES('chat.turn/'||?,?)",
+                                params![mid, body],
+                            )?;
+                        }
                         let checkpoint:V=serde_json::from_str(body)?;
-                        self.db.exec("INSERT OR REPLACE INTO queue_live_turns(message,generation,pid,thread,turn)
-                            SELECT ?,?,pid,?,? FROM chats WHERE id=? AND agent='codex' AND pid IS NOT NULL",
-                            params![mid,uid(),checkpoint["threadId"],checkpoint["turn"],cid])?;
-                    }
+                        ("codex",checkpoint["threadId"].clone(),checkpoint["turn"].clone())
+                    };
+                    // Preserve a worker interrupt posted between admission and
+                    // publication. The reservation belongs to this exact input.
+                    self.db.exec("INSERT INTO queue_live_turns(message,generation,pid,thread,turn)
+                        SELECT ?,?,pid,?,? FROM chats WHERE id=? AND agent=? AND pid IS NOT NULL
+                        AND nullif(session,'')=? ON CONFLICT(message) DO UPDATE SET
+                        thread=excluded.thread,turn=excluded.turn
+                        WHERE queue_live_turns.pid=excluded.pid AND queue_live_turns.turn=''",
+                        params![mid,uid(),thread,turn,cid,agent,thread])?;
                 }
                 "session" => {
                     if !self.quiet {
@@ -982,6 +1021,9 @@ impl Sink for Turn<'_> {
                         self.db
                             .exec("UPDATE chats SET session=? WHERE id=?", params![body, cid])?;
                         restart::ownership::session(self.db,&self.c,self.opener)?;
+                        if self.c["agent"] == "claude" {
+                            self.c["session"] = json!(body);
+                        }
                     }
                 }
                 "stream" if self.m["purpose"]=="look" => {}
@@ -1024,10 +1066,10 @@ impl Sink for Turn<'_> {
         self.db.signal_room(self.c["room"].as_str())
     }
     fn approve(&mut self, description: &str) -> Result<bool> {
-        Ok(self.prompt_owner(description, &V::Null, false, false)?.is_some())
+        Ok(self.prompt_owner(description, &V::Null, false, false,None)?.is_some())
     }
     fn scoped(&mut self, description: &str) -> Result<provider::Approval> {
-        Ok(match self.prompt_owner(description, &V::Null, true, false)? {
+        Ok(match self.prompt_owner(description, &V::Null, true, false,None)? {
             Some(r) if r.yes("for_session") => provider::Approval::Session,
             Some(_) => provider::Approval::Once,
             None => provider::Approval::Deny,
@@ -1045,7 +1087,7 @@ impl Sink for Turn<'_> {
             return Ok(None);
         }
         let questions=prompts::questions(questions,self.c.s("agent"))?;
-        let Some(row) = self.prompt_owner("担当からの質問", &questions, false, false)? else {
+        let Some(row) = self.prompt_owner("担当からの質問", &questions, false, false,None)? else {
             return Ok(None);
         };
         let answers = serde_json::from_str(row.s("response"))?;
@@ -1072,19 +1114,28 @@ impl Sink for Turn<'_> {
         }
     }
     fn interrupt_requested(&self, turn:&str) -> Result<bool> {
-        if self.quiet || self.m["role"]!="owner" || !matches!(self.c.s("kind"),"home"|"chat") {
+        if self.quiet || self.c["kind"]!="worker" &&
+            (self.m["role"]!="owner" || !matches!(self.c.s("kind"),"home"|"chat")) {
             return Ok(false);
         }
-        let requested=self.db.has("SELECT 1 FROM queue_live_turns WHERE message=? AND turn=? AND state='pending'",
-            params![self.opener,turn])?;
+        let requested=self.db.has("SELECT 1 FROM queue_live_turns q JOIN chats c
+            ON c.id=? AND c.pid=q.pid AND c.session=q.thread
+            WHERE q.message=? AND q.turn=? AND q.state='pending'",
+            params![self.c["id"],self.opener,turn])?;
         if requested { self.valid()?; }
         Ok(requested)
     }
-    fn interrupt_result(&mut self, turn:&str, state:&str) -> Result<()> {
+    fn interrupt_result(&mut self, turn:&str, state:&str, detail:&str) -> Result<()> {
         self.db.delivery_tx(self.writes,||{
             self.valid()?;
             ensure!(self.db.exec("UPDATE queue_live_turns SET state=? WHERE message=? AND turn=? AND state='pending'",
                 params![state,self.opener,turn])?==1,"中断対象が変わりました");
+            if state=="rejected" && self.c["kind"]!="worker" && !detail.trim().is_empty() {
+                self.db.exec("UPDATE queue_requests SET result=json_set(result,'$.refusal',json_object('detail',?))
+                    WHERE chat=? AND json_extract(result,'$.turn')=? AND json_extract(result,'$.turnId')=?
+                    AND json_extract(result,'$.generation')=(SELECT generation FROM queue_live_turns WHERE message=?)",
+                    params![context::inline(detail,512),self.c["id"],self.opener,turn,self.opener])?;
+            }
             Ok(())
         })?;
         self.interrupted=state=="confirmed";
@@ -1300,6 +1351,12 @@ pub(super) fn claim(
         if !flags.bots || (b.yes("paused") && c["kind"]!="worker") || b.yes("archived") {
             return Ok(None);
         }
+        if c["kind"]=="worker" && workers::settled_direct(db,&c)? {
+            // The prior turn has finished. Admit a continuation before the
+            // next unread answer is claimed on this already-running terminal.
+            mail::later::recovery::restore(db,None,Some(id),None,&mut Effects::default())?;
+            c=db.chat(id)?;
+        }
         let Some(m) = db.rows("SELECT * FROM messages WHERE chat=? AND delivery='queued'
             AND NOT EXISTS(SELECT 1 FROM queue_cards q WHERE q.message=messages.id AND (q.held=1 OR q.paused IS NOT NULL))
             AND (? OR role!='automation') AND (? OR purpose!='github')
@@ -1430,7 +1487,10 @@ pub(super) fn claim(
             group::record::admit_delivery(db, c.s("room"), &m, false)?;
         }
         db.exec("UPDATE messages SET delivery='running',error='' WHERE id=?", [m.n("id")])?;
-        if matches!(m.s("role"), "answer" | "failure") {
+        // A worker can receive several distinct answers on one question.
+        // Claiming the first one must not suppress later corrections.
+        if matches!(m.s("role"), "answer" | "failure")
+            && !(c["kind"]=="worker" && m["role"]=="answer" && m["mail_dispatch"].is_number()) {
             db.exec("UPDATE messages SET delivery='sent',finished=? WHERE chat=? AND root=? AND role IN ('answer','failure') AND delivery='queued'", params![now(), id, m["root"]])?;
         }
         Ok(Some((c, b, m)))
@@ -1450,6 +1510,12 @@ fn run_turn(
     slot: &mut Option<Live>,
     background: Option<&look::Background>,
 ) -> Result<()> {
+    // Claiming the delivery already acquired the same writer lock that guards
+    // a restore. A failed capture must not prevent the provider from running.
+    checkpoint::recover(db,c)?;
+    if let Err(error)=checkpoint::capture(db,c,active) {
+        eprintln!("作業先の復元点を保存できませんでした {error:#}");
+    }
     let plan_prompt = provider::claude_mode::prompt_message(active);
     let m = plan_prompt.as_ref().unwrap_or(&*active);
     let cid = c.s("id");
@@ -1773,10 +1839,13 @@ fn run_turn(
     } else {
         live.run(&body, &attachments, &mut turn, plan.additional.take())
     };
-    if m["role"]=="owner" && matches!(c.s("kind"), "home"|"chat") {
+    if c["kind"]=="worker" || m["role"]=="owner" && matches!(c.s("kind"), "home"|"chat") {
         db.delivery_tx(writes,|| {
             db.exec("UPDATE queue_cards SET live_settings=NULL,ready_pid=NULL WHERE message=?",[mid])?;
             db.exec("UPDATE queue_live_turns SET state='ended' WHERE message=? AND state='ready'",[mid])?;
+            if response.is_ok() {
+                db.exec("UPDATE queue_live_turns SET state='rejected' WHERE message=? AND state='pending'",[mid])?;
+            }
             Ok(())
         })?;
     }
@@ -1807,6 +1876,9 @@ fn run_turn(
         let mut fx=Effects::default();
         db.delivery_tx(writes,||{
             turn.valid()?;
+            if c["kind"]=="worker" {
+                return cancel_turn(db,c,m,"新しい依頼でこの応答を中断しました",&mut fx);
+            }
             fail_delivery(db,c,m,"running","本人がこの応答だけを中断しました",&mut fx)?;
             db.exec("UPDATE messages SET manual_stop=1 WHERE id=?",[mid])?;
             Ok(())
@@ -1867,7 +1939,7 @@ fn run_turn(
                     "agent",
                     &cut(
                         visible,
-                        if c["room"].is_string() {
+                        if c["room"].is_string() || m["purpose"]=="remote" {
                             100_000
                         } else {
                             30_000
@@ -1876,6 +1948,10 @@ fn run_turn(
                     false,
                     &json!({"reply_to":mid,"item":m["item"],"root":m["root"]}),
                 )?;
+            }
+            if visible.trim().is_empty() && m["purpose"]=="remote" && m["role"]=="owner" {
+                db.exec("UPDATE peer_receipts SET room_silent=? WHERE message=? AND chat=? AND json_extract(payload,'$.kind')='question'",
+                    params![group::pages::head(&result,64000),mid,cid])?;
             }
             if compact.is_none() {
                 rooms::finish(db, c, m, &result, &mut fx)?;
@@ -1929,8 +2005,38 @@ fn run_turn(
     }
     Ok(())
 }
-pub fn interrupt(db: &Store, c: &V, m: &V, fx: &mut Effects) -> Result<()> {
-    cancel_turn(db, c, m, "新しい依頼でこの応答を中断しました", fx)
+/// The saved mail is delivered on the normal idle edge. Nothing here marks
+/// the existing turn as failed or closes its process before acknowledgement.
+pub fn interrupt(db: &Store, c: &V, m: &V) -> Result<&'static str> {
+    use provider::turn_interrupt::{self, ChildTurn};
+    ensure!(c["kind"]=="worker" && m["chat"]==c["id"] && m["delivery"]=="running"
+        && !c.yes("closed") && !c.s("token").is_empty() && c["pid"].is_number()
+        && matches!(c.s("agent"), "codex"|"claude")
+        && !db.has("SELECT 1 FROM approvals WHERE chat=? AND state='open'", [c.s("id")])?,
+        "この応答を中断できません");
+    let mid = m.n("id");
+    let live = db.rows("SELECT generation,turn,state FROM queue_live_turns
+        WHERE message=? AND pid=? AND (thread=? OR turn='')",params![mid,c["pid"],c["session"]])?.pop();
+    let Some(row) = live else {
+        db.exec("INSERT INTO queue_live_turns(message,generation,pid,thread,turn,state)
+            VALUES(?,?,?,'','','pending')",params![mid,uid(),c["pid"]])?;
+        return Ok("stop requested");
+    };
+    if row["state"]=="pending" {return Ok("stop requested");}
+    let outcome=turn_interrupt::interrupt(
+        Some(ChildTurn {session:c.s("session"), fence:row.s("generation"),
+            ready:matches!(row.s("state"),"ready"|"confirmed"), closing:c.yes("closed")}),
+        true, None, || row["turn"].as_str(), || None,
+        (row["state"]=="confirmed").then(||row.s("turn")),
+        |session,turn,fence| {
+            ensure!(db.exec("UPDATE queue_live_turns SET state='pending' WHERE message=?
+                AND generation=? AND thread=? AND turn=? AND state='ready'",
+                params![mid,fence,session,turn])?==1,"中断対象が変わりました");
+            Ok(json!({"turnId":turn}))
+        }
+    )?;
+    ensure!(outcome["refusal"].is_null(),"中断対象が変わりました");
+    Ok(if outcome.yes("cancelled") {"stopped current turn"} else {"stop requested"})
 }
 
 pub(super) fn cancel_turn(db: &Store, c: &V, m: &V, reason: &str, fx: &mut Effects) -> Result<()> {
@@ -2069,6 +2175,21 @@ pub fn serve(db: &Store, id: &str, token: &str) -> Result<()> {
     let mut slot: Option<Live> = None;
     loop {
         runtime::reload_if_replaced(|| slot = None)?;
+        if let (Some(writes),Some(live))=(writes,slot.as_mut()) {
+            while let Some(reply)=live.group_completion()? {
+                let key=db.delivery_tx(Some(writes),||{
+                    let seat=db.chat(id)?;
+                    ensure!(seat["token"]==token && seat["pid"]==live.pid() && seat["session"]==live.session,
+                        "継続応答の送信元が変わりました");
+                    group::woken::remember(db,&seat,&reply)
+                })?;
+                let mut effects=Effects::default();
+                if let Err(error)=group::woken::settle(db,&key,Some(writes),&mut effects) {
+                    eprintln!("グループの継続応答を復旧待ちにしました。{error}");
+                }
+                runtime::flush_room(db,effects);
+            }
+        }
         let mut deferred = false;
         if let Some((c, b, mut m)) = claim(db, admission.as_ref().or(writes), id, token, &mut deferred, &mut slot)? {
             status("working");

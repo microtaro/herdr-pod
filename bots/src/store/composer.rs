@@ -2,7 +2,7 @@
 // No path is resolved relative to another machine, bot, or the process cwd.
 use super::*;
 
-fn selected(db: &Store, p: &V) -> Result<V> {
+pub(crate) fn selected(db: &Store, p: &V) -> Result<V> {
     p.field("expectedEnvironment", 128)?;
     p.field("expectedRoot", 4096)?;
     rooms::verify_origin(db, p)?;
@@ -45,9 +45,9 @@ pub(crate) fn verify_selection(db: &Store, chat: &V, p: &V) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn references(db: &Store, c: &V, p: &V) -> Result<()> {
+pub(crate) fn references(db: &Store, c: &V, p: &V) -> Result<Vec<V>> {
     if p["references"].is_null() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let refs = p["references"]
         .as_array()
@@ -56,7 +56,9 @@ pub(crate) fn references(db: &Store, c: &V, p: &V) -> Result<()> {
         refs.len() <= 128 && matches!(c.s("kind"), "chat" | "home"),
         "宛先を確認してください"
     );
+    let remote = mentions::routes::remote_refs(db, c, p)?;
     for r in refs {
+        if !r["server"].is_null() { continue; }
         ensure!(
             r["host"] == p["expectedEnvironment"] && r["host"].is_string(),
             "宛先のホストが変わりました"
@@ -83,7 +85,7 @@ pub(crate) fn references(db: &Store, c: &V, p: &V) -> Result<()> {
             );
         }
     }
-    Ok(())
+    Ok(remote)
 }
 
 // Return small pages even when the conversation contains long messages.
@@ -125,7 +127,48 @@ fn index(db: &Store, c: &V, p: &V) -> Result<V> {
     Ok(json!({"entries":entries,"next":next}))
 }
 
+fn without_file_lines<'a>(body: &'a str, paths: &[String]) -> Option<&'a str> {
+    let mut text = body;
+    for path in paths.iter().rev() {
+        text = text.strip_suffix(path)?.strip_suffix("添付ファイル  ")?;
+        if !text.is_empty() {
+            text = text.strip_suffix('\n')?;
+        }
+    }
+    Some(text)
+}
+
+// A hand-back needs the document paths interleaved with the verified images.
+// Do not infer paths from message text, including quoted or pasted text.
+pub(crate) fn record_files(db: &Store, mid: i64, body: &str, input: &V, images: &V) -> Result<()> {
+    let Some(files) = input.as_array() else { return Ok(()) };
+    if files.is_empty() || input == images {
+        return Ok(());
+    }
+    let paths: Vec<String> = serde_json::from_value(input.clone())?;
+    let pictures: Vec<_> = paths.iter().filter(|p| files::is_image_attachment(Path::new(p))).collect();
+    if without_file_lines(body, &paths).is_some() && json!(pictures) == *images {
+        db.exec("INSERT INTO composer_attachments(message,signature,paths) VALUES(?,?,?)",
+            params![mid, hash(&json!([body,images,input]).to_string()), input.to_string()])?;
+    }
+    Ok(())
+}
+
+fn returned_files(db: &Store, row: &V, images: &[String]) -> Result<Vec<String>> {
+    if let Some(record) = db.rows("SELECT signature,paths FROM composer_attachments WHERE message=?", [row.n("id")])?.first() {
+        let paths: Vec<String> = serde_json::from_str(record.s("paths"))?;
+        // Edits invalidate the old set. A changed message must never reattach
+        // documents the owner removed, or treat an edited line as a new path.
+        if record.s("signature") == hash(&json!([row.s("body"),images,paths]).to_string())
+            && without_file_lines(row.s("body"), &paths).is_some() {
+            return Ok(paths);
+        }
+    }
+    Ok(images.to_vec())
+}
+
 pub(crate) fn rewind_check(db: &Store, p: &V) -> Result<V> {
+    offers::owner(p)?;
     let c = selected(db, p)?;
     db.ready(&c)?;
     let chat = c.s("id");
@@ -166,7 +209,8 @@ pub(crate) fn rewind_check(db: &Store, p: &V) -> Result<V> {
     ensure!(!db.has("SELECT 1 FROM messages WHERE chat=? AND id>=? AND
         (role NOT IN ('owner','agent','tool') OR source IS NOT NULL OR item IS NOT NULL OR question IS NOT NULL OR purpose!='')",params![chat,mid])?,
         "別の仕事が関係する発言は巻き戻せません");
-    let paths: Vec<String> = serde_json::from_str(row.s("attachments"))?;
+    let images: Vec<String> = serde_json::from_str(row.s("attachments"))?;
+    let paths = returned_files(db, &row, &images)?;
     let mut draft = row.s("body");
     if !paths.is_empty() {
         ensure!(
@@ -175,7 +219,7 @@ pub(crate) fn rewind_check(db: &Store, p: &V) -> Result<V> {
         );
         let folder = db.root.join("attachments");
         let mut size = 0;
-        for name in &paths {
+        for name in &images {
             let path = Path::new(name);
             ensure!(
                 !folder.is_symlink()
@@ -184,18 +228,9 @@ pub(crate) fn rewind_check(db: &Store, p: &V) -> Result<V> {
                 "保存された添付を確認できません"
             );
             size += files::verify(path)?.len();
-            ensure!(size <= 20_000_000, "画像は合計20 MBまでです");
+            ensure!(size <= files::MESSAGE_IMAGE_BYTES, "画像は合計64 MiBまでです");
         }
-        let block = paths
-            .iter()
-            .map(|name| format!("添付ファイル  {name}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        draft = if draft == block {
-            ""
-        } else {
-            draft.strip_suffix(&format!("\n{block}")).unwrap_or(draft)
-        };
+        draft = without_file_lines(draft, &paths).unwrap_or(draft);
     }
     let (_, checkpoint) = rooms::branch_context(db, &c, &row, mid - 1, true)?;
     let epoch = hash(
@@ -210,6 +245,7 @@ pub(crate) fn rewind_check(db: &Store, p: &V) -> Result<V> {
             mid,
             row["body"],
             row["attachments"],
+            paths,
             c["cwd"],
             c["permission_choice"],
             c["model"]
@@ -220,7 +256,8 @@ pub(crate) fn rewind_check(db: &Store, p: &V) -> Result<V> {
         p["expectedEpoch"].is_null() || p["expectedEpoch"] == epoch,
         "確認中に会話が変わりました"
     );
-    Ok(json!({"epoch":epoch,"restoreFiles":false,"draft":draft,"draftFiles":paths}))
+    let files=checkpoint::available(db,&c,mid);
+    Ok(json!({"epoch":epoch,"restoreFiles":files.is_some(),"fileCheckpoint":files,"draft":draft,"draftFiles":paths}))
 }
 
 // A paste can exceed the transport's single-frame ceiling. Keep incomplete
@@ -349,6 +386,37 @@ fn pasted(db: &Store, c: &V, p: &V) -> Result<V> {
 }
 
 pub(super) fn read(db: &Store, op: &str, p: &V) -> Result<V> {
+    if op == "chat.prepareAttachment" && !p["draftScope"].is_null() {
+        // The primary desktop can stage text for an item or a different host
+        // without selecting a local chat. No source path or destination is accepted.
+        offers::owner(p)?;
+        p.field("expectedEnvironment",128)?;
+        p.field("expectedRoot",4096)?;
+        rooms::verify_origin(db,p)?;
+        ensure!(p["text"].is_string() && p["path"].is_null() && p["chat"].is_null()
+            && p["botId"].is_null() && p["callerSessionId"].is_null() && p["viewerChat"].is_null()
+            && db.features()?.bots, "貼り付けの保存先を確認してください");
+        let key=hash(p.field("draftScope",16384)?);
+        return pasted(db,&json!({"id":key,"bot":"desktop-paste"}),p);
+    }
+    if op == "chat.rewindResult" {
+        offers::owner(p)?;
+        let mut origin = p.clone();
+        // A successful rewind changes the active session, but must never change
+        // the store, owner, bot or chat used to look up this specific receipt.
+        origin.as_object_mut().context("会話を選び直してください")?.remove("expectedChat");
+        let c = selected(db, &origin)?;
+        let mid = p.n("id");
+        let expected = p.field("expectedEpoch", 128)?;
+        let key = format!("rewind.result/{}/{mid}", c.s("id"));
+        let receipt: V = serde_json::from_str(db.one("SELECT value FROM settings WHERE name=?", [key])?.s("value"))?;
+        ensure!(mid > 0 && receipt["expectedEpoch"] == expected && receipt["chat"] == c["id"]
+            && receipt["botId"] == c["bot"] && receipt["fileCheckpoint"] == p["fileCheckpoint"]
+            && receipt["filesRestored"] == p.yes("restoreFiles") && receipt["epoch"].is_string(),
+            "この巻き戻しの結果を確認できません");
+        return Ok(json!({"committed":true,"chat":c["id"],"epoch":receipt["epoch"],"expectedEpoch":expected,
+            "filesRestored":receipt["filesRestored"],"keptFilesOfUnknownAge":receipt["keptFilesOfUnknownAge"]}));
+    }
     let c = selected(db, p)?;
     match op {
         "chat.index" => index(db, &c, p),

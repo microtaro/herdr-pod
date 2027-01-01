@@ -3,13 +3,15 @@ use super::*;
 #[cfg(any(windows,test))]
 pub(crate) mod managed_skills;
 mod picture;
+pub(crate) mod chat_upload;
+pub(crate) mod item_upload;
 pub(crate) mod group_upload;
 use platform::symlink;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 const IMAGE_BYTES: u64 = 10_000_000;
-const MESSAGE_IMAGE_BYTES: usize = 20_000_000;
+pub(crate) const MESSAGE_IMAGE_BYTES: usize = GROUP_TOTAL_BYTES;
 const GROUP_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
 const GROUP_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 
@@ -86,13 +88,13 @@ fn keep(folder: &Path, data: &[u8], portrait: bool, group: Option<&Store>) -> Re
         fs::rename(tmp, &dst)?;
     }
     ensure!(
-        !dst.is_symlink() && (if group.is_some() { group_bytes(&dst, true)? } else { bytes(&dst)? }) == data,
+        !dst.is_symlink() && (if group.is_some() || !portrait { group_bytes(&dst, true)? } else { bytes(&dst)? }) == data,
         "保存済みの画像が変更されています"
     );
     Ok(dst)
 }
 pub fn verify(path: &Path) -> Result<Vec<u8>> {
-    let data = bytes(path)?;
+    let data = if path.parent().and_then(Path::file_name).is_some_and(|p|p=="attachments"){ group_bytes(path,true)? } else { bytes(path)? };
     let name = format!("{:x}.{}", Sha256::digest(&data), image_type(&data)?);
     ensure!(
         path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
@@ -138,10 +140,10 @@ pub(crate) fn preserve_limit(db: &Store,p:&V,limit:usize)->Result<V>{
             ensure!(!folder.is_symlink(), "保存先がリンクです");
             verify(path)?
         } else {
-            bytes(path)?
+            group_bytes(path,false)?
         };
         size += data.len();
-        ensure!(size <= MESSAGE_IMAGE_BYTES, "画像は合計20 MBまでです");
+        ensure!(size <= MESSAGE_IMAGE_BYTES, "画像は合計64 MiBまでです");
         saved.push(keep(&db.root.join("attachments"), &data, false, None)?);
     }
     out["attachments"] = json!(saved);
@@ -871,6 +873,11 @@ pub fn browse(db: &Store, p: &V) -> Result<V> {
 
 // Keep attachments out of the bot home and the module loader. Non-images
 // are referenced in the original comment, never decoded as inline images.
+pub(super) fn item_reference(path:&Path) -> String {
+    let path=path.to_string_lossy();
+    format!("@\"{}\"",path.replace('"',"\\\""))
+}
+
 pub(super) fn item_document(db:&Store,path:&Path,total:&mut usize)->Result<PathBuf>{
     use std::io::Read;
     fn data(path:&Path,limit:usize)->Result<Vec<u8>> {

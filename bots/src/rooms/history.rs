@@ -81,7 +81,12 @@ pub(super) fn branch(db: &Store, p: &V, rewind: bool, fx: &mut Effects) -> Resul
     ensure!(!context::github_chat(db, id)?, "GitHub 専用の会話は分岐・巻き戻しできません");
     let mut returned=V::Null;
     if rewind {
-        ensure!(p["restoreFiles"].is_null() || p["restoreFiles"]==false, "ファイルの復元には対応していません");
+        store::offers::owner(p)?;
+        ensure!(p["restoreFiles"].is_null() || p["restoreFiles"].is_boolean(),"ファイルの復元方法を選び直してください");
+        if p.yes("restoreFiles") {
+            p.field("expectedEpoch",128)?;
+            p.field("fileCheckpoint",128)?;
+        }
         if !p["expectedEpoch"].is_null() { returned=store::composer::rewind_check(db, p)?; }
         ensure!(!db.has("SELECT 1 FROM turn_inputs WHERE message=? AND opener!=message", params![p["id"]])?, "実行中の追記は巻き戻しの起点にできません");
     }
@@ -253,6 +258,24 @@ pub(super) fn branch(db: &Store, p: &V, rewind: bool, fx: &mut Effects) -> Resul
         ],
     )?;
     let mut result = json!({"chat":dest,"archive":rewind.then_some(&copy),"draft":if rewind{m["body"].clone()}else{V::Null}});
+    if rewind {
+        let mut kept=false;
+        if p.yes("restoreFiles"){
+            ensure!(returned["restoreFiles"]==true && p["fileCheckpoint"]==returned["fileCheckpoint"],
+                "ファイルの復元元が変わりました。確認し直してください");
+            ensure!(db.restore.borrow().is_none(),"別の復元が進行中です");
+            let guard=checkpoint::restore(db,&c,mid,p.s("fileCheckpoint"))?;
+            kept=guard.kept;
+            *db.restore.borrow_mut()=Some(guard);
+        }
+        result["filesRestored"]=json!(p.yes("restoreFiles"));
+        result["keptFilesOfUnknownAge"]=json!(kept);
+        result["epoch"]=json!(hash(&json!([id,copy,mid,p["expectedEpoch"]]).to_string()));
+        db.exec("INSERT OR REPLACE INTO settings(name,value) VALUES(?,?)",
+            params![format!("rewind.result/{id}/{mid}"),json!({"archive":copy,"epoch":result["epoch"],
+            "chat":id,"botId":c["bot"],"fileCheckpoint":p["fileCheckpoint"],"expectedEpoch":p["expectedEpoch"],
+            "filesRestored":result["filesRestored"],"keptFilesOfUnknownAge":kept}).to_string()])?;
+    }
     if returned["draftFiles"].as_array().is_some_and(|files|!files.is_empty()) {
         result["draft"]=returned["draft"].take();
         result["draftFiles"]=returned["draftFiles"].take();

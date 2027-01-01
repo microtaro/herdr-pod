@@ -362,6 +362,40 @@ fn compose_goals_are_bound_to_advertised_commands() -> Result<()> {
 }
 
 #[test]
+fn mixed_attachment_hand_back_uses_only_the_selected_files() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let chat = lab.a.s("chat");
+    let path = db.root.join("写真.png");
+    fs::write(&path, b"\x89PNG\r\n\x1a\noriginal")?;
+    let images = files::preserve(db, &json!({"attachments":[path]}))?;
+    let image = images["attachments"][0].as_str().unwrap();
+    let text = db.root.join("作業 メモ.txt");
+    fs::write(&text, b"note")?;
+    let paths = json!([text, image]);
+    let typed = "手入力の行\n添付ファイル  /not/selected";
+    let body = format!("{typed}\n添付ファイル  {}\n添付ファイル  {image}", text.display());
+    let c=db.chat(chat)?;
+    let sent=db.tx(true, || rooms::change(db, "chat.sendChecked", &json!({
+        "chat":chat,"botId":lab.a["bot"],"expectedRoot":db.root,"expectedEnvironment":servers::identity(db)?,
+        "body":body,"attachments":paths,"nonce":"selected-files",
+        "expectedChat":{"session":c["session"],"launch":c["launch"],"cwd":c["cwd"],"agent":c["agent"]}
+    }), &mut Effects::default()))?;
+    let id=sent.n("message");
+    db.exec("UPDATE messages SET delivery='sent' WHERE id=?", [id])?;
+    let params = json!({"chat":chat,"botId":lab.a["bot"],"expectedRoot":db.root,
+        "expectedEnvironment":servers::identity(db)?,"id":id,"last":id,"returnAttachments":true});
+    let info = db.call("chat.rewindCheck", &params)?;
+    assert_eq!(info["draft"], typed);
+    assert_eq!(info["draftFiles"], paths);
+    db.exec("UPDATE messages SET body=? WHERE id=?", params![typed,id])?;
+    let changed = db.call("chat.rewindCheck", &params)?;
+    assert_eq!(changed["draftFiles"], images["attachments"]);
+    assert_eq!(changed["draft"], typed);
+    Ok(())
+}
+
+#[test]
 fn compose_rewind_keeps_verified_images() -> Result<()> {
     let lab = Lab::new()?;
     let db = &lab.db;
@@ -532,5 +566,188 @@ fn compose_goal_cannot_consume_a_pending_home_switch() -> Result<()> {
     let settled = count()?;
     assert!(claim()?.is_none());
     assert_eq!(count()?, settled);
+    Ok(())
+}
+
+#[test]
+fn checked_attachment_transfer() -> Result<()> {
+    use files::chat_upload::{expire,interrupt,register,receive};
+    let lab=Lab::new()?;
+    let db=&lab.db;
+    let chat=db.chat(lab.a.s("chat"))?;
+    let path=db.root.join("原本 2.txt");
+    let bytes=vec![b'x';2*1024*1024+17];
+    fs::write(&path,&bytes)?;
+    let mut p=json!({"expectedRoot":db.root,"expectedEnvironment":servers::identity(db)?,
+        "chat":chat["id"],"botId":chat["bot"],"path":path,"attempt":Uuid::new_v4().to_string(),
+        "expectedChat":{"agent":chat["agent"],"session":chat["session"],"launch":chat["launch"],"cwd":chat["cwd"]}});
+    let request=|part:&V|db.tx(true,||receive(db,part));
+    let upload=register(&p)?;
+    assert!(register(&p).is_err());
+    let mut calls=0;
+    let sent=upload.send(|part|{
+        assert!(part.get("path").is_none());
+        calls+=1;
+        match calls{
+            1=>assert!(part.get("chunk").is_none()),
+            2..=7=>assert_eq!(part["part"],calls-2),
+            _=>panic!()
+        }
+        request(&part)
+    })?;
+    assert_eq!(calls,7);
+    let received=Path::new(sent.s("path"));
+    assert_ne!(received,path);
+    assert_eq!(received.file_name(),path.file_name());
+    fs::remove_file(&path)?;
+    assert_eq!(fs::read(received)?,bytes);
+    drop(upload);
+    fs::write(&path,&bytes)?;
+    for key in ["expectedEnvironment","expectedRoot","chat","botId","callerSessionId","agent","botToken"]{
+        let mut wrong=p.clone();
+        wrong[key]=json!("different");
+        assert!(register(&wrong).and_then(|j|j.send(|part|{
+            assert!(part.get("chunk").is_none());
+            request(&part)
+        })).is_err());
+    }
+    p["attempt"]=json!(Uuid::new_v4().to_string());
+    let mut cancelled=false;
+    assert!(register(&p)?.send(|part|{
+        let reply=request(&part)?;
+        if part["part"]==0 {interrupt(&p)?;}
+        if part.yes("cancel"){cancelled=true}
+        Ok(reply)
+    }).is_err());
+    assert!(cancelled);
+    assert_eq!(fs::read_dir(db.root.join(".chat-parts"))?.count(),0);
+    p["attempt"]=json!(Uuid::new_v4().to_string());
+    assert!(register(&p)?.send(|part|{
+        let reply=request(&part)?;
+        if part["part"]==0{
+            db.exec("UPDATE chats SET session='replacement' WHERE id=?",[chat.s("id")])?;
+        }
+        Ok(reply)
+    }).is_err());
+    assert_eq!(fs::read_dir(db.root.join(".chat-parts"))?.count(),0);
+    db.exec("UPDATE chats SET session=? WHERE id=?",params![chat["session"],chat["id"]])?;
+    p["attempt"]=json!(Uuid::new_v4().to_string());
+    assert!(register(&p)?.send(|mut part|{
+        if part["part"]==1 {part["name"]=json!("../../escape")}
+        request(&part)
+    }).is_err());
+    assert_eq!(fs::read_dir(db.root.join(".chat-parts"))?.count(),0);
+    p["attempt"]=json!(Uuid::new_v4().to_string());
+    fs::write(&path,[])?;
+    let empty=register(&p)?.send(|part|request(&part))?;
+    assert_eq!(fs::metadata(empty.s("path"))?.len(),0);
+    let image=db.root.join("貼付.png");
+    let png=b"\x89PNG\r\n\x1a\nimage";
+    fs::write(&image,png)?;
+    p["path"]=json!(image);
+    p["attempt"]=json!(Uuid::new_v4().to_string());
+    let saved=register(&p)?.send(|part|request(&part))?;
+    assert_eq!(files::verify(Path::new(saved.s("path")))?,png);
+    assert!(register(&p)?.send(|mut part|{
+        if part["part"]==0 {part["digest"]=json!("0".repeat(64))}
+        request(&part)
+    }).is_err());
+    assert!(register(&p)?.send(|mut part|{
+        part["expectedChat"]["session"]=json!("new");
+        request(&part)
+    }).is_err());
+    assert!(register(&p)?.send(|part|{
+        let reply=request(&part)?;
+        if part["part"]==0 {interrupt(&p)?;}
+        Ok(reply)
+    }).is_err());
+    expire(db)?;
+    Ok(())
+}
+
+#[test]
+fn rewind_workspace_and_transcript_are_atomic() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let id=lab.a.s("chat");
+    let cwd=db.root.join("test-workspace");
+    fs::create_dir(&cwd)?;
+    workers::git(&cwd,&["init","-q"])?;
+    db.exec("UPDATE chats SET cwd=? WHERE id=?",params![cwd,id])?;
+    let file=cwd.join("before.txt");
+    fs::write(&file,b"before")?;
+    let mid=db.add(id,"owner","request",false,&V::Null)?;
+    let message=db.one("SELECT * FROM messages WHERE id=?",[mid])?;
+    checkpoint::capture(db,&db.chat(id)?,&message)?;
+    fs::write(&file,b"after")?;
+    let last=db.add(id,"agent","answer",false,&V::Null)?;
+    let mut p=json!({"chat":id,"botId":lab.a["bot"],"id":mid,"last":last,
+        "expectedEnvironment":servers::identity(db)?,"expectedRoot":db.root});
+    let check=call_owner(db,"chat.rewindCheck",p.clone())?;
+    assert_eq!(check["restoreFiles"],true);
+    p["expectedEpoch"]=check["epoch"].clone();
+    p["restoreFiles"]=json!(true);
+    assert!(db.call("chat.rewind",&p).is_err());
+    p["fileCheckpoint"]=check["fileCheckpoint"].clone();
+    for field in ["callerSessionId","viewerChat","localCaller","botToken","pluginId"]{
+        let mut denied=p.clone();
+        denied[field]=json!("untrusted");
+        assert!(db.call("chat.rewind",&denied).is_err());
+    }
+    db.conn.execute_batch("CREATE TEMP TRIGGER fail_rewind BEFORE INSERT ON settings
+        WHEN new.name LIKE 'rewind.result/%' BEGIN SELECT RAISE(ABORT,'simulate failure after restoration'); END;")?;
+    let failure=db.call("chat.rewind",&p).unwrap_err();
+    ensure!(format!("{failure:#}").contains("simulate failure"),"{failure:#}");
+    assert_eq!(fs::read(&file)?,b"after");
+    assert_eq!(db.one("SELECT chat FROM messages WHERE id=?",[mid])?["chat"],id);
+    db.conn.execute_batch("DROP TRIGGER fail_rewind")?;
+    let result=call_owner(db,"chat.rewind",p.clone())?;
+    assert_eq!(result["filesRestored"],true);
+    assert_eq!(result["draft"],"request");
+    assert_ne!(result["epoch"],check["epoch"]);
+    let mut stale = p.clone();
+    stale["expectedChat"]=json!({"session":"before"});
+    let receipt=call_owner(db,"chat.rewindResult",stale.clone())?;
+    assert_eq!(receipt["epoch"],result["epoch"]);
+    assert_eq!(receipt["committed"],true);
+    assert_eq!(receipt["filesRestored"],true);
+    assert!(receipt.get("archive").is_none());
+    for k in ["expectedEpoch","chat","expectedEnvironment","botId","expectedRoot","fileCheckpoint","botToken"]{
+        let mut other=stale.clone();
+        other[k]=json!("different");
+        assert!(db.call("chat.rewindResult",&other).is_err(),"{k}");
+    }
+    assert_eq!(fs::read(&file)?,b"before");
+    assert_eq!(db.one("SELECT chat FROM messages WHERE id=?",[mid])?["chat"],result["archive"]);
+    fs::write(&file,b"next")?;
+    assert!(db.call("chat.rewind",&p).is_err());
+    assert_eq!(fs::read(&file)?,b"next");
+    Ok(())
+}
+
+#[test]
+fn long_paste_is_bound_to_desktop_draft() -> Result<()> {
+    let lab=Lab::new()?;
+    let db=&lab.db;
+    let mut p=json!({"expectedEnvironment":servers::identity(db)?,"expectedRoot":db.root,
+        "draftScope":"item-a","text":"最初","total":12,"_pasteClient":"window"});
+    let a=db.call("chat.prepareAttachment",&p)?;
+    p["ticket"]=a["ticket"].clone();
+    p["offset"]=a["offset"].clone();
+    p["text"]=json!("最後");
+    for key in ["draftScope","expectedRoot","expectedEnvironment","_pasteClient","path","botToken","callerSessionId"] {
+        let mut other=p.clone();
+        other[key]=json!("other");
+        assert!(db.call("chat.prepareAttachment",&other).is_err(),"{key}");
+    }
+    let out=db.call("chat.prepareAttachment",&p)?;
+    let path=Path::new(out.s("path"));
+    assert_eq!(fs::read_to_string(path)?,"最初最後");
+    let item=db.call("item.add",&json!({"chat":lab.a["chat"],"title":"貼り付け","goal":"読む","state":"planned"}))?;
+    let text=format!("先 {} 後",files::item_reference(path));
+    let (_,saved)=items::comment(db,&json!({"files":[path]}),item.n("item"),"owner",&text)?;
+    let body=saved.s("text");
+    assert!(body.starts_with("先 @\"") && body.ends_with("\" 後") && !body.contains('\n'));
+    assert_eq!(fs::read_to_string(body.split('"').nth(1).unwrap())?,"最初最後");
     Ok(())
 }

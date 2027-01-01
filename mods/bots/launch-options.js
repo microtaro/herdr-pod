@@ -290,6 +290,23 @@ export function chooseEffort(v, key, agent, model, effort, cx) {
   return true;
 }
 
+export function permissionDefault(v, agent = v.agent) {
+  if (agent !== "codex" && agent !== "claude") return "standard";
+  const defaults = v.data?.permissionDefaults;
+  const mode = defaults?.agentPermissionDefault
+    ? defaults.agentPermissionOverrides?.[agent] || defaults.agentPermissionDefault
+    : defaults?.nativeChatPermissionMode;
+  return mode === "ask" ? "ask" : "standard";
+}
+
+export function composerDefault(v, seat, b) {
+  const follows = b.permission === "standard" && (seat.kind === "home" || seat.kind === "group");
+  const mode = follows ? permissionDefault(v, seat.agent) : b.permission;
+  const restore = seat.permission_choice != null &&
+    (!follows || seat.permission_follow !== mode || seat.permission_choice !== mode);
+  return { mode, restore };
+}
+
 export function permissionRows(v, agent = v.agent) {
   const readable = v.agentOptions?.find((a) => a.agent === agent)?.readOnly;
   // Only Codex and Claude guarantee this on every host (agents::readable).

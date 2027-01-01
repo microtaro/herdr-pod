@@ -134,7 +134,7 @@ pub fn record(db: &Store, c: &V, d: &V, kind: &str, p: &V, fx: &mut Effects) -> 
     }
     // The report is a new envelope but still answers this worker's brief.
     // A room may subsequently bind it to the parent's actual room request.
-    let brief = db.rows("SELECT root FROM messages WHERE chat=? AND item=? AND purpose='worker' AND role='owner' ORDER BY id DESC LIMIT 1",params![source,d["item"]])?.pop().map(|row|row["root"].clone());
+    let brief = db.rows("SELECT root FROM messages WHERE chat=? AND item=? AND purpose='worker' AND role IN ('owner','answer') ORDER BY id DESC LIMIT 1",params![source,d["item"]])?.pop().map(|row|row["root"].clone());
     let outbound = db.add(
         source,
         "outgoing",

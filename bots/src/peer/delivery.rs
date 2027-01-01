@@ -106,13 +106,20 @@ pub fn status(db: &Store, p: &V) -> Result<V> {
             });
         }
     }
+    if let Some(mail)=room_mail::page(db,&record,p)? {
+        result["roomMail"]=mail;
+    }
     Ok(result)
 }
 
 // A new group question follows the main room's home, even in a thread.
 // Existing receipts still need polling, and workers have no originating post.
 // Use the same predicate for the timer so a blocked due row cannot spin it.
-const ELIGIBLE: &str = "((q.mail_ack>0 AND q.stopped=0) OR (q.finished IS NULL AND (
+const ELIGIBLE: &str = "((q.mail_ack>0 AND q.stopped=0) OR (q.room_watch=1 AND q.stopped=0 AND q.finished IS NOT NULL
+         AND EXISTS(SELECT 1 FROM messages m JOIN chats c ON m.chat=c.id JOIN rooms r ON r.id=c.room
+            JOIN peer_seats s ON s.room=r.id AND s.address=q.address
+            JOIN pod_servers h ON h.id=json_extract(q.member,'$.environmentId') AND h.enabled=1
+            WHERE m.id=q.post AND r.archived=0)) OR (q.finished IS NULL AND (
     q.started IS NOT NULL OR q.post IS NULL OR EXISTS(
         SELECT 1 FROM messages m JOIN chats c ON c.id=m.chat
         LEFT JOIN rooms r ON r.id=c.room LEFT JOIN rooms g ON g.id=coalesce(r.main,r.id)
@@ -143,15 +150,46 @@ fn claim_next(db:&Store, busy:&[String])->Result<Option<V>> {
             ORDER BY q.due,q.rowid LIMIT 1"
         );
         let row = db.rows(&sql, params![now(),json!(busy)])?.pop();
-        if let Some(q) = &row {
-            db.exec(
-                "UPDATE peer_questions SET started=coalesce(started,?),due=? WHERE request=?",
-                params![now(), now() + 135_000, q["request"]],
-            )?;
-        }
-        Ok(row)
+        lease(db, row)
     })
 }
+
+// Called inside the writer transaction. A background listener and the
+// originating CLI must never both start delivery of the same message.
+fn lease(db: &Store, row: Option<V>) -> Result<Option<V>> {
+    if let Some(q) = &row {
+        db.exec(
+            "UPDATE peer_questions SET started=coalesce(started,?),due=? WHERE request=?",
+            params![now(), now() + 135_000, q["request"]],
+        )?;
+    }
+    Ok(row)
+}
+
+// A session CLI cannot start an owner listener. Claim only its newly
+// committed client message, never the next available job or a retry.
+pub(super) fn claim_client(db: &Store, request: &str, chat: &str, pair: &V) -> Result<Option<V>> {
+    ensure!(messages::identifier(request, "msg_") && pair.is_object(), "指名先を確認してください");
+    db.tx(true, || {
+        let row = db.rows(
+            "SELECT q.* FROM peer_questions q JOIN messages m ON m.id=q.post
+             WHERE q.request=? AND m.chat=? AND m.role='outgoing' AND m.purpose='remote-mail'
+               AND q.started IS NULL AND q.finished IS NULL AND q.stopped=0 AND q.due<=?
+               AND json_extract(q.member,'$.mentionBinding') IS NOT NULL
+               AND json_extract(q.envelope,'$.address.pair')=?",
+            params![request,chat,now(),pair.to_string()],
+        )?.pop();
+        lease(db, row)
+    })
+}
+
+pub(super) fn send_client(db: &Store, request: &str, chat: &str, pair: &V) -> Result<()> {
+    if let Some(row) = claim_client(db, request, chat, pair)? {
+        send_claim(db, &row);
+    }
+    Ok(())
+}
+
 fn contact(db: &Store, q: &V) -> Result<V> {
     if q.s("request").starts_with("msg_") {
         return relay::contact_mail(db,q,rpc::machines::probe_mail);
@@ -174,6 +212,7 @@ fn contact(db: &Store, q: &V) -> Result<V> {
         }
         if q["started"].is_number() {
             return rpc::machines::send_checked(&host,"peer.status",json!({"requestId":q["request"],"origin":envelope["origin"],
+                "roomAddress":envelope["roomAddress"],"roomAfter":q.n("room_cursor"),
                 "expectedEnvironment":host["environmentId"],"expectedRoot":envelope["expectedRoot"]}));
         }
         let active=||->Result<bool>{
@@ -219,6 +258,10 @@ fn contact(db: &Store, q: &V) -> Result<V> {
         let answer: V = serde_json::from_str(response)?;
         p["message"] = answer["message"].clone();
         p["body"] = answer["body"].clone();
+        if answer["afterAnswer"].is_i64() {
+            p["generation"]=answer["generation"].clone();
+            p["afterAnswer"]=answer["afterAnswer"].clone();
+        }
         "peer.answer"
     } else {
         "peer.status"
@@ -264,6 +307,20 @@ pub(super) fn settle_mail(db: &Store, q: &V, response: Result<V>, pulled:Option<
     } else {
         10_000
     };
+    if group_answer && reply["roomMail"].is_object() && state=="sent" {
+        let changed=db.tx(true,||room_mail::place(db,q,&reply,at,delay))?;
+        if changed {
+            let room=db.one("SELECT c.room FROM chats c JOIN messages m ON m.chat=c.id WHERE m.id=?",params![q["post"]])?;
+            db.signal_room(room["room"].as_str())?;
+        }
+        return Ok(());
+    }
+    if group_answer && q["finished"].is_number() && q.yes("room_watch") {
+        db.tx(true,||db.exec("UPDATE peer_questions SET room_watch=?,due=?,reachable=?
+            WHERE request=? AND room_cursor=? AND room_watch=1",
+            params![!reachable,at+delay,reachable,q["request"],q["room_cursor"]]))?;
+        return Ok(())
+    }
     let refused = reply["stopRefused"].is_string();
     let ack = reply.yes("responded") || reply["responseError"].is_string();
     let observed = reply["observation"].is_object();
@@ -278,6 +335,10 @@ pub(super) fn settle_mail(db: &Store, q: &V, response: Result<V>, pulled:Option<
         // Neither it nor a late transport error may undo a newer admission.
         if (pulled.is_some() || state=="unknown" && q.s("request").starts_with("msg_"))
             && !relay::current(db,q)? {return Ok(false);}
+        // A late acknowledgment of A must never clear a pending B.
+        if ack && q["item"].is_number() && !db.has(
+            "SELECT 1 FROM peer_questions WHERE request=? AND response IS ? AND stopped=0",
+            params![q["request"],q["response"]])? {return Ok(false);}
         if refused {
             db.exec("UPDATE peer_questions SET stopped=0,response_error=? WHERE request=? AND finished IS NULL",
                 params![reply["stopRefused"],q["request"]])?;

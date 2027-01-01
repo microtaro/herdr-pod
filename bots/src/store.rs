@@ -3,9 +3,13 @@ pub(super) mod changes;
 pub(crate) mod composer;
 pub(crate) mod interaction;
 pub(crate) mod chat_goal;
+pub(crate) mod home_permissions;
 pub(crate) mod offers;
 const CHAT_ROWS:&str="SELECT c.*, (SELECT placement FROM dispatches WHERE worker=c.id ORDER BY id DESC LIMIT 1) AS workerPlacement, (SELECT due FROM continuations WHERE chat=c.id) AS resume_at, (SELECT MAX(id) FROM messages WHERE chat=c.id) AS latest,
  (SELECT value FROM settings WHERE name='chat.permission/'||c.id) AS permission_choice,
+ CASE WHEN c.kind IN ('home','group') THEN
+     (SELECT j.value FROM settings s JOIN json_each(CASE WHEN json_valid(s.value) THEN s.value END,'$.entries') j
+       WHERE s.name='permission.follow/'||c.bot AND j.key=c.id) END AS permission_follow,
  (SELECT value FROM settings WHERE name='chat.target/'||c.id) AS staged_target,
  (SELECT value FROM settings WHERE name='chat.speed/'||c.id) AS service_tier,
  CASE WHEN c.kind='home' AND EXISTS(SELECT 1 FROM settings WHERE name IN ('chat.switch/'||c.id,'chat.blockedSwitch/'||c.id))
@@ -34,7 +38,7 @@ const CHAT_ROWS:&str="SELECT c.*, (SELECT placement FROM dispatches WHERE worker
              THEN m.id || ':' || CASE WHEN m.role='automation' THEN 'automation' ELSE c.kind END END
    FROM messages m WHERE m.chat=c.id AND m.delivery!='saved' ORDER BY m.id DESC LIMIT 1) AS result_key,
  (SELECT COUNT(*) FROM chat_messages WHERE chat=c.id AND id>c.seen AND role IN ('agent','peer','report','answer','failure')) + (SELECT count(*) FROM peer_questions q JOIN messages pm ON pm.id=q.post JOIN chats sender ON sender.id=pm.chat
-    WHERE q.unread=1 AND ((c.room IS NULL AND sender.id=c.id) OR
+    WHERE (q.unread=1 OR EXISTS(SELECT 1 FROM peer_room_answers ans WHERE ans.request=q.request AND ans.unread=1)) AND ((c.room IS NULL AND sender.id=c.id) OR
         (sender.room=c.room AND c.id=(SELECT id FROM chats visible WHERE visible.room=c.room
             AND visible.closed=0 ORDER BY visible.seat,visible.rowid LIMIT 1)))) AS unread,
  (SELECT COUNT(*) FROM messages WHERE chat=c.id AND delivery='running') AS running,
@@ -49,6 +53,8 @@ pub struct Store {
     // Only directories newly reserved by this write transaction are disposable.
     reserved: std::cell::RefCell<Vec<PathBuf>>,
     // Newly created group images are provisional until their post commits.
+    pub(super) restore: std::cell::RefCell<Option<checkpoint::Restore>>,
+    pub(super) uploaded_documents: std::cell::RefCell<Vec<(PathBuf,String)>>,
     pub(super) group_files: std::cell::RefCell<Vec<PathBuf>>,
     // Link mutations outside SQLite must be reversed on any later failure.
     pub(super) skill_edits: std::cell::RefCell<Vec<(PathBuf, PathBuf, bool)>>,
@@ -215,6 +221,8 @@ impl Store {
         include_str!("../v74.sql"),
         include_str!("../v75.sql"),
         include_str!("../v76.sql"),
+        include_str!("../v77.sql"),
+        include_str!("../v78.sql"),
     ];
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_checked(path, None)
@@ -284,7 +292,8 @@ impl Store {
             group_delivery: None,
             mail_wake: None,
             reserved: Default::default(),
-            group_files: Default::default(),
+            restore: Default::default(),
+            uploaded_documents: Default::default(), group_files: Default::default(),
             skill_edits: Default::default(),
             pending_mail: Default::default(),
         };
@@ -319,20 +328,29 @@ impl Store {
     fn finish_transaction<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         let value = f();
         let mail = self.pending_mail.take();
+        let mut restore=self.restore.take();
         let result = value.and_then(|v| {
             if let Some(first) = mail {
                 self.record_mail_run(first)?;
             }
+            if let Some(files)=restore.as_ref() {files.holds()?;}
             self.conn.execute_batch("COMMIT")?;
             Ok(v)
         });
         let reserved = self.reserved.take();
         let links = self.skill_edits.take();
         let group_files = self.group_files.take();
+        let documents=self.uploaded_documents.take();
         if let Err(e) = result {
+            let rollback=restore.as_mut().map(|files|files.rollback()).transpose();
             if !self.conn.is_autocommit() {
                 // Keep the writer lock until the private files are removed. Never
                 // remove a pre-existing image or a path replaced during the write.
+                for (path,digest) in documents {
+                    if let Err(error)=files::item_upload::rollback_document(self,&path,&digest){
+                        eprintln!("転送を取り消したファイルの削除に失敗しました。{error:#}");
+                    }
+                }
                 for path in group_files {
                     if let Err(error) = files::verify_group(self, &path)
                         .and_then(|_| Ok(fs::remove_file(&path)?)) {
@@ -341,6 +359,7 @@ impl Store {
                 }
                 self.conn.execute_batch("ROLLBACK")?;
             }
+            rollback.context(format!("作業先と会話の復元に失敗しました {e:#}"))?;
             let mut failures = Vec::new();
             for (dst, source, added) in links.into_iter().rev() {
                 let restored = (|| -> Result<()> {
@@ -369,6 +388,7 @@ impl Store {
             }
             return Err(e);
         }
+        if let Some(files)=restore {files.commit();}
         result
     }
     pub(crate) fn context_reader(root: PathBuf, budget: Duration) -> Result<Self> {
@@ -376,7 +396,7 @@ impl Store {
         conn.busy_timeout(budget)?;
         Ok(Self {
             conn, root, database: None, group_delivery: None, mail_wake: None,
-            reserved: Default::default(), group_files: Default::default(), skill_edits: Default::default(), pending_mail: Default::default(),
+            reserved: Default::default(), restore: Default::default(), uploaded_documents: Default::default(), group_files: Default::default(), skill_edits: Default::default(), pending_mail: Default::default(),
         })
     }
     pub(super) fn reserve_group_home(&self, name: &str) -> Result<PathBuf> {
@@ -471,6 +491,9 @@ impl Store {
         let id = if kind == "group" {
             format!("bot-group-member-{}", Uuid::new_v4())
         } else { uid() };
+        self.insert_chat(id,b,title,kind,p)
+    }
+    pub(crate) fn insert_chat(&self, id:String, b:&V, title:&str, kind:&str, p:&V) -> Result<String> {
         let a = p["agent"]
             .as_str()
             .filter(|a| !a.is_empty())
@@ -734,9 +757,12 @@ impl Store {
         out["switchProtocol"] = json!(1);
         out["wslHost"] = json!(servers::wsl());
         out["groupUploads"]=json!(true);
+        out["chatUploads"]=json!(1);
+        out["mixedPaste"]=json!(cfg!(windows));
+        out["rewindFiles"]=json!(1);
         out["groupCompact"]=json!(true);
         out["chatDeleteSupported"] = json!(true);
-        out["itemCapabilities"] = json!(["bots.item-waiting.v1","items.wait-ended.v1","bots.item-reassign.v1","comment-id","skip"]);
+        out["itemCapabilities"] = json!(["bots.item-waiting.v1","items.wait-ended.v1","bots.item-reassign.v1","comment-id","skip","item-uploads","skills"]);
         out["scheduleChatSupported"] = json!(true);
         out["github"] = github::summary(self)?;
         out["features"] = self.features()?.json();
@@ -965,11 +991,13 @@ impl Store {
         peer::roster::annotate(self, &mut out["rooms"])?;
         out["servers"] = json!(servers::listed(self)?);
         out["workDefaults"] = catalog::defaults(self)?;
+        out["permissionDefaults"] = home_permissions::defaults(self)?;
         out["queueFollow"] = json!(self.has(
             "SELECT 1 FROM settings WHERE name='follow.queue' AND value='1'",
             []
         )?);
         out["environmentId"] = json!(servers::identity(self)?);
+        out["personalMentions"] = mentions::routes::menu(&out,p.s("chat"));
         out["groupBindingProtocol"] = json!(1);
         out["forkSourceProtocol"] = json!(1);
         out["peerWorkers"] = json!(peer::worker_rows(self)?);
@@ -988,6 +1016,7 @@ impl Store {
             for row in rows.iter_mut().filter(|row|active.contains(&row.n("id"))) {row["open_work"]=json!(1);}
         }
         if let Some(id) = p["item"].as_i64() {
+            if offers::owner(p).is_ok() {out["itemSkills"]=items::skills::choices(self,id)?;}
             if let Some(n) = p["itemHistoryLimit"].as_i64() {
                 let limit = n.clamp(1, 10000);
                 let mut rows = self.rows("SELECT * FROM events WHERE item=? ORDER BY id DESC LIMIT ?", params![id, limit + 1])?;
@@ -1076,6 +1105,7 @@ impl Store {
         match op {
             "project.list" if p["kind"]=="standalone" => return self.tx(false, ||projects::standalone(self,op,p)),
             "project.create" if p["kind"]!="standalone" => return projects::admission::create(self,p),
+            "project.addFolder" => return projects::batch::step(self,p),
             "project.inspect" => return projects::admission::inspect(self,p),
             "project.list" => return self.tx(false, || projects::list(self)),
             "lan.status" => return self.tx(false, || lan::status(self)),
@@ -1086,6 +1116,9 @@ impl Store {
         }
         if op.starts_with("servers.") || matches!(op, "peer.identity" | "peer.roster") {
             return servers::call(self, op, p);
+        }
+        if op=="chat.uploadAttachment" {
+            return self.tx(true,||files::chat_upload::receive(self,p));
         }
         if matches!(op,"room.upload"|"room.releaseImages"){
             return self.tx(true,||files::group_upload::receive(self,op,p));
@@ -1167,12 +1200,17 @@ impl Store {
                 rooms::verify_origin(self, p)?;
                 let hit = queries::verify_search_hit(self, p)?;
                 let mut snapshot = self.snapshot(p)?;
+                if let Some(observer)=p.get("roomObserver") {
+                    offers::owner(p)?;
+                    let news=peer::room_mail::arrivals(self,observer)?;
+                    if !news.is_null() { snapshot["roomArrivals"]=news; }
+                }
                 if let Some(id) = hit {
                     snapshot["verifiedSearchHit"] = json!(id);
                 }
                 Ok(snapshot)
             }),
-            "chat.index" | "chat.earlier" | "chat.rewindCheck" | "chat.completions" | "chat.prepareAttachment" =>
+            "chat.index" | "chat.earlier" | "chat.rewindCheck" | "chat.rewindResult" | "chat.completions" | "chat.prepareAttachment" =>
                 return self.tx(false, || composer::read(self, op, p)),
             "chat.replyTarget" => return self.tx(false, || rooms::reply_target(self, p)),
             "chat.sideStatus" => return self.tx(false, || rooms::side_status(self, p)),
@@ -1432,7 +1470,7 @@ impl Store {
     }
     fn change(&self, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
         if matches!(op, "project.task" | "worker.start" | "local.worker" | "local.reset" | "bot.save" | "bot.controls" | "local.avatar" | "local.kickoff" | "bot.toggle" | "skill.link"
-            | "mods.workDefaults" | "mods.workIntro" | "mods.follow" | "mods.setEnabled") {
+            | "mods.workDefaults" | "mods.workIntro" | "mods.follow" | "mods.permissionDefaults" | "mods.setEnabled") {
             rooms::verify_origin(self, p)?;
         }
         match op {
@@ -1445,6 +1483,7 @@ impl Store {
             "project.host" => return projects::host::update(self,p),
             "project.mcp" => return mcp::project_servers(self,p),
             "project.save" | "project.remove" => return projects::change(self, op, p),
+            "mods.permissionDefaults" => return home_permissions::change(self, p),
             "mods.follow" => {
                 let queue = p["queue"].as_bool().context("送信方法を選んでください")?;
                 self.exec(
@@ -2170,6 +2209,7 @@ impl Store {
             ensure!(catalog.get(key).is_some(), "テンプレートが見つかりません");
         }
         let mut delegate = p.yes("delegate") && !project.is_empty();
+        let mut sync_permission = true;
         let bid = if let Some(id) = p["bot"].as_str() {
             let old = self.profile(self.bot(id)?)?;
             let model_changed = old["agent"] != a || old["model"] != model;
@@ -2232,9 +2272,7 @@ impl Store {
             }
             // A change on the bot page replaces the Home and group choices.
             // An unrelated profile edit must leave that choice intact.
-            if old.s("permission") != perm || p.yes("syncHomePermission") {
-                self.exec("DELETE FROM settings WHERE name IN (SELECT 'chat.permission/'||id FROM chats WHERE bot=? AND kind IN ('home','group'))",[id])?;
-            }
+            sync_permission = old.s("permission") != perm || p.yes("syncHomePermission");
             self.exec("UPDATE bots SET name=?,face=?,color=?,folder=?,project=?,agent=?,model=?,delegate=?,revision=revision+1 WHERE id=?", params![name, face, color, folder, project, a, model, delegate, id])?;
             if old.s("agent")!=a { jobs::follow_agent(self,id,a); look::on_switch(self,id,a)?; }
             self.update_note(&old, "SOUL.md", role)?;
@@ -2305,6 +2343,9 @@ impl Store {
             "UPDATE bots SET portrait=coalesce(?,portrait),outfit=coalesce(?,outfit),effort=?,permission=?,idle=?,follow=?,tool_epoch=tool_epoch+(tools<>?),tools=? WHERE id=?",
             params![p["portrait"], p["outfit"], e, perm, idle, match p.s("follow"){"queue"=>"queue","steer"=>"steer",_=>"inherit"}, tools, tools, bid],
         )?;
+        if sync_permission && let Err(error) = home_permissions::reset(self,&bid) {
+            eprintln!("ボット {bid} の権限を同期できませんでした。{error}");
+        }
         if p["host_mcp"].is_boolean() {
             self.exec(
                 "UPDATE bots SET host_mcp=?1,tool_epoch=tool_epoch+(host_mcp<>?1) WHERE id=?2",

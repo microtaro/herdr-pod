@@ -7,6 +7,8 @@ pub(crate) mod claude_mode;
 mod droid;
 mod edits;
 mod policy;
+pub(crate) mod turn_interrupt;
+mod live_permission;
 use base64::Engine;
 pub use edits::Edits;
 use std::{
@@ -49,6 +51,8 @@ pub struct Live {
     pub agy_instructions: bool,
     config: V,
     claude_mode: claude_mode::State,
+    group_work: Option<automation::GroupWork>,
+    deferred: std::collections::VecDeque<V>,
     pub(crate) codex_additional: bool,
     sent_soul: Option<(String, V)>,
     codex_models: Vec<V>,
@@ -67,10 +71,13 @@ pub enum Approval {
 }
 pub trait Sink {
     fn interaction_mode(&self) -> Option<&str> { None }
-    fn plan_approval(&mut self, description: &str, scoped: bool) -> Result<Approval> {
+    fn tool_approval(&mut self, description: &str, scoped: bool, _plan: bool,
+        _waiting: &mut dyn FnMut(&mut dyn Sink)) -> Result<Approval> {
         if scoped { self.scoped(description) }
         else { Ok(if self.approve(description)? { Approval::Once } else { Approval::Deny }) }
     }
+    fn group_task_origin(&self) -> Option<(i64,String)> { None }
+    fn group_notify(&self) -> Option<String> { None }
     fn wait_for_background(&self) -> bool { false }
     fn watch_background(&mut self, _active: bool) {}
     fn check_background(&self) -> Result<()> { Ok(()) }
@@ -110,8 +117,10 @@ pub trait Sink {
     fn ask(&mut self, _questions: &V) -> Result<Option<Vec<V>>> {
         Ok(None)
     }
+    fn running_permission(&self, _pid: u32, _session: &str) -> Result<Option<String>> { Ok(None) }
+    fn permission_result(&mut self, _pid: u32, _session: &str, _selected: &str, _applied: bool, _deferred: bool) -> Result<bool> { Ok(false) }
     fn interrupt_requested(&self, _turn:&str) -> Result<bool> { Ok(false) }
-    fn interrupt_result(&mut self, _turn:&str, _state:&str) -> Result<()> { Ok(()) }
+    fn interrupt_result(&mut self, _turn:&str, _state:&str, _detail:&str) -> Result<()> { Ok(()) }
     fn follow(&mut self) -> Result<Option<(i64, String)>>;
     fn steered(&mut self, id: i64, ok: bool, prior: &str) -> Result<bool>;
     fn codex_steered(&mut self, id: i64, frame: Option<&V>, _turn: &str, prior: &str) -> Result<bool> {
@@ -189,7 +198,7 @@ pub(super) fn codex_policy(mode: &str) -> V {
         _ => codex_policy("ask"),
     }
 }
-pub fn settings(c: &V, b: &V, msg: &V) -> V {
+pub(super) fn permission<'a>(c: &'a V, b: &'a V, msg: &V) -> &'a str {
     let quiet = background(msg);
     // A chat can ask for stricter access. Never weaken a bot policy or an
     // unattended maintenance turn, even if the bot policy changed later.
@@ -212,12 +221,15 @@ pub fn settings(c: &V, b: &V, msg: &V) -> V {
         (default, _) => default,
     };
     let ceiling = c.s("switch_permission");
-    let permission =
-        if c["agent"] != b["agent"] && permission_rank(ceiling) < permission_rank(permission) {
-            ceiling
-        } else {
-            permission
-        };
+    if c["agent"] != b["agent"] && permission_rank(ceiling) < permission_rank(permission) {
+        ceiling
+    } else {
+        permission
+    }
+}
+pub fn settings(c: &V, b: &V, msg: &V) -> V {
+    let quiet = background(msg);
+    let permission = permission(c, b, msg);
     let model = if quiet {
         if c["agent"] == b["agent"] {
             b.s("model")
@@ -340,7 +352,7 @@ impl Live {
         self.child.id()
     }
     pub fn reusable(&mut self, c: &V, m: &V, config: &V) -> bool {
-        self.compatible(c, m, config)
+        self.group_work.is_none() && self.compatible(c, m, config)
             && c.s("session") == self.session
             && self.child.try_wait().is_ok_and(|s| s.is_none())
     }
@@ -543,6 +555,7 @@ impl Live {
         });
         let (tx, rx) = mpsc::sync_channel(512);
         let mut first_frame=policy.first_frame;
+        let group_notify=(a=="claude").then(||sink.group_notify()).flatten();
         thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
                 let Ok(l)=line else {
@@ -552,7 +565,10 @@ impl Live {
                 };
                 if let Ok(event) = serde_json::from_str::<V>(&l) {
                     if let Some(signal)=first_frame.take() {let _=signal.send(());}
+                    let notify=group_notify.as_ref().filter(|_|matches!(event.s("type"),"result"|"control_request")
+                        || event["subtype"]=="task_notification");
                     if tx.send(event).is_err() {break;}
+                    if let Some(token)=notify {wakeup::notify(token);}
                 }
             }
         });
@@ -574,6 +590,8 @@ impl Live {
             rx,
             config: config.clone(),
             claude_mode: Default::default(),
+            group_work: None,
+            deferred: Default::default(),
             codex_additional: false,
             sent_soul: None,
             codex_models: Vec::new(),
@@ -749,8 +767,11 @@ impl Live {
         Ok(models::codex_rows(&json!(rows)))
     }
     fn next(&mut self, sink: &mut impl Sink) -> Result<Option<V>> {
+        self.next_for_turn(sink, None)
+    }
+    fn next_for_turn(&mut self, sink: &mut impl Sink, permission: Option<&mut live_permission::Pick>) -> Result<Option<V>> {
         sink.tick()?;
-        let v = match self.rx.recv_timeout(Duration::from_millis(80)) {
+        let v = match self.deferred.pop_front().map(Ok).unwrap_or_else(|| self.rx.recv_timeout(Duration::from_millis(80))) {
             Ok(v) => v,
             Err(RecvTimeoutError::Timeout) => return Ok(None),
             Err(_) => bail!(
@@ -775,7 +796,7 @@ impl Live {
             return Ok(None);
         }
         if !v["id"].is_null() && !v["method"].is_null() || v["type"] == "control_request" {
-            self.respond(&v, sink)?;
+            self.respond(&v, sink, permission)?;
             return Ok(None);
         }
         Ok(Some(v))
@@ -830,7 +851,8 @@ impl Live {
         }
         self.write_answer(response, sink)
     }
-    fn respond(&mut self, v: &V, sink: &mut impl Sink) -> Result<()> {
+    fn respond(&mut self, v: &V, sink: &mut impl Sink,
+        mut permission: Option<&mut live_permission::Pick>) -> Result<()> {
         let inputs = &v["params"];
         let ask = |s: &mut dyn Sink, description: &str| -> Result<bool> {
             if self.config["permission"] == "read" {
@@ -875,20 +897,17 @@ impl Live {
             let decision =
                 if req["subtype"] != "can_use_tool" || self.config["permission"] == "read" {
                     Approval::Deny
-                } else if plan {
+                } else {
                     let detail=match &rules {
                         Some(rules)=>format!("{description}\nセッション中の許可に含める規則\n{rules}"),
                         None=>description.clone()
                     };
-                    sink.plan_approval(&detail,rules.is_some())?
-                } else if let Some(limited) = &rules {
-                    sink.scoped(&format!(
-                        "{description}\nセッション中の許可に含める規則\n{limited}"
-                    ))?
-                } else if sink.approve(&description)? {
-                    Approval::Once
-                } else {
-                    Approval::Deny
+                    sink.tool_approval(&detail,rules.is_some(),plan,&mut |current| {
+                        if let Some(pick) = permission.as_deref_mut() {
+                            pick.waiting_for_owner(Instant::now());
+                            self.poll_permission(pick, current);
+                        }
+                    })?
                 };
             let mut answer = match decision {
                 Approval::Deny => json!({"behavior":"deny","message":"許可されませんでした"}),
@@ -903,7 +922,7 @@ impl Live {
                 answer["message"]=json!(feedback);
             }
             if plan && decision!=Approval::Deny {
-                self.leave_approved_plan(sink)?;
+                self.leave_approved_plan(sink, permission)?;
             }
             return self.write_answer(json!({"type":"control_response","response":{"subtype":"success","request_id":v["request_id"],"response":answer}}),sink);
         }
@@ -1169,9 +1188,16 @@ impl Live {
         let mut steer = None;
         let mut interrupt: Option<(u64,Instant)> = None;
         let mut interrupt_check = Instant::now();
+        let mut permission = live_permission::Pick::new(self.config.s("permission"));
+        let mut permission_check = None::<Instant>;
+        let mut claude_interrupt: Option<(String, Instant)> = None;
+        let mut interrupted = false;
+        let mut terminal = None;
         let mut replay: Option<(String, i64, Instant)> = None;
         let mut claude_ready = false;
         let mut claude_verified=false;
+        let mut group_tasks = (agent == "claude" && !compact && sink.group_task_origin().is_some())
+            .then(automation::Tasks::default);
         let mut tasks = (agent == "claude" && !compact && sink.wait_for_background())
             .then(automation::Tasks::default);
         let started = Instant::now();
@@ -1190,6 +1216,24 @@ impl Live {
                     interrupt=Some((rid,Instant::now()));
                 }
             }
+            if let Some((_, sent)) = &claude_interrupt {
+                ensure!(interrupted || sent.elapsed() < Duration::from_secs(3), "cancelUnconfirmed: Claude の中断を確認できません");
+            } else if agent == "claude" && claude_ready && !compact && replay.is_none()
+                && interrupt_check.elapsed() >= Duration::from_millis(75) {
+                interrupt_check = Instant::now();
+                if sink.interrupt_requested(&turn)? {
+                    let id = uid();
+                    self.write(turn_interrupt::claude_request(&id))?;
+                    claude_interrupt = Some((id, Instant::now()));
+                }
+            }
+            if !compact && interrupt.is_none() && claude_interrupt.is_none()
+                && (agent == "codex" || agent == "claude" && !self.session.is_empty())
+                && permission_check.is_none_or(|t| t.elapsed() >= Duration::from_millis(75))
+            {
+                permission_check = Some(Instant::now());
+                self.poll_permission(&mut permission, sink);
+            }
             if agent == "codex"
                 && !compact
                 && interrupt.is_none()
@@ -1201,9 +1245,16 @@ impl Live {
             if agent == "claude"
                 && !compact
                 && claude_ready
+                && !permission.uncertain
+                && claude_interrupt.is_none()
+                && self.deferred.is_empty()
                 && replay.is_none()
                 && let Some((mid, body)) = sink.follow()?
             {
+                if !self.settle_fallback(sink)? {
+                    sink.steered(mid, false, "")?;
+                    continue;
+                }
                 let uuid = Uuid::new_v4().to_string();
                 self.write(json!({"type":"user","uuid":uuid,"message":{"role":"user","content":[{"type":"text","text":body}]}}))?;
                 replay = Some((uuid, mid, Instant::now()));
@@ -1214,15 +1265,55 @@ impl Live {
                     "Claude の追記の受領を確認できません"
                 );
             }
-            let Some(v) = self.next(sink)? else { continue };
+            let Some(mut v) = self.next_for_turn(sink, (!compact && claude_interrupt.is_none())
+                .then_some(&mut permission))? else { continue };
+            if let Some(action) = permission.observe(&v) {
+                self.finish_permission(&mut permission, action, sink);
+                // A superseding pick may have been committed while the reply
+                // was in transit. Re-read before considering a queued steer.
+                permission_check = None;
+                continue;
+            }
+            // Claude may send result before the interrupt reply. Drain both
+            // for this turn before reusing its process for a queued message.
+            if let Some((id, _)) = &claude_interrupt {
+                if !interrupted && let Some(reply) = turn_interrupt::claude_response(&v, id, &turn) {
+                    interrupted = reply.yes("cancelled");
+                    if !interrupted {
+                        sink.interrupt_result(&turn, "rejected", reply["refusal"].s("detail"))?;
+                        claude_interrupt = None;
+                    }
+                    let Some(result) = terminal.take() else { continue };
+                    v = result;
+                } else if v["type"] == "result" && !interrupted {
+                    terminal = Some(v);
+                    continue;
+                }
+                if interrupted && v["type"] == "result" {
+                    ensure!(v["session_id"].is_null() || v["session_id"] == self.session,
+                        "Claude の中断対象が変わりました");
+                    sink.interrupt_result(&turn, "confirmed", "")?;
+                    bail!("本人が応答を中断しました");
+                }
+            }
             let claude_accepted=agent=="claude" && claude_admission(
                 &v,self.config.yes("requireSession").then_some(sid.as_str()),&mut claude_verified)?;
-            if agent=="claude" && v["type"]=="system" && v["subtype"]=="init" {
+            if agent=="claude" && v["type"]=="system" && v["subtype"]=="init" && v["parent_tool_use_id"].is_null() {
                 let session=v.field("session_id",300)?;
+                let same_session = self.session.is_empty() || self.session == session;
                 sink.event("session",session)?;
                 self.session=session.to_owned();
-                self.claude_mode.init(&v,self.config.s("permission"));
+                let settle = self.claude_mode.root_init(&v, self.config.s("permission"));
                 sink.selected_model(v.s("model"));
+                if settle && same_session && !compact && claude_interrupt.is_none() && replay.is_none() {
+                    // The initial prompt is already on the wire. Drain any
+                    // foreground events before consuming a queued follow-up.
+                    self.settle_fallback(sink)?;
+                }
+            }
+            if agent=="claude" && v["type"]=="system" && v["subtype"]=="status"
+                && (v["session_id"].is_null() || v["session_id"]==self.session) {
+                self.claude_mode.report(&v);
             }
             if claude_accepted
                 || (agent == "pi"
@@ -1246,12 +1337,18 @@ impl Live {
                 if let Some(tasks) = &mut tasks {
                     tasks.observe(&v, &self.session)?;
                 }
+                if let Some(tasks) = &mut group_tasks {
+                    tasks.observe_group(&v, &self.session)?;
+                }
                 self.edits.claude(&cwd, &v);
                 self.edits.publish(sink)?;
                 self.compacted |= v["type"] == "system" && v["subtype"] == "compact_boundary";
                 if !claude_ready && matches!(v.s("type"), "assistant" | "stream_event") {
                     claude_ready=true;
-                    sink.event("claudeReady","ready")?;
+                    // The stdio protocol has no turn ID. Each invocation
+                    // owns one local ID until its terminal result.
+                    turn = uid();
+                    sink.event("claudeReady", &turn)?;
                 }
                 if let Some((uuid, id, _)) = &replay
                     && v["type"] == "user"
@@ -1268,7 +1365,7 @@ impl Live {
             }
             if let Some((rid,_))=interrupt && v["id"]==rid {
                 if !v["error"].is_null() {
-                    sink.interrupt_result(&turn,"rejected")?;
+                    sink.interrupt_result(&turn,"rejected",v["error"].s("message"))?;
                     interrupt=None;
                 }
                 // The RPC reply only acknowledges receipt. Wait for turn/completed.
@@ -1398,7 +1495,7 @@ impl Live {
                         }
                         "turn/completed" if p["turn"]["id"] == turn => {
                             if interrupt.is_some() && p["turn"]["status"]=="interrupted" {
-                                sink.interrupt_result(&turn,"confirmed")?;
+                                sink.interrupt_result(&turn,"confirmed","")?;
                                 bail!("本人が応答を中断しました");
                             }
                             ensure!(
@@ -1417,6 +1514,7 @@ impl Live {
                         if let Some(fallback)=policy::claude_fallback(&v,self.config.s("model")){
                             sink.event("modelFallback",&fallback.to_string())?;
                             self.config["model"]=fallback["model"].clone();
+                            self.claude_mode.report(&fallback);
                         }
                     }
                     "system" if v["subtype"] == "compact_boundary" => boundary = true,
@@ -1446,6 +1544,10 @@ impl Live {
                         );
                         if replay.is_some() {
                             continue;
+                        }
+                        if let Some(tasks)=group_tasks.take().filter(automation::Tasks::pending)
+                            && let Some((origin,operation))=sink.group_task_origin() {
+                            self.group_work=Some(automation::GroupWork::new(tasks,origin,operation));
                         }
                         sink.claude_usage(&v, &self.session);
                         if !v.s("result").is_empty() {

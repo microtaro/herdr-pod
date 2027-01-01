@@ -524,6 +524,12 @@ fn wake(db: &Store, id: &str, fx: &mut Effects, queued_only: bool, writes: Optio
         interrupted(db, &c, observed.as_ref(), attempt)?;
         if resume.is_some() && current_request().is_err(){return Ok(false);}
         db.exec("UPDATE chats SET token=? WHERE id=?", params![token, id])?;
+        if current["kind"]=="worker" {
+            // The host can be lost after spawn and before the address is saved.
+            db.exec("UPDATE dispatches SET start_facts=json_set(start_facts,'$.answerAllocated',1)
+                WHERE worker=? AND ended IS NULL AND ready IS NULL
+                  AND json_extract(start_facts,'$.answerQuestion') IS NOT NULL",[id])?;
+        }
         db.exec("UPDATE restart_attempts SET writer=?1 WHERE chat=?2 AND writer IS NULL AND submitted IS NULL
             AND EXISTS(SELECT 1 FROM restart_offers o WHERE o.chat=?2 AND o.reserved=restart_attempts.reservation)",params![token,id])?;
         check()?;
@@ -854,6 +860,10 @@ pub(super) fn recover_generation(db:&Store,stalled:Vec<V>,writes:&GroupWrites,st
     delivery_transaction(db,Some(writes),&mut fx,|_|{
         ensure!(writes.owns_database(),"保存先が変更されました");
         files::group_upload::expire(db)?;
+        files::chat_upload::expire(db)?;
+        if let Err(error) = store::home_permissions::follow_all(db) {
+            eprintln!("既定の権限を同期できませんでした。{error}");
+        }
         schedule::recover_schedule(db,now())
     })?;
     // hc lookups are independent. Recheck negative results under the launch
@@ -955,6 +965,7 @@ pub(super) fn recover_generation(db:&Store,stalled:Vec<V>,writes:&GroupWrites,st
                 fx.wake.push(row.s("chat").into());
             }
         }
+        mail::later::recovery::restore(db,None,None,Some(&generation),fx)?;
         workers::rest::due(db,None,now(),fx)?;
         mail::requests::reconcile(db,fx)?;
         ensure!(writes.owns_database(), "保存先が閉じられました");

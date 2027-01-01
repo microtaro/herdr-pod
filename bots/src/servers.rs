@@ -94,6 +94,7 @@ fn inventory(mut rows: V) -> Result<V> {
     }
     // A custom command can contain private arguments. Keep it off the wire.
     for row in rows.as_array_mut().context("hc の接続先を取得できません")? {
+        row.as_object_mut().context("hc の接続情報を確認できません")?.remove("distro");
         if row.yes("via") && let Some(distro)=admission::wsl_target(row.s("target")) {
             row["distro"] = json!(distro);
         }
@@ -372,7 +373,7 @@ fn register(db: &Store, p: &V) -> Result<V> {
             peer::messages::detach(db,id)?;
         }
         db.exec("INSERT INTO pod_servers(id,machine,core,name,cli,created) VALUES(?,?,?,?,?,?)
-           ON CONFLICT(id) DO UPDATE SET enabled=1,machine=excluded.machine,core=excluded.core,name=excluded.name,cli=excluded.cli",
+           ON CONFLICT(id) DO UPDATE SET created=CASE WHEN enabled=0 THEN max(created+1,excluded.created) ELSE created END,enabled=1,machine=excluded.machine,core=excluded.core,name=excluded.name,cli=excluded.cli",
            params![id,name,core,label,cli,now()])?;
         // An unknown result only triggers a receipt check. Never replay a submission.
         db.exec("UPDATE peer_questions SET due=0 WHERE (finished IS NULL OR mail_ack>0) AND reachable=0 AND json_extract(member,'$.environmentId')=?",[id])?;
@@ -441,6 +442,8 @@ pub fn call(db: &Store, op: &str, p: &V) -> Result<V> {
             if p.yes("offer"){result["createProtocol"]=json!(1);}
             if p["mailRecipient"].is_object(){
                 result["mailProtocol"]=json!(1);
+                result["itemUploads"]=json!(1);
+                result["offerRuntime"]=rpc::active_offer_runtime(db);
                 result["mailPull"]=json!(1);
                 result["recipient"]=peer::messages::recipient(db,&p["mailRecipient"])?;
                 result["types"]=peer::messages::capabilities();
@@ -541,4 +544,26 @@ fn project_routes_exclude_ssh_and_custom_commands() {
     ] {
         assert!(!direct_project_host(&row));
     }
+}
+
+// A display name or a custom --via command is not proof that a folder
+// belongs to a registered WSL machine on this computer.
+#[cfg(any(windows,test))]
+pub(crate) fn registered_wsl(db: &Store) -> Result<Vec<V>> {
+    let registered=listed(db)?;
+    if !registered.iter().any(|s|s.yes("enabled")) { return Ok(vec![]); }
+    let rows=catalog()?;
+    let mut out=Vec::new();
+    for machine in rows.as_array().into_iter().flatten() {
+        if !machine.yes("via") || !machine["distro"].is_string() { continue; }
+        for server in &registered {
+            if server.yes("enabled") && server["machine"]==machine["name"] && server["core"]==machine["id"] {
+                let mut target=server.clone();
+                target["distro"]=machine["distro"].clone();
+                target["connected"]=json!(machine["state"]=="connected");
+                out.push(target);
+            }
+        }
+    }
+    Ok(out)
 }

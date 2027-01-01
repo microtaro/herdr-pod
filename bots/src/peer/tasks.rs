@@ -40,7 +40,7 @@ pub(super) fn reserve(db: &Store, p: &V) -> Result<V> {
     } else {
         brief
     };
-    let envelope = json!({"requestId":request,"origin":servers::identity(db)?,"kind":"worker","botId":member["botId"],"chatSessionId":member["chatSessionId"],"body":mask(db,text(body,48000)?),"title":mask(db,row.s("title"))});
+    let envelope = json!({"requestId":request,"origin":servers::identity(db)?,"kind":"worker","answerProtocol":mail::later::PROTOCOL,"botId":member["botId"],"chatSessionId":member["chatSessionId"],"body":mask(db,text(body,48000)?),"title":mask(db,row.s("title"))});
     db.exec(
         "INSERT INTO peer_questions(request,item,address,member,envelope,requested) VALUES(?,?,?,?,?,?)",
         params![request, id, roster::address(&member), member, envelope,now()],
@@ -139,6 +139,10 @@ pub(super) fn status(db: &Store, did: i64) -> Result<V> {
         if let Some(q)=db.rows("SELECT id,body FROM messages WHERE chat=? AND source=? AND mail_dispatch=? AND role='peer' AND purpose='question' AND outcome='' AND delivery IN ('saved','sent','queued') ORDER BY id LIMIT 1",params![d["parent"],d["worker"],did])?.pop(){
             observed["question"]=json!({"message":q["id"],"body":mask(db,q.s("body"))});
         }
+        if observed["question"].is_null() && let Some(mut answered)=mail::later::observed(db,did)? {
+            answered["body"]=json!(mask(db,answered.s("body")));
+            observed["answeredQuestion"]=answered;
+        }
         observed["approval"] = json!(db.has(
             "SELECT 1 FROM approvals WHERE chat=? AND state='open'",
             params![d["worker"]]
@@ -167,12 +171,20 @@ pub(super) fn respond(db: &Store, p: &V) -> Result<V> {
     ensure!(p["workerEnvironment"].is_null() || p["workerEnvironment"]==member["environmentId"],
         "Worker の実行先が変わりました");
     let observed: V = serde_json::from_str(row.s("observation"))?;
-    ensure!(
-        p["message"].is_i64() && p["message"] == observed["question"]["message"],
-        "質問が変わりました。最新の状態を確認してください"
-    );
     let body = mask(db, p.field("body", 10000)?);
-    let response = json!({"message":p["message"],"body":body});
+    let mut response = json!({"message":p["message"],"body":body});
+    ensure!(p["message"].is_i64(),"質問を確認してください");
+    if p["message"]!=observed["question"]["message"] {
+        let previous=&observed["answeredQuestion"];
+        ensure!(previous["message"]==p["message"] && p["afterAnswer"].is_i64()
+            && p["generation"].is_i64() && p["afterAnswer"]==previous["afterAnswer"]
+            && p["generation"]==previous["generation"],
+            "consumer_fenced: 質問が変わりました。最新の状態を確認してください");
+        response["generation"]=previous["generation"].clone();
+        response["afterAnswer"]=previous["afterAnswer"].clone();
+    } else {
+        ensure!(p["generation"].is_null() && p["afterAnswer"].is_null(),"consumer_fenced");
+    }
     if row["response"].is_string() {
         ensure!(
             row.s("response") == response.to_string(),
@@ -193,13 +205,14 @@ pub(super) fn answer(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
         .as_i64()
         .context("Worker の依頼を指定してください")?;
     let row=db.one("SELECT d.parent FROM messages m JOIN dispatches d ON d.id=m.mail_dispatch WHERE d.id=? AND d.worker=m.source AND d.parent=m.chat AND m.id=? AND m.role='peer' AND m.purpose='question' AND (d.state IN ('running','waiting') OR m.outcome='answered')",params![did,p["message"]])?;
-    mail::change(
-        db,
-        "local.reply",
-        &json!({"chat":row["parent"],"message":p["message"],"body":p.field("body",10000)?}),
-        fx,
-    )?;
+    let relay=if p["afterAnswer"].is_null() && p["generation"].is_null() {None} else {
+        Some(mail::later::Relay{dispatch:did,generation:p["generation"].as_i64().context("consumer_fenced")?,
+            after:p["afterAnswer"].as_i64().context("consumer_fenced")?})
+    };
+    let posted=mail::reply::apply_inner(db,&db.chat(row.s("parent"))?,
+        &json!({"chat":row["parent"],"message":p["message"],"body":p.field("body",10000)?}),fx,relay.as_ref())?;
     let mut result = status(db, did)?;
     result["responded"] = json!(true);
+    result["duplicate"]=posted["duplicate"].clone();
     Ok(result)
 }

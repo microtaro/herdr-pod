@@ -7,6 +7,7 @@ import { closeEdit, lease, saveEdit, queueFor, checkSubmission } from "./queue-m
 import { changeGoal, visibleGoal } from "./chat-goal.js";
 import { composing, enterAction, markdownEdit, releaseEdits } from "./compose-edit.js";
 import { primary, references, selection, composeScope, queueAction, readChats, readPurposes, promptChoices, supportsComposer, dispatchInput, submitChord, keyAction, assign, pick, stopRunning } from "./compose-model.js";
+import { cancelTransfers } from "./chat-upload.js";
 import { attachmentReason, longInsertion, prepare } from "./compose-files.js";
 
 const draftNotice = "bots.draftChange";
@@ -23,6 +24,7 @@ export function shortcutLabel(choice) {
   return choice === "shift-enter" ? "Shift+Enter" : choice === "mod-enter" ? mod+"Enter" : "Enter";
 }
 export function newCompose(v,key) {
+  cancelTransfers(v.compose);
   if (v.editQueue) closeEdit(v,true);
   v.compose = !v.room && key ? { key, host:v.host.key, root:v.data.root, environment:v.data.environmentId,
     chat:v.cid, attach:new Map(), reads:new Map(), focus:v.singleFocused, notice:shared(draftNotice) } : null;
@@ -46,6 +48,8 @@ export function watchComposer(v,cx) {
         try {
           if (v.drafts.refresh(s.key,v.inputs.message.value())) {
             assign(v,v.drafts.state.body);
+            cancelTransfers(s);
+            s.remoteMentions?.clear();
             s.attach.clear();
             s.retries=s.gaveUp=false;
             c.notify();
@@ -64,6 +68,8 @@ export function watchComposer(v,cx) {
           if (v.drafts.refresh(s.key,v.inputs.message.value())) {
             assign(v,v.drafts.state.body);
             s.retries=s.gaveUp=false;
+            cancelTransfers(s);
+            s.remoteMentions?.clear();
             s.attach.clear();
             v.error="";
             c.notify();
@@ -95,15 +101,15 @@ export function watchComposer(v,cx) {
     s.files=null;
     s.drill=null;
     s.reads.clear();
+    s.remoteMentions?.clear();
+    cancelTransfers(s);
     s.attach.clear();
     s.drag=s.over=null;
   }
   s.scope=scope;
   if (v.chat.running && !s.goalStarted) s.goalStarted=Date.now();
   if (!v.chat.running) s.goalStarted=null;
-  if (!v.host.machine) {
-    for (const path of v.drafts.state.files) if (!s.attach.has(path)) prepare(v,cx,path);
-  }
+  for (const path of v.drafts.state.files) if (!s.attach.has(path)) prepare(v,cx,path);
   if (!supportsComposer(v)) return;
   const text=v.inputs.message.value();
   if (s.drill) readChats(v,cx,s.drill.bot.id);
@@ -132,6 +138,8 @@ export function changeCompose(v,event,cx) {
   const s=v.compose;
   if (!s || v.room) return;
   const body=v.inputs.message.value();
+  for (const token of s.remoteMentions?.keys() || [])
+    if (!body.includes(token)) s.remoteMentions.delete(token);
   s.composing=!!composing(event);
   if (s.composing) return;
   if (!s.setting) {
@@ -182,13 +190,13 @@ export function suggestions(v,box) {
   else if (menu.error) list.child(button("prompt-retry","取得できませんでした　再試行",(c)=>readChats(v,c,s.drill.bot.id,true),"warn"));
   else if (!menu.options.length) list.child(small("一致する会話はありません。"));
   for (const [i,item] of menu.options.entries()) {
-    const canOpen=item.bot && !item.chat && !item.unavailable;
+    const canOpen=item.bot && !item.remote && !item.chat && !item.unavailable;
     const name=row(6).flex_1();
     if (item.bot) name.child(avatar(item.bot,20));
     name.child(clip(item.name+"　"+(item.unavailable || item.detail || "")));
     if (item.host) name.child(small(item.host).max_w(110).truncate());
     list.child(row(1).child(button("choice-"+i,name,(c)=>pick(v,c,menu,i),i===menu.index?"selected":"quiet")
-      .flex_1().min_w(0).py(4).opacity(item.unavailable?0.5:1))
+      .flex_1().min_w(0).py(4).opacity(item.unavailable || item.dimmed?0.5:1))
       .when(!!canOpen,(el)=>el.child(button("drill-"+i,"›",(c)=>pick(v,c,menu,i,true)).tooltip("会話を選ぶ"))));
   }
   box.child(list);
@@ -257,7 +265,7 @@ export function composerField(v,size) {
   if (s.paste || s.composing) return area;
   for (const key of editingKeys) {
     const inMenu=menu && (["up","down","tab"].includes(key) ||
-      key==="right" && menu.options[menu.index]?.bot && !s.drill && (!text[range.start] || /\s/.test(text[range.start])) ||
+      key==="right" && menu.options[menu.index]?.bot && !menu.options[menu.index].remote && !s.drill && (!text[range.start] || /\s/.test(text[range.start])) ||
       ["left","backspace"].includes(key) && s.drill?.start===range.start);
     const history=!menu && !v.drafts.state.files.length && ["up","down"].includes(key) &&
       (!text && key==="up" || s.recall?.text===text) &&
@@ -269,6 +277,8 @@ export function composerField(v,size) {
 }
 export function individualButton(v) {
   const s=v.compose, alt=!!s?.alternate && !v.editQueue, state=primary(v,alt), other=primary(v,!alt), setting=shortcut();
+  if (s?.transferWait) return button("send","■",c=>{cancelTransfers(s);c.notify();},"raised",true)
+    .accessibility_label("転送と送信を中止").tooltip("転送と送信を中止").size(32).rounded(16);
   let reason=state.reason;
   if (!reason && !v.editQueue && !state.stop) {
     try { references(v.inputs.message.value(),v); }

@@ -21,7 +21,7 @@ export function roomTimeline(messages) {
     while (
       index + 1 < messages.length &&
       messages[index + 1].role === "agent" &&
-      messages[index + 1].created <= a.answeredAt
+      (a.lastLocal!=null ? messages[index+1].id<=a.lastLocal : messages[index + 1].created <= (a.placedAt ?? a.answeredAt))
     )
       index++;
     if (!after.has(index)) after.set(index, []);
@@ -54,7 +54,7 @@ export function roomTimeline(messages) {
     }
     add(m, quote);
     const extra = after.get(i);
-    if (extra) for (const r of extra.sort((a, b) => a.created - b.created)) add(r, r.question);
+    if (extra) for (const r of extra.sort((a,b) => a.peerAnswer.mailOrder && b.peerAnswer.mailOrder ? a.peerAnswer.mailOrder-b.peerAnswer.mailOrder : a.created-b.created)) add(r, r.question);
   }
   return placePending(result);
 }

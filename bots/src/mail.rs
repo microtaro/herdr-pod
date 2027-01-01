@@ -2,7 +2,9 @@
 use super::*;
 pub(super) mod cards;
 pub(super) mod cli;
+pub(crate) mod creator;
 pub(super) mod delivery;
+pub(crate) mod later;
 mod legacy;
 pub(super) mod reply;
 pub(super) mod requests;
@@ -88,6 +90,7 @@ pub fn lookup(db: &Store, p: &V) -> Result<V> {
     } else {
         if row["method"] == "orchestration.workerStart" && let Some(d) = accepted_dispatch(db,key)? {
             row["dispatchId"] = json!(d.to_string());
+            row["taskId"]=json!(db.one("SELECT item FROM dispatches WHERE id=?",[d])?.n("item").to_string());
             row["next"] = json!(format!("workerShow で委任 {d} の状態を確認してください"));
         }
         row["state"] = json!("pending");
@@ -201,6 +204,10 @@ fn wait_inbox(db: &Store, remaining: Duration) -> Result<()> {
 // Prune completed automatic receipts only. A missing retry may have been
 // evicted, so replay requests never create new work.
 fn reserve(db: &Store, op: &str, key: &str, digest: &str, generated: bool, caller: &V) -> Result<bool> {
+    db.tx(true, || reserve_within(db,op,key,digest,generated,caller))
+}
+
+fn reserve_within(db:&Store,op:&str,key:&str,digest:&str,generated:bool,caller:&V)->Result<bool> {
     let stamp = now();
     let insert = || {
         let created=db.exec("INSERT OR IGNORE INTO mutations(request_id,method,params_hash,created,updated,generated) VALUES(?1,?2,?3,?4,?4,?5)",
@@ -210,10 +217,7 @@ fn reserve(db: &Store, op: &str, key: &str, digest: &str, generated: bool, calle
         }
         Ok(created)
     };
-    if !generated {
-        return db.tx(true,insert);
-    }
-    db.tx(true, || {
+    if generated {
         db.exec(
             "DELETE FROM mutations WHERE generated=1 AND receipt IS NOT NULL AND updated < ?",
             [stamp - 30_i64 * 86_400_000],
@@ -233,8 +237,23 @@ fn reserve(db: &Store, op: &str, key: &str, digest: &str, generated: bool, calle
                 "未完了の依頼が多すぎます。受付記録を確認してください"
             );
         }
-        insert()
-    })
+    }
+    insert()
+}
+
+// W102. This claim belongs to the same writer transaction as the new task,
+// dispatch and initial receipt. A failed launch cannot leave a bare reservation.
+pub(crate) fn reserve_start(db:&Store,p:&V)->Result<()> {
+    let Some(digest)=p["_startReservation"]["digest"].as_str() else {return Ok(())};
+    let method="orchestration.workerStart";
+    let key=p.field("_mutation",256)?;
+    ensure!(!db.conn.is_autocommit(),"委任の登録処理を確認してください");
+    if !reserve_within(db,method,key,digest,p["_startReservation"].yes("generated"),&p["chat"])? {
+        ensure!(db.has("SELECT 1 FROM mutations WHERE request_id=? AND method=? AND params_hash=?",
+            params![key,method,digest])?, "request_mismatch: 依頼 ID を別の処理には使えません");
+        bail!("operation_unknown: 受付済みです。再送せず依頼の状態を確認してください");
+    }
+    Ok(())
 }
 
 // Separate a pure inbox read and a dispatch preview from a change. These
@@ -359,16 +378,16 @@ pub(crate) fn after_send(db:&Store,p:&V,result:&mut V,fx:&mut Effects) {
 
     }
     if let Some((did,mid))=fx.mail_interrupt.take() {
-        let mut stop=Effects::default();
         let stopped=db.tx(true,||{
             let old=db.one("SELECT m.* FROM messages m JOIN dispatches d ON d.worker=m.chat
                 WHERE d.id=? AND d.ended IS NULL AND d.state='running' AND m.id=?",params![did,mid])?;
-            if old["delivery"]=="failed" && old.yes("manual_stop") {return Ok(());}
-            turns::interrupt(db,&db.chat(old.s("chat"))?,&old,&mut stop)
+            if old["delivery"]=="failed" && old["error"]=="新しい依頼でこの応答を中断しました" && old.yes("manual_stop") {
+                return Ok("stopped current turn");
+            }
+            turns::interrupt(db,&db.chat(old.s("chat"))?,&old)
         });
-        if stopped.is_ok() {
-            result["interrupt"]=json!("stop requested");
-            fx.wake.extend(stop.wake);
+        if let Ok(status)=stopped {
+            result["interrupt"]=json!(status);
         }
     }
 }
@@ -378,6 +397,7 @@ pub fn execute(db: &Store, op: &str, action: &str, p: &mut V) -> Result<V> {
     }
     legacy::validate(p)?;
     p.as_object_mut().unwrap().remove("_mutation");
+    p.as_object_mut().unwrap().remove("_startReservation");
     if p.yes("asking") && !p["resume"].is_null() {
         ensure!(
             p["question"].is_null() && p["body"].is_null(),
@@ -440,7 +460,18 @@ pub fn execute(db: &Store, op: &str, action: &str, p: &mut V) -> Result<V> {
             payload["timeoutMs"] = p["timeoutMs"].clone();
         }
         let digest = store::hash(&payload.to_string());
-        if retry_only || !reserve(db, op, key, &digest, generated,&p["chat"])? {
+        // Worker starts claim their key inside the dispatch transaction. The
+        // request lock still protects completed-receipt replay while hc starts.
+        let deferred=op=="orchestration.workerStart" && action=="local.worker";
+        let existing=if retry_only {
+            true
+        } else if deferred {
+            p["_startReservation"]=json!({"digest":digest,"generated":generated});
+            db.has("SELECT 1 FROM mutations WHERE request_id=?",[key])?
+        } else {
+            !reserve(db,op,key,&digest,generated,&p["chat"])?
+        };
+        if existing {
             let data = db
                 .rows("SELECT * FROM mutations WHERE request_id=?", [key])?
                 .pop()
@@ -513,7 +544,7 @@ pub fn execute(db: &Store, op: &str, action: &str, p: &mut V) -> Result<V> {
                     params![*out, now(), presented, key],
                 )?;
             }
-            Err(_) if resuming => {}
+            Err(_) if resuming || p["_startReservation"].is_object() => {}
             Err(_) => {
                 db.exec(
                     "DELETE FROM mutations WHERE request_id=? AND receipt IS NULL AND NOT EXISTS(SELECT 1 FROM settings WHERE name=?)",
@@ -602,9 +633,12 @@ fn wait_answer(db: &Store, p: &V, mut out: V) -> Result<V> {
             if worker.is_some(){out["answer"]=answer["body"].clone();}
             // A waiting worker has taken its answer. A chat-to-chat question
             // continues to deliver the reply to the bot's own conversation.
-            if legacy && answer["role"] == "answer" {
+            // A late answer already handed to a continuation belongs to
+            // that inbox. Resuming the old ask may read it, never consume it.
+            let handed_off=worker.as_ref().is_some_and(|w|w["dispatch"]!=answer["mail_dispatch"]);
+            if legacy && !handed_off && answer["role"] == "answer" {
                 out["legacyCompatibility"] = json!({"replayed":!p["resume"].is_null(),"answerAcknowledgement":{"questionId":out["messageId"],"answerMessageId":out["answerMessageId"]}});
-            } else if wait
+            } else if wait && !handed_off
                 && worker.is_some()
                 && answer["role"] == "answer"
             {
@@ -1102,7 +1136,11 @@ fn send(db: &Store, c: &V, p: &V, fx: &mut Effects) -> Result<V> {
                 && p["item"].is_null(),
             "Worker の報告先を確認してください"
         );
-        return lifecycle::record(db, c, &worker, kind, p, fx);
+        let receipt=lifecycle::record(db, c, &worker, kind, p, fx)?;
+        if kind=="worker_done" {
+            later::recovery::restore(db,None,Some(cid),None,fx)?;
+        }
+        return Ok(receipt);
     }
     let immediate = p["delivery"] == "immediate";
     ensure!(
@@ -1156,6 +1194,9 @@ fn send(db: &Store, c: &V, p: &V, fx: &mut Effects) -> Result<V> {
     }
     let address = target.as_str().unwrap_or("");
     let to_bot = routing::name(address).is_some();
+    let sender=creator::source(db,&worker)?;
+    let own_chat=|d:&V|!to_bot && c["kind"]=="worker" &&
+        (d["id"]==c["parent"] || creator::own_chat(&sender,d,false));
     ensure!(!address.starts_with('@') || !(lifecycle || asking),"一斉送信は通常のメールだけです");
     ensure!(p["destinationChat"]!="new" || matches!(kind,"question"|"handoff") && c["room"].is_null(),
         "invalid_argument: 新規会話には質問か引継ぎを指定してください");
@@ -1241,7 +1282,7 @@ fn send(db: &Store, c: &V, p: &V, fx: &mut Effects) -> Result<V> {
         && matches!(c.s("kind"), "chat" | "home" | "worker")
     {
         let mut peer = db.chat(resolve(db, address)?.as_str().context("宛先がありません")?)?;
-        if peer["kind"]!="worker" && (to_bot || peer["id"]!=c["parent"]){
+        if peer["kind"]!="worker" && !own_chat(&peer){
             routing::check_target(db,c,&peer,true,kind)?;
         }
         if let Some(selected)=p["destinationChat"].as_str().filter(|v|*v!="home"){
@@ -1250,7 +1291,7 @@ fn send(db: &Store, c: &V, p: &V, fx: &mut Effects) -> Result<V> {
             routing::check_target(db,c,&d,true,kind)?;
             peer=d;
         }
-        if peer["room"].is_null() && matches!(peer.s("kind"), "chat" | "home") && (to_bot || peer["id"]!=c["parent"]) {
+        if peer["room"].is_null() && matches!(peer.s("kind"), "chat" | "home") && !own_chat(&peer) {
             db.ready(&peer)?;
             ensure!(c["id"] != peer["id"], "自分には送信できません");
             ensure!(
@@ -1363,7 +1404,7 @@ fn send(db: &Store, c: &V, p: &V, fx: &mut Effects) -> Result<V> {
         }
     }
     let bot_request=direct.as_ref().is_some_and(|d| d["kind"]!="worker" && dispatch.is_none() && !worker_question
-        && !(c["kind"]=="worker" && !to_bot && (d["id"]==c["parent"] || address.starts_with("run:"))));
+        && !own_chat(d) && !(c["kind"]=="worker" && address.starts_with("run:")));
     if bot_request && p["to"].is_string() && !asking && !(p.yes("manual") && p["destinationChat"]=="new") {
         ensure!(p["type"].is_string(),"invalid_argument: Bot には question、handoff、status を指定してください");
     }
@@ -1520,7 +1561,8 @@ fn send(db: &Store, c: &V, p: &V, fx: &mut Effects) -> Result<V> {
             else if implicit_status {status_mailbox.clone()}
             // Ordinary Worker mail to its own creator names the Run when
             // that same chat coordinates it. Bot requests stay personal.
-            else if !bot_request && !worker.is_null() && run.is_number() && dest["chat"]==worker["parent"]
+            else if !bot_request && !worker.is_null() && run.is_number()
+                && (dest["chat"]==worker["parent"] || dest["chat"]==sender["session"])
                 && db.has("SELECT 1 FROM runs WHERE id=? AND chat=?",params![run,dest["chat"]])? {
                 Some(format!("run:{run}"))
             }

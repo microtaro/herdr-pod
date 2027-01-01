@@ -789,7 +789,6 @@ fn respond(agent: &str, prompt: &str, rid: &V, resumed: bool) -> String {
             json!({"op":"job.add","title":"定期実行","at":"10:00","days":"daily","prompt":"日次報告"}),
         ),
         "応答待ち" => thread::sleep(Duration::from_secs(2)),
-        "割り込み待ち" => thread::sleep(Duration::from_secs(18)),
         "見送り試験" => {
             let qs = json!([{"id":"which","question":"どちら？","header":"選択"}]);
             if agent == "claude" {
@@ -1197,7 +1196,7 @@ pub fn agent(name: &str) {
                             "review":{"status":"denied","rationale":"テスト用の拒否"}}}));
                     }
                 }
-                if prompt.ends_with("応答だけの中断を待つ") {
+                if prompt.ends_with("応答だけの中断を待つ") || prompt.ends_with("割り込み待ち") {
                     let stop=read().expect("missing interrupt");
                     assert_eq!(stop["method"],"turn/interrupt");
                     assert_eq!(stop["params"]["threadId"],"codex-session");
@@ -1212,6 +1211,8 @@ pub fn agent(name: &str) {
                     let collaboration = &params["collaborationMode"];
                     assert_eq!(collaboration["settings"]["model"], "test-dispatch");
                     format!("{label} {}", text(&collaboration["mode"]))
+                } else if prompt.ends_with("Codex 次の権限を確認") {
+                    format!("新規ターンの権限 {}", text(&params["approvalsReviewer"]))
                 } else if prompt.ends_with("追送設定の変更を待つ") {
                     fs::write(".group-ready", "").unwrap();
                     let at = std::time::Instant::now();
@@ -1298,11 +1299,95 @@ pub fn agent(name: &str) {
             _ if req["type"] == "user" => {
                 if refused_plan {fs::write(".plan-observed","denied but got input").unwrap();}
                 assert!(env::args().any(|arg| arg == "-p"));
-                send(json!({"type":"system","subtype":"init","session_id":"claude-session"}));
                 let prompt = text(&req["message"]["content"][0]["text"]);
+                if prompt.ends_with("計画中の権限変更") {
+                    send(json!({"type":"system","subtype":"init","session_id":"claude-session","permissionMode":"plan"}));
+                } else if !prompt.ends_with("Claude 権限の代替") {
+                    send(json!({"type":"system","subtype":"init","session_id":"claude-session"}));
+                }
+                if prompt.ends_with("Claude 応答中の権限変更を待つ") {
+                    send(json!({"type":"assistant","message":{"content":[{"type":"text","text":"処理中"}]}}));
+                    let change = read().expect("missing live permission change");
+                    assert_eq!(change["type"], "control_request");
+                    assert_eq!(change["request"]["subtype"], "set_permission_mode");
+                    assert_eq!(change["request"]["mode"], "acceptEdits");
+                    mode = text(&change["request"]["mode"]).to_owned();
+                    send(json!({"type":"control_response","response":{
+                        "request_id":change["request_id"],"subtype":"success"}}));
+                    send(json!({"type":"result","session_id":"claude-session",
+                        "result":format!("実行中に {mode} を受理")}));
+                    continue;
+                }
+                if prompt.ends_with("背景作業と後続応答") {
+                    send(json!({"type":"assistant","session_id":"claude-session","message":{"content":[{"type":"tool_use","id":"mine","name":"Agent"}]}}));
+                    send(json!({"type":"system","subtype":"task_started","session_id":"claude-session","task_id":"job","tool_use_id":"mine"}));
+                    send(json!({"type":"result","uuid":"first","session_id":"claude-session","result":"開始しました"}));
+                    thread::sleep(Duration::from_millis(450));
+                    send(json!({"type":"system","subtype":"task_notification","session_id":"claude-session","task_id":"job","tool_use_id":"mine","status":"completed"}));
+                    send(json!({"type":"result","uuid":"ended","session_id":"claude-session","subtype":"success","result":"背景作業を完了しました"}));
+                    continue;
+                }
+                if prompt.ends_with("Claude 権限の代替") {
+                    send(json!({"type":"system","subtype":"init","permissionMode":"default","session_id":"claude-session"}));
+                    for expected in ["default","auto"] {
+                        let req=read().unwrap();
+                        assert_eq!(req["request"]["subtype"],"set_permission_mode");
+                        assert_eq!(req["request"]["mode"],expected);
+                        mode=expected.to_owned();
+                        send(json!({"type":"control_response","response":{"request_id":req["request_id"],"subtype":"success"}}));
+                    }
+                    send(json!({"type":"assistant","message":{"content":[{"type":"text","text":"着手"}]}}));
+                    send(json!({"type":"system","subtype":"status","permissionMode":"default"}));
+                    for expected in ["default","auto"] {
+                        let req=read().unwrap();
+                        assert_eq!(req["request"]["mode"],expected);
+                        mode=expected.to_owned();
+                        send(json!({"type":"stream_event","event":{"delta":{"text":"処理中"}}}));
+                        send(json!({"type":"control_response","response":{"request_id":req["request_id"],"subtype":"success"}}));
+                    }
+                    let follow=read().unwrap();
+                    assert_eq!(follow["type"],"user");
+                    assert_eq!(follow["message"]["content"][0]["text"],"代替の追記");
+                    send(json!({"type":"user","uuid":follow["uuid"]}));
+                    send(json!({"type":"result","session_id":"claude-session","result":format!("追記を {mode} で受理")}));
+                    continue;
+                }
+                if prompt.ends_with("Claude 実際は承認待ち") {
+                    mode="default".to_string();
+                    send(json!({"type":"system","subtype":"status","permissionMode":mode}));
+                    send(json!({"type":"result","session_id":"claude-session","result":format!("報告 {mode}")}));
+                    continue;
+                }
+                if prompt.ends_with("Claude 次の代替") {
+                    send(json!({"type":"result","session_id":"claude-session","result":format!("再選択 {mode}")}));
+                    continue;
+                }
+                if let Some(probe) = ["通常中断", "終端先着", "遅い終端", "拒否継続", "応答なし"]
+                    .iter().find(|probe| prompt.ends_with(&format!("Claude 中断検査 {probe}"))) {
+                    send(json!({"type":"assistant","message":{"content":[{"type":"text","text":"処理中"}]}}));
+                    let control = read().unwrap();
+                    assert_eq!(control["type"], "control_request");
+                    assert_eq!(control["request"], json!({"subtype":"interrupt"}));
+                    assert!(control["request_id"].is_string());
+                    if *probe == "応答なし" {
+                        thread::sleep(Duration::from_secs(7));
+                        return;
+                    }
+                    let reject = *probe == "拒否継続";
+                    let end = json!({"type":"result","session_id":"claude-session",
+                        "is_error":!reject,"result":if reject {"拒否したので継続"} else {"interrupted"}});
+                    if *probe == "終端先着" { send(end.clone()); }
+                    send(json!({"type":"control_response","response":{"request_id":"foreign","subtype":"error"}}));
+                    send(json!({"type":"control_response","response":{"request_id":control["request_id"],
+                        "subtype":if reject {"error"} else {"success"},"error":if reject {"処理を続けています"} else {""}}}));
+                    if *probe == "遅い終端" {thread::sleep(Duration::from_millis(3200));}
+                    if *probe != "終端先着" { send(end); }
+                    continue;
+                }
                 if let Some((label, choices)) = [
                     ("計画の拒否を検査", &["deny"][..]),
                     ("計画の許可を検査", &["allow"][..]),
+                    ("計画中の権限変更", &["allow"][..]),
                     ("同じターンで再提案", &["deny", "allow"][..]),
                 ].into_iter().find(|(label, _)| prompt.ends_with(*label)) {
                     for (i, choice) in choices.iter().enumerate() {

@@ -10,6 +10,7 @@ pub(super) mod marks;
 pub(super) mod notice;
 pub(super) mod pr;
 mod read;
+pub(crate) mod skills;
 use std::collections::HashSet;
 
 const STATES: [&str; 6] = [
@@ -615,7 +616,10 @@ fn comment_limit(db:&Store,p:&V,id:i64,by:&str,body:&str,limit:usize)->Result<(i
     };
     let mut body = body.to_owned();
     let mut total = 0;
-    if p.yes("_pairedItemFiles") || p["clientKind"].is_string() && p["clientKind"] != "desktop" {
+    let transferred=p.yes("_pairedItemFiles") && p.yes("itemUploads");
+    if transferred {
+        files::item_upload::verify(db,id,attached)?;
+    } else if p.yes("_pairedItemFiles") || p["clientKind"].is_string() && p["clientKind"] != "desktop" {
         files::check_paired_group_images(db, &json!({"attachments":attached}))?;
     }
     ensure!(
@@ -639,8 +643,15 @@ fn comment_limit(db:&Store,p:&V,id:i64,by:&str,body:&str,limit:usize)->Result<(i
                 "png" | "jpg" | "jpeg" | "webp" | "gif"
             ) {
                 ensure!(!p["images"].is_array(), "画像ファイルを指定してください");
-                let kept = files::item_document(db, path, &mut total)?;
-                body.push_str(&format!("\n{}", kept.display()));
+                let kept = if transferred {path.to_owned()} else {files::item_document(db, path, &mut total)?};
+                // A reference placed at the caret must refer to the retained
+                // file, even when the desktop source is removed after sending.
+                let from=files::item_reference(path);
+                if body.contains(&from) {
+                    body=body.replace(&from,&files::item_reference(&kept));
+                } else {
+                    body.push_str(&format!("\n{}", kept.display()));
+                }
             }
         }
     }
@@ -1047,6 +1058,16 @@ fn post(db: &Store, row: &V, p: &V, owner: bool, by: &str, fx: &mut Effects) -> 
                 && (p["questionId"].as_i64() == waiting || p["questionId"].as_i64() == current),
             "item_changed: 質問が変わりました。新しい質問を確認してください"
         );
+    }
+    let mut resolved;
+    let p=if owner && !p["skills"].is_null() {
+        resolved=p.clone();
+        resolved["skills"]=skills::picked(&skills::choices(db,id)?,p.s("body"),&p["skills"])?;
+        &resolved
+    } else {p};
+    if p.yes("itemUploads"){
+        ensure!(p["expectedItemChat"]==row["chat"] && p["botId"]==row["bot"] &&
+            !matches!(row.s("state"),"done"|"canceled"),"item_changed: 仕事の担当か会話が変わりました");
     }
     let (eid, mut data) = comment(db, p, id, by, p.s("body"))?;
     let answer = owner && !p.yes("plain") && (!qs.is_empty() || current.is_some());

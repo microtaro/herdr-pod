@@ -60,22 +60,13 @@ fn generation(db: &Store, c: &V, m: &V, q: &V) -> Result<Option<i64>> {
         .context("consumer_fenced")?;
     Ok(Some(run.n("generation")))
 }
-fn can_continue(db: &Store, q: &V, generation: Option<i64>, closed: bool) -> Result<bool> {
-    if generation.is_none() || !closed && !q["generation"].is_number() {
-        return Ok(false);
-    }
-    let did = q.n("dispatch");
-    db.has("SELECT 1 FROM dispatches d JOIN chats c ON c.id=d.worker WHERE d.id=?1 AND c.item=d.item
-        AND d.id=(SELECT max(id) FROM dispatches WHERE worker=c.id) AND c.closed=0
-        AND d.id=(SELECT max(id) FROM dispatches WHERE item=d.item) AND d.start_issue IS NULL
-        AND NOT EXISTS(SELECT 1 FROM peer_receipts WHERE dispatch=d.id)
-        AND NOT EXISTS(SELECT 1 FROM dispatches x WHERE x.retry_of=d.id OR x.follow_up_of=d.id)
-        AND json_extract(d.start_facts,'$.closing') IS NULL
-        AND ((?2=0 AND d.ended IS NULL AND d.state IN ('running','waiting'))
-            OR d.state='reported' AND d.ended IS NOT NULL AND json_extract(d.report_data,'$.outcome')='succeeded')",
-        params![did,closed])
-}
 pub(super) fn apply(db: &Store, c: &V, p: &V, fx: &mut Effects) -> Result<V> {
+    apply_inner(db,c,p,fx,None)
+}
+
+// The transport verifies the original worker receipt before constructing
+// Relay. A local RPC cannot grant itself a peer's right to append an answer.
+pub(crate) fn apply_inner(db:&Store,c:&V,p:&V,fx:&mut Effects,relay:Option<&later::Relay>)->Result<V> {
     rooms::verify_origin(db, p)?;
     ensure!(
         p["on"].is_null() && p["onClient"].is_null() && p["to"].is_null() && p["target"].is_null(),
@@ -123,6 +114,10 @@ pub(super) fn apply(db: &Store, c: &V, p: &V, fx: &mut Effects) -> Result<V> {
         .pop()
         .unwrap_or_default();
     let generation = generation(db, c, &m, &q)?;
+    if let Some(expected)=relay {
+        ensure!(q["dispatch"]==expected.dispatch && generation==Some(expected.generation)
+            && m["outcome"]=="answered","consumer_fenced");
+    }
     let bot = db.has(
         "SELECT 1 FROM mail_requests WHERE message=?",
         params![m["id"]],
@@ -151,20 +146,38 @@ pub(super) fn apply(db: &Store, c: &V, p: &V, fx: &mut Effects) -> Result<V> {
             "dispatch_inactive: この Worker は終了しています"
         );
     }
+    let successor=if !q.is_null() && generation.is_some() && relay.is_none() {
+        later::running_successor(db,q.n("dispatch"))?
+    } else {None};
+    if let Some(target)=successor {
+        m["mail_sender_dispatch"]=json!(target);
+    }
+    if !q.is_null() {
+        m["mail_thread"]=json!(m.n("id").to_string());
+    }
     let mut result = json!({"answered":m["id"],"duplicate":false});
     if !matches!(m.s("outcome"), "" | "unanswered" | "dropped") {
         if c["room"].is_string() && bot {
             bail!("already_answered: グループの依頼には回答済みです");
         }
-        let latest=db.rows("SELECT body FROM messages WHERE reply_to=? AND (role='answer' OR role='outgoing' AND purpose='peer-reply') ORDER BY id DESC LIMIT 1",params![m["id"]])?.pop();
+        let latest=if !q.is_null() && m["outcome"]=="answered" {
+            Some(later::latest(db,&q)?)
+        } else {
+            db.rows("SELECT body FROM messages WHERE reply_to=? AND (role='answer' OR role='outgoing' AND purpose='peer-reply') ORDER BY id DESC LIMIT 1",params![m["id"]])?.pop()
+        };
         if latest.as_ref().is_some_and(|answer| answer["body"] == body) {
             result["duplicate"] = json!(true);
             return Ok(result);
         }
+        let completed=match generation {
+            Some(current) if relay.is_none() && !q.is_null() && successor.is_none() && m["outcome"]=="answered" =>
+                later::completed(db,&q,c,current)?,
+            _=>None,
+        };
         let closed = m["outcome"] == "closed";
         if closed {
             ensure!(
-                !p.yes("failed") && !q.is_null() && can_continue(db, &q, generation, true)?,
+                !p.yes("failed") && !q.is_null() && (successor.is_some() || later::allowed(db,&q,generation,true,relay)?),
                 "dispatch_inactive"
             );
             ensure!(
@@ -179,17 +192,22 @@ pub(super) fn apply(db: &Store, c: &V, p: &V, fx: &mut Effects) -> Result<V> {
                 m["outcome"] == "answered"
                     && !p.yes("failed")
                     && (bot && matches!(m.s("purpose"), "question" | "handoff")
-                        || !q.is_null() && can_continue(db, &q, generation, false)?),
+                        || !q.is_null() && (completed.is_some() || successor.is_some() && q["generation"].is_number() || later::allowed(db,&q,generation,false,relay)?)),
                 "answer_conflict: すでに別の返答があります"
             );
         }
         if !q.is_null() {
             db.exec(
                 "UPDATE dispatches SET release_at=NULL WHERE id=?",
-                params![q["dispatch"]],
+                params![successor.unwrap_or(q.n("dispatch"))],
             )?;
+            db.exec("UPDATE messages SET consumed=1 WHERE id=?",params![m["id"]])?;
         }
-        rooms::follow_up(db, c, &m, body, fx)?;
+        if let Some(prior)=completed {
+            later::resume(db,c,&m,p,prior,fx)?;
+        } else {
+            rooms::follow_up(db, c, &m, body, fx)?;
+        }
     } else {
         // A local sender can still receive a correction after an unanswered
         // notice. The remote sender stops checking when status is final.
@@ -211,7 +229,7 @@ pub(super) fn apply(db: &Store, c: &V, p: &V, fx: &mut Effects) -> Result<V> {
         if !q.is_null() {
             ensure!(db.has("SELECT 1 FROM dispatches d JOIN chats h ON h.id=d.worker
                 WHERE d.id=? AND d.worker=? AND d.item=h.item AND d.id=(SELECT max(id) FROM dispatches WHERE worker=h.id)",
-                params![q["dispatch"],m["source"]])?,"dispatch_inactive");
+                params![successor.unwrap_or(q.n("dispatch")),m["source"]])?,"dispatch_inactive");
         }
         if m["delivery"] == "failed" {
             db.exec(

@@ -1,6 +1,31 @@
 //! Owner chat actions, local session addressing and grouped search.
 use super::*;
 
+// The permission picker is independent of changes to the launch configuration.
+// A null value explicitly resumes following the configured default.
+fn permission_only(p: &V, stage: bool) -> bool {
+    !stage
+        && p.get("permission").is_some_and(|v| v.is_null() || v.is_string())
+        && ["agent", "model", "effort", "serviceTier", "adoptModel"]
+            .iter()
+            .all(|key| p.get(*key).is_none())
+}
+
+#[test]
+fn active_permission_pick() {
+    let pick = json!({"chat":"home","permission":"ask","expected":{"agent":"claude"}});
+    assert!(permission_only(&pick, false));
+    assert!(permission_only(&json!({"permission":null}), false));
+    assert!(!permission_only(&pick, true));
+    assert!(!permission_only(&json!({}), false));
+    assert!(!permission_only(&json!({"permission":true}), false));
+    for key in ["agent", "model", "effort", "serviceTier", "adoptModel"] {
+        let mut mixed = pick.clone();
+        mixed[key] = V::Null;
+        assert!(!permission_only(&mixed, false));
+    }
+}
+
 /// Change the next turn in an owner's composer, without sending a prompt.
 /// Selecting a model in Home also changes the bot's default launch choice.
 /// A permission picked here belongs to that chat or that group seat alone.
@@ -37,11 +62,12 @@ pub fn configure(db: &Store, p: &V, stage: bool) -> Result<V> {
         p["expected"] == current,
         "会話か設定が更新されました。選び直してください"
     );
+    let busy = db.has(
+        "SELECT 1 FROM messages WHERE chat=? AND delivery IN ('running','queued')",
+        [id],
+    )?;
     ensure!(
-        !db.has(
-            "SELECT 1 FROM messages WHERE chat=? AND delivery IN ('running','queued')",
-            [id]
-        )?,
+        !busy || permission_only(p, stage),
         "会話の処理が終わってから変更してください"
     );
     let target_key = format!("chat.target/{id}");
@@ -83,6 +109,7 @@ pub fn configure(db: &Store, p: &V, stage: bool) -> Result<V> {
             let agent = if group { b.s("agent") } else { c.s("agent") };
             ensure!(
                 provider::permits(agent, choice)
+                    && (!busy || provider::permits(c.s("agent"), choice))
                     && (choice == b.s("permission")
                         || b["permission"] == "full-access"
                         || choice == "read"
@@ -94,7 +121,8 @@ pub fn configure(db: &Store, p: &V, stage: bool) -> Result<V> {
                 params![key, choice],
             )?;
         }
-        if group {
+        store::home_permissions::select(db,&b,&c,!value.is_null())?;
+        if group && !busy {
             c = db.chat(id)?;
             follow_group_member(db, &mut c, &b)?;
         } else if let Some(value)=target.as_str() {
@@ -102,7 +130,7 @@ pub fn configure(db: &Store, p: &V, stage: bool) -> Result<V> {
             let changed=provider::settings(&db.chat(id)?, &b, &V::Null);
             ensure!(pick["expected"]==current && provider::permits_switch(c.s("agent"),pick.s("agent"),changed.s("permission")),
                 "切替先の権限を確認してください");
-            pick["expected"]["permission"]=p["permission"].clone();
+            pick["expected"]["permission"]=db.chat(id)?["permission_choice"].clone();
             db.exec("UPDATE settings SET value=? WHERE name=?",params![pick.to_string(),target_key])?;
         }
     } else {
@@ -330,6 +358,7 @@ pub(super) fn switch_provider(
          retry_at=NULL,retry_message=NULL WHERE id=?",
         params![agent, model, effort, restore, id],
     )?;
+    store::home_permissions::switched(db, chat, agent)?;
     db.exec("DELETE FROM settings WHERE name='chat.branch/'||?", [id])?;
     db.exec("DELETE FROM settings WHERE name='chat.speed/'||?", [id])?;
     let prior_history = !chat.s("session").is_empty() || db.has(
@@ -430,6 +459,7 @@ fn sync_home_launch(
                 "現在の権限を引き継げないため、Agent を切り替えられません"
             );
             db.exec("UPDATE chats SET agent=?,model=?,agent_effort=NULL,launch_arguments='[]' WHERE id=?", params![agent, model, id])?;
+            store::home_permissions::switched(db, &chat, agent)?;
             db.exec("DELETE FROM settings WHERE name=?", [&switch_key])?;
             continue;
         }
@@ -1102,6 +1132,7 @@ pub fn reset(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
         db.exec("INSERT INTO settings(name,value) VALUES('chat.permission/'||?,?)", params![cid,mode])?;
         ensure!(provider::settings(&db.chat(&cid)?, &b, &V::Null)["permission"] == mode, "以前のホームの権限を引き継げません");
     }
+    store::home_permissions::transfer(db,&b,&old,&cid,false)?;
     runtime::stop_before_close(db, &old)?;
     hand_over(db, old.s("id"), &cid, &items, fx)?;
     rooms::finish_close(db, &old, fx)?;
@@ -1155,7 +1186,8 @@ pub fn home(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
     ensure!(!bot.yes("archived") && !bot.s("id").starts_with("project:"), "利用できないボットです");
     if !db.has("SELECT 1 FROM chats WHERE bot=? AND kind='home'",[bot.s("id")])? {
         ensure!(!bot.yes("paused") && p["expectedChat"].is_null(), "ホームが変更されたか停止中です");
-        db.new_chat(&bot, "ホームチャット", "home", &V::Null)?;
+        let id=db.new_chat(&bot, "ホームチャット", "home", &V::Null)?;
+        store::home_permissions::select(db,&bot,&db.chat(&id)?,false)?;
         db.exec("UPDATE bots SET revision=revision+1 WHERE id=?", [bot.s("id")])?;
         manifest(&db.bot(bot.s("id"))?)?;
     }

@@ -270,7 +270,7 @@ export function postingResult(post,result,error) {
     post.error="記録済みです。会話への配送を確認してください。"+result.errors.join("\n");
   } else if (error!==undefined) {
     post.error=String(error);
-    const replaced=post.answer && !!post.params.questionId && /item_changed/.test(post.error);
+    const replaced=!!post.params.questionId && /item_changed/.test(post.error);
     post.blocked=replaced || !post.params.requestId || /item_closed|8000文字/.test(post.error);
     if (replaced) post.error="質問が変更されました。新しい質問を確認してください。";
   }

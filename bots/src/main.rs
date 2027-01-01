@@ -31,7 +31,9 @@ mod archive;
 mod arguments;
 mod catalog;
 mod chats;
+mod checkpoint;
 mod cleanup;
+mod clipboard;
 mod connectors;
 mod context;
 mod coordinator;
@@ -205,6 +207,15 @@ fn run() -> Result<V> {
     if op == "windows-connect" {
         return servers::connect_windows(&args);
     }
+    #[cfg(windows)]
+    if op == "pick-project-folders" {
+        ensure!(env::var_os(arguments::SESSION_ENV).is_none() && args.len() == 2,
+            "端末の所有者が操作してください");
+        return Ok(json!({"paths":projects::folder_picker::pick()?}));
+    }
+    if op == "clipboard-paste" {
+        return clipboard::run(&args[2..]);
+    }
     if op == "config" {
         layout::config()?;
         return Ok(V::Null);
@@ -257,7 +268,7 @@ fn run() -> Result<V> {
         return Ok(receipt);
     }
     if op == "machine-id" {
-        return Ok(json!({"environment":servers::identity(&db)?,"root":db.root,"checkedChat":true,"groupUploads":true,"checkedNotes":true,"checkedSchedules":true,"checkedConnectors":true,"offerRuntime":rpc::active_offer_runtime(&db),"offerProtocol":1,"switchProtocol":1,"interactionProtocol":1}));
+        return Ok(json!({"environment":servers::identity(&db)?,"root":db.root,"checkedChat":true,"groupUploads":true,"chatUploads":1,"checkedNotes":true,"checkedSchedules":true,"checkedConnectors":true,"offerRuntime":rpc::active_offer_runtime(&db),"offerProtocol":1,"switchProtocol":1,"interactionProtocol":1}));
     }
     if matches!(op, "machine-link" | "machine-request" | "runtime" | "runtime-listen") {
         ensure!(env::var_os(arguments::SESSION_ENV).is_none(), "端末の所有者が操作してください");
@@ -372,6 +383,10 @@ fn check_background(db:&Store,op:&str,id:&str)->Result<()>{
 }
 
 fn call_local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Result<V> {
+    if matches!(op, "orchestration.send" | "orchestration.ask" | "local.mail") {
+        ensure!(p["_mailActor"].is_null() && p["_mentionMessage"].is_null(),
+            "会話の認証情報は指定できません");
+    }
     // A live caller can go straight to the session method. Check the supplied
     // session as well as the authenticated one before any routing or rewriting.
     if let Some(id)=p["callerSessionId"].as_str(){check_background(db,op,id)?;}
@@ -447,7 +462,13 @@ fn call_local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Result<V> 
         ensure!(op!="profile" || !p.yes("requesterRoutes"),"依頼者は所有者の設定から確認してください");
         ensure!(!matches!(op,"bots.offer.answer"|"offer.answer"|"bots.github.users"|"bots.github.link") && !op.starts_with("servers.") && !op.starts_with("peer.") && !op.starts_with("lan."),
             "接続先、別の実行先と LAN の操作は所有者が行ってください");
-        ensure!(!matches!(op,"orchestration.send"|"orchestration.ask") || p["on"].is_null() && p["onClient"].is_null(),
+        // worker_cli authenticates the live caller. peer::messages checks the
+        // current owner's explicit selection before probing and again on commit.
+        ensure!(!matches!(op,"orchestration.send"|"orchestration.ask"|"local.mail")
+            || p["onClient"].is_null() && p["on"].is_null()
+            || op=="orchestration.send" && (p["on"].is_null() != p["onClient"].is_null())
+                && matches!(p.s("type"),"question"|"handoff")
+                && p.s("to").starts_with("bot:") && p["chat"].is_null(),
             "別の実行先への送信は所有者が操作してください");
         if matches!(op,"orchestration.reply"|"local.reply"|"bots.request.outcome"|"orchestration.inbox"|"local.check"){
             ensure!(op!="local.check","受信には orchestration check を使ってください");
@@ -540,7 +561,7 @@ fn call_local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Result<V> 
         }
         ensure!(!matches!(op, "memory.forget" | "local.avatar" | "machine.call" | "machine.callChecked" | "local.forget"
             | "bots.kickoff.retry" | "local.kickoff" | "local.home" | "bots.chat.open" | "local.plan" | "local.done" | "bots.create" | "bots.update" | "bots.delete" | "bots.avatar.upload"
-            | "bot.save" | "bot.controls" | "bot.toggle" | "mods.workDefaults" | "mods.workIntro" | "mods.follow" | "mods.setEnabled"),
+            | "bot.save" | "bot.controls" | "bot.toggle" | "mods.workDefaults" | "mods.workIntro" | "mods.follow" | "mods.permissionDefaults" | "mods.setEnabled"),
             "ボットの設定は本人が変更してください");
     }
     if claim.is_some() {

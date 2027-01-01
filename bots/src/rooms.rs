@@ -445,7 +445,9 @@ pub(super) fn group_input(db: &Store, op: &str, p: &V) -> Result<()> {
     for member in members {
         let id = member.as_str().filter(|id| !id.is_empty()).context("担当を確認してください")?;
         ensure!(found.insert(id), "同じ担当を2回選べません");
-        ensure!(!id.starts_with("project:") && !db.bot(id)?.yes("archived"), "実行先のボットを確認してください");
+        ensure!(!id.starts_with("project:") && db.has("SELECT 1 FROM bots WHERE id=? AND archived=0",[id])?,
+            "実行先のボットを確認してください");
+        if op != "room.create" {db.bot(id)?;}
     }
     if !p["remoteBots"].is_null() {
         ensure!(p["remoteBots"].as_array().is_some_and(|rows| rows.len() <= 31),
@@ -530,6 +532,18 @@ fn edit_room(db: &Store, op: &str, p: &V, fx: &mut Effects,
     if op != "room.thread" && child.is_none() {
         group_input(db, op, p)?;
     }
+    if op=="room.create" {
+        let ids=p["members"].as_array().context("メンバーを確認してください")?;
+        return group::members::prepare(db,ids,|prepared| {
+            publish_room(db,op,p,fx,child,prepared)
+        });
+    }
+    publish_room(db,op,p,fx,child,&[])
+}
+
+fn publish_room(db: &Store, op: &str, p: &V, fx: &mut Effects,
+    child: Option<(&str, &str, bool, i64)>, prepared:&[group::members::Session],
+) -> Result<V> {
     let is_new = matches!(op, "room.create" | "room.thread");
     let id = if op == "room.thread" {
         format!("bot-group-thread-{}", uid())
@@ -591,6 +605,7 @@ fn edit_room(db: &Store, op: &str, p: &V, fx: &mut Effects,
         matches!(mode, "all" | "mention") || ids.iter().any(|id| id == mode),
         "groupReplierGone: 既定の担当を確認してください"
     );
+    let new_home = if op=="room.create" {Some(db.reserve_group_home(name)?)} else {None};
     if is_new {
         db.exec(
             "INSERT INTO rooms(id,name,created,folder,mode,main) VALUES(?,?,?,?,?,?)",
@@ -639,16 +654,31 @@ fn edit_room(db: &Store, op: &str, p: &V, fx: &mut Effects,
     };
     let chat_name = member_chat_name(chat_name.as_deref().unwrap_or(name));
     for (idx, bid) in ids.iter().enumerate() {
-        let bot = db.bot(bid)?;
+        let session = prepared.get(idx);
+        let bot = if let Some(seat) = session {
+            ensure!(seat.bot["id"]==*bid,"グループの順序が変わりました");
+            seat.bot.clone()
+        } else {
+            db.bot(bid)?
+        };
         ensure!(!bot.yes("archived"), "取り除いた担当です");
         if db.exec(
             "UPDATE chats SET seat=? WHERE room=? AND bot=? AND closed=0",
             params![idx, id, bid],
         )? == 0
         {
-            let c = db.new_chat(&bot, chat_name.as_deref().unwrap_or("グループ会話"), "group", &json!({"room":id}))?;
+            let title = chat_name.as_deref().unwrap_or("グループ会話");
+            let c = if let Some(seat)=session {
+                db.insert_chat(seat.id.clone(), &bot, title, "group", &json!({"room":id}))?
+            } else {
+                db.new_chat(&bot,title,"group",&json!({"room":id}))?
+            };
             db.exec("UPDATE chats SET seat=? WHERE id=?", params![idx, c])?;
+            store::home_permissions::select(db,&bot,&db.chat(&c)?,false)?;
             let effective=provider::settings(&db.chat(&c)?,&bot,&V::Null);
+            if let Some(seat)=session {
+                ensure!(effective["permission"]==seat.permission,"グループの権限が変わりました");
+            }
             db.exec("INSERT INTO room_seat_modes(chat,agent,permission) VALUES(?,?,?)",
                 params![c,bot["agent"],effective["permission"]])?;
         }
@@ -659,7 +689,7 @@ fn edit_room(db: &Store, op: &str, p: &V, fx: &mut Effects,
         let home = if let Some(parent) = &main {
             db.one("SELECT home FROM rooms WHERE id=?", [parent])?["home"].clone()
         } else {
-            json!(db.reserve_group_home(name)?)
+            json!(new_home.context("グループのホームがありません")?)
         };
         db.exec("UPDATE rooms SET home=?,home_agent=CASE WHEN main IS NULL THEN
             (SELECT agent FROM bots WHERE id=?) ELSE (SELECT home_agent FROM rooms parent WHERE parent.id=rooms.main) END
@@ -988,13 +1018,15 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
             if !p["options"]["interactionMode"].is_null() {
                 queue::check_interaction_mode(db, &c, op, p)?;
             }
-            store::composer::references(db, &c, p)?;
+            let picked = store::composer::references(db, &c, p)?;
+            ensure!(picked.is_empty() || op == "chat.sendReferenced", "指名先の受付方法を確認してください");
             let goal = op=="chat.sendGoal";
             let nonce = if goal { json!(store::chat_goal::receipt(db,&c,p)?) } else { p["nonce"].clone() };
             if !p["importPlan"].is_null() {
                 ensure!(op == "chat.sendChecked", "取り込み先の会話を確認してください");
                 local::select_import(db, &c, p)?;
             }
+            let input_files = &p["attachments"];
             let data = files::preserve(db, p)?;
             let p = &data;
             if !goal && !p.yes("firstMessage") && let Some(result)=queue::admission(db,&c,p)? {
@@ -1024,6 +1056,10 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
                 chats::apply_target(db,&c,p,op)?
             } else {c};
             let mid = db.add(id, "owner", body, true, &data)?;
+            if matches!(op, "chat.sendChecked" | "chat.sendReferenced") {
+                store::composer::record_files(db,mid,body,input_files,&p["attachments"])?;
+            }
+            mentions::routes::record(db, &c, mid, body, picked)?;
             if let Some(signature)=receipt {
                 db.exec("UPDATE messages SET interaction_receipt=? WHERE id=?",params![signature,mid])?;
             }
@@ -1090,6 +1126,8 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
                     "別の担当の会話です"
                 );
                 if seen {
+                    db.exec("UPDATE peer_room_answers SET unread=0 WHERE unread=1 AND request IN (
+                        SELECT q.request FROM peer_questions q JOIN messages m ON m.id=q.post JOIN chats c ON c.id=m.chat WHERE c.room=?)",params![c["room"]])?;
                     db.exec("UPDATE peer_questions SET unread=0 WHERE unread=1 AND post IN (SELECT m.id FROM messages m JOIN chats c ON c.id=m.chat WHERE c.room=?)",params![c["room"]])?;
                     db.exec("UPDATE chats SET seen=max(seen,coalesce((SELECT max(id) FROM messages WHERE chat=chats.id),0)) WHERE id=? OR room=?",params![c["id"],c["room"]])?;
                 } else {
@@ -1150,6 +1188,11 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
                         FROM json_each(?1) WHERE type='object')
                     AND post IN (SELECT m.id FROM messages m JOIN chats c ON c.id=m.chat WHERE c.room=?2)",
                     params![p["answersSeen"],c["room"]])?;
+                db.exec("UPDATE peer_room_answers SET unread=0 WHERE unread=1 AND
+                    (id,received) IN (SELECT json_extract(value,'$.id'),json_extract(value,'$.at')
+                        FROM json_each(?1) WHERE type='object')
+                    AND request IN (SELECT q.request FROM peer_questions q JOIN messages m ON m.id=q.post
+                        JOIN chats c ON c.id=m.chat WHERE c.room=?2)",params![p["answersSeen"],c["room"]])?;
                 if p.yes("answersOnly"){return Ok(json!({"ok":true}));}
             }
             db.exec(
@@ -1635,7 +1678,7 @@ pub(crate) fn finish_public(db:&Store,c:&V,m:&V,reply:&str,fx:&mut Effects)->Res
         && active(db, &db.chat(c.s("id"))?, m.n("root"))?
         && group::context::begin_handoff(db, m, reply)?
     {
-        if !reply.trim().is_empty() {
+        if !reply.trim().is_empty() && m["purpose"]!="woken" {
             group::pages::complete(db, c, m)?;
         }
         let already: HashSet<_> = db

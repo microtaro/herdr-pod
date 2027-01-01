@@ -4,6 +4,8 @@ use super::*;
 use regex::Regex;
 use std::sync::LazyLock;
 pub(crate) mod markdown;
+pub(crate) mod personal;
+pub(crate) mod routes;
 
 #[derive(Debug, Default)]
 pub struct Reach {

@@ -446,3 +446,16 @@ test("pending group answers follow the newest earlier report of the same seat on
   assert.equal(done[1].followingTurns,undefined);
   assert.equal(done[2].quote.id,20);
 });
+
+test("a sender clock change cannot move a later answer ahead of the initial one",()=>{
+  const rows=roomTimeline([{id:5,role:"owner",body:"ask",remoteAsks:[2,1].map(n=>({
+    requestId:"reply-"+n,answerAfter:5,placedAt:50,answeredAt:50-n,mailOrder:n,reply:{text:String(n)}
+  }))}]);
+  assert.deepEqual(rows.slice(1).map(r=>r.peerAnswer.reply.text),["1","2"]);
+});
+test("a receiver clock correction does not reorder the local messages already placed",()=>{
+  const rows=roomTimeline([{id:7,role:"owner",remoteAsks:[{
+    requestId:"later",answerAfter:7,placedAt:3,answeredAt:3,mailOrder:2,lastLocal:8,reply:{text:"追加"}
+  }]},{id:8,role:"agent",created:30},{id:9,role:"agent",created:1}]);
+  assert.deepEqual(rows.map(r=>r.id),[7,8,"reply-later",9]);
+});

@@ -207,7 +207,9 @@ pub(crate) fn form(db: &Store, row: &V, p: &V, qs: &[V], fx: &mut Effects) -> Re
     let eid = post(
         db,
         row,
-        &json!({"body":body,"text":body,"questionId":ask,"skipped":skipped,"decisions":decisions,"requestId":p["requestId"]}),
+        &json!({"body":body,"text":body,"questionId":ask,"skipped":skipped,"decisions":decisions,
+            "requestId":p["requestId"],"files":p["files"],"skills":p["skills"],"botId":p["botId"],
+            "_pairedItemFiles":p["_pairedItemFiles"],"itemUploads":p["itemUploads"],"expectedItemChat":p["expectedItemChat"]}),
         true,
         "owner",
         fx,

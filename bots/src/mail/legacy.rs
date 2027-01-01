@@ -64,7 +64,7 @@ pub(super) fn acknowledge(db: &Store, p: &V, chat: &V, scope: &V) -> Result<V> {
     let ids = if question {
         let q = ack.field("questionId", 128)?;
         let a = ack.field("answerMessageId", 128)?;
-        ensure!(scope["dispatch"].is_number() && db.has("SELECT 1 FROM messages q JOIN messages a ON a.reply_to=q.id WHERE q.id=? AND q.role='peer' AND q.purpose='question' AND q.outcome='answered' AND q.source=? AND q.mail_dispatch=? AND a.id=? AND a.role='answer' AND a.chat=q.source",params![q,chat,scope["dispatch"],a])?,"この Worker の質問と回答を確認してください");
+        ensure!(scope["dispatch"].is_number() && db.has("SELECT 1 FROM messages q JOIN messages a ON a.reply_to=q.id WHERE q.id=? AND q.role='peer' AND q.purpose='question' AND q.outcome='answered' AND q.source=? AND q.mail_dispatch=? AND a.id=? AND a.role='answer' AND a.chat=q.source AND a.mail_dispatch=q.mail_dispatch",params![q,chat,scope["dispatch"],a])?,"この Worker の質問と回答を確認してください");
         vec![a]
     } else {
         if let Some(types) = ack.get("types") {

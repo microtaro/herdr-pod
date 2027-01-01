@@ -10,7 +10,11 @@ pub(super) fn is_git(dir: &Path) -> bool {
 pub fn inspect(db: &Store, p: &V) -> Result<V> {
     rooms::verify_origin(db, p)?;
     if p.yes("capabilities") {
-        return Ok(json!({"git":platform::program("git").is_some()}));
+        return Ok(json!({"git":platform::program("git").is_some(),"folderLocations":cfg!(windows)}));
+    }
+    #[cfg(any(windows,test))]
+    if p.get("selectedFolders").is_some() {
+        return super::batch::locations(db,p);
     }
     let root = path(p.field("root", 4096)?)?;
     let git = is_git(&root);

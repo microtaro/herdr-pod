@@ -4,7 +4,7 @@ import { ChatDrafts, insertionRange } from "../../mods/bots/chat-draft.js";
 import { enterAction, composing, markdownEdit, recall, afterComposition, releaseEdits } from "../../mods/bots/compose-edit.js";
 import { contextUsage, goalCapability, goalObjective, goalError, visibleGoal, changeGoal } from "../../mods/bots/chat-goal.js";
 import { dispatchInput, submitChord, composeScope, references, bytes, pick, botLink, chatChoices, readChats, primary, reordered, promptChoices, queueAction, keyAction, queuedHead, selection, readPurposes, storePaste } from "../../mods/bots/compose-model.js";
-import { requestRewind, rewindTarget } from "../../mods/bots/chat-rewind.js";
+import { requestRewind, rewindTarget, restorePrompt } from "../../mods/bots/chat-rewind.js";
 import { showLatest, refreshReading, followed, railIndices, displayIndex, filterOutline, stepMatch, matchRange, ownerMarkup, historyLoad } from "../../mods/bots/transcript-index.js";
 import { submitChatDraft } from "../../mods/bots/transcript-actions.js";
 import { chatSizeKey, appearanceStep, toolbarLayout } from "../../mods/bots/chat-appearance.js";
@@ -517,13 +517,25 @@ test("an accepted rewind after navigation restores text and files only to the is
   reply({chat:"h",draft:m.body,draftFiles:["/image.png"]});
   for(let i=0;i<10 && !unblock;i++) await Promise.resolve();
   assert.equal(field.value(),"別の会話");
-  assert.equal(v.drafts.read("here"),"以前の文\n下書き");
+  assert.equal(v.drafts.read("here"),"下書き\n\n以前の文");
   assert.equal(v.rewindStates.get("here").awaiting,true);
   unblock();
   await jobs[1];
   assert.ok(!v.rewindStates.has("here"));
   v.drafts.open("here");
   assert.deepEqual(v.drafts.state.files,["/image.png"]);
+});
+
+test("rewind appends after current input, restores a free reply strip and preserves a different quote",()=>{
+  const body="> Replying to the earlier message from A:\n> one\n\nanswer";
+  const old={body:"typing ",files:["one"]};
+  const next=restorePrompt(old,body,["two"]);
+  assert.deepEqual(next,{body:"typing\n\nanswer",files:["one","two"],reply:{name:"A",text:"one"}});
+  const other=restorePrompt({...old,reply:{name:"B",text:"two"}},body,[]);
+  assert.equal(other.body,"typing\n\n"+body);
+  assert.equal(other.reply.name,"B");
+  assert.equal(restorePrompt(old,"typing",[]).body,old.body);
+  assert.equal(restorePrompt({...old,body:"/compact"},"answer",[]).body,"answer");
 });
 
 test("attachments and pending references bind session, launch, cwd, agent, root, pane and host",()=>{
@@ -1063,4 +1075,149 @@ test("a paused search cannot follow the pane, survive Escape, or replace a newer
     }
     assert.equal(previous.pending,false);
   }
+});
+
+test("same-name bot picks retain the selected server, never the menu position",()=>{
+  const {v,write,field}=editor(), other=panel();
+  const token="[Bot: A](bot:self@remote)";
+  v.data.personalMentions={version:1,chat:"h",choices:[{id:"self"},{id:"b"}]};
+  v.data.bots.reverse();
+  v.data.offerBindings={remote:"pair1"};
+  other.data.environmentId="remote";
+  other.data.personalMentions={version:1,choices:[{id:"self",token}]};
+  other.host={key:"west",name:"West",environmentId:"remote"};
+  other.offline=true;
+  v.fleet={panels:[v,other]};
+  write("@");
+  const menu=promptChoices(v);
+  const item=menu.options[2];
+  assert.equal(menu.options[0].bot.id,"self");
+  assert.notEqual(menu.options[0].key,item.key);
+  assert.equal(item.host,"West");
+  assert.ok(item.dimmed && !item.unavailable);
+  const bot=other.data.bots.shift();
+  pick(v,{},menu,2);
+  assert.equal(field.value(),"@");
+  other.data.bots.push(bot);
+  bot.paused=true;
+  pick(v,{},menu,2);
+  assert.equal(field.value(),"@");
+  bot.paused=false;
+  v.data.offerBindings.remote="pair2";
+  pick(v,{},menu,2);
+  assert.equal(field.value(),"@");
+  const fresh=promptChoices(v);
+  pick(v,{},fresh,fresh.options.findIndex(row=>row.key===item.key));
+  assert.equal(field.value(),token+" ");
+  assert.ok(!v.compose.drill);
+  assert.deepEqual(references(field.value(),v),[{host:"remote",server:"remote",bot:"self",binding:"pair2",picked:true}]);
+  assert.throws(()=>references("[Bot: A](bot:self@client:remote)",v));
+  v.data.offerBindings.remote="new";
+  assert.throws(()=>references(token,v),/登録/);
+  v.compose.remoteMentions.clear();
+  assert.equal(references(token,v)[0].picked,false);
+  v.data.offerBindings={};
+  assert.throws(()=>references(token,v));
+});
+
+test("workspace rewind defaults on only with a confirmed checkpoint and can be turned off",async()=>{
+  for(const option of [true,false,null]) {
+    const v=panel(),jobs=[],m={id:2,role:"owner",delivery:"sent",body:"test"};
+    v.data.messages=[m]; v.reload=()=>{};
+    const cx={spawn:fn=>jobs.push(fn(cx)),notify(){},sleep:()=>new Promise(()=>{})};
+    let received;
+    v.rpc={async call(method,p){
+      if(method==="chat.rewindCheck")return {epoch:"e",restoreFiles:option!==null,fileCheckpoint:option===null?null:"files"};
+      received=p;
+      throw Object.assign(Error("refused"),{requestSent:false});
+    }};
+    requestRewind(v,cx,m);
+    await jobs[0];
+    assert.equal(v.confirm.cancelFirst,true);
+    assert.equal(v.confirm.restoreFiles,option===null?undefined:true);
+    if(option===false)v.confirm.restoreFiles=false;
+    v.confirm.save(cx);
+    await jobs[1];
+    assert.equal(received.expectedEpoch,"e");
+    assert.equal(received.restoreFiles,option?true:undefined);
+    assert.equal(received.fileCheckpoint,option?"files":undefined);
+  }
+});
+
+test("a lost rewind reply consults only the matching receipt and never replays the restore",async()=>{
+  for(const match of [true,false]){
+    const {v,field}=editor(),jobs=[],calls=[];
+    const m={id:2,role:"owner",delivery:"sent",body:"original"};
+    v.data.messages=[m]; v.data.rewindFiles=1; v.reload=()=>{};
+    const cx={spawn:fn=>jobs.push(fn(cx)),notify(){},sleep:ms=>ms===120000?Promise.resolve():new Promise(()=>{})};
+    v.rpc={async call(method,p){
+      calls.push(method);
+      if(method==="chat.rewindCheck")return {epoch:"prior",draft:m.body,restoreFiles:true,fileCheckpoint:"sha"};
+      assert.equal(p.fileCheckpoint,"sha");
+      if(method==="chat.rewind")throw Object.assign(Error("dropped"),{code:"runtime_timeout"});
+      return {chat:p.chat,committed:true,expectedEpoch:match?"prior":"foreign",epoch:"after",filesRestored:true,
+        draft:"foreign",draftFiles:["foreign"],keptFilesOfUnknownAge:true};
+    }};
+    requestRewind(v,cx,m); await jobs[0];
+    v.confirm.save(cx); v.confirm=null;
+    v.groupTranscriptVisible=()=>false;
+    await jobs[1];
+    assert.deepEqual(calls,["chat.rewindCheck","chat.rewind","chat.rewindResult"]);
+    assert.match(v.error,match?/変更時期/:/不明/);
+    assert.equal(field.value(),"original");
+    assert.deepEqual(v.drafts.state.files,[]);
+  }
+});
+
+test("a client pick keeps the original Home and both registrations",()=>{
+  const {v,write,field}=editor(), desktop=panel();
+  v.host={key:"west",machine:"hc-west",environmentId:"wsl"};
+  desktop.host={key:"primary",name:"Main",primary:true};
+  desktop.data.environmentId="main";
+  v.data.personalMentions={version:1,clientProtocol:1,chat:"h",choices:[{id:"self"}]};
+  const choice={id:"self",token:"[Bot: A](bot:self@main)",clientToken:"[Bot: A](bot:self@client:main)",clientChat:"home-1"};
+  desktop.data.personalMentions={version:1,clientProtocol:1,choices:[choice]};
+  v.data.offerBindings={main:"out"};
+  desktop.data.offerBindings={wsl:"back"};
+  v.fleet={panels:[v,desktop]};
+  write("@A");
+  const open=()=>{
+    const menu=promptChoices(v);
+    const index=menu.options.findIndex(item=>item.remote && item.bot.id==="self");
+    assert.ok(index>=0);
+    return {menu,index,item:menu.options[index]};
+  };
+  for(const [row,key] of [[v.data.offerBindings,"main"],[desktop.data.offerBindings,"wsl"],
+      [choice,"clientChat"],[desktop.data.personalMentions,"clientProtocol"],
+      [v.data.personalMentions,"clientProtocol"],[v.host,"environmentId"]]) {
+    const before=row[key];
+    delete row[key];
+    const {menu,index,item}=open();
+    assert.ok(item.unavailable);
+    pick(v,{},menu,index);
+    assert.equal(field.value(),"@A");
+    assert.throws(()=>references(choice.token,v));
+    row[key]=before;
+  }
+  const stale=open();
+  desktop.data.offerBindings.wsl="changed";
+  pick(v,{},stale.menu,stale.index);
+  assert.equal(field.value(),"@A");
+  const {menu,index,item}=open();
+  assert.equal(item.host,"Main");
+  pick(v,{},menu,index);
+  assert.equal(field.value(),choice.clientToken+" ");
+  const selected=()=>references(field.value(),v);
+  assert.deepEqual(selected(),[{host:"main",server:"main",client:"main",clientChat:"home-1",
+    bot:"self",binding:"out",returnBinding:"changed",picked:true}]);
+  assert.throws(()=>references(choice.token,v));
+  for(const [row,key] of [[v.data.offerBindings,"main"],[desktop.data.offerBindings,"wsl"],
+      [choice,"clientChat"],[v,"cid"]]) {
+    const before=row[key];
+    row[key]="other";
+    assert.throws(selected);
+    row[key]=before;
+  }
+  v.compose.remoteMentions.clear();
+  assert.equal(selected()[0].picked,false);
 });

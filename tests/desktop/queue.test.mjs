@@ -453,7 +453,7 @@ async function queuePanel() {
   const {registerHooks}=await import("node:module");
   const main=new URL("../../mods/bots/main.js",import.meta.url);
   const keep=new Set(["./group-write.js","./composer-input.js","./queue-view.js","./compose-model.js","./queue-model.js",
-    "./chat-mode.js","./chat-goal.js","./chat-draft.js","./compose-files.js","./reply.js","./transcript-actions.js","./remote-members.js","./model.js"]);
+    "./chat-mode.js","./chat-goal.js","./chat-draft.js","./compose-files.js","./chat-upload.js","./reply.js","./transcript-actions.js","./remote-members.js","./model.js"]);
   const widgets=`
     export const clicks=new Map(), buttons=new Map();
     export const row=()=>new Proxy({children:[]},{get:(obj,key,widget)=>key in obj?obj[key]:(...args)=>{
@@ -728,6 +728,34 @@ async function modePanel(agent="claude") {
   };
   return {v,cx,calls,tasks,input,write,enter,clickSend,sendButton,draw,pick,clicks,buttons,focusCount:()=>focused};
 }
+
+test("a busy composer can change just its own permission without sending the draft", async () => {
+  for (const pending of ["running", "queued"]) {
+    const {v, cx, calls, tasks, clicks, draw, write, input} = await modePanel();
+    v.editorFocus = {focus() {}};
+    v.chat[pending] = true;
+    v.bot.permission = "full-access";
+    write("下書き", 3);
+    v.rpc.call = async (method, p) => {
+      calls.push({method, ...p});
+      return {chat: p.chat, ...p.expected, permission: p.permission};
+    };
+    draw();
+    clicks.get("composer-access")(cx);
+    draw();
+    clicks.get("access-ask")(cx);
+    await tasks.at(-1);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].method, "chat.configure");
+    assert.equal(calls[0].chat, v.cid);
+    assert.equal(calls[0].permission, "ask");
+    assert.ok(!("agent" in calls[0]) && !("model" in calls[0]));
+    assert.equal(input.value(), "下書き");
+    v.bot.shareViewer = true;
+    draw();
+    assert.ok(!clicks.has("composer-access"));
+  }
+});
 
 test("plan selection keeps the surrounding draft, reply and caret; the overflow chip exits without posting",async()=>{
   const {v,cx,calls,input,write,pick,draw,buttons,clicks,focusCount,tasks}=await modePanel();

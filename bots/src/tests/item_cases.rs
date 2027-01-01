@@ -1789,3 +1789,39 @@ fn wait_and_look_isolate_busy_queues_and_active_pr_watches() -> Result<()> {
     assert!(run(slot+1800_000)?.is_empty());
     Ok(())
 }
+
+#[test]
+fn paired_item_comment_pins_skills_and_uploads()->Result<()>{
+    let lab=Lab::new()?;
+    let db=&lab.db;
+    let home=PathBuf::from(db.bot(lab.a.s("bot"))?.s("home"));
+    let skill=home.join("skills").join("proof");
+    fs::create_dir(&skill)?;
+    fs::write(skill.join("SKILL.md"),"# proof")?;
+    let item=apply(db,"bots.items.add",json!({"chat":lab.a["chat"],"title":"原稿"}))?;
+    let id=item.n("item");
+    let choices=items::skills::choices(db,id)?;
+    let chosen=choices["entries"].as_array().unwrap().iter().find(|entry|entry["name"]=="proof").unwrap();
+    let local=home.join("readme 2.txt");
+    fs::write(&local,"メモ")?;
+    let p=json!({"expectedRoot":db.root,"expectedEnvironment":servers::identity(db)?,
+        "itemUid":item["uid"],"botId":lab.a["bot"],"chat":lab.a["chat"],"attempt":Uuid::new_v4().to_string(),"path":local});
+    let uploaded=files::chat_upload::register(&p)?.send(|part|db.call("chat.uploadAttachment",&part))?;
+    let op="bots.items.owner.comment";
+    let post=json!({"item":item["uid"],"botId":lab.a["bot"],"expectedItemChat":lab.a["chat"],"requestId":"one",
+        "text":format!("{}proof を使う",choices.s("prefix")),"plain":true,"_pairedItemFiles":true,"itemUploads":true,
+        "files":[uploaded["path"]],"skills":[chosen,chosen]});
+    for (key,value) in [("expectedItemChat",json!("changed")),("files",json!([local])),("skills",json!([{"name":"proof","path":"not here"}]))]{
+        let mut bad=post.clone();bad[key]=value;
+        assert!(apply(db,op,bad).is_err(),"{key}");
+    }
+    let saved=apply(db,op,post.clone())?;
+    assert!(saved["eventId"].is_string());
+    let event=db.one("SELECT detail FROM events WHERE item=? AND request_key='one'",[id])?;
+    let payload:V=serde_json::from_str(event.s("detail"))?;
+    assert_eq!(payload["skills"],json!([chosen]));
+    assert!(payload.s("text").contains(uploaded.s("path")));
+    fs::remove_file(skill.join("SKILL.md"))?;
+    assert_eq!(saved["eventId"],apply(db,op,post)?["eventId"]);
+    Ok(())
+}

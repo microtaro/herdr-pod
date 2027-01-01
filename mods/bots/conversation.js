@@ -14,6 +14,7 @@ import { messageActions, replyPreview, selectMessageText } from "./message-actio
 import { splitReply, audienceForDraft } from "./reply.js";
 import { assistantActionRows, confirmForkRun, importPlanAction } from "./transcript-actions.js";
 import { acceptFiles, chooseFiles, attachmentRows } from "./compose-files.js";
+import { pasteClipboard, pasteField } from "./clipboard.js";
 import { performQueue, queueFor } from "./queue-model.js";
 import { queueView } from "./queue-view.js";
 import { queueAction, readChats, selection, stopRunning } from "./compose-model.js";
@@ -1546,7 +1547,7 @@ export function conversation(v) {
     head.child(button("peek", "端末", () => run("terminal.peek", { terminal: term.remote || term.address })));
   const deliveryQueue=queueFor(v);
   if (deliveryQueue?.stopping) head.child(small("中断を確認中…"));
-  else if (deliveryQueue?.interruptState==="rejected") head.child(small("中断が拒否されました",t.blocked));
+  else if (deliveryQueue?.interruptState==="rejected") head.child(small("中断が拒否されました",t.blocked).tooltip(deliveryQueue.interruptRefusal?.detail || "応答を続けます"));
   else if (deliveryQueue?.interruptible && selection(v) && !v.editQueue && !v.busy && !v.compose?.pending)
     head.child(button("interrupt-turn","応答だけ中断",c=>performQueue(v,c,deliveryQueue,"interrupt"))
       .tooltip("現在の応答だけを中断し、端末と送信待ちは残します"));
@@ -1843,7 +1844,7 @@ export function conversation(v) {
       return el.child(preview.child(button("cancel-reply","×",()=>v.drafts.update({reply:undefined})).tooltip("返信を取り消す")));
     })
     .when(!!v.editQueue, el => el.child(small("送信待ちを編集")))
-    .child(composerField(v,current.size));
+    .child(pasteField(v,div(),composerField(v,current.size),(c,text)=>pasteClipboard(v,c,acceptFiles,text)));
   if (!v.editQueue) {
     attachmentRows(v,box);
     for (const [bot,read] of v.compose?.reads || []) if (read.error)
@@ -1851,10 +1852,34 @@ export function conversation(v) {
     suggestions(v,box);
   }
   const foot = row(3);
-  const attach=!v.editQueue && button("attach","＋",(c)=>{
-    v.composerMore=false;
-    chooseFiles(v,c,draft);
-  }).accessibility_label("ファイルを添付").tooltip("ファイルを添付");
+  let attach;
+  if (!v.editQueue) {
+    const trigger=button("attach","＋",(c)=>{
+      v.composerMore=false;
+      v.clipboardMenu=null;
+      chooseFiles(v,c,draft);
+    }).accessibility_label("ファイルを添付").tooltip("ファイルを添付　右クリックで貼り付けメニュー")
+      .on_mouse_down("right",(_,c)=>{
+        v.clipboardMenu={draft,stamp:v.navigationStamp};
+        c.stop_propagation();
+        c.notify();
+      });
+    const popup=Popup.new("composer-attach",trigger).anchor("bottom_left");
+    const menu=v.clipboardMenu;
+    if (menu && menu.draft===draft && menu.stamp===v.navigationStamp) {
+      popup.content(col(2).id("clipboard-menu").p(5).bg(t.surface).rounded(8).shadow_lg()
+        .border_1().border_color(t.border)
+        .on_mouse_down_out((_,c)=>{v.clipboardMenu=null;c.notify();})
+        .child(button("paste-clipboard","貼り付け",c=>{
+          if (menu!==v.clipboardMenu || menu.draft!==v.drafts.key || menu.stamp!==v.navigationStamp) return;
+          v.clipboardMenu=null;
+          v.composerMore=false;
+          pasteClipboard(v,c,acceptFiles);
+          c.notify();
+        })));
+    }
+    attach=row(0).child(popup);
+  }
   if (v.room) {
     foot.child(attach);
     const bots = groupMembers(v);

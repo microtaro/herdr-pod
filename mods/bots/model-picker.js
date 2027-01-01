@@ -9,6 +9,7 @@ import {
   effectiveModel,
   resolvedEffort,
   permissionRows,
+  permissionDefault,
   modelRows,
   modelList,
   modelTarget,
@@ -208,9 +209,10 @@ export function closeModels(v) {
 
 export function permissionOptions(v, detailed) {
   const block = col(0).flex_none().bg(theme().raised).rounded(9);
-  const options = permissionRows(v);
+  const fallback = permissionDefault(v);
+  const options = permissionRows(v).filter(([key]) => key !== "standard" || fallback === key);
   for (const [key, label, detail] of options) {
-    const chosen = key === v.permission;
+    const chosen = key === (v.permission === "standard" ? fallback : v.permission);
     if (detailed && key !== options[0][0]) block.child(line());
     const text = col(3).flex_1().child(clip(label).font_semibold());
     if (detailed) text.child(small(detail));
@@ -218,7 +220,7 @@ export function permissionOptions(v, detailed) {
       .flex_1()
       .child(icon(key === "ask" ? "ask" : key === "read" ? "look" : "shield", 14))
       .child(text);
-    if (key === "standard") cell.child(small("デフォルト").px(5).rounded(4).bg(theme().surface));
+    if (key === fallback) cell.child(small("デフォルト").px(5).rounded(4).bg(theme().surface));
     cell.child(small(chosen ? "✓" : "", theme().accent).w(13));
     block.child(
       button(
@@ -236,6 +238,13 @@ export function permissionOptions(v, detailed) {
         .tooltip(detail)
         .py(detailed ? 10 : 7),
     );
+  }
+  if (!detailed && fallback !== "standard" && v.permission !== "standard") {
+    block.child(button("reset-permission", "デフォルトに戻す", () => {
+      v.permission = "standard";
+      rememberCreation(v);
+      v.permissionMenu = false;
+    }));
   }
   return block;
 }
@@ -590,7 +599,8 @@ export function modelPopup(v) {
         ),
     );
   if (launch && !query) {
-    const name = permissionRows(v).find(([k]) => k === v.permission)?.[1];
+    const permission = v.permission === "standard" ? permissionDefault(v) : v.permission;
+    const name = permissionRows(v).find(([k]) => k === permission)?.[1];
     dialog.child(line()).child(
       row()
         .flex_none()
@@ -601,7 +611,7 @@ export function modelPopup(v) {
             "permission-menu",
             row(6)
               .when(v.permission === "standard", (el) => el.child(small("デフォルト")))
-              .child(icon(v.permission === "ask" ? "ask" : v.permission === "read" ? "look" : "shield", 14))
+              .child(icon(permission === "ask" ? "ask" : permission === "read" ? "look" : "shield", 14))
               .child((name || "選び直してください") + "  ⌄"),
             () => {
               v.permissionMenu = !v.permissionMenu;

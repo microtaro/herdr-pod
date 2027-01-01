@@ -1,6 +1,7 @@
 //! Claude -p has a single writer. Only the owner of a fresh, personal turn can
 //! change its mode. An inconclusive switch aborts the turn before submitting text.
 use super::*;
+mod ladder;
 
 const FULL: &str = "bypassPermissions";
 const ASK: &str = "default";
@@ -82,37 +83,56 @@ pub(crate) fn prompt_message(m: &V) -> Option<V> {
 
 #[derive(Default)]
 pub(super) struct State {
-    bypass: Option<bool>,
-    auto_disabled: bool,
+    facts: ladder::Facts,
+    explicit_full: bool,
+    live_unconfirmed: bool,
+    reported_ask: bool,
+    reported_plan: bool,
+    observed: bool,
+    root_seen: bool,
     interaction: Option<&'static str>,
     applied: Option<&'static str>,
 }
 
 impl State {
-    pub(super) fn init(&mut self, frame: &V, permission: &str) {
-        if self.bypass.is_none()
-            && permission == "full-access"
-            && self.interaction != Some(PLAN)
-            && frame["parent_tool_use_id"].is_null()
-            && let Some(mode) = frame["permissionMode"].as_str()
-            && !matches!(mode, "" | PLAN)
-        {
-            self.bypass = Some(mode == FULL);
+    // Only the first root init proves a launch refusal. A later status
+    // reports the current mode, not whether the CLI accepted its launch.
+    pub(super) fn root_init(&mut self, frame: &V, permission: &str) -> bool {
+        if !frame["parent_tool_use_id"].is_null() {
+            return false;
+        }
+        let first = !self.root_seen;
+        self.root_seen = true;
+        self.report(frame);
+        let mode = frame.s("permissionMode");
+        if first && self.facts.bypass.is_none() && permission == "full-access"
+            && self.interaction != Some(PLAN) && mode != PLAN && !mode.is_empty() {
+            self.facts.bypass = Some(mode == FULL);
+        }
+        self.facts.bypass == Some(false) && self.owed()
+    }
+
+    pub(super) fn report(&mut self, frame: &V) {
+        if !frame["parent_tool_use_id"].is_null() {
+            return;
+        }
+        self.observed = true;
+        if let Some(mode) = frame["permissionMode"].as_str().filter(|m| !m.is_empty()) {
+            self.reported_ask = matches!(mode, ASK | "ask");
+            self.reported_plan = mode == PLAN;
+        }
+        if frame["model"].is_string() {
+            self.facts.model = frame["model"].clone();
+        }
+        if frame["fastMode"].is_boolean() {
+            self.facts.fast = frame["fastMode"].clone();
         }
     }
 
-    fn steps(&self) -> Vec<&'static str> {
-        if self.bypass == Some(true) {
-            return vec![FULL];
-        }
-        let mut modes = vec![ASK];
-        if !self.auto_disabled {
-            modes.push(AUTO);
-        }
-        if self.bypass.is_none() {
-            modes.push(FULL);
-        }
-        modes
+    fn owed(&self) -> bool {
+        self.explicit_full && self.observed && !self.reported_plan && self.interaction != Some(PLAN)
+            && (self.facts.owed(self.applied,Instant::now())
+                || self.facts.bypass == Some(false) && self.applied == Some(AUTO) && self.reported_ask)
     }
 
     fn apply(
@@ -136,47 +156,9 @@ impl State {
             }
             return result;
         }
-        let modes = if wanted == FULL {
-            self.steps()
-        } else {
-            vec![wanted]
-        };
-        let replies = exchange(&modes)?;
-        let mut applied = None;
-        let mut unknown = false;
-        for (index, &mode) in modes.iter().enumerate() {
-            let Some(reply) = replies.get(index) else {
-                unknown = true;
-                continue;
-            };
-            if accepted(reply) {
-                if mode == FULL {
-                    self.bypass = Some(true);
-                }
-                if mode == AUTO {
-                    self.auto_disabled = false;
-                }
-                applied = Some(mode);
-                unknown = false;
-            } else if reply["subtype"] == "error" && mode == FULL && bypass_refused(reply) {
-                self.bypass = Some(false);
-            } else if reply["subtype"] == "error" && mode == AUTO && wanted == FULL {
-                self.auto_disabled = reply["errorCode"] == "auto_mode_settings"
-                    || reply.s("error").contains("auto mode disabled by settings");
-            } else {
-                unknown = true;
-            }
-        }
-        ensure!(
-            !unknown,
-            "Claude の権限の適用結果が不明なため送信を中止しました"
-        );
-        if modes == [FULL] && self.bypass == Some(false) {
-            // It changed its settings since accepting Full access. Each write
-            // below repeats the turn and policy checks, including this retry.
-            return self.apply(FULL, exchange);
-        }
-        self.applied = Some(applied.context("Claude が権限の変更を拒否しました")?);
+        self.applied = Some(self.facts.apply(wanted, exchange, Instant::now)?);
+        self.reported_ask = false;
+        self.reported_plan = false;
         self.interaction = Some(ASK);
         Ok(())
     }
@@ -276,23 +258,36 @@ fn write_requests(
 impl Live {
     /// Write before the approval. Its acknowledgement is not confirmation
     /// that the process left Plan: re-establish the mode on the next input.
-    pub(super) fn leave_approved_plan(&mut self, sink: &mut impl Sink) -> Result<()> {
-        if self.claude_mode.interaction==Some(PLAN) {
+    pub(super) fn leave_approved_plan(&mut self, sink: &mut impl Sink,
+        permission: Option<&mut live_permission::Pick>) -> Result<()> {
+        if self.claude_mode.interaction != Some(PLAN) { return Ok(()); }
+        let latest = sink.running_permission(self.pid(), &self.session)?;
+        if latest.is_none() {
             sink.before_start()?;
-            // Keep prompting for individual tools if the actual build
-            // permission is inherited or broader than an explicit Ask.
-            let mode = match self.config.s("permission") {
-                "accept-edits"=>"acceptEdits",
-                "auto"=>AUTO,
-                _=>ASK,
-            };
-            let _ = self.write(json!({"type":"control_request","request_id":uid(),
-                "request":{"subtype":"set_permission_mode","mode":mode}}));
         }
-        Ok(())
+        self.claude_mode.reported_plan = false;
+        self.claude_mode.interaction = Some(ASK);
+        if let Some(pick) = permission
+            && let Some(mode) = latest.as_deref()
+            && mode != self.config.s("permission")
+            && matches!(mode, "ask" | "accept-edits" | "auto" | "full-access")
+        {
+            self.poll_permission(pick, sink);
+            if pick.pending() { return Ok(()); }
+        }
+        // Reacquire on the next send unless a tracked pick confirms the switch.
+        self.claude_mode.live_unconfirmed = true;
+        let mode = match latest.as_deref().unwrap_or_else(||self.config.s("permission")) {
+            "accept-edits" if self.config["permission"] == "accept-edits" => "acceptEdits",
+            "auto" if self.config["permission"] == "auto" => AUTO,
+            _ => ASK,
+        };
+        self.write(json!({"type":"control_request","request_id":uid(),
+            "request":{"subtype":"set_permission_mode","mode":mode}}))
     }
 
     pub(super) fn compatible(&self, c: &V, m: &V, config: &V) -> bool {
+        if self.claude_mode.live_unconfirmed { return false; }
         if self.claude_mode.interaction == Some(PLAN)
             && m["interaction_mode"] != PLAN
             && (m["interaction_mode"] != ASK
@@ -311,9 +306,16 @@ impl Live {
         permission: &str,
         sink: &mut impl Sink,
     ) -> Result<()> {
+        self.claude_mode.explicit_full = personal(c,m) && permission == "full-access"
+            && c["permission_choice"] == "full-access" && m["purpose"] != "continuation"
+            && matches!(self.config.s("launchArgs"), "" | "[]");
+        if !self.claude_mode.observed {
+            self.claude_mode.facts.model = self.config["model"].clone();
+            self.claude_mode.facts.fast = self.config["fastMode"].clone();
+        }
         let wanted = if m["interaction_mode"] == PLAN {
             PLAN
-        } else if self.config["permission"] != permission
+        } else if self.config["permission"] != permission || self.claude_mode.owed()
             || self.claude_mode.interaction == Some(PLAN)
         {
             match permission {
@@ -341,7 +343,28 @@ impl Live {
         Ok(())
     }
 
+    // Both initial reports and steers retain the owner's explicit selection.
+    pub(super) fn settle_fallback(&mut self, sink: &mut impl Sink) -> Result<bool> {
+        if !self.claude_mode.owed() {
+            return Ok(true);
+        }
+        let mut state = std::mem::take(&mut self.claude_mode);
+        let outcome = state.apply(FULL, |steps| self.switch_modes_inner(steps, sink, true));
+        self.claude_mode = state;
+        if let Err(error) = outcome {
+            self.claude_mode.applied = None;
+            eprintln!("Claude の権限の代替を確認できませんでした。{error}");
+            return Ok(false);
+        }
+        sink.event("claudePermission", self.applied().s("permission"))?;
+        Ok(!self.deferred.iter().any(|v| v["type"]=="result"))
+    }
+
     fn switch_modes(&mut self, steps: &[&str], sink: &mut impl Sink) -> Result<Vec<V>> {
+        self.switch_modes_inner(steps, sink, false)
+    }
+
+    fn switch_modes_inner(&mut self, steps: &[&str], sink: &mut impl Sink, live: bool) -> Result<Vec<V>> {
         let ids = write_requests(steps, || sink.before_start(), |packet| self.write(packet))?;
         let mut replies = vec![V::Null; ids.len()];
         let start = Instant::now();
@@ -356,6 +379,14 @@ impl Live {
                         sink.before_start()?;
                         continue;
                     }
+                    if live && packet["type"] != "control_response" {
+                        // Preserve stream events in order. A permission card or
+                        // terminal frame must be processed before another send.
+                        let stop = matches!(packet.s("type"), "control_request"|"result");
+                        self.deferred.push_back(packet);
+                        if stop { break; }
+                        continue;
+                    }
                     ensure!(
                         packet["type"] == "control_response",
                         "Claude の権限変更中に別の応答がありました"
@@ -368,6 +399,77 @@ impl Live {
         }
         sink.before_start()?;
         Ok(replies)
+    }
+
+    // The same writer that sends user messages also handles live mode changes.
+    // Do not drain stdout here: tool requests, interrupts and results stay in order.
+    pub(super) fn poll_permission(&mut self, pick: &mut live_permission::Pick, sink: &mut (impl Sink + ?Sized)) {
+        let selected = match sink.running_permission(self.pid(), &self.session) {
+            Ok(Some(mode)) => mode,
+            Ok(None) => return,
+            Err(e) => {
+                eprintln!("実行中の権限を確認できませんでした。{e}");
+                return;
+            }
+        };
+        let plan = self.claude_mode.reported_plan || self.claude_mode.interaction == Some(PLAN);
+        let Some(action) = pick.select(&self.agent, self.config.s("permission"), &selected,
+            plan, Instant::now(), uid) else { return };
+        if let live_permission::Action::Send(frame) = action {
+            self.claude_mode.explicit_full = false;
+            self.claude_mode.live_unconfirmed = true;
+            if selected == "full-access" && self.claude_mode.facts.bypass == Some(false) {
+                pick.abandon();
+                self.finish_permission(pick, live_permission::Action::Deferred, sink);
+                return;
+            }
+            // Refresh before the write as a newer pick may have raced this read.
+            if sink.running_permission(self.pid(), &self.session).ok().flatten().as_ref() != Some(&selected) {
+                pick.abandon();
+                return;
+            }
+            if let Err(e) = self.write(frame) {
+                eprintln!("Claude に権限を送信できませんでした。{e}");
+                pick.abandon();
+                self.finish_permission(pick, live_permission::Action::Deferred, sink);
+            }
+        } else {
+            self.finish_permission(pick, action, sink);
+        }
+    }
+
+    pub(super) fn finish_permission(&mut self, pick: &mut live_permission::Pick,
+        action: live_permission::Action, sink: &mut (impl Sink + ?Sized)) {
+        use live_permission::Action;
+        let applied = action == Action::Applied;
+        if self.agent == "claude" && applied && self.claude_mode.live_unconfirmed {
+            let mode = match pick.selected.as_str() {
+                "ask" => ASK,
+                "full-access" => FULL,
+                "auto" => AUTO,
+                "accept-edits" => "acceptEdits",
+                _ => return,
+            };
+            self.claude_mode.live_unconfirmed = false;
+            self.claude_mode.applied = Some(mode);
+            self.claude_mode.reported_ask = mode == ASK;
+            if mode == FULL { self.claude_mode.facts.bypass = Some(true); }
+            self.config["permission"] = json!(pick.selected);
+        } else if action == Action::Refused {
+            eprintln!("Claude の設定で権限の変更を拒否されました。");
+            if pick.selected == "full-access" { self.claude_mode.facts.bypass = Some(false); }
+        }
+        let recorded = sink.permission_result(self.pid(), &self.session, &pick.selected, applied,
+            action == Action::Deferred).unwrap_or_else(|error| {
+                eprintln!("実行中の権限の結果を記録できませんでした。{error}");
+                false
+            });
+        if applied && self.agent == "claude" && !recorded {
+            // The process may have switched, but its mode no longer matches
+            // the owner snapshot. Never steer or reuse it under that snapshot.
+            self.claude_mode.live_unconfirmed = true;
+            pick.uncertain = true;
+        }
     }
 
     pub(crate) fn applied(&self) -> V {
@@ -443,6 +545,44 @@ mod tests {
     }
 
     #[test]
+    fn root_refusal_requires_first_init_and_explicit_selection() {
+        let mut state = State {explicit_full:true, ..Default::default()};
+        let root = json!({"permissionMode":"default"});
+        assert!(!state.root_init(&json!({"permissionMode":"default","parent_tool_use_id":"child"}),"full-access"));
+        assert!(state.root_init(&root,"full-access"));
+        state.apply(FULL, |steps| {
+            assert_eq!(steps, [ASK,AUTO]);
+            Ok(vec![ok(),ok()])
+        }).unwrap();
+        assert!(!state.root_init(&json!({"permissionMode":"auto"}),"full-access"));
+        assert!(state.root_init(&root,"full-access"));
+        for first in [json!({}), json!({"permissionMode":"plan"}), json!({"permissionMode":FULL})] {
+            let mut s = State {explicit_full:true, ..Default::default()};
+            assert!(!s.root_init(&first,"full-access"));
+            assert!(!s.root_init(&root,"full-access"));
+        }
+        assert!(!State::default().root_init(&root,"full-access"));
+    }
+
+    #[test]
+    fn claude_current_report_during_steer() {
+        let mut state = State {explicit_full:true, ..Default::default()};
+        assert!(state.root_init(&json!({"permissionMode":"default"}),"full-access"));
+        state.report(&json!({"permissionMode":"plan"}));
+        assert!(!state.owed());
+        state.report(&json!({"permissionMode":"default"}));
+        assert!(state.owed());
+        state.apply(FULL, |_| Ok(vec![ok(),ok()])).unwrap();
+        assert!(!state.owed());
+        state.report(&json!({"permissionMode":"plan"}));
+        assert!(!state.owed());
+        state.report(&json!({"permissionMode":"default"}));
+        assert!(state.owed());
+        state.explicit_full=false;
+        assert!(!state.owed());
+    }
+
+    #[test]
     fn claude_mode_ladder_in_wire_order() -> Result<()> {
         let mut state = State::default();
         state.apply(FULL, |modes| {
@@ -474,7 +614,7 @@ mod tests {
             ])
         })?;
         assert_eq!(state.applied, Some(ASK));
-        assert_eq!(state.steps(), vec![ASK]);
+        assert_eq!(state.facts.steps(FULL,Instant::now()), vec![ASK]);
         Ok(())
     }
 
@@ -487,7 +627,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(state.applied, None);
-        assert_eq!(state.bypass, Some(false));
+        assert_eq!(state.facts.bypass, Some(false));
         let mut state = State::default();
         state.apply(FULL, |_| Ok(vec![V::Null, V::Null, ok()]))?;
         assert_eq!(state.applied, Some(FULL));
@@ -516,7 +656,7 @@ mod tests {
             sent[0]["request"],
             json!({"subtype":"set_permission_mode","mode":FULL})
         );
-        assert_eq!(state.bypass, Some(false));
+        assert_eq!(state.facts.bypass, Some(false));
         Ok(())
     }
 

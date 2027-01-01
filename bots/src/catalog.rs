@@ -196,8 +196,11 @@ pub fn listing(db: &Store, p: &V, bot: &V) -> Result<V> {
     // Standard follows the CLI's own policy. A stricter choice belongs to that seat alone.
     let mut followed = json!({});
     for row in db.rows(
-        "SELECT c.bot,c.id,CASE WHEN s.value IS NULL THEN 'own' ELSE 'picked' END AS mode
+        "SELECT c.bot,c.id,CASE WHEN s.value IS NOT NULL AND
+            json_extract(f.value,'$.entries.'||c.id) IS NOT s.value THEN 'picked'
+            ELSE coalesce(json_extract(f.value,'$.entries.'||c.id),'own') END AS mode
         FROM chats c JOIN bots b ON b.id=c.bot
+        LEFT JOIN settings f ON f.name='permission.follow/'||b.id
         LEFT JOIN settings s ON s.name='chat.permission/'||c.id
         WHERE b.permission='standard' AND c.closed=0 AND c.kind IN ('home','group')
         AND (?1 IS NULL OR b.id=?1)",

@@ -1982,3 +1982,70 @@ fn project_discovery_caps_the_nearest_hundred_and_accepts_the_selection() -> Res
     assert_eq!(saved["project"]["members"].as_array().unwrap().len(),101);
     Ok(())
 }
+
+#[test]
+fn multiple_local_folders() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let root = db.root.join("batch");
+    let plain = root.join("plain");
+    let a = root.join("A");
+    let b = root.join("別の場所");
+    let last = root.join("last");
+    let nested = plain.join("inside");
+    for repo in [&a,&b,&last,&nested] {
+        fs::create_dir_all(repo)?;
+        workers::git(repo, &["init","-q"])?;
+    }
+    let add = |folders:V| -> Result<V> {
+        let all=folders.as_array().unwrap();
+        let mut first=V::Null;
+        let mut skipped=0;
+        for (index,folder) in all.iter().enumerate() {
+            let mut result=db.call("project.addFolder",&json!({"folder":folder,
+                "index":index,"total":all.len(),"skipped":skipped,
+                "expectedRoot":db.root, "expectedEnvironment":servers::identity(db)?}))?;
+            if !result["first"].is_null() {
+                assert!(first.is_null());
+                first=result["first"].take();
+            }
+            if result["status"]!="next" {
+                result["first"]=first;
+                return Ok(result);
+            }
+            skipped=result.n("skipped");
+        }
+        bail!("一括登録が終了していません")
+    };
+    let skipped=add(json!([{"root":plain},{"root":root}]))?;
+    assert_eq!(skipped["status"],"unsettled");
+    assert_eq!(skipped["skipped"],2);
+    assert!(skipped["first"].is_null());
+    assert!(add(json!([{"root":plain}])).is_err());
+    assert!(db.call("project.addFolder",&json!({"expectedRoot":"changed",
+        "index":0,"total":2,"folder":{"root":a}})).is_err());
+    assert!(db.call("project.addFolder",&json!({"agent":true,
+        "index":0,"total":2,"folder":{"root":a}})).is_err());
+    let selected=add(json!([{"root":a},{"root":plain},{"root":b}]))?;
+    assert_eq!(selected["status"],"completed");
+    assert_eq!(selected["first"]["project"]["root"],json!(a));
+    assert_eq!(selected["first"]["existing"],false);
+    assert_eq!(selected["skipped"],1);
+    assert_eq!(selected["completed"],2);
+    let partial=add(json!([{"root":b},{"root":a,"expectedProject":"changed"},{"root":last}]))?;
+    assert_eq!(partial["first"]["project"]["root"],json!(b));
+    assert_eq!(partial["first"]["existing"],true);
+    assert_eq!(partial["completed"],1);
+    assert!(partial["failure"].is_string());
+    let failed=add(json!([{"root":root.join("missing")},{"root":last}]))?;
+    assert_eq!(failed["status"],"unsettled");
+    assert!(failed["failure"].is_string());
+    let reopened=Store::open(&db.root)?;
+    for repo in [&a,&b] {
+        assert_eq!(projects::get(&reopened,repo.to_str().unwrap())?["revision"],1);
+    }
+    for excluded in [&plain,&nested,&last] {
+        assert_eq!(projects::get(&reopened,excluded.to_str().unwrap())?["revision"],0);
+    }
+    Ok(())
+}

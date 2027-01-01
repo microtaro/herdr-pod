@@ -28,6 +28,11 @@ pub(crate) fn replay(db: &Store, p: &V) -> Result<Option<V>> {
             .pop()
     {
         value["status"] = row["state"].clone();
+        match row.s("state") {
+            "confirmed" => value["cancelled"] = json!(true),
+            "rejected" => value["cancelled"] = json!(false),
+            _ => {}
+        }
     }
     if p["action"] == "resume" {
         value["resumed"] = json!(false);
@@ -294,22 +299,38 @@ fn change_one(db: &Store, c: &V, p: &V, s: &V, fx: &mut Effects) -> Result<V> {
     }
     if p["action"] == "interrupt" {
         p.field("operationId", 128)?;
-        ensure!(
-            c["agent"] == "codex"
-                && s["liveTurnId"].is_string()
-                && s["turn"] == p["turn"]
-                && p["generation"] == s["generation"]
-                && p["liveTurnId"] == s["liveTurnId"],
-            "turnNotRunning: この応答は終了しました"
-        );
-        if s.yes("stopping") {
-            return Ok(json!({"status":s["interruptState"],"turn":s["turn"]}));
-        }
-        ensure!(s.yes("interruptible") && db.exec(
-            "UPDATE queue_live_turns SET state='pending' WHERE message=? AND generation=? AND state='ready'",
-            params![p["turn"],p["generation"]])?==1,
+        use provider::turn_interrupt::{self, ChildTurn};
+        ensure!(s["turn"] == p["turn"] && p["generation"] == s["generation"]
+            && s["liveTurnId"].is_string() && p["liveTurnId"] == s["liveTurnId"],
+            "turnNotRunning: この応答は終了しました");
+        let mut result = turn_interrupt::interrupt(
+            Some(ChildTurn {
+                session: c.s("session"),
+                fence: s.s("generation"),
+                ready: s.yes("interruptible") || s.yes("stopping"),
+                closing: c.yes("closed"),
+            }),
+            turn_interrupt::supports(matches!(c.s("agent"), "codex" | "claude"), None),
+            p["liveTurnId"].as_str(),
+            || None,
+            || s["liveTurnId"].as_str(),
+            (s["interruptState"] == "confirmed").then(|| s.s("liveTurnId")),
+            |session, turn, fence| {
+                if !s.yes("stopping") {
+                    ensure!(db.exec("UPDATE queue_live_turns SET state='pending' WHERE message=?
+                        AND generation=? AND thread=? AND turn=? AND state='ready'",
+                        params![p["turn"],fence,session,turn])? == 1,
+                        "中断対象が変わりました");
+                }
+                Ok(json!({"turnId":turn}))
+            },
+        )?;
+        ensure!(result["refusal"].is_null(),
             "この応答を中断できません。質問や送信中の発言を確認してください");
-        return Ok(json!({"status":"pending","turn":s["turn"]}));
+        result["turn"] = s["turn"].clone();
+        result["generation"] = s["generation"].clone();
+        result["status"] = json!(if s.yes("stopping") {s.s("interruptState")} else {"pending"});
+        return Ok(result);
     }
     if p["action"] == "sendAll" {
         return batch(db, c, p, s, fx);

@@ -33,7 +33,7 @@ import {
 } from "./editor-parts.js";
 import { importFields, importPreview, shareFields, skillFields } from "./editor-files.js";
 import { modelPicker, permissionOptions } from "./model-picker.js";
-import { setupLabel, permissionRows } from "./launch-options.js";
+import { setupLabel, permissionRows, permissionDefault } from "./launch-options.js";
 import {
   icon,
   col,
@@ -562,7 +562,8 @@ function rootSettings(v, panel) {
     if (key === "skills") loadSkills(v, cx);
   })
     .when(v.profileRows.has(key), (el) => el.track_focus(v.profileRows.get(key)));
-  const pin = permissionRows(v).find(([key]) => key === v.permission)?.[1];
+  const selected = v.permission === "standard" ? permissionDefault(v) : v.permission;
+  const pin = permissionRows(v).find(([key]) => key === selected)?.[1];
   const switchRow = (id, label, key, invert) =>
     row(4)
       .px(10)
@@ -1047,7 +1048,7 @@ function settingsContent(v, body) {
           }),
         );
       body.child(
-        small("新しい会話と既存のホーム、グループに適用します。見回りと自動整理は読み取り専用です。"),
+        small("ホームとグループの次の入力から反映します。見回りと自動整理は読み取り専用です。"),
       );
       break;
     case "host": {

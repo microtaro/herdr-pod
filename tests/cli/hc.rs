@@ -23,6 +23,10 @@ cases!(hc:
     claude_memory,
     claude_managed_tools,
     claude_plan_wire,
+    claude_permission_fallback,
+    live_claude_permission,
+    live_plan_permission,
+    live_codex_permission,
     claude_conversation_plan,
     codex_conversation_plan,
     codex_plan_handover_retry,
@@ -44,6 +48,7 @@ cases!(hc:
     resend_expired_worker_launch,
     placed_worker_retry_and_dock,
     worker_delivery_modes,
+    worker_claude_delivery_modes,
     dispatch_question_links,
     worker_asks_creator,
     completed_worker_asks_parent,
@@ -63,6 +68,7 @@ cases!(hc:
     group_steer_refusals,
     group_steer_live_queue_preference,
     claude_group_steer,
+    claude_group_woken_reply,
     compact_and_mention_audience,
     provider_compaction_dialects,
     reload_at_turn_boundary,
@@ -86,6 +92,7 @@ cases!(hc:
     pause_during_open,
     queue_stop_and_retry,
     queue_interrupt_turn,
+    queue_claude_interrupt,
     queue_interrupt_switch,
     queue_split_switch,
     queue_split_steer,
@@ -288,6 +295,90 @@ fn background_declared_caller(t: &Lab) {
     t.db().execute("INSERT INTO messages(chat,role,body,created,delivery,purpose) VALUES(?,'automation','tidy',1,'running','tidy')",[text(&other)]).unwrap();
     t.send(&bot["chat"],&format!("CALLER-SESSION-CHECK {}",text(&other)));
     t.reply(&bot["chat"],"異なる会話の整理を確認");
+}
+
+fn live_claude_permission(t: &Lab) {
+    let bot = t.call("bot.save", json!({"name":"即時変更","agent":"claude","permission":"ask"}));
+    let chat = &bot["chat"];
+    t.send(chat, "Claude 応答中の権限変更を待つ");
+    let view = until(|| {
+        let v = t.chat(chat);
+        (v["queue"]["interruptible"] == true).then_some(v)
+    });
+    let before = find(&view["chats"], "id", chat);
+    let opener = num(&view["queue"]["turn"]);
+    t.call("bot.controls", json!({"bot":bot["bot"],"revision":t.profile(&bot["bot"])["revision"],
+        "updates":{"permission":"accept-edits"}}));
+    let (_, after) = t.reply(chat, "実行中に acceptEdits を受理");
+    assert_eq!(before["pid"], after["pid"]);
+    let db = t.db();
+    assert_eq!(db.query_row("SELECT json_extract(settings,'$.permission') FROM provider_turns WHERE message=?",
+        [opener], |r| r.get::<_, String>(0)).unwrap(), "accept-edits");
+    assert_eq!(db.query_row("SELECT count(*) FROM messages WHERE purpose='permission-next-message' AND reply_to=?",
+        [opener], |r| r.get::<_, i64>(0)).unwrap(), 0);
+}
+
+fn live_plan_permission(t: &Lab) {
+    let bot = t.call("bot.save", json!({"name":"計画中の変更","agent":"claude","permission":"ask"}));
+    let chat = &bot["chat"];
+    let turn = t.call("chat.sendChecked", merge(queue_origin(&t.chat(chat), &bot),
+        json!({"nonce":"plan-live","body":"/plan 計画中の権限変更","stagedTarget":null,"delivery":"queue-if-active"})));
+    let wait = || t.wait_for(chat, "approvals", |a| a["chat"] == *chat && a["message"] == turn["message"]);
+    let approval = wait();
+    t.call("bot.controls", json!({"bot":bot["bot"],"revision":t.profile(&bot["bot"])["revision"],
+        "updates":{"permission":"accept-edits"}}));
+    assert_eq!(wait()["id"], approval["id"]);
+    t.call("approval.answer", json!({"id":approval["id"],"allow":true}));
+    t.reply(chat, "計画中の権限変更 acceptEdits");
+}
+
+fn live_codex_permission(t: &Lab) {
+    let bot = t.call("bot.save", json!({"name":"次回変更","agent":"codex","permission":"ask"}));
+    let chat = &bot["chat"];
+    let home = path(&t.profile(&bot["bot"])["home"]).to_owned();
+    t.send(chat, "追送設定の変更を待つ");
+    until(|| home.join(".group-ready").is_file().then_some(()));
+    let opener = num(&t.chat(chat)["queue"]["turn"]);
+    let change = |mode: &str| {
+        t.call("bot.controls", json!({"bot":bot["bot"],"revision":t.profile(&bot["bot"])["revision"],
+            "updates":{"permission":mode}}));
+    };
+    let notices = || t.db().query_row("SELECT count(*) FROM messages WHERE role='notice'
+        AND purpose='permission-next-message' AND reply_to=?", [opener], |r| r.get::<_, i64>(0)).unwrap();
+    change("auto");
+    until(|| (notices() == 1).then_some(()));
+    change("ask");
+    until(|| (notices() == 0).then_some(()));
+    change("auto");
+    until(|| (notices() == 1).then_some(()));
+    fs::write(home.join(".group-release"), "").unwrap();
+    t.reply(chat, "設定変更前の回答");
+    t.send(chat, "Codex 次の権限を確認");
+    t.reply(chat, "新規ターンの権限 auto_review");
+    assert_eq!(notices(), 1);
+}
+
+fn claude_permission_fallback(t:&Lab) {
+    let bot=t.call("bot.save",json!({"name":"権限の代替","agent":"claude","permission":"full-access"}));
+    let chat=&bot["chat"];
+    t.call("chat.configure",json!({"chat":chat,"permission":"full-access",
+        "expected":{"bot":bot["bot"],"revision":t.profile(&bot["bot"])["revision"],
+            "agent":"claude","model":"","effort":null,"permission":null}}));
+    t.send(chat,"Claude 権限の代替");
+    let view=until(|| {
+        let v=t.chat(chat);
+        (v["queue"]["interruptible"]==true).then_some(v)
+    });
+    let before=find(&view["chats"],"id",chat);
+    assert_eq!(t.db().query_row("SELECT json_extract(settings,'$.permission') FROM provider_turns WHERE message=?",
+        [num(&view["queue"]["turn"])], |r|r.get::<_,String>(0)).unwrap(), "auto");
+    t.call("chat.send",json!({"chat":chat,"body":"代替の追記","steer":true}));
+    let (_,after)=t.reply(chat,"追記を auto で受理");
+    assert_eq!(after["pid"],before["pid"]);
+    t.send(chat,"Claude 実際は承認待ち");
+    t.reply(chat,"報告 default");
+    t.send(chat,"Claude 次の代替");
+    t.reply(chat,"再選択 auto");
 }
 
 fn claude_plan_wire(t:&Lab){
@@ -1323,6 +1414,18 @@ fn group_steer_live_queue_preference(t: &Lab) {
         && m["body"]=="待ち行列から一度だけ配信"));
     t.check_db();
 }
+fn claude_group_woken_reply(t: &Lab) {
+    let bot = t.call("bot.save", json!({"name":"担当","agent":"claude"}))["bot"].take();
+    let room = t.call("room.create", json!({"name":"報告","members":[bot]}))["room"].take();
+    let first = t.call("room.post", json!({"room":room,"members":[bot],"body":"背景作業と後続応答"}));
+    let chat=&first["turns"][0]["sessionId"];
+    let (_,started)=t.reply(chat,"開始しました");
+    let (_,ended)=t.reply(chat,"背景作業を完了しました");
+    assert_eq!(started["pid"],ended["pid"]);
+    assert_eq!(t.db().query_row("SELECT count(*) FROM messages WHERE operation=? AND purpose='woken'",
+        [format!("woken:{}:ended",text(chat))],|r|r.get::<_,i64>(0)).unwrap(),1);
+}
+
 fn claude_group_steer(t: &Lab) {
     check_steer(t, "claude")
 }
@@ -1900,6 +2003,56 @@ fn queue_interrupt_turn(t:&Lab) {
     assert_eq!(after["pid"],c["pid"]);
     p["operationId"]=json!("stale");
     t.reject("chat.queue",p);
+}
+
+fn queue_claude_interrupt(t: &Lab) {
+    let bot = t.create_bot(json!({"takingOver":true,"name":"応答の中断","agent":"claude","follow":"queue"}));
+    let id = &bot["chat"];
+    for probe in ["通常中断", "終端先着", "遅い終端", "拒否継続", "応答なし"] {
+        t.send(id, &format!("Claude 中断検査 {probe}"));
+        let view = until(|| {
+            let v = t.chat(id);
+            (v["queue"]["interruptible"] == true).then_some(v)
+        });
+        let q = &view["queue"];
+        let c = find(&view["chats"],"id",id);
+        let b = find(&view["bots"],"id",&bot["bot"]);
+        let mut p = json!({"action":"interrupt","operationId":probe,"chat":id,"botId":b["id"],
+            "expectedEnvironment":view["environmentId"],"expectedRoot":view["root"],
+            "expectedChat":{"session":c["session"],"launch":c["launch"],"agent":c["agent"],"cwd":c["cwd"],
+                "botRevision":b["revision"],"effectivePermission":b["permission"]},
+            "turn":q["turn"],"generation":"stale","liveTurnId":q["liveTurnId"]});
+        t.reject("chat.queue", p.clone());
+        p["generation"] = q["generation"].clone();
+        let queued = format!("予約済み {probe}");
+        if probe != "応答なし" {
+            t.send(id, &queued);
+            assert_eq!(t.chat(id)["queue"]["cards"].as_array().unwrap().len(), 1);
+        }
+        assert_eq!(t.call("chat.queue", p.clone())["status"], "pending");
+        if probe == "応答なし" {
+            t.wait_for(id,"messages",|m| m["id"] == q["turn"] && m["delivery"] == "failed");
+            assert_eq!(t.call("chat.queue", p)["status"], "unknown");
+            continue;
+        }
+        let (data, after) = t.reply(id, &queued);
+        assert_eq!(after["pid"], c["pid"]);
+        assert_eq!(after["session"], c["session"]);
+        let replay = t.call("chat.queue", p.clone());
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(replay["turnId"], q["liveTurnId"]);
+        assert_eq!(replay["cancelled"], probe != "拒否継続");
+        if probe == "拒否継続" {
+            assert_eq!(replay["status"], "rejected");
+            assert_eq!(replay["refusal"]["detail"], "処理を続けています");
+            assert!(rows(&data["messages"]).iter().any(|m| m["body"] == "拒否したので継続"));
+        } else {
+            assert_eq!(replay["status"], "confirmed");
+            assert_eq!(find(&data["messages"], "id", &q["turn"])["manual_stop"], 1);
+        }
+        p["operationId"] = json!("次の応答");
+        t.reject("chat.queue", p);
+    }
 }
 
 fn queue_stop_and_retry(t: &Lab) {
@@ -3880,8 +4033,14 @@ fn dispatch_question_links(t: &Lab) {
 }
 
 fn worker_delivery_modes(t: &Lab) {
+    worker_interrupt(t, "codex", "割り込み待ち");
+}
+fn worker_claude_delivery_modes(t: &Lab) {
+    worker_interrupt(t, "claude", "Claude 中断検査 通常中断");
+}
+fn worker_interrupt(t: &Lab, agent: &str, spec: &str) {
     let parent = t.parent("指示役");
-    let started=t.call("orchestration.workerStart",json!({"from":parent,"spec":"割り込み待ち","worktree":"current","agent":"codex","timeoutMs":15000}));
+    let started=t.call("orchestration.workerStart",json!({"from":parent,"spec":spec,"worktree":"current","agent":agent,"timeoutMs":15000}));
     let target = &started["chat"];
     let address = format!("dispatch:{}", text(&started["dispatchId"]));
     let req = json!({"from":parent,"to":address,"subject":"割り込み後の集計","type":"status"});
@@ -3902,6 +4061,10 @@ fn worker_delivery_modes(t: &Lab) {
     let result = t.call(op, merge(req, json!({"interrupt":true})));
     assert_eq!(result["interrupt"], "stop requested");
     t.reply(target, "割り込み後の集計");
+    assert_eq!(t.db().query_row(
+        "SELECT count(DISTINCT t.pid) FROM timings t JOIN messages m ON t.message=m.id
+            WHERE m.chat=? AND (m.manual_stop=1 OR m.body='割り込み後の集計')",
+        [text(target)], |r| r.get::<_,i64>(0)).unwrap(), 1);
     assert_eq!(
         t.db()
             .query_row(

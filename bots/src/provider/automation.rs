@@ -31,6 +31,25 @@ impl Tasks {
         Ok(())
     }
 
+    // A room reply can become visible to other members. Require a positive
+    // match for both the tool and its session, even if a task id is known.
+    pub(super) fn observe_group(&mut self, frame: &V, session: &str) -> Result<()> {
+        if session.is_empty()
+            || frame["session_id"] != session
+            || !frame["parent_tool_use_id"].is_null()
+        {
+            return Ok(());
+        }
+        if frame["type"] == "system" {
+            if !identifier(frame.s("tool_use_id"))
+                || !matches!(frame.s("subtype"), "task_started" | "task_notification")
+            {
+                return Ok(());
+            }
+        }
+        self.observe(frame, session)
+    }
+
     pub(super) fn observe(&mut self, frame: &V, session: &str) -> Result<()> {
         if session.is_empty() || frame.get("session_id").is_some() && frame["session_id"] != session
         {
@@ -181,5 +200,124 @@ fn claude_task_lifetime() -> Result<()> {
         "sid",
     )?;
     assert!(!tasks.pending());
+    Ok(())
+}
+
+/// Only a notification about a tool call actually opened by this member
+/// may arm an unsolicited continuation after the foreground result.
+pub(super) struct GroupWork {
+    tasks: Tasks,
+    origin: i64,
+    operation: String,
+    opened: Option<i64>,
+}
+
+impl GroupWork {
+    pub(super) fn new(tasks: Tasks, origin: i64, operation: String) -> Self {
+        Self {
+            tasks,
+            origin,
+            operation,
+            opened: None,
+        }
+    }
+    fn read(&mut self, packet: &V, session: &str) -> Result<Option<V>> {
+        ensure!(
+            packet["type"] != "control_request",
+            "背景作業からの新たな操作は承認できません"
+        );
+        if session.is_empty()
+            || packet["session_id"] != session
+            || !packet["parent_tool_use_id"].is_null()
+        {
+            return Ok(None);
+        }
+        if packet["type"] == "system" && packet["subtype"] == "task_notification" {
+            let current = self.tasks.running.contains_key(packet.s("task_id"));
+            self.tasks.observe_group(packet, session)?;
+            if current
+                && !self.tasks.running.contains_key(packet.s("task_id"))
+                && packet["status"] == "completed"
+            {
+                self.opened = Some(now());
+            }
+        }
+        if packet["type"] == "user" {
+            self.opened = None;
+        }
+        if packet["type"] != "result" {
+            return Ok(None);
+        }
+        let Some(started) = self.opened.take() else {
+            return Ok(None);
+        };
+        let item = packet.s("uuid");
+        let text = packet.s("result");
+        if packet.yes("is_error")
+            || !identifier(item)
+            || text.trim().is_empty()
+            || silence::silent(text)
+            || !matches!(packet.s("subtype"), "" | "success")
+        {
+            return Ok(None);
+        }
+        Ok(Some(
+            json!({"origin":self.origin,"originOperation":self.operation,
+            "memberOpened":true,"completed":true,"started":started,"ended":now(),
+            "itemId":item,"text":cut(text,100_000)}),
+        ))
+    }
+}
+
+impl Live {
+    pub(crate) fn group_completion(&mut self) -> Result<Option<V>> {
+        let Some(work) = self.group_work.as_mut() else {
+            return Ok(None);
+        };
+        while let Ok(frame) = self.rx.try_recv() {
+            if let Some(reply) = work.read(&frame, &self.session)? {
+                if !work.tasks.pending() {
+                    self.group_work = None;
+                }
+                return Ok(Some(reply));
+            }
+        }
+        if !work.tasks.pending() && work.opened.is_none() {
+            self.group_work = None;
+        }
+        Ok(None)
+    }
+}
+
+#[test]
+fn group_task_notification_requires_tool_and_session() -> Result<()> {
+    let mut tasks = Tasks::default();
+    tasks.observe_group(&json!({"type":"assistant","session_id":"s","message":{"content":[{"type":"tool_use","id":"owned"}]}}),"s")?;
+    let mut start =
+        json!({"type":"system","subtype":"task_started","tool_use_id":"owned","task_id":"A"});
+    tasks.observe_group(&start, "s")?;
+    assert!(!tasks.pending());
+    start["session_id"] = json!("s");
+    tasks.observe_group(&start, "s")?;
+    assert!(tasks.pending());
+    let mut work = GroupWork::new(tasks, 77, "op".into());
+    let mut notice = json!({"type":"system","subtype":"task_notification","task_id":"A",
+        "session_id":"other","status":"completed","tool_use_id":"owned"});
+    let result = json!({"type":"result","session_id":"s","uuid":"done","result":"complete"});
+    work.read(&notice, "s")?;
+    assert!(work.read(&result, "s")?.is_none());
+    notice["session_id"] = json!("s");
+    notice.as_object_mut().unwrap().remove("tool_use_id");
+    work.read(&notice, "s")?;
+    assert!(work.read(&result, "s")?.is_none());
+    notice["tool_use_id"] = json!("other");
+    work.read(&notice, "s")?;
+    assert!(work.read(&result, "s")?.is_none());
+    notice["tool_use_id"] = json!("owned");
+    work.read(&notice, "s")?;
+    let completed = work.read(&result, "s")?.unwrap();
+    assert_eq!(completed["origin"], 77);
+    assert_eq!(completed["originOperation"], "op");
+    assert!(work.read(&result, "s")?.is_none());
     Ok(())
 }

@@ -19,7 +19,7 @@ export function showMessageActions({ active, latest, owner, forking, copied }) {
 
 export function submitChatDraft(v, cx, params, draft, state, raw, command, beforeSend) {
   const done=params.room ? undefined : v.drafts.submittingDraft(draft,state);
-  v.request(cx, params.room ? "room.post" : params.goalScope ? "chat.sendGoal" : params.references?.length ? "chat.sendReferenced" : "chat.sendChecked", params, () => {
+  v.request(cx, params.room ? "room.post" : params.goalScope ? "chat.sendGoal" : params.references?.length ? "chat.sendReferenced" : "chat.sendChecked", params, (_,c) => {
     try {
       if (!params.room) {
         const sending=v.drafts.submitting.get(draft);
@@ -27,6 +27,7 @@ export function submitChatDraft(v, cx, params, draft, state, raw, command, befor
           const input = !v.closed && draft===v.drafts.key ? v.inputs.message : null;
           if (input && input.value() !== v.drafts.state.body) v.drafts.edit(input.value());
           const caret = v.drafts.accepted(draft, state, command, sending);
+          if (input && params.references?.some(ref=>ref.picked)) v.compose?.remoteMentions?.clear();
           if (input && caret !== null && input.value() !== v.drafts.state.body) {
             input.set_value(v.drafts.state.body);
             input.set_selected_range?.({start:caret,end:caret});
@@ -35,6 +36,7 @@ export function submitChatDraft(v, cx, params, draft, state, raw, command, befor
         if (draft===v.drafts.key && !v.closed) afterComposition(v,apply);
         else apply();
       } else if (v.drafts.sent(draft, state) && v.inputs.message.value() === raw) {
+        for (const path of state.files || []) v.releaseClipboard?.(v,c,path);
         v.inputs.message.set_value("");
         if (command && state.reply) v.drafts.update({ reply:state.reply });
       }

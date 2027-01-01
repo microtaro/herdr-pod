@@ -355,7 +355,10 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
             }
             Ok(json!({"count":entries.len(),"acknowledged":p["ack"]}))
         }
-        "local.worker" => workers::start(db, p, fx),
+        "local.worker" => {
+            mail::reserve_start(db,p)?;
+            workers::start(db,p,fx)
+        }
         "local.items" => items::write(db, p, fx),
         "local.tools" => mcp::change(db, p),
 
@@ -430,6 +433,8 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
                 look::on_switch(db,old.s("bot"),new.s("agent"))?;
                 chats::set_tier(db, &format!("bot.speed/{}",old.s("bot")),new.s("agent"), &V::Null)?;
             }
+            store::home_permissions::transfer(db,&bot,&old,target,
+                !p.yes("continueHome") && new["permission_choice"].is_string())?;
             let actual = provider::settings(&db.chat(target)?, &db.bot(old.s("bot"))?, &V::Null);
             ensure!(provider::permission_rank(actual.s("permission")) <= provider::permission_rank(mode), "以前のホームの権限を引き継げません");
             runtime::stop_before_close(db, &old)?;

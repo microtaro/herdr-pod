@@ -1,9 +1,13 @@
 //! Host-local project membership. A saved task is a snapshot of its selection.
 use super::*;
 pub mod admission;
+pub mod batch;
 mod checkout;
 mod discovery;
 pub mod environment;
+#[cfg(any(windows,test))]
+#[cfg_attr(not(windows),allow(dead_code))]
+pub mod folder_picker;
 pub mod host;
 
 // Legacy registrations did not carry identities. Allocate these once, before any

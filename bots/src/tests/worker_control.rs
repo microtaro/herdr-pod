@@ -3038,3 +3038,282 @@ fn codex_related_reports_and_exact_read() -> Result<()> {
     assert!(Additional::read(db, &reset, id).is_err());
     Ok(())
 }
+
+#[test]
+fn helper_scope_requires_live_local_worker_and_latest_assignment() -> Result<()> {
+    use workers::helpers::{automatic,creator};
+    let lab=Lab::new()?;
+    let db=&lab.db;
+    let parent=running_worker(db,&lab.a["chat"])?;
+    let p=assignment(db,&parent)?;
+    let chat=db.chat(parent.s("chat"))?;
+    let spec=json!({"spec":"調査","run":p["run"]});
+    db.exec("UPDATE bots SET delegate=0 WHERE id=?",params![chat["bot"]])?;
+    db.exec("UPDATE chats SET pid=41 WHERE id=?",params![chat["id"]])?;
+    let caller=db.chat(chat.s("id"))?;
+    assert!(automatic(db,&caller,&spec).is_err());
+    db.exec("UPDATE bots SET delegate=1 WHERE id=?",params![chat["bot"]])?;
+    let ticket=automatic(db,&caller,&spec)?;
+    assert_eq!(ticket["dispatch"],p["id"]);
+    assert_eq!(ticket["message"],parent["message"]);
+    assert!(!ticket.to_string().contains(caller.s("token")));
+    for req in [
+        json!({"on":"elsewhere"}),json!({"terminal":"another"}),json!({"onClient":"x"}),
+        json!({"worktree":"new-child"}),json!({"repo":"other"}),json!({"origin":"bot-item:999"}),
+        json!({"run":p.n("run")+1}),json!({"retryOf":1}),json!({"task":p["item"]}),
+    ] {
+        assert!(automatic(db,&caller,&req).is_err(),"{req}");
+    }
+    let child=worker(db,&parent["chat"])?;
+    let task=assignment(db,&child)?;
+    assert_eq!(creator(db,&caller,&json!({"task":task["item"]}))?["id"],p["id"]);
+    db.exec("UPDATE dispatches SET start_facts=json_remove(start_facts,'$.creatorDispatchId') WHERE id=?",params![task["id"]])?;
+    assert!(creator(db,&caller,&json!({"task":task["item"]})).is_err());
+    db.exec("INSERT OR REPLACE INTO settings VALUES('worker.preferences','{\"nestedWorkerMaxDepth\":1}')",[])?;
+    assert!(automatic(db,&caller,&spec).is_err());
+    db.exec("DELETE FROM settings WHERE name='worker.preferences'",[])?;
+    db.exec("UPDATE chats SET token='new' WHERE id=?",params![chat["id"]])?;
+    assert!(automatic(db,&caller,&spec).is_err());
+    assert_ne!(ticket,automatic(db,&db.chat(chat.s("id"))?,&spec)?);
+    db.exec("UPDATE dispatches SET ended=? WHERE id=?",params![now(),p["id"]])?;
+    assert!(creator(db,&caller,&spec).is_err());
+    Ok(())
+}
+
+#[test]
+fn helper_follow_requires_a_same_run_handover_without_cycles() -> Result<()> {
+    use workers::helpers::follow;
+    let lab=Lab::new()?;
+    let db=&lab.db;
+    let parent=worker(db,&lab.a["chat"])?;
+    let p=assignment(db,&parent)?;
+    let child=worker(db,&parent["chat"])?;
+    let h=assignment(db,&child)?;
+    follow(db,&p,&h)?;
+    let mut other=p.clone();
+    other["run"]=json!(1234567);
+    assert!(follow(db,&other,&h).is_err());
+    other=p.clone();
+    other["id"]=json!(1234567);
+    other["retry_of"]=p["id"].clone();
+    assert!(follow(db,&other,&h).is_err());
+    db.exec("UPDATE dispatches SET ended=? WHERE id IN (?,?)",params![now(),p["id"],h["id"]])?;
+    other["follow_up_of"]=p["id"].clone();
+    follow(db,&other,&h)?;
+    other["follow_up_of"]=V::Null;
+    other["start_facts"]=json!(json!({"previousCustodian":p["id"]}).to_string());
+    follow(db,&other,&h)?;
+    let mut next=h.clone();
+    next["id"]=json!(7654321);
+    next["follow_up_of"]=h["id"].clone();
+    follow(db,&other,&next)?;
+    db.exec("UPDATE dispatches SET follow_up_of=id WHERE id=?",params![h["id"]])?;
+    assert!(follow(db,&other,&next).is_err());
+    Ok(())
+}
+
+#[test]
+fn helper_receipt_rolls_back_with_task_and_dispatch() -> Result<()> {
+    let lab=Lab::new()?;
+    let db=&lab.db;
+    let w=worker(db,&lab.a["chat"])?;
+    let id=&w["chat"];
+    let request="helper-atomic";
+    let mut p=arguments::owner(db,START,json!({"from":id,"spec":"調査","worktree":"current"}))?;
+    p["_startReservation"]=json!({"generated":true,"digest":"unique"});
+    p["_mutation"]=json!(request);
+    let lookup=||mail::lookup(db,&json!({"request":request,"chat":id}));
+    let create=|abort:bool|db.tx(true,||{
+        mail::reserve_start(db,&p)?;
+        assert_eq!(lookup()?["state"],"pending");
+        let mut out=workers::start(db,&p,&mut Effects::default())?;
+        assert_eq!(lookup()?["dispatchId"],out["dispatchId"].to_string());
+        mail::commit(db,&p,&mut out)?;
+        if abort {bail!("rollback");}
+        Ok(out)
+    });
+    assert!(create(true).is_err());
+    assert_eq!(lookup()?["state"],"absent");
+    assert_eq!(db.one("SELECT count(*) AS n FROM dispatches",[])?.n("n"),1);
+    let saved=create(false)?;
+    let db2=Store::open(&db.root)?;
+    let receipt=mail::lookup(&db2,&json!({"request":request,"chat":id}))?;
+    assert_eq!(receipt["receipt"]["taskId"],saved["taskId"]);
+    assert_eq!(receipt["receipt"]["dispatchId"],saved["dispatchId"]);
+    assert_eq!(receipt["receipt"]["state"],"starting");
+    assert_eq!(mail::lookup(&db2,&json!({"request":request,"chat":lab.b["chat"]}))?["state"],"absent");
+    for (digest,reason) in [("unique","operation_unknown"),("different","request_mismatch")] {
+        let mut change=p.clone();
+        change["_startReservation"]["digest"]=json!(digest);
+        let error=db.tx(true,||mail::reserve_start(db,&change)).unwrap_err();
+        assert!(error.to_string().contains(reason),"{error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn helper_admission_binds_the_authenticated_turn_until_commit() -> Result<()> {
+    let lab=Lab::new()?;
+    let db=&lab.db;
+    let parent=running_worker(db,&lab.a["chat"])?;
+    let d=assignment(db,&parent)?;
+    db.exec("UPDATE bots SET delegate=1 WHERE id=?",params![lab.a["bot"]])?;
+    db.exec("UPDATE chats SET pid=10 WHERE id=?",params![parent["chat"]])?;
+    let caller=db.chat(parent.s("chat"))?;
+    let (_,mut raw,_)=worker_cli::parse("worker-start",&[
+        "--spec".into(),"確認".into(),"--run".into(),d["run"].to_string()])?;
+    raw["from"]=caller["id"].clone();
+    assert!(worker_cli::authorize(db,START,&mut raw.clone(),"incorrect.invalid").is_err());
+    worker_cli::bind_helper(db,&caller,&mut raw)?;
+    let mut p=arguments::owner(db,START,raw)?;
+    p["_mutation"]=json!("launch-test");
+    p["_startReservation"]=json!({"digest":"test","generated":false});
+    let launch=|payload:&V| db.tx(true,|| {
+        let mut fx=Effects::default();
+        let mut receipt=local::change(db,"local.worker",payload,&mut fx)?;
+        mail::commit(db,payload,&mut receipt)?;
+        assert_eq!(fx.wake,vec![receipt.s("chat").to_owned()]);
+        Ok(receipt)
+    });
+    db.exec("UPDATE chats SET token='replacement' WHERE id=?",params![caller["id"]])?;
+    assert!(launch(&p).is_err());
+    assert!(!db.has("SELECT 1 FROM mutations WHERE request_id='launch-test'",[])?);
+    db.exec("UPDATE chats SET token=? WHERE id=?",params![caller["token"],caller["id"]])?;
+    let sent=launch(&p)?;
+    assert_eq!(sent["run"]["id"],d["run"]);
+    assert!(launch(&p).unwrap_err().to_string().contains("operation_unknown"));
+    let child=assignment(db,&sent)?;
+    let facts:V=serde_json::from_str(child.s("start_facts"))?;
+    assert_eq!(child["parent"],caller["id"]);
+    assert_eq!(child["worktree"],caller["cwd"]);
+    assert_eq!(child.n("depth"),d.n("depth")+1);
+    assert_eq!(facts["creatorDispatchId"],d["id"]);
+    assert_eq!(facts["requestId"],"launch-test");
+    assert_eq!(facts["admission"],json!({"state":"starting","stage":"accepted",
+        "taskId":child["item"],"dispatchId":child["id"]}));
+    assert_eq!(db.one("SELECT parent_task FROM items WHERE id=?",params![child["item"]])?["parent_task"],d["item"]);
+    assert!(provider::permission_rank(facts.s("permission"))<=provider::permission_rank(
+        provider::settings(&caller,&db.bot(caller.s("bot"))?,&V::Null).s("permission")));
+    Ok(())
+}
+
+#[test]
+fn helper_custody_requires_the_same_live_process() -> Result<()> {
+    let lab=Lab::new()?;
+    let db=&lab.db;
+    let started=running_worker(db,&lab.a["chat"])?;
+    let mut chat=db.chat(started.s("chat"))?;
+    chat["pid"]=json!(7);
+    let first=assignment(db,&started)?;
+    workers::helpers::accept_custody(db,&chat,&first)?;
+    db.exec("UPDATE dispatches SET ended=? WHERE id=?",params![now(),first["id"]])?;
+    db.exec("INSERT INTO dispatches(item,worker,parent,created,state,start_facts)
+        VALUES(?,?,?,?,'running',?)",params![first["item"],chat["id"],chat["parent"],now(),json!({"reused":true})])?;
+    let second=json!({"id":db.last()});
+    let record=|c:&V|->Result<V>{
+        workers::helpers::accept_custody(db,c,&second)?;
+        Ok(db.one("SELECT json_extract(start_facts,'$.previousCustodian') AS holder FROM dispatches WHERE id=?",
+            params![second["id"]])?["holder"].clone())
+    };
+    assert_eq!(record(&chat)?,first["id"]);
+    chat["pid"]=json!(8);
+    assert_eq!(record(&chat)?,V::Null);
+    chat["pid"]=json!(7);
+    chat["token"]=json!("other");
+    assert_eq!(record(&chat)?,V::Null);
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn helper_placement_keeps_selected_members_and_git_base() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let project = db.root.join("project");
+    let repo = project.join("selected");
+    let other = project.join("excluded");
+    let task = db.root.join("selection");
+    let existing = task.join("selected");
+    for dir in [&repo, &other, &task] { fs::create_dir_all(dir)?; }
+    let git = |args: &[&str]| workers::git(&repo,args);
+    git(&["init","-q","-b","main"])?;
+    let commit = || git(&["-c","user.name=test","-c","user.email=test@example.invalid",
+        "-c","core.hooksPath=/dev/null","-c","commit.gpgSign=false","commit","--allow-empty","-m","test"]);
+    commit()?;
+    let main = git(&["rev-parse","HEAD"])?;
+    git(&["checkout","-qb","topic"])?;
+    commit()?;
+    git(&["worktree","add","-b","selected",existing.to_str().unwrap(),"HEAD"])?;
+    let selected = json!({"id":"selected","projectId":"project","name":"selected","git":true,"path":repo});
+    let excluded = json!({"id":"other","projectId":"project","name":"other","git":false,"path":other});
+    let project_data = json!({"id":"project","root":project,"revision":1,"members":[selected,excluded]});
+    db.exec("INSERT INTO pod_projects(root,revision,data) VALUES(?,1,?)",params![project,project_data])?;
+    db.exec("INSERT INTO task_folders(id,root,path,branch,members,created) VALUES('selection',?,?,'selected',?,?)",
+        params![project,task,json!([selected]),now()])?;
+    db.exec("UPDATE bots SET project=?,delegate=1 WHERE id=?", params![project,lab.a["bot"]])?;
+    db.exec("UPDATE chats SET cwd=? WHERE id=?",params![task,lab.a["chat"]])?;
+    let parent = running_worker(db,&lab.a["chat"])?;
+    db.exec("UPDATE chats SET pid=41 WHERE id=?", params![parent["chat"]])?;
+    let caller = db.chat(parent.s("chat"))?;
+    let prepare = |source:&V,options:&[&str]| -> Result<V> {
+        let args: Vec<_> = ["--spec","inspect"].into_iter().chain(options.iter().copied()).map(str::to_owned).collect();
+        let (_,mut p,_) = worker_cli::parse("worker-start",&args)?;
+        p["from"] = source["id"].clone();
+        worker_cli::bind_helper(db,source,&mut p)?;
+        arguments::owner(db,START,p)
+    };
+    let send = |p:&V| db.tx(true,||workers::start(db,p,&mut Effects::default()));
+    let choices = workers::helpers::catalog::choices(db,&db.bot(lab.a.s("bot"))?,&caller)?;
+    assert_eq!(choices,json!([{"name":"selected","git":true,"id":"selected"}]));
+    for req in [vec!["--worktree","other"],vec!["--worktree",repo.to_str().unwrap()],
+        vec!["--worktree","new-child"],vec!["--worktree","new-child","--repo",other.to_str().unwrap()],
+        vec!["--worktree","new-child","--repo",db.root.to_str().unwrap()]] {
+        assert!(prepare(&caller,&req).is_err(),"{req:?}");
+    }
+    let placed = send(&prepare(&caller,&["--worktree","id:selected"])?)?;
+    assert_eq!(placed["worktree"]["path"],json!(existing));
+    let new = prepare(&caller,&["--worktree","new-child","--repo","selected"])?;
+    let mut forged = new.clone();
+    forged["_helperTurn"]["target"]["repo"] = json!(other);
+    assert!(send(&forged).is_err());
+    assert!(!db.root.join("worktrees").exists() || fs::read_dir(db.root.join("worktrees"))?.count()==0);
+    let child = send(&new)?;
+    let dispatch = assignment(db,&child)?;
+    let child_path = Path::new(dispatch.s("worktree"));
+    assert_eq!(dispatch["repository"],json!(repo));
+    assert_eq!(dispatch["parent_workspace"],json!(task));
+    assert_eq!(dispatch["base_branch"],"main");
+    assert_eq!(workers::git(child_path,&["rev-parse","HEAD"])?,main);
+    let reused = send(&prepare(&caller,&["--worktree",&format!("id:{}",child.s("chat"))])?)?;
+    assert_eq!(reused["worktree"]["path"],json!(child_path));
+    fake_terminal(db,&child,"child")?;
+    db.exec("UPDATE chats SET pid=42 WHERE id=?", params![child["chat"]])?;
+    db.exec("UPDATE dispatches SET ready=? WHERE id=?", params![now(),child["dispatchId"]])?;
+    db.exec("UPDATE messages SET delivery='running' WHERE id=?", params![child["message"]])?;
+    let next = db.chat(child.s("chat"))?;
+    assert!(prepare(&next,&["--worktree","id:other"]).is_err());
+    let top = send(&prepare(&next,&["--worktree","new-top-level"])?)?;
+    let top_dispatch = assignment(db,&top)?;
+    assert!(top_dispatch["parent_workspace"].is_null());
+    assert_eq!(top_dispatch["repository"],json!(repo));
+    let owner = launch(db,json!({"from":lab.a["chat"],"spec":"owner","worktree":"new-child","repo":"selected"}))?;
+    assert_eq!(assignment(db,&owner)?["repository"],"selected");
+    fake_terminal(db,&owner,"direct")?;
+    db.exec("UPDATE chats SET pid=43 WHERE id=?", params![owner["chat"]])?;
+    db.exec("UPDATE dispatches SET ready=? WHERE id=?", params![now(),owner["dispatchId"]])?;
+    db.exec("UPDATE messages SET delivery='running' WHERE id=?", params![owner["message"]])?;
+    let direct = db.chat(owner.s("chat"))?;
+    assert!(prepare(&direct,&["--worktree","id:other"]).is_err());
+    let nested = send(&prepare(&direct,&["--worktree","new-child"])?)?;
+    assert_eq!(assignment(db,&nested)?["repository"],json!(repo));
+    let count = || db.one("SELECT count(*) AS n FROM dispatches",[]);
+    let before = count()?;
+    db.exec("UPDATE task_folders SET members=?",params![json!([selected,excluded])])?;
+    assert!(send(&new).is_err());
+    assert!(prepare(&next,&["--worktree","id:other"]).is_err());
+    db.exec("UPDATE task_folders SET members=?",params![json!([selected])])?;
+    db.exec("UPDATE pod_projects SET revision=2,data=json_set(data,'$.revision',2)",[])?;
+    assert!(send(&new).is_err());
+    assert_eq!(before,count()?);
+    Ok(())
+}

@@ -540,6 +540,32 @@ function botsPage(fleet, p, index, box) {
           el => el.bg(theme().selected).rounded(6)),
       );
     }
+    const defaults = p.data.permissionDefaults;
+    if (defaults) {
+      box.child(line()).child(title("ホームとグループの既定の権限"));
+      box.child(small("個別に権限を選んだ会話やボットには適用しません。"));
+      const global = defaults.agentPermissionDefault || defaults.nativeChatPermissionMode || "own";
+      for (const [key, label] of [["", "全体"], ["codex", "Codex"], ["claude", "Claude"]]) {
+        const bar = row(5).child(clip(label).flex_1());
+        const selected = key ? defaults.agentPermissionOverrides?.[key] || "" : global;
+        for (const [mode, name] of [["", "全体に従う"], ["own", "通常"], ["ask", "承認を求める"]]) {
+          if (!key && !mode) continue;
+          bar.child(button("permission-default-" + index + "-" + key + "-" + mode, name, cx => {
+            if (p.busy || p.offline || mode === selected || JSON.stringify(origin) !== JSON.stringify(profileOrigin(p))) return;
+            const overrides = { ...defaults.agentPermissionOverrides };
+            if (key && mode) overrides[key] = mode;
+            else if (key) delete overrides[key];
+            p.request(cx, "mods.permissionDefaults", {
+              ...origin, expected: defaults, agentPermissionDefault: key ? global : mode,
+              agentPermissionOverrides: overrides,
+            }, result => {
+              if (JSON.stringify(origin) === JSON.stringify(profileOrigin(p))) p.data.permissionDefaults = result;
+            });
+          }, mode === selected ? "selected" : "quiet").px(5));
+        }
+        box.child(bar);
+      }
+    }
     if (typeof p.data.resumeWorkOnRestart === "boolean") {
       const enabled = p.data.resumeWorkOnRestart;
       box.child(toggle("restart-" + index, "再起動後に中断した作業を自動で続行する", enabled, (cx) => {

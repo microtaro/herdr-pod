@@ -18,10 +18,11 @@ import { groupMembers } from "./groups.js";
 import { div } from "gpui-kit";
 import { focused, window } from "herdr";
 import { modelPicker } from "./model-picker.js";
-import { confirmWorkerStop, retryWorkerStop, itemWalk, workerNote, workerActivity, workerOrigin, workerChip, workerCurrent,
+import { confirmWorkerStop, retryWorkerStop, itemWalk, workerNote, workerActivity, workerOrigin, workerQuestion, workerChip, workerCurrent,
   workerCanClear, holdWorkers, acknowledgeWorkers, workerRemaining } from "./work-view.js";
 import { statusControl } from "./snooze.js";
-import { commentFiles, openComment, submitComment, pendingComment, commentReady, submitAnswers, postKey } from "./item-comment.js";
+import { pasteField } from "./clipboard.js";
+import { pasteItem, answerPending, answerAttachment, skillMenu, commentFiles, openComment, submitComment, pendingComment, commentReady, submitAnswers, replyStrip, heldAnswer, quickTarget, pickQuickReply } from "./item-comment.js";
 
 import {
   dateTime,
@@ -1193,12 +1194,20 @@ function ask(v,x,qs) {
   const count=Object.values(answers).filter(Boolean).length;
   const block=card().child(small("回答を待っています　"+count+" / "+qs.length+"　見送り "+skipIds.length+" 件",theme().blocked));
   if (qs[0].context) block.child(div().child(qs[0].context));
-  const enabled=!v.itemPosts.has(postKey(v,x)) && !v.offline && !v.busy && !v.itemSaving && !v.itemPicking && !v.bot.shareViewer && !v.itemOpening;
+  const enabled=!answerPending(v,x) && !v.offline && !v.busy && !v.itemSaving && !v.itemPicking && !v.bot.shareViewer && !v.itemOpening;
+  const quick=enabled && quickTarget(v,x);
   for (const q of qs) {
     const state=v.answers[q.id], focus=v.questionFocus.get(q.id);
     if (!state || !focus) continue;
-    const choose=ix=>{
+    const folded=col(3).flex_none();
+    if(!v.bot.shareViewer && heldAnswer(v,x,q,folded)){
+      block.child(folded);
+      continue;
+    }
+    const quickPick=quick?.line===q.id && !q.multi;
+    const choose=(ix,c)=>{
       if (!enabled || !q.options[ix]) return;
+      if(quickPick)return pickQuickReply(v,c,x,q,ix,quick.last);
       v.itemSkipped.delete(q.id);
       focus.focus();
       v.answerChoice={id:q.id,ix};
@@ -1216,9 +1225,9 @@ function ask(v,x,qs) {
       const at=v.answerChoice?.id===q.id ? v.answerChoice.ix : -1;
       const editing=v.answerEditing===q.id;
       const action=questionKey(e,q.options.length,at,state.value(),editing?state.selected_range():null);
-      if (!editing && !e.is_held && at>=0 && ["enter","space"].includes(e.keystroke)) choose(at);
+      if (!editing && !e.is_held && !e.is_composing && !e.composing && at>=0 && ["enter","space"].includes(e.keystroke)) choose(at,c);
       else if (!action) return;
-      else if ("pick" in action) choose(action.pick);
+      else if ("pick" in action) choose(action.pick,c);
       else if (action.focus===q.options.length) {
         v.answerChoice=null;
         state.focus();
@@ -1233,16 +1242,18 @@ function ask(v,x,qs) {
     });
     part.child(button("focus-question-"+q.id,q.label||q.prompt,()=>focus.focus(),focus.is_focused()?"selected":"quiet"));
     if (q.multi) part.child(small("複数選択できます"));
+    else if(quickPick && q.options.length)part.child(small(quick.last?"選ぶと回答を送信します。":"選ぶと次の質問に進みます。"));
     const {checked}=picks(q.options,state.value());
     q.options.forEach((s,ix)=>{
       const cursor=focus.is_focused() && v.answerChoice?.id===q.id && v.answerChoice.ix===ix;
       part.child(button("reply-"+q.id+"-"+ix,(cursor?"› ":"")+(ix+1)+"　"+s+(q.recommended===ix+1?"   推奨":""),
-        ()=>choose(ix),(q.multi ? checked.has(s) : state.value()===s)?"selected":"raised"));
+        c=>choose(ix,c),(q.multi ? checked.has(s) : state.value()===s)?"selected":"raised"));
       if (q.details?.[ix]) part.child(small(q.details[ix]));
     });
     if (!v.bot.shareViewer) {
       if (q.options.length) part.child(small((q.options.length+1)+"　自由記述"));
       part.child(field(state));
+      if(v.answerEditing===q.id)skillMenu(v,x,part,null,state,q.id);
     }
     if (partial && !v.bot.shareViewer && v.data.itemCapabilities?.includes("skip")) part.child(button("skip-question-"+q.id,
       skipIds.includes(q.id)?"見送りを解除":"この質問を見送る",()=>{
@@ -1253,6 +1264,7 @@ function ask(v,x,qs) {
     block.child(part);
   }
   if (!v.bot.shareViewer) {
+    if(qs[0].event_id)answerAttachment(v,x,block);
     const size=qs[0].event_id ? answerText(qs,answers).length : 0;
     if (size>8000) block.child(small("回答は見出しを含めて8000文字までです（現在 "+size+" 文字）",theme().blocked));
     const ready=enabled && count && size<=8000 && (partial || count===qs.length);
@@ -1533,9 +1545,9 @@ function detail(v, scrollArea, x) {
     else if (q.responseError === "stop_unknown") box.child(small("実行先で保持状態を確認できないため停止しませんでした", theme().blocked));
     const target = v.fleet.panels.find((p) => p.host.environmentId === q.member.environmentId &&
       p.data?.environmentId === q.member.environmentId);
-    if (status?.question && !q.stopped) {
-      const { message, body } = status.question;
-      const key = q.requestId + "/" + message;
+    const question=workerQuestion(q,workerHost);
+    if (question) {
+      const { key, body, later, params } = question;
       if (v.peerQuestion !== key) {
         v.peerQuestion = key;
         i.peerAnswer.set_value("");
@@ -1547,10 +1559,13 @@ function detail(v, scrollArea, x) {
         box.child(field(i.peerAnswer)).child(
           button(
             "peer-answer",
-            "回答を送信",
+            later ? "回答を追加" : "回答を送信",
             (cx) => {
+              const current=v.data.peerWorkers?.find((row)=>row.requestId===q.requestId && row.item===x.id);
+              if (v.closed || v.offline || v.item!==x.id || v.bot.shareViewer || v.peerQuestion!==key || current?.responding ||
+                workerQuestion(current,workerOrigin(v))?.key!==key) return;
               const text = i.peerAnswer.value().trim();
-              if (text) v.request(cx, "peer.respond", { ...destination, requestId: q.requestId, message, body: text });
+              if (text) v.request(cx, "peer.respond", { ...params, body: text });
             },
             "primary",
           ),
@@ -1745,21 +1760,21 @@ function detail(v, scrollArea, x) {
     pendingComment(v,x,footer);
     const controls = row(3);
     const ready=commentReady(v,x);
+    const reply=!v.bot.shareViewer && replyStrip(v,x,footer);
     if (!v.bot.shareViewer) {
-      footer.child(field(i.note, 2));
+      footer.child(pasteField(v,div(),field(i.note,2),(c,text)=>pasteItem(v,c,x,text),true));
       commentFiles(v, x, footer, controls);
-      if (!x.personal) controls.child(
-        button("note-send", "会話にも送る", (cx) => submitComment(v, cx, x, true)).px(4).opacity(ready?1:0.4)
-          .tooltip("コメントを会話にも送る").accessibility_label("会話にも送る"));
     }
     controls.child(fill());
     if (targets.length > 1)
       controls.child(small(index + 1 + " / " + targets.length))
         .child(button("prev", "⌃", (cx) => navigate(-1, cx)).tooltip("前の仕事").opacity(index ? 1 : 0.35))
         .child(button("next", "⌄", (cx) => navigate(1, cx)).tooltip("次の仕事").opacity(index + 1 < targets.length ? 1 : 0.35));
-    if (!v.bot.shareViewer)
+    if (!v.bot.shareViewer) {
+      const action=reply?"質問に返信":x.personal?"コメントを記録":"担当 Bot にコメントを送信";
       controls.child(button("note", "↑", (cx) => submitComment(v, cx, x), "raised").opacity(ready?1:0.4)
-        .tooltip("コメントを追加").accessibility_label("コメントを追加"));
+        .tooltip(action).accessibility_label(action));
+    }
     footer.child(controls);
   }
   return col(0).flex_1().track_focus(v.itemListFocus).on_key_down((e,c)=>{

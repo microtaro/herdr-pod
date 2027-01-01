@@ -9,7 +9,9 @@ import { refreshQueueFocus } from "./queue-view.js";
 import { closeEdit, finishQueue, beginSubmission, queueAgent, queueFor } from "./queue-model.js";
 import { changeCompose, newCompose, publishDraft, watchComposer, nativeSubmit, bindComposer, cancelQueue } from "./composer-input.js";
 import { references, bytes, primary, selection } from "./compose-model.js";
-import { attachmentReason } from "./compose-files.js";
+import { cancelTransfers, route as uploadRoute, waitForTransfers } from "./chat-upload.js";
+import { acceptFiles, attachmentReason, longInsertion } from "./compose-files.js";
+import { pasteClipboard, convertChatFiles } from "./clipboard.js";
 import { wireTime, timeKey } from "./automation-time.js";
 import { historyKey, refreshHistory } from "./automation-history.js";
 import { armSchedule, runScheduled } from "./automation-clock.js";
@@ -32,7 +34,10 @@ import { composerReceivesText, individualSendOrigin, composerSwitchError, sideQu
 import { openedRange, remember as saveOpenItem, remembered, panelKey, itemRows, visibleItems,
   itemQuery, itemReadTarget, sameItemRead } from "./item-list.js";
 import { resetItems, openItem } from "./item-actions.js";
-import { openComment, submitComment } from "./item-comment.js";
+import { refreshPosts } from "./item-outbox.js";
+import { restoreHeld } from "./item-reply.js";
+import { changeNote } from "./item-references.js";
+import { openComment, submitComment, pasteItem } from "./item-comment.js";
 import { appearanceStep, chatActions, chatShortcuts } from "./chat-appearance.js";
 import { resizeChat } from "./appearance-menu.js";
 import { folderDialog, submitFolder, initFolderStyle, stylePicker } from "./folders.js";
@@ -143,7 +148,10 @@ export default class Bots extends View {
     if (!checking() && !props()?.rail && !props()?.nav && (!this.settings || props()?.shortcut === "room"))
       cx.bind_keys([{ keystroke: "tab", action: "pod_accept_group_name", context: "PodGroupName" }]);
     if (!props()?.rail && !props()?.nav && !this.settings && !props()?.document) {
-      if (!checking()) bindComposer(cx);
+      if (!checking()) {
+        bindComposer(cx);
+        if(all[0]?.windows)cx.bind_keys([{keystroke:"ctrl-v",action:"pod_paste",context:"PodClipboard"}]);
+      }
       cx.bind_keys(chatShortcuts.map(([chord, action]) => ({
         keystroke:window()?.platform==="macos"?chord.replace("ctrl-","cmd-"):chord, action, context:"PodChat"
       })));
@@ -252,6 +260,7 @@ export default class Bots extends View {
     const prev = this.active;
     if (prev !== panel) {
       if (prev.editQueue) closeEdit(prev,true);
+      cancelTransfers(prev.compose);
       prev.drafts?.flush();
       prev.groupEarlier = null;
       prev.groupTurns.cancelPending();
@@ -803,9 +812,10 @@ class Panel {
         });
       }
       if (k === "note") {
+        input.on("paste_other",(_,c)=>pasteItem(this,c,this.data.items?.find(i=>i.id===this.item)));
         input.on("change", (_, cx) => {
           try {
-            this.comments.edit(input.value());
+            changeNote(this,cx);
           } catch {
             this.error = "この端末にコメントの下書きを保存できません。";
           }
@@ -829,13 +839,10 @@ class Panel {
             if (this.compose) this.compose.focus=this.compose.held=this.compose.spent=this.compose.alternate=false;
             this.drafts.flush();
           });
-          input.on("paste_other", (_,c)=>{
-            if (input === this.inputs.message) {
-              this.error="画像やファイルは＋またはドロップで追加してください。";
-              c.notify();
-            }
-          });
         }
+        input.on("paste_other", (_,c)=>{
+          if (input === this.inputs.message) pasteClipboard(this,c,acceptFiles);
+        });
         input.on("change", (event, c) => {
           if (input === this.inputs.message && k === "message") changeCompose(this,event,c);
           else if (input === this.inputs.message) this.saveDraft();
@@ -1036,6 +1043,7 @@ class Panel {
   }
 
   close() {
+    cancelTransfers(this.compose);
     if (this.drafts?.key) this.saveDraft();
     if (this.comments?.key) openComment(this, null);
     closeReader(this);
@@ -1326,6 +1334,7 @@ class Panel {
         if (this.item) openComment(this, this.item);
         data.separateCore = !this.host.primary && !this.host.machine;
         this.offline = false;
+        if (!compact && this.item) refreshPosts(this,c,data.items.find(x=>x.id===this.item));
         if (!compact) refreshHistory(this,c);
         if (this.pendingSidebar) {
           const pending = this.pendingSidebar;
@@ -1563,6 +1572,7 @@ class Panel {
             text.on("blur",()=>{if(this.answerEditing===q.id)this.answerEditing=null;});
             this.questionFocus.set(q.id,c.focus_handle());
           }
+        if (!compact && this.item) restoreHeld(this,data.items.find(x=>x.id===this.item));
         for (const key of Object.keys(this.answers))
           if (!data.questions.some((q) => String(q.id) === key)) {
             this.itemSkipped.delete(Number(key));
@@ -1659,6 +1669,15 @@ class Panel {
     if (this.tabs || !props()?.pane) return true;
     const pane = panes().find((entry) => entry.pane === props().pane);
     return !pane || spaces().some((space) => space.active && space.tabs.some((tab) => tab.active && tab.id === pane.tab));
+  }
+
+  handleLongPaste(cx,text) {
+    if (!this.room && this.compose && !this.compose.paste)
+      return longInsertion(this,cx,text);
+  }
+
+  convertImages(cx,key,paths,options) {
+    return convertChatFiles(this,cx,key,paths,options,acceptFiles);
   }
 
   canUseComposer() {
@@ -2698,6 +2717,7 @@ class Panel {
     if (this.drafts.key === key && input === this.inputs.message) return;
     discardGroupImages(this);
     this.groupImageSources=null;
+    this.clipboardMenu=null;
     this.inputs.message = input;
     if (this.rewinding) this.rewinding.hidden=true;
     this.rewinding=this.rewindStates?.get(key) || null;
@@ -3502,6 +3522,8 @@ class Panel {
   }
 
   send(cx, alternate = false) {
+    if (this.convertingFiles?.has(this.drafts.key)) return;
+    if (this.clipboardRead?.key && this.clipboardRead.key === this.drafts.key) return;
     if (this.busy || this.editQueue || this.compose?.pending || this.compose?.stopping || queueFor(this)?.stopping || this.rewinding || !this.room && this.bot?.shareViewer || this.compose?.composing || this.compose?.paste || !this.canUseComposer()) return;
     if (this.offline || this.composerPermissions || this.composerMore) return;
     this.saveDraft();
@@ -3550,7 +3572,8 @@ class Panel {
       cx.notify();
       return;
     }
-    if (state.files.length && groupImageProblem(this)) {
+    if (!room && waitForTransfers(this,cx,alternate)) return;
+    if (room && state.files.length && groupImageProblem(this)) {
       this.error = groupImageProblem(this);
       cx.notify();
       return;
@@ -3592,6 +3615,7 @@ class Panel {
       groupId: room?.main || room?.id,
       threadId: room?.main ? room.id : undefined,
       attachments: state.files,
+      ...(!room && this.host.machine && state.files.length ? uploadRoute(this) : {}),
       steer: this.bot?.follow === "steer" || (this.bot?.follow !== "queue" && !this.data.queueFollow),
     };
     if (room && p.body.length>100000) {
@@ -4060,6 +4084,11 @@ class Panel {
               .max_w(430)
               .items_center()
               .child(q.renderMessage ? q.renderMessage() : q.message)
+              .when(typeof q.restoreFiles==="boolean", el=>el.child(
+                button("rewind-workspace",(q.restoreFiles?"☑ ":"☐ ")+"作業ファイルも巻き戻す",c=>{
+                  q.restoreFiles=!q.restoreFiles;
+                  c.notify();
+                })))
               .when(typeof q.skip === "boolean", (el) => el.child(
                 button("skip-confirm", (q.skip ? "☑ " : "☐ ") + "今後は確認しない", () => {
                   q.skip = !q.skip;

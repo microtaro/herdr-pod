@@ -6,6 +6,7 @@ import { canChangeMode, changeMode, composerMode } from "./chat-mode.js";
 import { openModels, modelPopup, closeModels } from "./model-picker.js";
 import {
   composerPermission,
+  composerDefault,
   composerState,
   stagedAgent,
   switchAvailable,
@@ -93,8 +94,8 @@ export function composerOptions(v, foot, member = null, attach = null, send = nu
     if (send) foot.child(send);
     return;
   }
-  const allowed = () => {
-    if (ch.running || ch.queued || v.offline || b.shareViewer || v.composerSetup?.saving || v.controlQueue?.saving) {
+  const allowed = (permissionOnly = false) => {
+    if ((!permissionOnly && (ch.running || ch.queued)) || v.offline || b.shareViewer || v.composerSetup?.saving || v.controlQueue?.saving) {
       v.error = "処理が終わってから変更してください。";
       return false;
     }
@@ -131,11 +132,12 @@ export function composerOptions(v, foot, member = null, attach = null, send = nu
   if (s) measure("bar",foot.id("composer-toolbar"));
   if (wrap) foot.flex_wrap().justify_end();
   if (attach && !hidden.has("attach")) foot.child(measure("attach",attach));
-  const locked=!canEdit || ch.running || ch.queued || b.paused || v.busy || v.composerSetup?.saving || v.controlQueue?.saving;
-  const perm = !options.length ? null : locked ? rights.opacity(0.55).tooltip("権限　"+label) :
+  const accessLocked=!canEdit || b.paused || v.busy || v.composerSetup?.saving || v.controlQueue?.saving;
+  const locked=accessLocked || ch.running || ch.queued;
+  const perm = !options.length ? null : accessLocked ? rights.opacity(0.55).tooltip("権限　"+label) :
     button("composer-access", rights, () => {
     v.composerMore = false;
-    if (!allowed()) return;
+    if (!allowed(true)) return;
     v.composerPermissions = !v.composerPermissions;
     v.editorFocus.focus();
   })
@@ -149,7 +151,7 @@ export function composerOptions(v, foot, member = null, attach = null, send = nu
   }).px(6).tooltip("その他の操作").accessibility_label("その他の操作"));
   const picker = perm && Popup.new("permission-choice", accessHidden ? triggerMore : measure("permission",perm)).anchor("bottom_left");
   const overflow=more && !accessHidden ? Popup.new("composer-overflow",triggerMore).anchor("bottom_left") : picker;
-  if (picker && !locked && v.composerPermissions) {
+  if (picker && !accessLocked && v.composerPermissions) {
     const menu = col(1)
       .id("access-options")
       .p(5)
@@ -165,6 +167,7 @@ export function composerOptions(v, foot, member = null, attach = null, send = nu
           c.notify();
         }
       });
+    const fallback = composerDefault(v, seat, b);
     for (const [key, name, description] of options) {
       const enabled =
         key === b.permission || key === "read" || b.permission === "full-access" || (key === "ask" && b.permission !== "read");
@@ -173,7 +176,7 @@ export function composerOptions(v, foot, member = null, attach = null, send = nu
         .child(small(mode === key ? "●" : "", t.foreground).w(12))
         .child(icon(key === "ask" ? "ask" : key === "read" ? "look" : "shield", 14))
         .child(clip(name));
-      if (b.permission === key) choice.child(small("既定"));
+      if (fallback.mode === key) choice.child(small("既定"));
       if (!enabled) choice.child(small("制限中"));
       menu.child(
         button("access-" + key, choice, (c) => {
@@ -186,7 +189,7 @@ export function composerOptions(v, foot, member = null, attach = null, send = nu
           .tooltip(enabled ? description : "ボットの権限設定に従います。"),
       );
     }
-    if (seat.permission_choice != null)
+    if (fallback.restore)
       menu.child(button("access-default", "デフォルトに戻す", (c) => {
         v.composerPermissions = false;
         saveChoice(v, c, null);

@@ -286,7 +286,7 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
 <div class="sky">
   <section class="hero wrap" aria-labelledby="title">
     <div class="intro">
-      <p class="row kicker">Windows 版 Herdr Desktop 用 mod · 0.1.11</p>
+      <p class="row kicker">Windows 版 Herdr Desktop 用 mod · 0.1.12</p>
       <h1 id="title">Herdr に、<br><em>AI のチームを。</em></h1>
       <p class="desc">設計をソラに、実装をリクに、レビューをナギに。ひとつのグループでボット同士が相談し、進行役のミナがみんなの答えをまとめます。</p>
       <div class="intro-links">
@@ -339,6 +339,23 @@ dialog::backdrop {background:rgba(5,24,37,.84)}
     <h2 id="changes-title">更新履歴と Orca Bots との違い</h2>
     <p>今後も Orca Bots の更新を定期的に確認し、Herdr Pod に取り込んだ機能と違いを記録していきます。日付は日本時間です。</p>
   </div>
+  <article class="release">
+    <div class="version">
+      <h3><a href="https://github.com/microtaro/herdr-pod/compare/v0.1.11...v0.1.12">Herdr Pod 0.1.12</a></h3>
+      <time datetime="2027-01-01">2027年1月1日</time>
+    </div>
+    <div class="adopted">
+      <p><a href="https://github.com/stablyai/orca/tree/v1.4.329">Orca 1.4.329</a> のソースを参照（2026年12月31日）</p>
+      <ul>
+        <li>Windows で画像やファイルを貼り付け、別ホストの個別チャットにも添付できます。転送前に宛先を確認してください。</li>
+        <li>個別チャットで @ を使って相手を指定できます。Codex と Claude は後続の入力を残したまま、今の応答だけを止められます。</li>
+        <li>会話の巻き戻しでは、対応する Git 作業場所でファイルも復元できます。自分で編集した内容も戻るため、確定前に対象を確認してください。</li>
+        <li>同じホストで、親に許可された範囲の別の作業先に補助 Worker を起動できます。既存のタスクに後からリポジトリを追加する操作には対応していません。</li>
+        <li>Claude は対応する権限を応答中に切り替えます。Codex は次のターンから適用します。グループへの追加回答や別ホストの Worker への追答にも対応しました。</li>
+        <li><a href="https://github.com/microtaro/herdr-pod/blob/v0.1.12/README.ja.md#0112-への更新">更新方法</a> · 各ホストの更新前にデータをバックアップしてください。</li>
+      </ul>
+    </div>
+  </article>
   <article class="release">
     <div class="version">
       <h3><a href="https://github.com/microtaro/herdr-pod/compare/v0.1.10...v0.1.11">Herdr Pod 0.1.11</a></h3>
@@ -627,7 +644,7 @@ cd herdr-pod
   <div class="below">
     <h3>最初の会話を始める</h3>
     <p>「＋ 新規ボット」で役割の違う二人を作り、「＋ グループチャット」で選びます。宛先を「全員」にしたら、タイマーの最初の画面について二人に聞いてみましょう。</p>
-    <a href="https://github.com/microtaro/herdr-pod/blob/v0.1.11/README.ja.md#記録と権限">保存先や権限について README で確認する ↗</a>
+    <a href="https://github.com/microtaro/herdr-pod/blob/v0.1.12/README.ja.md#記録と権限">保存先や権限について README で確認する ↗</a>
   </div>
 </section>
 <div class="sky">

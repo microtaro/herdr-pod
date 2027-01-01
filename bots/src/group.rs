@@ -3,11 +3,13 @@
 use super::*;
 pub(super) mod context;
 pub(super) mod inbox;
+pub(super) mod members;
 pub(super) mod pages;
 mod placement;
 pub(super) mod quotes;
 pub(super) mod questions;
 pub(super) mod record;
+pub(super) mod woken;
 fn fill_order(db: &Store, room: &mut V) -> Result<()> {
     let rank = sidebar::current_rank(db, "room", room.s("id"), room.n("position"))?.unwrap_or(0);
     room["sidebarOrder"] = json!(rank);
@@ -44,8 +46,9 @@ pub fn profile(db: &Store, id: &str) -> Result<V> {
     // malformed profiles) before filtering the timeline. Read just the valid
     // latest line, and never substitute the private prompt for its projection.
     let invalid = pages::INVALID_REPORT;
+    let mut local_id=0;
     if let Some(mut latest) = db.rows(&format!("SELECT CASE WHEN m.role!='owner' THEN coalesce(json_extract(m.at_turn,'$.name'),b.name,c.former_name) END AS authorName,
-        substr(CASE WHEN m.sequence IS NULL THEN m.body ELSE (SELECT text FROM room_lines WHERE id=m.id) END,1,500) AS text,m.created AS at
+        substr(CASE WHEN m.sequence IS NULL THEN m.body ELSE (SELECT text FROM room_lines WHERE id=m.id) END,1,500) AS text,m.created AS at,m.id AS latestId
         FROM messages m JOIN chats c ON c.id=m.chat LEFT JOIN bots b ON b.id=c.bot
         LEFT JOIN messages opener ON m.role='agent' AND opener.id=m.reply_to AND opener.chat=m.chat
         LEFT JOIN room_completions done ON done.message=opener.id AND done.room=c.room
@@ -60,16 +63,24 @@ pub fn profile(db: &Store, id: &str) -> Result<V> {
         ORDER BY coalesce(moved.sequence,done.after_sequence,m.sequence,opener.sequence,
             (SELECT p.sequence FROM messages p WHERE p.id=opener.root),0) DESC,
             coalesce(done.ordinal,0) DESC,m.id DESC LIMIT 1"),params![id, json!(agents::ALL)]).context("グループの最新の発言を取得できません")?.pop(){
+        local_id=latest.n("latestId");
+        latest.as_object_mut().unwrap().remove("latestId");
         let text=latest.s("text").encode_utf16().take(500).collect::<Vec<_>>();
         latest["text"]=json!(String::from_utf16_lossy(&text));
         r["latest"]=latest;
     }
-    if let Some(mut latest)=db.rows("SELECT json_extract(q.member,'$.name') AS authorName,
-        substr(q.answer,1,500) AS text,q.finished AS at FROM peer_questions q
+    if let Some(mut latest)=db.rows("SELECT authorName,text,at FROM (
+        SELECT json_extract(q.member,'$.name') AS authorName,
+            substr(CASE WHEN q.room_cursor IS NULL THEN q.answer ELSE q.room_preview END,1,500) AS text,
+            q.finished AS at,coalesce(q.room_placed,q.finished) AS placed,q.room_position AS position,q.room_local AS last_local
+        FROM peer_questions q JOIN messages m ON m.id=q.post JOIN chats c ON c.id=m.chat
+        WHERE c.room=?1 AND json_valid(q.member) AND q.state='sent'
+        UNION ALL SELECT json_extract(q.member,'$.name'),a.preview,a.received,a.placed,a.position,a.last_local
+        FROM peer_room_answers a JOIN peer_questions q ON q.request=a.request
         JOIN messages m ON m.id=q.post JOIN chats c ON c.id=m.chat
-        WHERE c.room=? AND q.finished>=? AND json_valid(q.member) AND q.state='sent'
-        AND trim(coalesce(q.answer,''))!='' ORDER BY q.finished DESC,q.rowid DESC LIMIT 1",
-        params![id,r["latest"].n("at")])?.pop(){
+        WHERE c.room=?1 AND a.preview IS NOT NULL AND json_valid(q.member))
+        WHERE trim(coalesce(text,''))!='' AND (last_local>=?3 OR (last_local IS NULL AND placed>=?2))
+        ORDER BY position DESC,placed DESC LIMIT 1",params![id,r["latest"].n("at"),local_id])?.pop(){
         latest["text"]=json!(pages::head(latest.s("text"),500));
         r["latest"]=latest;
     }
@@ -254,6 +265,10 @@ pub fn posted(db: &Store, mid: i64) -> Result<V> {
         }
     }
     let turns = posted_turns(db, mid, mailbox, None)?;
+    if line["purpose"]=="woken" && let Some(turn)=turns.first() {
+        row["id"]=turn["operationId"].clone();
+        row["text"]=json!("");
+    }
     let asks = peer::asks(db, mid)?;
     if !asks.is_empty() || db.has("SELECT 1 FROM peer_posts WHERE post=?", [mid])? {
         row["remoteAsks"] = json!(asks);

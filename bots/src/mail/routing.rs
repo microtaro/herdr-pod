@@ -164,6 +164,23 @@ pub(super) fn dispatch(
     kind: &str,
     fx: &mut Effects,
 ) -> Result<(i64, Option<V>)> {
+    route(db,from,p,id,run,kind,None,fx)
+}
+
+// A Run transfer may change the leader without rewriting an ended worker's
+// parent. Only an independently verified question can supply this authority.
+pub(super) fn answer_dispatch(
+    db:&Store, from:&V, p:&V, proof:&later::recovery::Plan, fx:&mut Effects,
+)->Result<(i64,i64)> {
+    let mut run=json!(proof.run);
+    let (next,launched)=route(db,from,p,proof.latest,&mut run,"dispatch",Some(proof),fx)?;
+    let opener=launched.context("dispatch_inactive")?.s("messageId").parse::<i64>()?;
+    Ok((next,opener))
+}
+
+fn route(
+    db:&Store,from:&V,p:&V,id:i64,run:&mut V,kind:&str,proof:Option<&later::recovery::Plan>,fx:&mut Effects,
+)->Result<(i64,Option<V>)> {
     let mut d = if p["delivery"] == "immediate" {
         exact(db, id)?
     } else {
@@ -173,6 +190,14 @@ pub(super) fn dispatch(
     ensure!(run.is_null() || *run == d["run"], "dispatch_run_mismatch");
     *run = d["run"].clone();
     let worker = d.s("worker");
+    if let Some(plan)=proof {
+        ensure!(plan.latest==did && plan.worker==worker && d["run"]==plan.run
+            && (if plan.older_sender {from["id"]==d["parent"] && from["kind"]=="worker"}
+                else {from["id"]==plan.leader && from["kind"]!="worker"})
+            && db.has("SELECT 1 FROM runs r JOIN run_bindings b ON b.run=r.id AND b.pane=r.chat AND b.generation=r.generation
+                WHERE r.id=? AND r.chat=? AND r.generation=? AND r.state IN ('draft','active')",
+                params![plan.run,plan.leader,plan.generation])?,"consumer_fenced");
+    }
     ensure!(!worker.is_empty() && (p["_mailActor"].is_null() || d["parent"]==from["id"] ||
         db.has("SELECT 1 FROM runs WHERE id=? AND chat=?",params![run,from["id"]])?
         || db.has("SELECT 1 FROM dispatches mine JOIN items i ON mine.item=i.id WHERE mine.worker=? AND i.run=? AND mine.ended IS NULL",params![from["id"],run])?),
@@ -206,14 +231,14 @@ pub(super) fn dispatch(
         matches!(kind, "status" | "dispatch" | "handoff")
             && !p.yes("asking")
             && d["ended"].is_number()
-            && d["parent"] == from["id"]
+            && (d["parent"] == from["id"] || proof.is_some())
             && !workers::circuit_broken(&d)
             && !db.has("SELECT 1 FROM peer_receipts WHERE dispatch=?", [did])?,
         "dispatch_inactive: この委任は終了しました"
     );
     let chat = db.chat(worker)?;
     ensure!(chat["bot"]==from["bot"] && chat["kind"]=="worker" && chat["item"]==d["item"]
-        && chat["parent"]==from["id"] && Path::new(chat.s("cwd")).is_dir()
+        && chat["parent"]==d["parent"] && Path::new(chat.s("cwd")).is_dir()
         && !db.has("SELECT 1 FROM dispatches WHERE worker=?1 AND id>?2
              UNION ALL SELECT 1 FROM messages WHERE chat=?1 AND delivery IN ('queued','running','held')
              UNION ALL SELECT 1 FROM approvals WHERE chat=?1 AND state='open'",params![worker,did])?,
@@ -233,7 +258,15 @@ pub(super) fn dispatch(
                     == facts["boundProject"].as_str()),
         "委任した作業先が変わりました"
     );
-    if p["_mailActor"].is_string() {
+    if from["kind"]=="worker" {
+        let start=json!({"run":run,"worktree":"current"});
+        let creator=workers::helpers::creator(db,from,&start)?;
+        workers::helpers::follow(db,&creator,&d)?;
+        if p["_mailActor"].is_string() || proof.is_some_and(|p|p.older_sender) {
+            workers::helpers::automatic(db,from,&start)?;
+            ensure!(item.is_null(),"補助 Worker の作業は現在の計画で続けてください");
+        }
+    } else if p["_mailActor"].is_string() {
         worker_cli::automatic_message(db, from)?;
     }
     if chat.yes("closed") {
@@ -255,9 +288,9 @@ pub(super) fn dispatch(
     args["reuse"] = json!(worker);
     let mut result = workers::start(db, &args, fx)?;
     let next = result.n("dispatchId");
-    ensure!(db.exec("UPDATE dispatches SET follow_up_of=?,kept=?,start_facts=json_set(start_facts,'$.keepReason',?),
+    ensure!(db.exec("UPDATE dispatches SET follow_up_of=?,kept=?,start_facts=json_set(start_facts,'$.keepReason',?,'$.actsFor',json(?)),
         branch=?,repository=?,parent_workspace=? WHERE id=? AND worker=?",
-        params![did,d["kept"],facts["keepReason"],d["branch"],d["repository"],d["parent_workspace"],next,worker])?==1,"続きの担当を確認してください");
+        params![did,d["kept"],facts["keepReason"],creator::continuation(&d),d["branch"],d["repository"],d["parent_workspace"],next,worker])?==1,"続きの担当を確認してください");
     if chat.yes("closed") && !chat.s("session").is_empty() {
         dock::carry_transcript(db, &chat, did, next)?;
     }

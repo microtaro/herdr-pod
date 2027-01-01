@@ -1,6 +1,7 @@
 //! Resolve ownership, placement and retry preferences before launching an hc
 //! terminal. A timeout is for launch readiness, never the model's answer.
 use super::*;
+pub(crate) mod helpers;
 pub(crate) mod rest;
 
 const START_TIMEOUT_MS: i64 = 60_000;
@@ -73,7 +74,9 @@ pub fn start(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
     let caller = db.chat(p.field("chat", 128)?)?;
     db.ready(&caller)?;
     ensure!(p["run"].is_null() || p["run"].is_i64(), "run_not_found");
-    if let Some(mid)=p["_delegationMessage"].as_i64() {
+    if caller["kind"]=="worker" && !p["_helperTurn"].is_null() {
+        ensure!(helpers::automatic(db,&caller,p)?==p["_helperTurn"],"consumer_fenced: 補助 Worker の依頼元が変わりました");
+    } else if let Some(mid)=p["_delegationMessage"].as_i64() {
         ensure!(worker_cli::automatic_message(db,&caller)?==mid, "委任元の発言が変わりました");
     }
     let mut args = p.clone();
@@ -82,33 +85,13 @@ pub fn start(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
     let mut run = p["run"].as_i64();
     let mut owner = caller.clone();
     if caller["kind"] == "worker" {
-        let creator=db.one("SELECT d.*,i.run FROM dispatches d JOIN items i ON i.id=d.item WHERE d.worker=? AND d.state='running' ORDER BY d.id DESC LIMIT 1",[caller.s("id")])?;
-        ensure!(
-            creator.n("depth") < max_depth(db)?
-                && (run.is_none() || creator["run"] == run.unwrap()),
-            "親の計画か Worker の階層を確認してください"
-        );
-        ensure!(p["terminal"].is_null() && p["on"].is_null() && creator["run"].is_i64()
-            && creator["ended"].is_null() && creator["start_issue"].is_null() && !caller.yes("stopped"),
-            "補助 Worker は実行中の同じ計画から起動してください");
-        run = creator["run"].as_i64();
-        args["_creatorDispatch"] = creator["id"].clone();
+        let creator=helpers::creator(db,&caller,p)?;
+        run=creator["run"].as_i64();
+        args["_creatorDispatch"]=creator["id"].clone();
         if args["parent"].is_null() && p["item"].is_null() {
-            args["parent"] = creator["item"].clone();
+            args["parent"]=creator["item"].clone();
         }
-        if p["item"].is_i64() {
-            // A task's parent is not evidence that this worker ever held its dispatch.
-            ensure!(db.has("SELECT 1 FROM items i JOIN dispatches d ON d.item=i.id
-                WHERE i.id=?1 AND i.run=?2 AND d.id=(SELECT max(id) FROM dispatches WHERE item=i.id)
-                AND d.parent=?3 AND d.worker IS NOT NULL
-                AND coalesce(json_extract(d.start_facts,'$.creatorDispatchId'),
-                    (SELECT max(id) FROM dispatches WHERE worker=?3 AND id<d.id))=?4",
-                params![p["item"], creator["run"], caller["id"], creator["id"]])?,
-                "この Worker の補助作業を指定してください");
-        }
-        while owner["kind"] == "worker" {
-            owner = db.chat(owner.s("parent"))?;
-        }
+        owner=db.chat(creator.s("coordinator"))?;
     }
     if p["spec"].is_string() {
         if run.is_none() {
@@ -601,6 +584,14 @@ pub fn launch(db: &Store, parent: &V, bot: &V, input: &V, fx: &mut Effects) -> R
     );
     let depth = child_depth(db, parent)?;
     let creator = if parent["kind"] == "worker" {
+        if !p["_helperTurn"].is_null() {
+            // A direct start created a new task since admission. Fence the
+            // original turn again without treating the new task as a retry.
+            let mut request=p.clone();
+            if p["spec"].is_string() {request["item"]=V::Null;}
+            ensure!(helpers::automatic(db,parent,&request)?==p["_helperTurn"],
+                "consumer_fenced: 補助 Worker の依頼元が変わりました");
+        }
         let d = db.one("SELECT id FROM dispatches WHERE worker=? ORDER BY id DESC LIMIT 1",
             [parent.s("id")])?;
         ensure!(p["_creatorDispatch"].is_null() || p["_creatorDispatch"] == d["id"],
@@ -620,7 +611,21 @@ pub fn launch(db: &Store, parent: &V, bot: &V, input: &V, fx: &mut Effects) -> R
             "GitHub の会話を Worker に変更できません"
         );
     }
-    let (cwd, branch) = placement(db, parent, input, p)?;
+    // Only consume a destination after the live helper ticket was checked again.
+    let target = if creator.is_number() { &p["_helperTurn"]["target"] } else { &V::Null };
+    let resolved;
+    let p = if target["base"].is_string() {
+        let mut options = p.clone();
+        options["repo"] = target["repo"].clone();
+        options["baseBranch"] = target["base"].clone();
+        resolved = options;
+        &resolved
+    } else { p };
+    let (cwd, branch) = if let Some(path) = target["cwd"].as_str() {
+        (PathBuf::from(path), String::new())
+    } else {
+        placement(db, parent, input, p)?
+    };
     let cid = if let Some(c) = p["reuse"].as_str() {
         db.exec(
             "UPDATE chats SET kind='worker',parent=?,item=?,
@@ -691,7 +696,7 @@ pub fn launch(db: &Store, parent: &V, bot: &V, input: &V, fx: &mut Effects) -> R
     } else {
         None
     };
-    let repo = p["repo"].as_str().unwrap_or(input.s("project"));
+    let repo = target["repo"].as_str().or(p["repo"].as_str()).unwrap_or(input.s("project"));
     db.exec(
         "UPDATE dispatches SET parent_workspace=?, repository=? WHERE id=?",
         params![ancestor, repo, did],
@@ -713,7 +718,10 @@ pub fn launch(db: &Store, parent: &V, bot: &V, input: &V, fx: &mut Effects) -> R
     } else {
         None
     };
-    let bound_project = if let Some(prior) = prior {
+    let mut checkout_source = target["repo"].clone();
+    let bound_project = if let Some(root) = target["scope"]["root"].as_str() {
+        Some(PathBuf::from(root))
+    } else if let Some(prior) = prior {
         projects::worker_project(db, bot, &db.chat(prior.s("id"))?)?.map(PathBuf::from)
     } else if !branch.is_empty() {
         let actual = if p["repo"].is_null() {
@@ -721,6 +729,7 @@ pub fn launch(db: &Store, parent: &V, bot: &V, input: &V, fx: &mut Effects) -> R
         } else {
             repo_path(db, parent.s("bot"), default_project, repo)?
         };
+        checkout_source = json!(&actual);
         if !default_project.is_empty()
             && (actual == Path::new(default_project)
                 || projects::member(db, default_project, actual.to_str().unwrap_or(""))?.is_some())
@@ -756,6 +765,18 @@ pub fn launch(db: &Store, parent: &V, bot: &V, input: &V, fx: &mut Effects) -> R
         V::Null
     };
     let mut facts = json!({"reused":p["reuse"].is_string(),"creatorDispatchId":creator,"permission":ceiling,"directStart":p.yes("directStart"),"requestId":p["_mutation"],"setup":setup["state"],"options":options,"boundProject":bound_project,"boundProjectId":registration["id"]});
+    let previous = if p["reuse"].is_string() {
+        db.one("SELECT max(id) AS id FROM dispatches WHERE worker=? AND id<?",params![cid,did])?["id"].clone()
+    } else { p["retryOf"].clone() };
+    if !branch.is_empty() {
+        // Keep a named --repo in the receipt, and its resolved checkout for later helpers.
+        facts["helperRepository"] = checkout_source;
+    }
+    facts["helperScope"] = helpers::catalog::remember(db, &registration, &cwd, parent.s("cwd"), &creator, &previous)?;
+    facts["actsFor"]=mail::creator::for_start(db,parent,&creator)?;
+    if p.yes("directStart") {
+        facts["admission"]=json!({"state":"starting","stage":"accepted","dispatchId":did,"taskId":id});
+    }
     if handoff.is_number() && db.has("SELECT 1 FROM mail_requests r JOIN messages h ON h.id=r.message
         WHERE r.message=? AND r.target=? AND h.chat=r.target AND h.purpose='handoff' AND h.consumed=1
         AND r.outcome IN ('','answered','posted') AND r.ended IS NULL", params![handoff,parent["id"]])? {
@@ -801,6 +822,7 @@ pub(super) fn accept(db:&Store,c:&V,mid:i64)->Result<bool>{
     let d=db.one("SELECT d.* FROM dispatches d JOIN worker_inputs i ON d.id=i.dispatch
         WHERE i.message=?1 AND d.worker=?2 AND d.item=?3 AND json_extract(d.start_facts,'$.closing') IS NULL
         AND d.id=(SELECT max(id) FROM dispatches WHERE worker=?2)",params![mid,c["id"],c["item"]])?;
+    helpers::accept_custody(db,c,&d)?;
     if d["ended"].is_number() && d["explicit_message"].is_number(){
         db.exec("UPDATE dispatches SET ready=coalesce(ready,?),start_facts=json_remove(start_facts,'$.launchUnknown')
             WHERE id=?",params![now(),d["id"]])?;

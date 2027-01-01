@@ -408,3 +408,36 @@ fn recovery_does_not_resume_seats_after_its_database_is_replaced() -> Result<()>
     fs::remove_dir_all(alternate)?;
     Ok(())
 }
+
+#[test]
+fn background_group_is_atomic_and_ordered() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let before = fs::read_dir(db.root.join("bots"))?.count();
+    let member = db.bot(lab.b.s("bot"))?;
+    let file = Path::new(member.s("home")).join("bot.json");
+    let original = fs::read(&file)?;
+    fs::write(&file, br#"{"id":"other"}"#)?;
+    let error = lab.room().unwrap_err().to_string();
+    assert!(error.contains("別の Bot"),"{error}");
+    assert!(!db.has("SELECT 1 FROM rooms", [])?);
+    assert!(!db.has("SELECT 1 FROM chats WHERE kind='group'", [])?);
+    assert_eq!(fs::read_dir(db.root.join("bots"))?.count(), before);
+    fs::write(&file, original)?;
+    let group = db.call("room.create", &json!({"name":"順序","members":[lab.b["bot"],lab.a["bot"]]}))?;
+    let room = db.one("SELECT mode,revision,home_agent FROM rooms WHERE id=?", [group.s("room")])?;
+    assert_eq!(room["mode"],lab.b["bot"]);
+    assert_eq!(room["revision"],1);
+    assert_eq!(room["home_agent"],member["agent"]);
+    let seats = rooms::members(db,group.s("room"))?;
+    assert_eq!(seats[0]["bot"],lab.b["bot"]);
+    assert_ne!(seats[0]["id"],seats[1]["id"]);
+    for seat in seats {
+        let id=seat.s("id");
+        Uuid::parse_str(id.strip_prefix("bot-group-member-").unwrap())?;
+        let chat=db.chat(id)?;
+        assert!(chat["pid"].is_null() && chat["session"].is_null() && !chat.yes("closed"));
+        assert!(!db.has("SELECT 1 FROM messages WHERE chat=?", [id])?);
+    }
+    Ok(())
+}

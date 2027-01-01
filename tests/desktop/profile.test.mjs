@@ -16,7 +16,7 @@ import { ChatDrafts, commentKey, draftKey } from "../../mods/bots/chat-draft.js"
 import { importPlanAction } from "../../mods/bots/transcript-actions.js";
 import { faces, GroupTranscripts } from "../../mods/bots/model.js";
 import {
-  chooseSetup, chooseChatDefault, followCreation, moveCreation, rememberCreation, permissionRows, setupParts,
+  chooseSetup, chooseChatDefault, followCreation, moveCreation, rememberCreation, permissionRows, permissionDefault, composerDefault, setupParts,
 } from "../../mods/bots/launch-options.js";
 
 function field(value = "") {
@@ -813,4 +813,21 @@ test("tools follow the current revision, project and agent",()=>{
   for (const changes of [{project:"b"},{agent:"claude"},{revision:3},{id:"b"}])
     assert.equal(toolStateMatches({...profile,...changes},state),false);
   assert.equal(connectionName(state,"x"),undefined);
+});
+
+test("the default badge follows only the settings of this host and Agent", () => {
+  const v = { agent: "claude", data: {} };
+  assert.equal(permissionDefault(v), "standard");
+  v.data.permissionDefaults = { nativeChatPermissionMode: "ask" };
+  assert.equal(permissionDefault(v), "ask");
+  v.data.permissionDefaults = { agentPermissionDefault: "ask", agentPermissionOverrides: { codex: "own" } };
+  assert.equal(permissionDefault(v), "ask");
+  assert.equal(permissionDefault(v, "codex"), "standard");
+  assert.equal(permissionDefault(v, "agy"), "standard");
+  const bot = {permission:"standard"};
+  const home = {kind:"home",agent:"claude",permission_follow:"ask",permission_choice:"ask"};
+  assert.deepEqual(composerDefault(v,home,bot), {mode:"ask",restore:false});
+  assert.deepEqual(composerDefault(v,{...home,kind:"group",permission_follow:"picked"},bot), {mode:"ask",restore:true});
+  assert.deepEqual(composerDefault(v,{...home,kind:"chat"},bot), {mode:"standard",restore:true});
+  assert.deepEqual(composerDefault(v,home,{permission:"read"}), {mode:"read",restore:true});
 });

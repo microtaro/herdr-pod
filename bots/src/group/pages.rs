@@ -462,7 +462,8 @@ pub(crate) fn desktop(db: &Store, seat: &V, p: &V) -> Result<(Vec<V>, V)> {
     for prior in db.rows(
         "SELECT DISTINCT q.post,substr(l.text,1,240) AS question
          FROM peer_questions q JOIN room_lines l ON l.id=q.post
-         JOIN chats c ON c.id=l.chat WHERE q.answer_after IN (SELECT value FROM json_each(?1))
+         JOIN chats c ON c.id=l.chat WHERE (q.answer_after IN (SELECT value FROM json_each(?1)) OR q.request IN (
+             SELECT request FROM peer_room_answers WHERE after_post IN (SELECT value FROM json_each(?1))))
            AND c.room=?2 AND l.sequence<?3 ORDER BY q.post DESC LIMIT 40",
         params![ids, rid, start],
     )? {

@@ -113,6 +113,7 @@ impl Channel {
 
     fn send(&mut self, request: &V) -> Result<V> {
         let timeout=match request.s("method"){
+            "chat.uploadAttachment" if request["params"]["itemUid"].is_string()=>30,
             "agentSession.restartLaunchSettled"=>330,
             "agentSession.restartContinue"|"agentSession.continueInterrupted"=>900,
             _=>120

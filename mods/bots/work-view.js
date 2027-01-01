@@ -36,6 +36,19 @@ export function workerSummary(rows, pending = new Set()) {
   );
 }
 
+export function workerQuestion(row, origin) {
+  if (!row || row.finished || row.stopped || !row.member?.environmentId) return null;
+  const status=row.observation;
+  const question=status?.question || status?.answeredQuestion;
+  if (!Number.isSafeInteger(question?.message)) return null;
+  const { message, body, generation, afterAnswer }=question;
+  const later=!status.question;
+  if (later && (!Number.isSafeInteger(generation) || !Number.isSafeInteger(afterAnswer))) return null;
+  const params={...origin,workerEnvironment:row.member.environmentId,requestId:row.requestId,message};
+  if (later) Object.assign(params,{generation,afterAnswer});
+  return { key:JSON.stringify(params),params,body,later };
+}
+
 export function workerOrigin(v) {
   return { expectedEnvironment: v.data.environmentId, expectedRoot: v.data.root };
 }

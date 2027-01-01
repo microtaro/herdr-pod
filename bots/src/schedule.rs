@@ -897,6 +897,7 @@ pub(crate) fn tick_legacy(db:&Store,j:&V,ms:i64,fx:&mut Effects)->Result<()>{
 }
 pub fn tick(db: &Store, fx: &mut Effects) -> Result<()> {
     files::group_upload::expire(db)?;
+    files::chat_upload::expire(db)?;
     let flags = db.features()?;
     if !flags.bots || !flags.automations {
         return Ok(());

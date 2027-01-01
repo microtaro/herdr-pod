@@ -679,7 +679,7 @@ impl Plan {
             self.questions(db, c, m, ctx["仕事の設定"]["questions"] == "chat");
         }
         if with_lists {
-            if let Some(note) = person_mentions(db, c, m.s("body")) {
+            if let Some(note) = person_mentions(db, c, m) {
                 self.sections.push(note);
             }
             let lists = PersonalLists::read(db, c, ctx);
@@ -918,20 +918,21 @@ impl PersonalLists {
     }
 }
 
-fn person_mentions(db: &Store, c: &V, body: &str) -> Option<String> {
-    static TOKEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"\[Bot: (?:\\[\\\[\]]|[^\\\[\]\r\n])+\]\((?:bot:([A-Za-z0-9_-]+)|bot-chat:([A-Za-z0-9_-]+)/([A-Za-z0-9_-]+))\)").unwrap()
-    });
-    let mut seen = std::collections::HashSet::new();
+fn person_mentions(db: &Store, c: &V, m: &V) -> Option<String> {
+    use mentions::personal::{Target, picks};
     let mut rows = Vec::new();
-    for token in TOKEN.captures_iter(body) {
-        let (bot_id, chat) = match token.get(1) {
-            Some(bot) => (bot.as_str(), None),
-            None => (token.get(2)?.as_str(), Some(token.get(3)?.as_str())),
+    for pick in picks(m.s("body")) {
+        let bot_id = pick.id.as_str();
+        let chat = match &pick.target {
+            Target::Local => None,
+            Target::Chat(id) => Some(id.as_str()),
+            target => {
+                if let Some(destination) = mentions::routes::destination(db, c, m, bot_id, target) {
+                    rows.push(json!({"bot":bot_id,"name":inline(&pick.name,80),"destination":destination}));
+                }
+                continue;
+            }
         };
-        if !seen.insert((bot_id, chat)) {
-            continue;
-        }
         let Ok(bot) = db.bot(bot_id) else { continue };
         if bot.yes("paused") || bot.yes("archived") {
             continue;
@@ -956,7 +957,7 @@ fn person_mentions(db: &Store, c: &V, body: &str) -> Option<String> {
         };
         rows.push(json!({"bot":bot_id,"name":inline(bot.s("name"),80),"role":area,"destination":destination}));
     }
-    (!rows.is_empty()).then(|| format!("指名されたボット（参考資料）。明示された会話にだけ送信し、到達先を確認できない場合は別の会話へ送らない。\n{}",
+    (!rows.is_empty()).then(|| format!("指名されたボット（参考資料）。本人に依頼された場合に限り、明示された宛先にだけ送信する。到達先を確認できない場合は他の会話へ送らず本人に伝える。\n{}",
         fence(&quoted_json(c.s("agent"), &json!(rows).to_string()))))
 }
 

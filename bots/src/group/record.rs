@@ -265,6 +265,7 @@ pub(crate) fn recover(db: &Store, fx: &mut Effects) -> Result<()> {
         inspect(db, group.s("id"), &mut seen)?;
         apply(db, &seen, fx)?;
     }
+    woken::restore(db,None,fx)?;
     Ok(())
 }
 
@@ -302,5 +303,6 @@ pub(crate) fn restore(db: &Store, writes: &runtime::GroupWrites, fx: &mut Effect
             }
         }
     }
+    pending |= woken::restore(db,Some(writes),fx)?;
     Ok(pending)
 }

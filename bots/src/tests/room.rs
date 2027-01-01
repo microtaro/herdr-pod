@@ -810,3 +810,62 @@ fn room_upload_cancellation_fences_late_parts() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn woken_group_completion_survives_a_failed_save() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let seats = lab.room()?;
+    let seat = &seats[0];
+    let room = seat.s("room");
+    let post=change(db,"room.post",&json!({"room":room,"members":[seat["bot"]],"body":"元の依頼"}))?;
+    let mid=post["turns"][0].n("id");
+    db.exec("UPDATE messages SET delivery='sent',finished=? WHERE id=?",params![now(),mid])?;
+    let source = db.one("SELECT * FROM messages WHERE id=?", [mid])?;
+    let end=json!({"origin":mid,"originOperation":source["operation"],"memberOpened":true,
+        "itemId":"done","completed":true,"text":"終了 @東 確認","started":87,"ended":320});
+    let key = group::woken::remember(db,&db.chat(seat.s("id"))?,&end)?;
+    db.conn.execute_batch("CREATE TRIGGER fail_wake BEFORE UPDATE OF operation ON messages
+        WHEN new.purpose='woken' BEGIN SELECT RAISE(ABORT,'write failed'); END;")?;
+    let mut fx=Effects::default();
+    assert!(group::woken::settle(db,&key,None,&mut fx).is_err());
+    assert!(db.has("SELECT 1 FROM settings WHERE name=?",[&key])?);
+    assert!(!db.has("SELECT 1 FROM messages WHERE purpose='woken'",[])?);
+    db.conn.execute_batch("DROP TRIGGER fail_wake;
+        CREATE TRIGGER fail_handoff BEFORE INSERT ON messages
+        WHEN new.purpose='mention' BEGIN SELECT RAISE(ABORT,'handoff failed'); END;")?;
+    assert!(group::woken::settle(db,&key,None,&mut fx).is_err());
+    assert!(fx.wake.is_empty());
+    let one=db.one("SELECT id,root FROM messages WHERE purpose='woken'",[])?;
+    assert_eq!(one["root"],source["root"]);
+    let row=group::posted(db,one.n("id"))?;
+    assert_eq!(row["id"],format!("woken:{}:done",seat.s("id")));
+    assert_eq!(row["text"],"");
+    assert_eq!(row["turns"][0]["reply"],end["text"]);
+    assert_eq!(row["turns"][0]["durationMs"],233);
+    assert_eq!(row["turns"][0]["mailbox"],true);
+    assert_eq!(row["turns"][0]["outcome"],"success");
+    assert_eq!(group::profile(db,room)?["latest"]["text"],end["text"]);
+    db.conn.execute_batch("DROP TRIGGER fail_handoff")?;
+    group::record::recover(db,&mut fx)?;
+    assert_eq!(fx.wake,[seats[1].s("id")]);
+    assert!(!db.has("SELECT 1 FROM settings WHERE name=?",[&key])?);
+    group::woken::remember(db,&db.chat(seat.s("id"))?,&end)?;
+    group::record::recover(db,&mut fx)?;
+    assert_eq!(fx.wake.len(),1);
+    assert_eq!(db.one("SELECT count(*) AS n FROM messages WHERE purpose='woken'",[])?.n("n"),1);
+    for (key,val) in [("text",json!("NO_REPLY")),("originOperation",json!("lost")),("origin",json!(0))] {
+        let mut invalid=end.clone();
+        invalid["itemId"]=json!(key);
+        invalid[key]=val;
+        group::woken::remember(db,&db.chat(seat.s("id"))?,&invalid)?;
+    }
+    group::record::recover(db,&mut fx)?;
+    let mut other=end.clone();
+    other["itemId"]=json!("stopped");
+    group::woken::remember(db,&db.chat(seat.s("id"))?,&other)?;
+    db.exec("UPDATE chats SET stopped=? WHERE id=?",params![source["root"],seat["id"]])?;
+    group::record::recover(db,&mut fx)?;
+    assert_eq!(db.one("SELECT count(*) AS n FROM messages WHERE purpose='woken'",[])?.n("n"),1);
+    Ok(())
+}

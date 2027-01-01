@@ -31,7 +31,7 @@ function strings(value) {
 
 function decode(raw) {
   if (!raw) return empty();
-  const { body, files, members, revision, reply, goal } = JSON.parse(raw);
+  const { body, files, members, revision, reply, goal, chips, responding } = JSON.parse(raw);
   if (
     typeof body !== "string" ||
     (goal !== undefined && (typeof goal !== "string" || !goal || goal.length>128)) ||
@@ -45,7 +45,11 @@ function decode(raw) {
     (members.length ? !Number.isSafeInteger(revision) : revision !== null)
   )
     throw Error("下書きの形式を確認できません。");
-  return { body, files, members, revision, ...(reply ? { reply } : {}), ...(goal ? {goal} : {}) };
+  const refs=Array.isArray(chips)?chips.filter(r=>r && files.includes(r.path) &&
+    Number.isSafeInteger(r.start) && r.start>=0 && typeof r.label==="string" &&
+    /^\[(?:Image|貼り付けたテキスト) #\d+\]$/.test(r.label) && body.startsWith(r.label,r.start)).slice(0,20):[];
+  const target=responding?.hidden===true || Number.isSafeInteger(responding?.event) && Number.isSafeInteger(responding?.line);
+  return { body, files, members, revision, ...(target?{responding}:{}), ...(refs.length?{chips:refs}:{}), ...(reply ? { reply } : {}), ...(goal ? {goal} : {}) };
 }
 
 // A newly inserted emoji may share its first or last UTF-16 unit with an old one.
@@ -177,8 +181,8 @@ export class ChatDrafts {
     }
   }
   // The confirmed target belongs to its draft even after the pane moves.
-  returnMessage(key, body, files) {
-    const add=(state)=>({
+  returnMessage(key, body, files, restore) {
+    const add=(state)=>restore ? restore(state,body,files) : ({
       ...state, body:[body,state.body].filter(Boolean).join("\n"),
       files:[...new Set([...files,...state.files])],
     });
@@ -270,4 +274,37 @@ export class ChatDrafts {
     this.publish?.(key);
     return current;
   }
+}
+
+export function bytes(text) {
+  let count = 0;
+  for (const char of text) {
+    const n = char.codePointAt(0);
+    count += n < 128 ? 1 : n < 2048 ? 2 : n < 65536 ? 3 : 4;
+  }
+  return count;
+}
+
+// UTF-16 slices retain complete characters. Even if each code unit needs six
+// bytes in JSON, each request stays below the transport's 8 MiB frame ceiling.
+export async function storePaste(rpc,origin,text,current,progress) {
+  const total=bytes(text);
+  if (!total || total>16*1024*1024) throw Error("貼り付けは16 MiBまでです。");
+  let ticket, offset=0;
+  for (let at=0; at<text.length;) {
+    if (!current()) return;
+    let end=Math.min(at+1024*1024,text.length);
+    if (end<text.length && /[\ud800-\udbff]/.test(text[end-1])) end--;
+    const part=text.slice(at,end);
+    const result=await rpc.call("chat.prepareAttachment",{...origin,text:part,total,ticket,offset});
+    if (!current()) return;
+    offset+=bytes(part);
+    if (offset===total && typeof result?.path==="string" && result.path) return result;
+    if (!result?.ticket || ticket && ticket!==result.ticket || result.offset!==offset)
+      throw Error("貼り付けの受付位置を確認できません。");
+    ticket=result.ticket;
+    progress(Math.floor(offset*100/total));
+    at=end;
+  }
+  throw Error("貼り付けたテキストの保存先を確認できません。");
 }

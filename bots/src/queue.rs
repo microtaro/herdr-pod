@@ -59,6 +59,11 @@ pub(super) fn check_interaction_mode(db: &Store, c: &V, op: &str, p: &V) -> Resu
     Ok(())
 }
 pub(super) fn same_audience(c: &V, active: &V, next: &V) -> bool {
+    // A cross-host recipient belongs to exactly one owner message. A steer
+    // would share its running message and skip the next recipient check.
+    if mentions::routes::scoped(active) || mentions::routes::scoped(next) {
+        return false;
+    }
     // Stop marks a returned personal post as a retry. It can still be
     // steered into a new owner turn without changing the turn's audience.
     context::audience(c, active) == context::audience(c, next)
@@ -93,7 +98,7 @@ fn verify_images(db: &Store, paths: &[V]) -> Result<()> {
             "添付の保存先が変わりました"
         );
         bytes += files::verify(path)?.len();
-        ensure!(bytes <= 20_000_000, "画像は合計20 MBまでです");
+        ensure!(bytes <= files::MESSAGE_IMAGE_BYTES, "画像は合計64 MiBまでです");
     }
     Ok(())
 }
@@ -453,7 +458,7 @@ pub(super) fn snapshot(db: &Store, c: &V) -> Result<V> {
         .find_map(|m| m["paused"].as_str())
         .map(str::to_owned);
     let limit = limit_held(c);
-    let live = if c["agent"] == "codex"
+    let live = if matches!(c.s("agent"), "codex" | "claude")
         && ordinary(&active)
         && !command(&active)
         && c["token"].is_string()
@@ -463,6 +468,12 @@ pub(super) fn snapshot(db: &Store, c: &V) -> Result<V> {
     } else {
         V::Null
     };
+    let refusal = if live["state"] == "rejected" {
+        db.rows("SELECT json_extract(result,'$.refusal.detail') AS detail FROM queue_requests
+            WHERE chat=? AND json_extract(result,'$.turn')=? AND json_extract(result,'$.turnId')=?
+            AND json_extract(result,'$.generation')=? LIMIT 1",
+            params![chat,active["id"],live["turn"],live["generation"]])?.pop().unwrap_or_default()
+    } else { V::Null };
     let interruptible =
         live["state"] == "ready" && !asks && !rows.iter().any(|row| row["steer"] == 2);
     let stopping = matches!(live.s("state"), "pending" | "confirmed");
@@ -576,6 +587,7 @@ pub(super) fn snapshot(db: &Store, c: &V) -> Result<V> {
             && !prior;
         let movable = own && !split && !sending && !store::chat_goal::guarded(m);
         batch &= movable
+            && !mentions::routes::scoped(m)
             && m["interaction_mode"].is_null()
             && m["home_target"].is_null()
             && (Some(m.n("id")) != leading || available)
@@ -607,7 +619,7 @@ pub(super) fn snapshot(db: &Store, c: &V) -> Result<V> {
     Ok(
         json!({"chat":chat,"version":version,"cards":cards,"leading":leading,"batch":batch,"pause":pause,
         "limit":limit,"permissions":permissions,"scheduled":scheduled,"asking":asks,
-        "interruptible":interruptible,"interruptState":live["state"],"liveTurnId":live["turn"],"generation":live["generation"],"stopping":stopping,
+        "interruptible":interruptible,"interruptState":live["state"],"interruptRefusal":refusal,"liveTurnId":live["turn"],"generation":live["generation"],"stopping":stopping,
         "turn":active["id"],"turnInteractionMode":active["interaction_mode"],"setup":active["role"]=="setup","stopFence":fence}),
     )
 }

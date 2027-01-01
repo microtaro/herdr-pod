@@ -252,6 +252,8 @@ fn route(db: &Store, q: &V) -> Result<(V, V)> {
     ensure!(
         host["core"] == member["core"]
             && host["cli"] == member["cli"]
+            && (member["mentionBinding"].is_null()
+                || member["mentionBinding"] == mentions::routes::binding(&host))
             && envelope["kind"] == "mail"
             && envelope["origin"] == servers::identity(db)?
             && envelope["expectedEnvironment"] == host["environmentId"]

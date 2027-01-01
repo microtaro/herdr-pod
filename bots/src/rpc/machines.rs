@@ -81,6 +81,12 @@ fn check_relay(frame: &V) -> Result<()> {
         p.field("expectedRoot",LIMIT)?;
         ensure!(frame["destination"]==p.field("expectedEnvironment",128)?,"操作する実行先を確認してください");
     }
+    if matches!(method,"chat.sendAttachment"|"chat.uploadAttachment"|"chat.cancelAttachment") {
+        offers::owner(frame)?;
+        offers::owner(&frame["params"])?;
+        ensure!(frame["destination"]==frame["params"].field("expectedEnvironment",128)?,
+            "登録された添付の送信先を選び直してください");
+    }
     if matches!(method, "room.sendImages"|"room.upload"|"room.releaseImages") {
         let p=&frame["params"];
         p.field("expectedRoot",4096)?;
@@ -317,6 +323,21 @@ pub(super) fn dispatch(
         return Ok(());
     }
     let request = &job.params["request"];
+    let personal = match request.s("method") {
+        "chat.sendAttachment" => match files::chat_upload::register(&request["params"]) {
+            Ok(file) => Some(file),
+            Err(e) => {
+                job.out.send(packet(job.id, Err(e)))?;
+                return Ok(());
+            }
+        },
+        "chat.cancelAttachment" => {
+            let result=files::chat_upload::interrupt(&request["params"]).map(|_|json!({"cancelled":true}));
+            job.out.send(packet(job.id,result))?;
+            return Ok(());
+        }
+        _=>None
+    };
     let upload = match request.s("method") {
         "room.sendImages" => match files::group_upload::register(&request["params"]) {
             Ok(upload) => Some(upload),
@@ -368,6 +389,7 @@ pub(super) fn dispatch(
                 job.params["request"].s("method"), &job.params["request"]["params"],
             );
             let mut offer_peers=Vec::new();
+            let mut observer=None;
             if tracked || !job.params["request"]["destination"].is_null() {
                 let db = routes
                     .lock()
@@ -379,6 +401,14 @@ pub(super) fn dispatch(
                             "提案先の登録を選び直してください");
                     }
                     let core = servers::verify_route(&db, id, &job.params)?;
+                    if method=="snapshot" && !checked && !params.yes("shareViewer") && params["viewerChat"].is_null() {
+                        observer=peer::room_mail::observe(&db,id)?;
+                    }
+                    let values=&job.params["request"]["params"];
+                    if values.get("attachmentRuntime").is_some() {
+                        let binding=hash(&servers::lookup(&db,id)?.to_string());
+                        ensure!(values["attachmentBinding"]==binding,"添付先の登録が変更されました");
+                    }
                     job.params["core"] = json!(core);
                 }
                 if tracked {
@@ -394,6 +424,23 @@ pub(super) fn dispatch(
                     && let Some(id)=job.params["request"]["destination"].as_str() {
                     let db=routes.lock().map_err(|_|anyhow!("サーバーの登録を確認できません"))?;
                     ensure!(job.params["core"]==servers::verify_route(&db,id,&job.params)?,"実行先が変わりました");
+                }
+                if let Some(file) = personal {
+                    ensure!(job.method=="machine.callChecked","登録済みの添付先を選び直してください");
+                    let mut frame=job.params.clone();
+                    frame["request"]["method"]=json!("chat.uploadAttachment");
+                    let binding=job.params["request"]["params"].field("attachmentBinding",64)?;
+                    return file.send(|part|{
+                        {
+                            let db=routes.lock().map_err(|_|anyhow!("登録先を確認できません"))?;
+                            let id=part.s("expectedEnvironment");
+                            let current=servers::lookup(&db,id)?;
+                            ensure!(hash(&current.to_string())==binding && frame["core"]==current["core"],
+                                "転送中に添付の送信先が変更されました");
+                        }
+                        frame["request"]["params"]=part;
+                        forward(&frame)
+                    });
                 }
                 if let Some(upload) = upload {
                     ensure!(job.method=="machine.callChecked","登録済みの実行先を開き直してください");
@@ -426,6 +473,21 @@ pub(super) fn dispatch(
                 if let Some(id)=probe && let Some(rows)=probes.waiting.lock().unwrap().as_mut(){rows.remove(&id);}
                 return result;
             }
+            if let Some(request)=observer {
+                job.params["request"]["params"]["roomObserver"]=request.clone();
+                let mut result=forward(&job.params)?;
+                // Only the registered relay may act on arrival hints. Do not
+                // expose the control field to the renderer or trust its body.
+                if let Some(news)=result.as_object_mut().and_then(|v|v.remove("roomArrivals")){
+                    let db=routes.lock().map_err(|_|anyhow!("サーバーの登録を確認できません"))?;
+                    match peer::room_mail::arrived(&db,&request,&news) {
+                        Ok(true)=>db.signal()?,
+                        Ok(false)=>{},
+                        Err(error)=>eprintln!("続報の受信を保留しました {error:#}"),
+                    }
+                }
+                return Ok(result);
+            }
             forward(&job.params)
         })();
         finish_watch(key.as_deref(), &result);
@@ -457,8 +519,27 @@ pub(crate) fn validate(p: &V) -> Result<()> {
     Ok(())
 }
 
+// The caller session is local to the initiating conversation. Only the
+// selected client address travels in this identity check and its submission.
+fn hc_transport(p: &V) -> Command {
+    let mut cmd = Command::new("hc");
+    let r = &p["request"];
+    let address = match r.s("method") {
+        "peer.identity" => &r["params"]["mailRecipient"],
+        "peer.accept" => &r["params"]["address"],
+        _ => return cmd,
+    };
+    if address["pair"]["client"].is_string()
+        && address["pair"]["client"] == r["destination"]
+        && address.s("target").starts_with("bot:")
+    {
+        cmd.env_remove(arguments::SESSION_ENV);
+    }
+    cmd
+}
+
 fn machine_identity(p:&V)->Result<V>{
-    let probe = Command::new("hc")
+    let probe = hc_transport(p)
         .args(["exec", "--on", p.field("core", 180)?, "--timeout", "10", p.s("cli"), "machine-id"])
         .stdin(Stdio::null())
         .output().context("hc の接続先を確認できません")?;
@@ -503,7 +584,9 @@ fn check_request_target(p: &mut V) -> Result<()> {
         || params["expectedChat"].get("interactionVersion").is_some() {
         ensure!(target["interactionProtocol"]==1,"計画モードを確認できる Pod に更新してください");
     }
-    let runtime=if let Some(routes)=p.get("expectedOfferRoutes"){
+    let runtime=if request["method"]=="chat.sendAttachment" || params.get("attachmentRuntime").is_some(){
+        Some(files::chat_upload::target(params,&target)?)
+    }else if let Some(routes)=p.get("expectedOfferRoutes"){
         let selected=routes.as_array().and_then(|rows|rows.iter().find(|row|row["environmentId"]==expected))
             .context("提案先の登録を確認してください")?;
         proposals::runtime_matches(&selected["runtime"],&target["offerRuntime"])?;
@@ -547,8 +630,14 @@ pub(crate) fn probe_mail(target:&V,method:&str,route:&V)->Result<impl FnOnce(V)-
     let mut p=json!({"machine":target["machine"],"core":target["core"],"cli":target["cli"],
         "request":{"method":method,"destination":target["environmentId"],"params":{
             "expectedEnvironment":route["expectedEnvironment"],"expectedRoot":route["expectedRoot"]}}});
+    if method == "peer.accept" && route["address"]["pair"].is_object() {
+        p["request"]["params"]["address"] = route["address"].clone();
+    }
     check_request_target(&mut p)?;
     Ok(move |params:V| {
+        if let Some(address) = p["request"]["params"].get("address") {
+            ensure!(params["address"] == *address, "指名した端末が変更されました");
+        }
         ensure!(["expectedEnvironment","expectedRoot"].iter().all(|k|params[*k]==p["request"]["params"][*k]),
             "連絡の宛先が変更されました");
         p["request"]["params"]=params;
@@ -582,7 +671,7 @@ pub(crate) fn forward(p: &V) -> Result<V> {
 fn exec_request(p: &V) -> Result<V> {
     let machine = p.s("machine");
     let exe = p.s("cli");
-    let child = Command::new("hc")
+    let child = hc_transport(p)
         .args([
             "exec",
             "--on",
@@ -592,6 +681,8 @@ fn exec_request(p: &V) -> Result<V> {
             match p["request"].s("method") {
                 "agentSession.restartLaunchSettled" => "330",
                 "agentSession.restartContinue"|"agentSession.continueInterrupted" => "900",
+                "peer.identity" if p["request"]["params"]["mailRecipient"].is_object() => "30",
+                "chat.uploadAttachment" if p["request"]["params"]["itemUid"].is_string() => "30",
                 "peer.identity"|"bots.agentChoices" => "15",
                 "peer.accept" if p["request"]["params"]["kind"]=="mail" => "15",
                 "peer.mailPull" => "35",
@@ -666,6 +757,8 @@ pub(crate) fn prepare_incoming(db:&Store,frame:&mut V)->Result<()> {
         frame["params"].field("expectedRoot",LIMIT)?;
         rooms::verify_origin(db,&frame["params"])?;
     }
+    ensure!(!matches!(method,"chat.sendAttachment"|"chat.cancelAttachment"),
+        "別のコンピューターから手元のファイルは取り込めません");
     ensure!(method!="room.sendImages","ほかのコンピューターの画像は取り込めません");
     if method.starts_with("bots.groups.") || method.starts_with("room.") {
         rooms::verify_origin(db,&frame["params"])?;
