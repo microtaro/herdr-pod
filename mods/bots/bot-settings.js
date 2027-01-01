@@ -316,7 +316,9 @@ function checkGitHubLogin(fleet,cx) {
       if (!active()) return;
       const current=state.value?.current;
       if (!current?.userId || !current.login || state.ok===false)
-        throw Error("実行先で GitHub にサインインしてからもう一度確認してください。");
+        throw Error(state.value?.localSignIn==="signed-out"
+          ? "実行先で GitHub にサインインしてからもう一度確認してください。"
+          : "実行先で GitHub の接続とサインイン状態を確認してください。");
       const inventory=await a.rpc.call("bots.connectors.inventory");
       if (!active()) return;
       if (inventory.environmentId!==a.origin.expectedEnvironment || inventory.root!==a.origin.expectedRoot ||
