@@ -489,3 +489,57 @@ fn stopped_group_post_cannot_launch_from_an_old_reservation() -> Result<()> {
     assert_eq!(db.chat(chat)?["address"], "test");
     Ok(())
 }
+
+#[test]
+fn pending_room_answer_has_a_public_question_and_a_completed_report_anchor() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let seat = &lab.room()?[0];
+    let chat = seat.s("id");
+    let post = rooms::change(db,"room.post",&json!({"room":seat["room"],"members":[seat["bot"]],
+        "body":"次の[結果](https://example.org)を確認","nonce":"next"}),&mut Effects::default())?;
+    let id = post.n("message");
+    let mail = db.add(chat, "report", "非公開の報告", false, &V::Null)?;
+    db.exec("UPDATE messages SET sequence=2,operation=? WHERE id=?", params![uid(),mail])?;
+    group::context::reserve(db,mail,&[])?;
+    db.exec("UPDATE room_turns SET serves=? WHERE message=?", params![json!({"id":"prior"}),mail])?;
+    let answer = db.add(chat,"agent","公開した結果",false,&json!({"reply_to":mail}))?;
+    db.exec("INSERT INTO room_replies(message,room,anchor,completed) VALUES(?,?,2,?)",
+        params![mail,seat["room"],now()])?;
+    let (rows, _) = group::pages::desktop(db, seat, &json!({}))?;
+    let question = rows.iter().find(|r|r["id"]==id).unwrap();
+    assert_eq!(question["roomStatus"][0]["sessionId"], chat);
+    assert_eq!(question["roomStatus"][0]["pending"], true, "{question}");
+    assert_eq!(question["roomQuestion"]["text"], "次の結果を確認");
+    assert_eq!(question["roomQuestion"]["id"], id);
+    assert!(question["roomQuestion"]["post"].is_string());
+    let published = rows.iter().find(|r|r["id"]==answer).unwrap();
+    assert_eq!(published["roomReportFor"], "prior");
+    assert!(published.get("report_source").is_none());
+    assert!(question.get("roomReportFor").is_none());
+    Ok(())
+}
+
+#[test]
+fn moved_mail_report_uses_the_displayed_root_without_a_saved_reference() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let seat = &lab.room()?[0];
+    let chat = seat.s("id");
+    let mail = db.add(chat, "report", "非公開の連絡", false, &V::Null)?;
+    db.exec("UPDATE messages SET sequence=1,operation=? WHERE id=?", params![uid(),mail])?;
+    group::context::reserve(db,mail,&[])?;
+    db.exec("UPDATE room_turns SET mail_kind='fromReports' WHERE message=?", [mail])?;
+    rooms::change(db,"room.post",&json!({"room":seat["room"],"members":[seat["bot"]],
+        "body":"次の質問","nonce":"queued"}),&mut Effects::default())?;
+    let response = db.add(chat,"agent","前の依頼への返信",false,&json!({"reply_to":mail}))?;
+    let request = db.one("SELECT * FROM messages WHERE id=?", [mail])?;
+    group::pages::complete(db, seat, &request)?;
+    assert!(db.has("SELECT 1 FROM room_turns WHERE message=? AND serves IS NULL",[mail])?);
+    let (rows, _) = group::pages::desktop(db, seat, &json!({}))?;
+    let public = rows.iter().find(|r|r["id"]==response).context("公開した報告")?;
+    assert!(public["roomReportFor"].is_string(), "{public}");
+    assert_eq!(public["roomReportFor"], public["serves"]["id"]);
+    assert!(!public.to_string().contains("非公開の連絡"));
+    Ok(())
+}

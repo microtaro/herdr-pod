@@ -750,13 +750,18 @@ function entries(v, size, waiting = false) {
           .when(!!event.at, (el) => el.child(small(stamp(event.at)))),
       );
     }
-    for (const turn of m.roomStatus || []) {
+    const statusLine = (turn) => {
       const label={removed:"メンバーから除外",unknown:"配信未確認",queued:"送信待ち",starting:"開始中…",
         running:"実行中",refused:"未開始",ended:"終了",continued:"後続の投稿で継続"}[turn.state];
       if (label) group.child(small(turn.name+" · "+label,turn.state==="unknown"?t.blocked:t.muted));
-    }
+    };
+    for (const turn of m.roomStatus || []) statusLine(turn);
     if (m.roomAnswer) group.child(div().text_size(size).child(m.roomAnswer));
     for (const answer of m.roomAnswers || []) group.child(div().text_size(size).child(answer));
+    for (const turn of m.followingTurns || []) {
+      group.child(quoteButton(v, { id: m.id + "-pending-" + turn.question.id, quote: turn.question }));
+      statusLine(turn);
+    }
     for (const a of m.remoteAsks || []) {
       if (!a.answerAfter || !a.reply?.text) group.child(peerResponse(v,a));
     }

@@ -423,3 +423,26 @@ test("mail warnings preserve the body and display the newer ID once", () => {
   assert.equal(["連絡", warning, { ...warning, message: "#37 が届きました" }].map(warningText).join("\n"),
     "連絡\n再確認 (#37)\n#37 が届きました");
 });
+
+test("pending group answers follow the newest earlier report of the same seat only", () => {
+  const live = { name:"設計", sessionId:"A", state:"running", pending:true };
+  const other = { ...live, sessionId:"B" };
+  const ended = { name:"設計", sessionId:"A", state:"ended" };
+  const post = { id:20, role:"owner", roomQuestion:{id:20,post:"q",text:"次を確認"},roomStatus:[live,other,ended] };
+  const report = { id:21,role:"agent",chat:"A",roomReportFor:"old",body:"報告" };
+  const newer = {...report,id:22};
+  const input = [post,report,newer];
+  const rows = roomTimeline(input);
+  assert.deepEqual(rows.map(m=>m.id),[20,21,22]);
+  assert.deepEqual(rows[0].roomStatus,[other,ended]);
+  assert.equal(rows[1].followingTurns,undefined);
+  assert.deepEqual(rows[2].followingTurns,[{...live,question:post.roomQuestion}]);
+  assert.deepEqual(post.roomStatus,[live,other,ended]);
+  assert.equal(newer.followingTurns,undefined);
+  for (const different of [{...report,roomReportFor:"q"},{...report,chat:"C"},{...report,roomReportFor:null}])
+    assert.deepEqual(roomTimeline([post,different])[0].roomStatus,post.roomStatus);
+  assert.deepEqual(roomTimeline([report,post])[1].roomStatus,post.roomStatus);
+  const done = roomTimeline([{...post,roomStatus:[]},report,{role:"agent",reply_to:20,chat:"A",id:23}]);
+  assert.equal(done[1].followingTurns,undefined);
+  assert.equal(done[2].quote.id,20);
+});

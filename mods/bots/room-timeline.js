@@ -56,7 +56,36 @@ export function roomTimeline(messages) {
     const extra = after.get(i);
     if (extra) for (const r of extra.sort((a, b) => a.created - b.created)) add(r, r.question);
   }
-  return result;
+  return placePending(result);
+}
+
+// A late report belongs to an earlier request. The same seat's next
+// answer will follow that report when it is saved. Leave other seats,
+// posted replies and the pagination cursor at their original positions.
+function placePending(rows) {
+  const latest = new Map();
+  for (const [i, row] of rows.entries()) {
+    if (row.role === "agent" && row.roomReportFor != null && row.chat)
+      latest.set(row.chat, i);
+  }
+  if (!latest.size) return rows;
+  for (const [i, row] of rows.entries()) {
+    if (row.role !== "owner" || !row.roomQuestion || !row.roomStatus) continue;
+    const keep = [];
+    for (const status of row.roomStatus) {
+      const at = latest.get(status.sessionId);
+      if (!status.pending || at === undefined || at <= i ||
+          String(rows[at].roomReportFor) === String(row.roomQuestion.post)) {
+        keep.push(status);
+        continue;
+      }
+      const target = rows[at];
+      const entry = { ...status, question: row.roomQuestion };
+      rows[at] = { ...target, followingTurns: [...(target.followingTurns || []), entry] };
+    }
+    if (keep.length !== row.roomStatus.length) rows[i] = { ...row, roomStatus: keep };
+  }
+  return rows;
 }
 
 export function answerRevision(messages) {

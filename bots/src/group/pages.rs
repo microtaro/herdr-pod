@@ -351,13 +351,27 @@ pub(crate) fn desktop(db: &Store, seat: &V, p: &V) -> Result<(Vec<V>, V)> {
     let ids: Vec<_> = entries.keys().copied().collect();
     let rows=db.rows("SELECT m.id,m.chat,m.role,m.delivery,m.error,m.manual_stop,m.created,m.reply_to,
            m.source,m.item,m.at_turn,m.outcome,m.root,m.purpose,m.attachments,op.operation AS turnId,
-           length(cast(m.body AS blob)) AS bodyBytes
+           length(cast(m.body AS blob)) AS bodyBytes,
+           CASE WHEN m.role='agent' AND op.role IN ('report','failure') AND
+                EXISTS(SELECT 1 FROM room_replies rr WHERE rr.message=op.id AND rr.completed IS NOT NULL)
+             THEN coalesce((SELECT serves FROM room_turns WHERE message=op.id),'{}') END AS report_source
          FROM messages m LEFT JOIN messages op ON op.id=m.reply_to
          WHERE m.id IN (SELECT value FROM json_each(?1))
            OR (m.role='agent' AND m.reply_to IN (SELECT value FROM json_each(?2)) AND m.chat=op.chat)
          ORDER BY m.id", params![ids,turns])?;
     let mut out = vec![];
     for mut m in rows {
+        if let Some(raw) = m.as_object_mut().unwrap().remove("report_source")
+            && let Some(src) = raw.as_str()
+        {
+            // A whole mail line can acquire its public root only when it
+            // moves. Earlier snapshots may only have the stored reference.
+            let saved: V = serde_json::from_str(src)?;
+            let reference = served.get(&m.n("reply_to")).unwrap_or(&saved);
+            if !reference["id"].is_null() {
+                m["roomReportFor"] = reference["id"].clone();
+            }
+        }
         if let Some(post) = entries.get(&m.n("id")) {
             m["body"] = post["text"].clone();
             let status:Vec<_>=post["turns"].as_array().into_iter().flatten().filter_map(|turn|{
@@ -374,8 +388,20 @@ pub(crate) fn desktop(db: &Store, seat: &V, p: &V) -> Result<(Vec<V>, V)> {
                     "failed"=>"ended",
                     _=>return None,
                 };
-                Some(json!({"name":turn["botName"],"state":state,"sessionId":turn["sessionId"]}))
+                let mut badge = json!({"name":turn["botName"],"state":state,"sessionId":turn["sessionId"]});
+                if turn.yes("placed") && !turn.yes("revoked") && turn.s("error").is_empty()
+                    && turn["finished"].is_null() && turn["outcome"].is_null()
+                    && matches!(state, "queued" | "starting" | "running")
+                {
+                    badge["pending"] = json!(true);
+                }
+                Some(badge)
             }).collect();
+            if post["author"]["kind"] == "owner" && status.iter().any(|s| s.yes("pending")) {
+                let files: Vec<String> = serde_json::from_str(m.s("attachments"))?;
+                m["roomQuestion"] = json!({"id":m["id"],"post":post["id"],
+                    "text":quotes::owner(m.s("body"), &files)});
+            }
             if !status.is_empty(){m["roomStatus"]=json!(status);}
             if let Some(asks) = post.get("remoteAsks") {
                 m["remoteAsks"] = asks.clone();
