@@ -294,6 +294,11 @@ fn room_changed_seats_and_archived_details() -> Result<()> {
     let post = json!({"room":room,"body":"@統括 確認","nonce":"first","groupId":room});
     let first = change(db, "room.post", &post)?;
     let read = json!({"room":room,"operationId":first["turns"][0]["operationId"],"groupId":room});
+    let actor = db.one("SELECT id,chat FROM messages WHERE operation=?",params![read["operationId"]])?;
+    crate::context::input::save(db,actor.s("chat"),actor.n("id"),&json!({"origin":"internal-only"}))?;
+    let current = group::read(db, &read, true)?;
+    assert!(!current["messages"].as_array().unwrap().is_empty());
+    assert!(!current.to_string().contains("hostInput"));
     let second = change(
         db,
         "room.post",
@@ -321,6 +326,7 @@ fn room_changed_seats_and_archived_details() -> Result<()> {
     );
     assert!(change(db, "stop", &json!({"chat":seats[0]["id"]})).is_err());
     let frozen = group::read(db, &read, true)?;
+    assert!(!frozen.to_string().contains("hostInput"));
     assert!(!frozen["items"].as_array().unwrap().is_empty());
     db.exec(
         "UPDATE messages SET body='退席後' WHERE id=?",

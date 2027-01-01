@@ -78,6 +78,16 @@ pub(super) fn codex_turn(mode: &str, model: &str, row: &V, chosen: &str, previou
     args
 }
 
+pub(super) fn set_codex_mode(args: &mut V, mode: Option<&str>) -> Result<()> {
+    if let Some(mode) = mode {
+        ensure!(matches!(mode,"plan"|"default")
+            && !args["collaborationMode"]["settings"].s("model").trim().is_empty(),
+            "Codex の計画モードに必要なモデルを確認できません");
+        args["collaborationMode"]["mode"] = json!(mode);
+    }
+    Ok(())
+}
+
 pub(super) fn claude_fallback(frame: &V, chosen: &str) -> Option<V> {
     if frame["type"] != "system"
         || frame["subtype"] != "model_refusal_fallback"
@@ -92,6 +102,21 @@ pub(super) fn claude_fallback(frame: &V, chosen: &str) -> Option<V> {
         return None;
     }
     Some(json!({"replaced":if chosen.is_empty(){reported}else{chosen},"model":applied}))
+}
+
+#[test]
+fn composer_plan_codex_preserves_policy_and_effort() -> Result<()> {
+    let mut args=codex_turn("ask","known",&V::Null,"",&json!({"model":"known","effort":"medium"}));
+    let mut wanted=args.clone();
+    wanted["collaborationMode"]["mode"]=json!("plan");
+    set_codex_mode(&mut args,Some("plan"))?;
+    assert_eq!(args,wanted);
+    set_codex_mode(&mut args,Some("default"))?;
+    assert_eq!(args["collaborationMode"]["mode"],"default");
+    assert!(set_codex_mode(&mut args,Some("full-access")).is_err());
+    let mut empty=codex_turn("ask","",&V::Null,"",&V::Null);
+    assert!(set_codex_mode(&mut empty,Some("plan")).is_err());
+    Ok(())
 }
 
 #[test]

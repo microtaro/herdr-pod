@@ -1,10 +1,11 @@
-import { composeScope, selection, queueFor, performQueue } from "./queue-model.js";
+import { composeScope, selection, queueFor, performQueue, pendingHomeSwitch } from "./queue-model.js";
 export { composeScope, selection } from "./queue-model.js";
 import { nonce } from "./model.js";
 import { goalCapability, goalError } from "./chat-goal.js";
+import { composerMode, modeCommand, modeError, changeMode, canChangeMode } from "./chat-mode.js";
 import { confirmChatWorkerStop } from "./work-view.js";
 import { composing, enterAction, markdownEdit, recall } from "./compose-edit.js";
-import { individualSendOrigin } from "./transcript-actions.js";
+import { individualSendOrigin, composerSwitchError } from "./transcript-actions.js";
 
 export function supportsComposer(v) {
   const beside=v.width>=708 && (v.mode==="edit" || v.mode==="connectors" && !v.connectors?.add);
@@ -44,6 +45,7 @@ export function references(body, v) {
       if (!row || row.room || !["home","chat"].includes(row.kind)) throw Error("指名した会話の担当が異なります。");
       if (row.closed) throw Error("指名した会話が終了しました。");
     }
+    if (refs.length>=128) throw Error("ボットの指名は128件までです。");
     refs.push({ host:v.data.environmentId, bot, chat });
   }
   return refs;
@@ -137,10 +139,19 @@ export function promptChoices(v) {
   else if (match[1] === "/") {
     dispatch = !text.slice(0,from).trim() && !text.slice(start).trim();
     if (v.drafts.state.goal) return;
-    const goal=goalCapability(v);
-    options = [...(goal?[["goal","目標を設定"]]:[]),["compact","会話を圧縮"],["side","別の会話で質問"],["btw","別の会話で質問"]]
-      .filter(([cmd]) => cmd.startsWith(match[2].toLowerCase()))
-      .map(([cmd,detail]) => ({ cmd, name:"/" + cmd, detail, goal:cmd==="goal"?goal:null }));
+    const goal=goalCapability(v), mode=composerMode(v);
+    const modes=[];
+    if (canChangeMode(v,mode,"plan")) modes.push(["plan","計画モードにする",mode]);
+    if (mode?.agent==="codex" && canChangeMode(v,mode,"default")) modes.push(["default","計画モードを解除",mode]);
+    const offer=v.data.forkAvailability;
+    const unavailable=from!==0 ? "" : v.sidePlacement ? "分岐の処理中です" :
+      !offer || offer.chat!==v.cid ? "" : offer.allowed===false ? "GitHub 専用の会話は分岐できません。" :
+      offer.workingDirectory===false ? "分岐元の作業場所がありません" : "";
+    options = [...modes,...(goal?[["goal","目標を設定"]]:[]),["compact","会話を圧縮"],["side","別の会話で質問"],["btw","別の会話で質問"]]
+      .filter(([cmd]) => cmd.startsWith(match[2].toLowerCase()) && !composerSwitchError(v,"/"+cmd))
+      .map(([cmd,detail,row]) => ({ cmd, name:"/" + cmd, detail, goal:cmd==="goal"?goal:null,
+        ...(["side","btw"].includes(cmd) ? {completeOnly:true, unavailable} : {}),
+        ...(row ? {row,composer:s,scope:composeScope(v)} : {}) }));
   } else {
     const q = match[2].toLowerCase();
     options = [];
@@ -208,21 +219,29 @@ export function queueAction(v, cx, m, action, body, head = false) {
 }
 export function primary(v, alternate = false) {
   const state = v.drafts.state;
-  const content = !!(v.inputs.message.value().trim() || state.files.length);
-  const flip=!!(alternate && v.chat.running && !v.compose?.stopping && !queueFor(v)?.stopping);
-  const command=queueFor(v)?.cards.some(m=>m.command && !m.held && !m.returned);
-  const steer = !command && (!v.compose?.nextAgent || v.compose.nextAgent.agent===v.chat.agent) && ["codex","claude"].includes(v.chat.agent) && !state.files.length &&
+  const raw=v.inputs.message.value(), mode=composerMode(v), cmd=modeCommand(v,raw);
+  const content = !!(raw.trim() || state.files.length);
+  const queue=queueFor(v);
+  const flip=!!(alternate && v.chat.running && !v.compose?.stopping && !queue?.stopping);
+  const command=queue?.cards.some(m=>m.command && !m.held && !m.returned);
+  // An exit (including approval) changes future sends only. A running
+  // turn admitted with an explicit mode cannot take a follow-up.
+  const fixedTurn=Number.isSafeInteger(queue?.turn) && queue.turn>0 && queue.turnInteractionMode!=null;
+  const steer = !fixedTurn && !pendingHomeSwitch(v.chat) && !cmd && mode?.mode!=="plan" && !command &&
+    (!v.compose?.nextAgent || v.compose.nextAgent.agent===v.chat.agent) && ["codex","claude"].includes(v.chat.agent) && !state.files.length &&
     flip !== (v.bot.follow === "steer" || (v.bot.follow !== "queue" && !v.data.queueFollow));
   const emptyRunning = !v.editQueue && !state.goal && v.chat.running && !content;
   const head = (emptyRunning && alternate && steer && !v.compose?.spent && queuedHead(v)) || null;
   const stop = emptyRunning && !head;
   const action = v.editQueue ? "保存" : head ? "順番待ちの先頭を実行中に追記" : stop ? "停止" :
+    cmd && !cmd.prompt ? cmd.mode==="plan" ? "計画モードにする" : "計画モードを解除" :
     v.chat.running ? steer ? "実行中に追記" : "順番待ちに追加" : "送信";
   const reason = v.offline ? "再接続後に送信できます" : v.bot.shareViewer || v.bot.archived ? "このボットの入力欄は使用できません" :
     v.busy || v.rewinding || queueFor(v)?.stopping || v.compose?.pending || v.compose?.stopping || v.editQueue?.saving ? "処理中です" :
     v.editQueue?.acquiring ? "編集中の保留を確認しています" :
     v.editQueue ? !v.editQueue.input.value().trim() && !v.editQueue.message.attachments?.length ? "本文を入力してください" : "" :
-    v.compose?.paste ? "貼り付けを準備中です" : goalError(v,v.inputs.message.value()) || (!content && !stop && !head ? "本文か添付が必要です" : "");
+    v.compose?.paste ? "貼り付けを準備中です" : content && composerSwitchError(v,raw) || modeError(v,cmd,mode) ||
+    goalError(v,raw) || (!content && !stop && !head ? "本文か添付が必要です" : "");
   return { stop, action, reason, steer, head };
 }
 
@@ -236,10 +255,34 @@ export function assign(v, body, start = body.length, end = start) {
   } finally { v.compose.setting=false; }
 }
 
+// Built-in command names are ASCII. Keep following prose and line breaks,
+// replacing a matching continuation of the typed name and one space.
+function commandEnd(menu,cmd) {
+  const query=menu.text.slice(menu.from+1,menu.at);
+  const rest=/^[\w:-]*/.exec(menu.text.slice(menu.at))[0];
+  let end=menu.at;
+  if (query && cmd.startsWith((query+rest).toLowerCase())) end+=rest.length;
+  return menu.text[end]===" " ? end+1 : end;
+}
+
 export function pick(v,cx,menu,index,drill=false,run=false) {
   const s=v.compose, item=menu.options[index], input=v.inputs.message;
   if (!item || !s || input.value()!==menu.text || s.key!==v.drafts.key || !supportsComposer(v)) return;
   if (item.unavailable) { v.error=item.unavailable; return; }
+  if (item.row) {
+    if (s!==item.composer || composeScope(v)!==item.scope || s.composing || v.editQueue || v.drafts.state.goal) return;
+    if (run && (s.paste || v.drafts.state.files.length)) {
+      v.error="コマンドを送る前に添付を外してください。";
+      return;
+    }
+    const body=menu.text.slice(0,menu.from)+menu.text.slice(commandEnd(menu,item.cmd));
+    changeMode(v,cx,item.row,item.cmd,()=>{
+      if (input.value()!==menu.text) return;
+      assign(v,body,menu.from);
+      s.hidden=body;
+    });
+    return;
+  }
   if (item.bot && !item.chat && (drill || item.bot.id===v.bot.id)) {
     s.drill={ bot:item.bot, from:menu.from, start:menu.at, head:menu.text.slice(0,menu.at) };
     s.index=0;
@@ -262,7 +305,8 @@ export function pick(v,cx,menu,index,drill=false,run=false) {
   }
   const token=item.cmd ? item.name : item.file ? "@"+item.file : botLink(item.bot,item.chat,v.bot.id);
   const value=menu.text.slice(0,menu.from)+token+(run?"":" ");
-  assign(v,value+menu.text.slice(menu.at),value.length);
+  const end=item.completeOnly ? commandEnd(menu,item.cmd) : menu.at;
+  assign(v,value+menu.text.slice(end),value.length);
   s.index=0;
   s.hidden=input.value();
   s.drill=null;
@@ -331,7 +375,11 @@ export function keyAction(v,key,event,cx,mode) {
     }
     if (key==="escape") { s.hidden=text; return true; }
     const option=menu.options[menu.index];
-    if (option?.cmd && send && menu.dispatch) { pick(v,cx,menu,menu.index,false,true); return true; }
+    if (option?.cmd && send && (option.completeOnly ? menu.from===0 : menu.dispatch)) {
+      // Completing a fork command leaves the question for a separate submit.
+      pick(v,cx,menu,menu.index,false,!option.completeOnly);
+      return true;
+    }
     if (key==="right" && option?.bot && !option.chat && !option.unavailable && (!text[range.start] || /\s/.test(text[range.start]))) {
       pick(v,cx,menu,menu.index,true); return true;
     }

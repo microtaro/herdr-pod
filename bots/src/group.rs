@@ -354,8 +354,11 @@ pub fn read(db: &Store, p: &V, turn: bool) -> Result<V> {
                 WHERE a.message=? AND a.operation=? AND c.room=? AND c.closed=1",
                 params![root,p["operationId"],rid])?.pop()
         } else { None };
-        let data = if let Some(row)=saved {serde_json::from_str::<Vec<V>>(row.s("rows"))?}
+        let mut data = if let Some(row)=saved {serde_json::from_str::<Vec<V>>(row.s("rows"))?}
             else {db.rows("SELECT m.*,coalesce(b.name,c.former_name) AS name FROM messages m JOIN chats c ON c.id=m.chat LEFT JOIN bots b ON b.id=c.bot WHERE c.room=?1 AND ((?3 AND (m.id=?2 OR m.reply_to=?2) AND m.chat=(SELECT chat FROM messages WHERE id=?2)) OR (NOT ?3 AND (?2=0 OR m.root=?2 OR m.id=?2))) ORDER BY m.id",params![rid,root,seat])?};
+        for row in &mut data {
+            crate::context::input::for_output(row)?;
+        }
         let items = data
             .iter()
             .map(|m| {

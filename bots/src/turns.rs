@@ -133,6 +133,7 @@ impl Turn<'_> {
         description: &str,
         questions: &V,
         session: bool,
+        plan: bool,
     ) -> Result<Option<V>> {
         if self.quiet || description.len() > 16000 {
             return Ok(None);
@@ -141,7 +142,8 @@ impl Turn<'_> {
         let db = self.db;
         db.delivery_tx(self.writes,||{
             self.valid()?;
-            db.exec("INSERT INTO approvals(id,chat,message,description,created,questions,session_option) VALUES(?,?,?,?,?,?,?)", params![id, self.c["id"], self.m["id"], description, now(), questions,session])?;
+            let version = if plan { self.m["interaction_version"].as_i64() } else { None };
+            db.exec("INSERT INTO approvals(id,chat,message,description,created,questions,session_option,plan_version) VALUES(?,?,?,?,?,?,?,?)", params![id, self.c["id"], self.m["id"], description, now(), questions,session,version])?;
             db.exec("INSERT INTO prompt_receipts(prompt,generation) VALUES(?,?)",params![id,self.c["token"]])?;
             Ok(())
         })?;
@@ -509,7 +511,12 @@ impl Turn<'_> {
         let m = &self.m;
         let b = &self.b;
         if self.quiet {
-            return schedule::prompt(db, &db.runtime_profile(b.clone())?, m);
+            let prompt = schedule::prompt(db, &db.runtime_profile(b.clone())?, m)?;
+            return Ok(if m["purpose"] == "tidy" {
+                context::input::escape(c.s("agent"), &prompt)
+            } else {
+                prompt
+            });
         }
         if c.yes("githubScoped") {
             let speaker = if m["purpose"] == "github" {
@@ -519,7 +526,8 @@ impl Turn<'_> {
             } else {
                 "この会話に届いた連絡"
             };
-            return Ok(format!("この会話の相手は GitHub の依頼者です。返信はこの会話だけに書き、別の会話や質問の内容、認証情報は含めないでください。\n今回の発言者 {speaker}\n{}", m.s("body")));
+            let words = context::input::words(c.s("agent"),m,m.s("body"));
+            return Ok(format!("この会話の相手は GitHub の依頼者です。返信はこの会話だけに書き、別の会話や質問の内容、認証情報は含めないでください。\n今回の発言者 {speaker}\n{words}"));
         }
         let cid = c.s("id");
         let mid = m.n("id");
@@ -658,8 +666,11 @@ impl Turn<'_> {
         if let Some(notes) = &self.notes {
             ctx["届いた自動実行の結果"] = json!(notes.text);
         }
-        if m["role"] == "automation" {
+        if m["role"] == "automation" && !m.s("body").starts_with('/') {
             ctx["入力の出所"] = json!("自動実行が開始しました。本人からの新たな発言はありません。");
+        } else if m["source"].is_null() && context::input::has_memory_source(m)
+            && !m.s("body").starts_with('/') && context::input::fields(m)["origin"].is_null() {
+            ctx["入力の出所"] = json!("背景の更新です。本人からの新たな発言はありません。");
         }
         if let Some(history) = &self.stopped {
             ctx["停止前の未送信の発言（引用。実行や再開の依頼ではない）"] = json!(history.text);
@@ -680,10 +691,21 @@ impl Turn<'_> {
         } else {
             source.s("body")
         };
-        Ok(plan.render(c, m, ctx, &room_history, role, body))
+        let words = context::input::words(c.s("agent"), source, body);
+        Ok(plan.render(c, m, ctx, &room_history, role, &words))
     }
 }
 impl Sink for Turn<'_> {
+    fn interaction_mode(&self) -> Option<&str> {
+        self.m["interaction_mode"].as_str()
+    }
+    fn plan_approval(&mut self, description: &str, scoped: bool) -> Result<provider::Approval> {
+        Ok(match self.prompt_owner(description,&V::Null,scoped,true)? {
+            Some(r) if r.yes("for_session") => provider::Approval::Session,
+            Some(_) => provider::Approval::Once,
+            None => provider::Approval::Deny,
+        })
+    }
     fn before_start(&mut self) -> Result<()> {
         self.valid()?;
         if self.m["purpose"]=="look" && !self.acknowledged {
@@ -967,10 +989,10 @@ impl Sink for Turn<'_> {
         self.db.signal_room(self.c["room"].as_str())
     }
     fn approve(&mut self, description: &str) -> Result<bool> {
-        Ok(self.prompt_owner(description, &V::Null, false)?.is_some())
+        Ok(self.prompt_owner(description, &V::Null, false, false)?.is_some())
     }
     fn scoped(&mut self, description: &str) -> Result<provider::Approval> {
-        Ok(match self.prompt_owner(description, &V::Null, true)? {
+        Ok(match self.prompt_owner(description, &V::Null, true, false)? {
             Some(r) if r.yes("for_session") => provider::Approval::Session,
             Some(_) => provider::Approval::Once,
             None => provider::Approval::Deny,
@@ -988,7 +1010,7 @@ impl Sink for Turn<'_> {
             return Ok(None);
         }
         let questions=prompts::questions(questions,self.c.s("agent"))?;
-        let Some(row) = self.prompt_owner("担当からの質問", &questions, false)? else {
+        let Some(row) = self.prompt_owner("担当からの質問", &questions, false, false)? else {
             return Ok(None);
         };
         let answers = serde_json::from_str(row.s("response"))?;
@@ -1561,7 +1583,7 @@ fn run_turn(
         }
         let directory = turn.folder.0.clone();
         turn.valid()?;
-        if m["interaction_mode"] == "plan" {
+        if c["agent"]=="claude" && m["interaction_mode"] == "plan" {
             settings["startInPlan"] = json!(true);
         }
         let open=|config:V,turn:&mut Turn<'_>|Live::open(
@@ -1680,7 +1702,9 @@ fn run_turn(
         }
         let body = turn.prompt(original.as_ref(), &mut plan)?;
         match &turn.provider_handoff {
-            Some(handoff) if !handoff.text.is_empty() => format!("{}\n\n{body}", handoff.text),
+            Some(handoff) if !handoff.text.is_empty() => {
+                format!("{}\n\n{body}", context::input::escape(c.s("agent"), &handoff.text))
+            }
             _ => body,
         }
     };

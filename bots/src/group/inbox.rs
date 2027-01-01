@@ -19,6 +19,14 @@ fn own(db: &Store, seat: &V, mid: i64, kind: &str, subject: &str) -> Result<()> 
         "UPDATE room_turns SET mail_kind=?,subject=? WHERE message=?",
         params![kind, subject, mid],
     )?;
+    if matches!(kind, "fromChat" | "fromReports") {
+        let row = db.one("SELECT m.body,r.name FROM messages m JOIN chats c ON c.id=m.chat
+            JOIN rooms r ON r.id=c.room WHERE m.id=? AND m.chat=?", params![mid,seat["id"]])?;
+        let mut input = crate::context::input::quoted(row.s("body"));
+        let source = if kind == "fromChat" {"Member's other chat"} else {"Late report"};
+        input["memorySource"] = json!(memorylog::cleaned(&format!("{source} in {}", row.s("name"))));
+        crate::context::input::save(db, seat.s("id"), mid, &input)?;
+    }
     Ok(())
 }
 

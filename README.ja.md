@@ -32,6 +32,7 @@ Windows版Herdrで Herdr Pod 0.1.0 を撮影しました。会話と仕事は架
 
 | Herdr Pod | 参照した Orca と公開日（日本時間） | 取り込んだところ |
 | --- | --- | --- |
+| [開発版](https://github.com/microtaro/herdr-pod/compare/v0.1.10...main) | [1.4.329](https://github.com/stablyai/orca/tree/v1.4.329) · 2026-12-31 | [分岐時のAgent確認](https://github.com/stablyai/orca/blob/v1.4.329/src/renderer/src/components/native-chat/composer/pickers/use-native-chat-side-chat-command.ts)を反映。別のAgentへ切り替える途中では質問付きの分岐を保留します。Bot作成時は、提案された設定、手動で選んだ設定、接続先の既定を区別します。 |
 | [開発版](https://github.com/microtaro/herdr-pod/compare/v0.1.10...main) | [1.4.326](https://github.com/stablyai/orca/tree/v1.4.326) · 2026-12-29 | 登録済みホスト間で、[個別の依頼と返信](https://github.com/stablyai/orca/blob/v1.4.326/src/main/runtime/rpc/methods/orchestration/federation/peer-mail-methods.ts)を受領記録で照合します。[プロジェクトの共有](https://github.com/stablyai/orca/blob/v1.4.326/src/main/runtime/repositories/runtime-project-host-setup-controller.ts)は環境変数の宣言に限ります。値と権限は各ホストで設定します。 |
 | [0.1.10](https://github.com/microtaro/herdr-pod/compare/v0.1.9...v0.1.10) · 2026-12-31 | Windows 実機 1.4.327、ソース [1.4.326](https://github.com/stablyai/orca/tree/v1.4.326)（12月29日公開） | 発言にマウスを重ねてコピーや返信ができます。個別の会話では、ボットの返答から分岐したり、自分の発言まで巻き戻したりできます。 ホームで選んだモデルと推論レベルをボットの設定に反映します。プロジェクトの会話での変更はその会話だけに適用します。 会話開始時に SOUL.md と MEMORY.md を渡し、以降は変更を伝えます。 WSL の通信改善は Pod 独自です。 |
 | [0.1.9](https://github.com/microtaro/herdr-pod/compare/v0.1.8...v0.1.9)　2026-12-30 | [1.4.326](https://github.com/stablyai/orca/releases/tag/v1.4.326)　2026-12-29 | [プロジェクト](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/workspaces/bot-project-session-context.ts)の作業先と Worker の権限を確認し、複数のリポジトリをまとめて扱えます。[会話の開始時に渡す情報](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/turns/bot-preamble.ts)、[ターンごとの差分](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/turns/bot-turn-context.ts)、[記憶の整理](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/soul-memory/bot-memory-tidy-up.ts)を見直しました。Pod 独自の LAN では、相手ごとのボット共有、指名通知と依頼ごとの承認を追加しました。 |
@@ -97,11 +98,11 @@ bash scripts/bots-mod.sh --install
 
 ### 開発版への更新
 
-開発版の初回起動で、0.1.10 のデータベースを v64 から v75 に更新します。更新前に各実行先のデータと mod をバックアップしてください。Windows と WSL を組み合わせるグループを使う場合は両方を更新します。0.1.10 に戻すときは常駐処理を停止し、更新前のデータ、実行ファイル、mod をまとめて復元します。
+開発版の初回起動で、0.1.10 のデータベースを v64 から v76 に更新します。更新前に各実行先のデータと mod をバックアップしてください。Windows と WSL を組み合わせるグループを使う場合は両方を更新します。0.1.10 に戻すときは常駐処理を停止し、更新前のデータ、実行ファイル、mod をまとめて復元します。
 
 ### 0.1.8 以前からの更新
 
-仕事を終え、タイマーを停止して Herdr と Bots の端末を閉じ、常駐処理の終了を待ちます。[記録の保存先](#記録と権限)と以前の mod をバックアップします。画面の mod と各実行先の Rust 版プログラムを両方更新してください。初回起動でデータベースを v75 まで更新します。元に戻す場合は更新前のバックアップを使います。
+仕事を終え、タイマーを停止して Herdr と Bots の端末を閉じ、常駐処理の終了を待ちます。[記録の保存先](#記録と権限)と以前の mod をバックアップします。画面の mod と各実行先の Rust 版プログラムを両方更新してください。初回起動でデータベースを v76 まで更新します。元に戻す場合は更新前のバックアップを使います。
 
 0.1.8 以前の Worker 起動提案が承認待ちの場合は、作業先と権限を確認できるように、ボットにもう一度提案を依頼してください。
 
@@ -130,7 +131,13 @@ bash scripts/bots-mod.sh --install
 
 左欄にも表示したい場合はレイアウト `bots` を選びます。通常のSpaces・AgentsとBotsの上下を矢印で入れ替えられます。標準レイアウトから `bots` を作れなかった場合も、タブで使えます。
 
-開発版では、本人の Claude との個別会話で `/plan 変更箇所を調べて` のように送ると、計画モードへの切り替えを確認してから本文を渡します。切り替えが拒否された場合は送信を止めます。送信待ちの文に後から `/plan` を付ける場合は、新しい依頼として送ってください。
+開発版では、本人の Claude または Codex との個別会話で `/plan` だけを入力して送ると、発言を追加せずに計画モードに切り替えます。`/plan 変更箇所を調べて` と送れば、その依頼から計画モードを使います。以降も同じ会話で有効です。入力欄の **Plan** を押すと解除できます。すでに送信待ちの依頼には受付時の設定を使います。
+
+Codex はモデルを指定してください。読み取り専用の会話やグループなどでは選択できません。計画モードへの切り替えでボットの権限は変わりません。
+
+個別会話で `/side 質問` または `/btw 質問` を送ると、直近の返答から別の会話を開きます。候補を選んだ時点では入力を補完します。別のAgentを指定した場合は、先に通常の発言で切り替えるか、指定を戻してください。更新済みのホストでは、送信前に別の窓で分岐元が変わると下書きを残します。
+
+**1.4.329との主な違い**　Podの受付を一時停止しても、実行中の会話とWorkerは続行します。ホームでモデルを変更しても既存グループには反映されません。カスタムACP Agentの登録には対応していません。
 
 ## 複数のリポジトリに一度で依頼する
 

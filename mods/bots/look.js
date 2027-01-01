@@ -1,6 +1,7 @@
 import { focused, window, props } from "herdr";
 import { button, clip, col, fill, row, small, theme } from "./ui.js";
 import { dateTime } from "./model.js";
+import { itemQuery } from "./item-list.js";
 import { changeLook, looked, lookPanel, markLookSeen } from "./look-actions.js";
 import { stillHere } from "./automation-actions.js";
 
@@ -41,7 +42,7 @@ export function lookSuggestions(v,pane,cx,bot=v.bot) {
   const prefix="look-"+bot.id+"-";
   const visible=()=>window()?.active && props()?.pane && focused()?.pane===props().pane &&
     (p.mode==="auto" ? v.autoPage==="proposals" && !v.foldProposals :
-      v.mode==="home" && !v.rail && !v.tabs && !v.fleet.settings && !v.item && !v.searchItems && !v.room && (v.sideTab || "home")==="home");
+      v.mode==="home" && !v.rail && !v.tabs && !v.fleet.settings && !v.item && !itemQuery(v) && !v.room && (v.sideTab || "home")==="home");
   markLookSeen(v,cx,p,visible);
   const count=rows.filter(p.fresh).length;
   const label=(local.fold?"›　":"▾　")+"提案"+(local.fold?"　"+rows.length+" 件"+(count?" · 新着 "+count+" 件":""):"");

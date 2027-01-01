@@ -14,7 +14,10 @@ import { templates } from "../../mods/bots/catalog.js";
 import { firstMessage } from "../../mods/bots/first-message.js";
 import { ChatDrafts, commentKey, draftKey } from "../../mods/bots/chat-draft.js";
 import { importPlanAction } from "../../mods/bots/transcript-actions.js";
-import { faces } from "../../mods/bots/model.js";
+import { faces, GroupTranscripts } from "../../mods/bots/model.js";
+import {
+  chooseSetup, chooseChatDefault, followCreation, moveCreation, rememberCreation, permissionRows, setupParts,
+} from "../../mods/bots/launch-options.js";
 
 function field(value = "") {
   return { value: () => value, set_value(v) { value = v; }, focus() { this.focused = true; } };
@@ -35,6 +38,230 @@ function editor() {
   v.editorOrigin = { rpc, host: "one", destination: JSON.stringify(profileOrigin(v)) };
   return { cx, v, calls, async drain() { while (tasks.length) await tasks.shift(); } };
 }
+
+function creation(key, current = "claude", agents = ["claude", "codex"], root = "/" + key) {
+  const { v } = editor();
+  v.mode = "new";
+  v.profile = null;
+  v.host.key = key;
+  v.data.environmentId = key;
+  v.data.root = root;
+  v.editorOrigin = { host: key, destination: JSON.stringify(profileOrigin(v)), rpc: v.rpc };
+  v.inputs.model = field();
+  v.permission = "standard";
+  v.chooseDefault = true;
+  refreshChoices(v, current, agents);
+  return v;
+}
+function refreshChoices(v, current, agents = ["claude", "codex"]) {
+  v.agentOptions = agents.map(agent => ({ agent, installed: true }));
+  v.data.choices = { defaultAgent: current, agents: v.agentOptions };
+  return followCreation(v, v.data.choices);
+}
+const creationSetup = v => [v.agent, v.inputs.model.value(), v.effort, v.permission, v.chatDefault];
+
+test("an offer follows available agents on each host until Chat default is explicitly chosen", () => {
+  const a = creation("A"), b = creation("B"), c = creation("C", "claude", ["claude"]);
+  a.offerSetup = { agent: "codex", model: "proposal", effort: "high" };
+  assert.equal(followCreation(a, a.data.choices), true);
+  moveCreation(a, b);
+  assert.deepEqual(creationSetup(b), ["codex", "proposal", "high", "standard", false]);
+  moveCreation(b, c);
+  assert.deepEqual(creationSetup(c), ["claude", "", "", "standard", true]);
+  moveCreation(c, a);
+  assert.equal(a.inputs.model.value(), "proposal");
+  chooseSetup(a, "model", "codex", "manual", "low");
+  moveCreation(a, b);
+  assert.equal(b.inputs.model.value(), "proposal");
+  chooseChatDefault(b);
+  const returned = creation("A");
+  moveCreation(b, returned);
+  assert.deepEqual(creationSetup(returned), ["claude", "", "", "standard", true]);
+  refreshChoices(returned, "codex");
+  assert.deepEqual(creationSetup(returned), ["codex", "", "", "standard", true]);
+});
+
+test("only the last manual choice survives a round trip and never matches a different store", () => {
+  const a = creation("A"), b = creation("B");
+  chooseSetup(a, "model", "codex", "explicit", "low");
+  a.permission = "ask";
+  a.serviceTier = "fast";
+  rememberCreation(a);
+  moveCreation(a, b);
+  assert.deepEqual(creationSetup(b), ["claude", "", "", "ask", false]);
+  assert.equal(b.serviceTier, null);
+  const other = creation("A", "claude", ["claude", "codex"], "/other");
+  moveCreation(b, other);
+  assert.equal(other.agent, "claude");
+  assert.equal(other.inputs.model.value(), "");
+  const back = creation("A");
+  moveCreation(b, back);
+  assert.deepEqual(creationSetup(back), ["codex", "explicit", "low", "ask", false]);
+  assert.equal(back.serviceTier, "fast");
+  chooseSetup(b, "model", "claude", "changed", "medium");
+  const fresh = creation("A");
+  moveCreation(b, fresh);
+  assert.deepEqual(creationSetup(fresh), ["claude", "", "", "ask", false]);
+  const last = creation("B");
+  moveCreation(fresh, last);
+  assert.equal(last.inputs.model.value(), "changed");
+});
+
+test("an offer, manual default agent and explicit Chat default have distinct refresh rules", () => {
+  const v = creation("A");
+  v.offerSetup = { agent: "claude", model: "", effort: "" };
+  refreshChoices(v, "claude");
+  assert.equal(v.chatDefault, false);
+  chooseSetup(v, "model", "claude");
+  assert.equal(v.chatDefault, true);
+  refreshChoices(v, "codex");
+  assert.equal(v.agent, "claude");
+  assert.equal(v.chatDefault, false);
+  chooseSetup(v, "model", "claude", "pinned", "high");
+  refreshChoices(v, "codex", ["codex"]);
+  assert.deepEqual(creationSetup(v), ["codex", "", "", "standard", true]);
+  refreshChoices(v, "", []);
+  assert.match(canCreate(v), /ありません/);
+  refreshChoices(v, "codex");
+  assert.deepEqual(creationSetup(v), ["claude", "pinned", "high", "standard", false]);
+  chooseChatDefault(v);
+  assert.equal(v.agent, "codex");
+  refreshChoices(v, "claude");
+  assert.equal(v.agent, "claude");
+  assert.equal(v.chatDefault, true);
+});
+
+test("permissions stay visible and incompatible choices require an explicit replacement", () => {
+  const v = creation("A");
+  v.permission = "accept-edits";
+  rememberCreation(v);
+  chooseSetup(v, "model", "codex");
+  refreshChoices(v, "codex");
+  assert.equal(v.permission, "accept-edits");
+  assert.equal(permissionRows(v).some(([id]) => id === v.permission), false);
+  assert.notEqual(setupParts(v, "model").agent, "");
+  v.permission = "read";
+  rememberCreation(v);
+  const b = creation("B");
+  moveCreation(v, b);
+  assert.equal(b.permission, "read");
+  assert.equal(b.chatDefault, false);
+  chooseChatDefault(b);
+  assert.deepEqual(creationSetup(b), ["claude", "", "", "standard", true]);
+  assert.equal(setupParts(b, "model").agent, "");
+});
+
+test("explicitly picking the unchanged Chat default is an unsaved change, unlike automatic refresh", async () => {
+  const { registerHooks } = await import("node:module");
+  const editorFile = new URL("../../mods/bots/editor.js", import.meta.url);
+  const hooks = registerHooks({ load(url, context, next) {
+    const loaded = next(url, context);
+    if (url !== editorFile.href) return loaded;
+    const body = loaded.source.toString().replace(/^import \{[^}]*\} from "[^"]+";$/gm, "");
+    return { ...loaded, format:"module", source:
+      "const leaveProject=()=>false,leaveNotes=()=>false;\n" + body + "\nexport { signature };" };
+  } });
+  let editorModule;
+  try { editorModule = await import(editorFile.href); } finally { hooks.deregister(); }
+  const v = creation("A");
+  for (const key of ["role","memory","project","folder","idle","lookFocus","tidyAt","newFact","oldReply","watches","does","reports"])
+    v.inputs[key] = field();
+  v.original = editorModule.signature(v);
+  refreshChoices(v, "codex");
+  let left = 0;
+  editorModule.editorGuard(v, {}, () => left++);
+  assert.equal(left, 1);
+  chooseChatDefault(v);
+  editorModule.editorGuard(v, {}, () => left++);
+  assert.equal(left, 1);
+  assert.match(v.confirm.message, /破棄/);
+});
+
+test("sidebar creation and reset keep the confirmed default only for the same environment and root", async () => {
+  const { registerHooks } = await import("node:module");
+  const main = new URL("../../mods/bots/main.js", import.meta.url);
+  const hooks = registerHooks({ load(url, context, next) {
+    const loaded = next(url, context);
+    if (url !== main.href) return loaded;
+    const body = loaded.source.toString().replace(/^import \{[^}]*\} from "[^"]+";$/gm, "");
+    return { ...loaded, format:"module", source:
+      'class View {}\nconst faces=["A1"],colors=["blue"],nonce=()=>"",checking=()=>false;\n' +
+      'const startEditor=v=>{v.defaultAgent=v.data.choices?.defaultAgent || v.agent;};\n' +
+      body + "\nexport { Panel };" };
+  } });
+  let Panel;
+  try { ({ Panel } = await import(main.href)); } finally { hooks.deregister(); }
+  const cache = new GroupTranscripts();
+  const v = creation("A");
+  const initial = v.data;
+  let loads = 0;
+  Object.assign(v, { edit: Panel.prototype.edit, settingsScroll:{scroll_to_item(){}},
+    inputs:new Proxy({}, {get:(fields, key) => fields[key] ??= field()}),
+    editorFocus:field(), fleet:{panels:[v]}, reload(){ loads++; } });
+  const home = { environmentId:"A", root:"/A", bots:[{id:"p"}], revision:"r2" };
+  v.data = cache.merge(initial, home);
+  Panel.prototype.createFrom.call(v, "new", {});
+  assert.equal(v.agent,"claude");
+  assert.equal(loads,0);
+  chooseSetup(v,"model","codex","chosen","high");
+  chooseChatDefault(v);
+  assert.deepEqual(creationSetup(v),["claude","","","standard",true]);
+  for (const changed of [{root:"/B"},{environmentId:"B"}]) {
+    v.data = cache.merge(initial, {...home,...changed});
+    assert.equal(v.data.choices,undefined);
+    v.agentOptions = initial.choices.agents;
+    Panel.prototype.createFrom.call(v, "new", {});
+    assert.equal(v.agentOptions,undefined);
+    assert.ok(canCreate(v));
+  }
+  assert.equal(loads,2);
+});
+
+test("an open narrow picker drops the old effort slider and fetches the new default agent's models", async () => {
+  const { registerHooks } = await import("node:module");
+  const picker = new URL("../../mods/bots/model-picker.js", import.meta.url);
+  const hooks = registerHooks({ load(url, context, next) {
+    const loaded = next(url, context);
+    if (url !== picker.href) return loaded;
+    const body = loaded.source.toString().replace(/^import \{[^}]*\} from "([^"]+)";$/gm,
+      (line,name) => name === "./launch-options.js" ? line : "");
+    const fake = "const SliderState={new:()=>({on(key,fn){this[key+'Fn']=fn;},set_value(){},release(){this.retired=true;}})};\n";
+    return { ...loaded, format:"module", source:fake + body };
+  } });
+  let openModels;
+  try { ({ openModels } = await import(picker.href)); } finally { hooks.deregister(); }
+  const v = creation("A","codex",["codex"]);
+  const model = { id:"def", isDefault:true, efforts:["medium","high"], defaultEffort:"medium" };
+  const agents = [], jobs = [];
+  const cx = { notify(){}, spawn(f){ jobs.push(f(cx)); } };
+  Object.assign(v.inputs,{modelSearch:field(),roomModelSearch:field(),customId:field()});
+  v.width = 400;
+  v.modelScroll = {scroll_to_item(){}};
+  v.rpc.call = async (op, params) => {
+    assert.equal(op,"models.list");
+    agents.push(params.agent);
+    return {models:[model]};
+  };
+  openModels(v,"model",cx);
+  await jobs.shift();
+  const old = v.effortBar.state;
+  const agentsNow = [{agent:"claude",installed:true},{agent:"codex",installed:true}];
+  v.agentOptions = agentsNow;
+  v.data.choices = {defaultAgent:"claude",agents:agentsNow};
+  followCreation(v,v.data.choices,cx);
+  assert.equal(old.retired,true);
+  old.releaseFn(1,cx);
+  assert.equal(v.agent,"claude");
+  assert.equal(v.hostPick,undefined);
+  await jobs.shift();
+  assert.deepEqual(agents,["codex","claude"]);
+  assert.notEqual(v.effortBar.state,old);
+  old.releaseFn(1,cx);
+  assert.equal(v.hostPick,undefined);
+  v.effortBar.state.releaseFn(1,cx);
+  assert.equal(v.hostPick.agent,"claude");
+  assert.equal(v.hostPick.effort,"high");
+});
 
 test("profile name suggestions respect case, numeric suffix and a UTF-16 boundary", () => {
   assert.equal(spareName("Team", [{ name: " TEAM " }, { name: "Team 2" }]), "Team 3");

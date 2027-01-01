@@ -1,6 +1,6 @@
 import { button, row, small, field, card, fill } from "./ui.js";
 import { names, section } from "./model.js";
-import { finishMove, backFromSnooze, showDone, backToItem, itemBatches, sourceForRow, sourceForMember, memberKey, rowKey, submitItems, waitingNote, itemFilter, panelKey, visibleItems, itemRows, toggleItem } from "./item-list.js";
+import { finishMove, backFromSnooze, showDone, backToItem, itemBatches, sourceForRow, sourceForMember, memberKey, rowKey, submitItems, waitingNote, itemFilter, panelKey, visibleItems, itemRows, toggleItem, itemQuery } from "./item-list.js";
 import { profileOrigin } from "./profile.js";
 import { snoozeMenu } from "./snooze.js";
 import { itemWalk } from "./work-view.js";
@@ -87,13 +87,13 @@ export function selectionBar(v,box) {
   moveMenu(v,box);
 }
 export function cancelStale(v,items) {
-  if (v.busy || v.offline || v.inputs.filter.value().trim() || v.bot.shareViewer) return;
+  if (v.busy || v.offline || itemQuery(v) || v.bot.shareViewer) return;
   const key=panelKey(v), session=v.rpc.session;
   const days=[...new Set(items.map(x=>x.stale_days))].sort((a,b)=>a-b).join("・");
   const reason=days+"日間更新なし";
   v.confirm={message:"更新がない "+items.length+" 件を中止しますか？　"+reason,yes:"中止する", cancel:"残す",
     save(cx) {
-      if (key!==panelKey(v) || session!==v.rpc.session || v.inputs.filter.value().trim()) return;
+      if (key!==panelKey(v) || session!==v.rpc.session || itemQuery(v)) return;
       const current=visibleItems(v).filter(x=>section(x)==="stale");
       if (items.length!==current.length || items.some(x=>!current.some(y=>rowKey(x)===rowKey(y) && y.revision===x.revision))) {
         v.error="仕事の一覧が変わりました。対象をもう一度確認してください。";return;

@@ -40,7 +40,7 @@ export function composerLayout(width, member, busy) {
 // Measure on the mounted controls. Keep their last natural widths while a
 // narrow toolbar moves them to the menu, so it can restore them on resize.
 export function toolbarLayout(width, measured, optional, fixed, active) {
-  const sizes = { attach:30, permission:31, goal:61, model:146, modelIcon:31, context:36,
+  const sizes = { attach:30, permission:31, plan:64, goal:61, model:146, modelIcon:31, context:36,
     draft:15, send:32, more:30, ...measured };
   const controls = ["attach","permission",...optional];
   const hidden = new Set((fixed || []).filter((key)=>controls.includes(key) && key!==active));
@@ -51,7 +51,7 @@ export function toolbarLayout(width, measured, optional, fixed, active) {
       (compact ? sizes.modelIcon : sizes.model);
   };
   const compact = !!fixed || required(false)>width;
-  if (compact) for (const key of ["context","draft","goal","permission","attach"]) {
+  if (compact) for (const key of ["context","draft","goal","plan","permission","attach"]) {
     if (required(true)<=width) break;
     if (key!==active && controls.includes(key)) hidden.add(key);
   }

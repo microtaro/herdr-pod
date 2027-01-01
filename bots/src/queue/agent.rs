@@ -74,7 +74,10 @@ pub(super) fn validate(db: &Store, c: &V, p: &V) -> Result<()> {
             && p["targetSelection"]["options"].is_null()
             && p["targetSelection"]["permissionMode"].is_null()
             && (p["targetAgent"].is_null() || p["targetAgent"] == selected)
-            && p["options"].is_null()
+            && (p["options"].is_null() || p["expectedChat"]["interactionVersion"].is_i64()
+                && c["agent"]==selected && p["optionsAgent"]==selected
+                && p["targetSelection"]==json!({"agent":selected})
+                && p["options"]==json!({"interactionMode":"plan"}))
             && p["permissionMode"].is_null()
             && [
                 "caller",
@@ -116,8 +119,13 @@ pub(crate) fn switch(db: &Store, c: &mut V, b: &V, m: &V, release: impl FnOnce()
             )?,
         "ほかの作業が残っています"
     );
+    // An earlier queued selection may have changed Agent in the meantime.
+    // Restore only the model admitted for this explicit Plan destination.
+    let model=if m["interaction_mode"]=="plan" && m["interaction_agent"]==agent {
+        m.s("interaction_model")
+    } else { "" };
     release();
-    chats::switch_provider(db, c, agent, "", Some(""), Some(m.n("id")))?;
+    chats::switch_provider(db, c, agent, model, Some(""), Some(m.n("id")))?;
     *c = db.chat(c.s("id"))?;
     ensure!(
         provider::permission_rank(&settings(c, b).1)

@@ -14,6 +14,7 @@ bots/src/cleanup.rs
 bots/src/connectors.rs
 bots/src/context.rs
 bots/src/context/carried.rs
+bots/src/context/input.rs
 bots/src/context/notes.rs
 bots/src/context/questions.rs
 bots/src/context/stopped.rs
@@ -174,6 +175,7 @@ bots/src/store.rs
 bots/src/store/changes.rs
 bots/src/store/chat_goal.rs
 bots/src/store/composer.rs
+bots/src/store/interaction.rs
 bots/src/store/offers.rs
 bots/src/task_text.rs
 bots/src/tests.rs
@@ -298,6 +300,7 @@ bots/v72.sql
 bots/v73.sql
 bots/v74.sql
 bots/v75.sql
+bots/v76.sql
 bots/v7.sql
 bots/v8.sql
 bots/v9.sql

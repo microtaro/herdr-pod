@@ -114,7 +114,7 @@ function signature(v) {
   // An acknowledged choice becomes the baseline only for that control.
   // The name, role and memory can contain other unsaved changes.
   const value = (key, raw) => {
-    if (!v.profile) return raw;
+    if (!v.profile) return key === "agent" && !v.hostPick && !v.offerSetup && v.chooseDefault ? null : raw;
     if (key === "name" || pictureKeys.includes(key)) return raw === (v.profile[key] || "") ? null : raw;
     if (key === "memory" || key === "role") return raw === v.savedNotes[key] ? null : raw;
     if (key === "hostMcp") return raw === !!v.profile.host_mcp ? null : raw;
@@ -127,6 +127,7 @@ function signature(v) {
   return JSON.stringify([
     textFields.map((key) => value(key, v.inputs[key].value())),
     flags.map((key) => value(key, v[key])),
+    !v.profile && !!v.hostPick,
     editorChanges(v),
     v.keptSkills,
     v.profile && v.inputs.lookFocus.value().trim() === (v.initialSchedule.lookAround.focus || "") ? null : v.inputs.lookFocus.value(),

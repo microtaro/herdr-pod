@@ -64,6 +64,11 @@ pub enum Approval {
     Session,
 }
 pub trait Sink {
+    fn interaction_mode(&self) -> Option<&str> { None }
+    fn plan_approval(&mut self, description: &str, scoped: bool) -> Result<Approval> {
+        if scoped { self.scoped(description) }
+        else { Ok(if self.approve(description)? { Approval::Once } else { Approval::Deny }) }
+    }
     fn wait_for_background(&self) -> bool { false }
     fn watch_background(&mut self, _active: bool) {}
     fn check_background(&self) -> Result<()> { Ok(()) }
@@ -581,7 +586,9 @@ impl Live {
         if a == "codex" {
             client.call(
                 "initialize",
-                json!({"clientInfo":{"name":"herdr_bots","title":"Herdr Bots","version":"0.1.0"},"capabilities":{"experimentalApi":config["fork"].is_object() || config["loginServer"].is_string()}}),
+                // A normal connection may later receive a Plan turn. Codex
+                // negotiates its collaboration options only at initialization.
+                json!({"clientInfo":{"name":"herdr_bots","title":"Herdr Bots","version":"0.1.0"},"capabilities":{"experimentalApi":true}}),
                 sink,
             )?;
             client.write(json!({"method":"initialized"}))?;
@@ -852,9 +859,18 @@ impl Live {
                     })
             }).map(|list| V::Array(list.iter().map(|s|json!({"type":"addRules","behavior":"allow","destination":"session","rules":s["rules"]})).collect()));
             let description = format!("{}\n{}", req.s("tool_name"), req["input"]);
+            let plan = req["tool_name"]=="ExitPlanMode"
+                && !req["input"].s("plan").trim().is_empty()
+                && sink.interaction_mode()==Some("plan");
             let decision =
                 if req["subtype"] != "can_use_tool" || self.config["permission"] == "read" {
                     Approval::Deny
+                } else if plan {
+                    let detail=match &rules {
+                        Some(rules)=>format!("{description}\nセッション中の許可に含める規則\n{rules}"),
+                        None=>description.clone()
+                    };
+                    sink.plan_approval(&detail,rules.is_some())?
                 } else if let Some(limited) = &rules {
                     sink.scoped(&format!(
                         "{description}\nセッション中の許可に含める規則\n{limited}"
@@ -875,6 +891,9 @@ impl Live {
             }
             if decision==Approval::Deny && let Some(feedback)=sink.rejection_feedback(){
                 answer["message"]=json!(feedback);
+            }
+            if plan && decision!=Approval::Deny {
+                self.leave_approved_plan(sink)?;
             }
             return self.write_answer(json!({"type":"control_response","response":{"subtype":"success","request_id":v["request_id"],"response":answer}}),sink);
         }
@@ -1087,6 +1106,7 @@ impl Live {
                 let configured_model = self.config.s("model");
                 let row=policy::codex_row(&self.codex_models,configured_model,&self.codex_options);
                 let mut p=policy::codex_turn(self.config.s("permission"),configured_model,row,self.config.s("effort"),&self.codex_options);
+                policy::set_codex_mode(&mut p,sink.interaction_mode())?;
                 let applied=json!({"model":p["model"],"effort":p["effort"]});
                 p["threadId"]=json!(sid);
                 p["input"]=json!(parts);

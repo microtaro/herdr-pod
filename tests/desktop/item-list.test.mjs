@@ -39,8 +39,11 @@ test("range stays inside visible rows and back reveals a folded or hidden destin
   assert.equal(v.itemSelection.size,4);
   toggleItem(v,uid(7),true);
   assert.deepEqual([...v.itemSelection],[uid(8)]);
+  v.searchItems=true;
   v.inputs.filter.text="cafe";
   assert.equal(itemRows(v,visibleItems(v)).length,8);
+  v.searchItems=false;
+  assert.equal(itemRows(v,visibleItems(v)).length,5);
   v.inputs.filter.text="";
   backToItem(v,v.data.items[0]);
   assert.equal(itemRows(v,visibleItems(v)).at(-1).uid,uid(1));

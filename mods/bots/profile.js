@@ -362,6 +362,7 @@ export function guardedTab(v, cx, key, editorGuard, openConnectors, loadPath) {
     v.mode = "home";
     v.connectors = null;
     v.sideTab = key;
+    if (v.searchItems) v.inputs.filter.set_value("");
     v.options = v.searchItems = false;
     v.popup = "";
     v.openModels = null;

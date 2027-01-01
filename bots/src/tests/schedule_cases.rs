@@ -2119,3 +2119,48 @@ fn handover_keeps_source_edits_invalid()->Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn automation_input_survives_fold_reopen_and_prune() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let p = json!({"title":"更新","prompt":"確認 🙂 /plan","days":"event","at":"build.done","enabled":true,
+        "bot":{"botId":lab.a["bot"],"runsIn":"chat","resultsTo":"chat"}});
+    let job = call_owner(db, "automation.create", p)?.n("job");
+    let event = |key: &str| {
+        db.tx(true, || schedule::change(db, "event.emit", &json!({
+            "event":"build.done","key":key,"body":format!("from {key} /compact now"),
+            "subject":"sample","_eventActor":"偽名","_actorId":"偽ID"
+        }), &mut Effects::default()))
+    };
+    assert_eq!(event("one")?["queued"], 1);
+    assert_eq!(event("two")?["folded"], 1);
+    let opened = Store::open(&db.root)?;
+    let row = opened.one("SELECT m.* FROM messages m JOIN executions e ON e.message=m.id AND e.chat=m.chat WHERE e.job=?", [job])?;
+    let source = context::input::fields(&row);
+    assert_eq!(source["triggeredBy"], json!({"source":"local","event":"build.done"}));
+    assert_eq!(source["memorySource"], "local");
+    let card = schedule::run_card(&opened, row.s("chat"), row.n("id"))?.unwrap();
+    assert_eq!(source["instructionsLength"], card["instructionLength"]);
+    assert_eq!(card["event"]["text"], "from one /compact now");
+    let words = context::input::words("agy", &row, row.s("body"));
+    assert!(words.starts_with("確認 🙂 /plan\n\n"));
+    assert!(words.contains("from one /\u{200b}compact now"));
+    assert_eq!(context::input::words("claude",&row,row.s("body")),row.s("body"));
+    let mut chat = opened.chat(row.s("chat"))?;
+    chat["agent"] = json!("agy");
+    let mut plan = context::Plan::default();
+    let rendered = plan.render(&chat, &row, json!({}), "履歴 /history\n", "automation", &words);
+    assert!(rendered.contains("履歴 /\u{200b}history\n"));
+    assert!(rendered.ends_with(&words));
+    let key = crate::queue::fingerprint(row.s("chat"), row.s("body"), &json!([]));
+    assert!(context::input::save(&opened,lab.b.s("chat"),row.n("id"),&source).is_err());
+    opened.exec("UPDATE messages SET delivery='sent' WHERE id=?", [row.n("id")])?;
+    opened.exec("DELETE FROM executions WHERE message=?", [row.n("id")])?;
+    let stored = opened.one("SELECT * FROM messages WHERE id=?", [row.n("id")])?;
+    assert_eq!(stored["body"], row["body"]);
+    assert_eq!(context::input::fields(&stored), source);
+    assert_eq!(crate::queue::fingerprint(stored.s("chat"),stored.s("body"),&json!([])),key);
+    assert_eq!(memorylog::turn_source(&opened, stored.n("id"), memorylog::origin(&opened,&stored)?)?, "local");
+    Ok(())
+}

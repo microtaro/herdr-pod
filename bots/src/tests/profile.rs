@@ -154,6 +154,15 @@ fn profile_members_use_workspace_and_owner_revision() -> Result<()> {
 
 #[test]
 fn profile_import_keeps_reply_in_file_and_freezes_only_chosen_items() -> Result<()> {
+    import_chosen_items(false)
+}
+
+#[test]
+fn composer_plan_import_after_exit() -> Result<()> {
+    import_chosen_items(true)
+}
+
+fn import_chosen_items(versioned:bool) -> Result<()> {
     let lab = Lab::new()?;
     let db = &lab.db;
     let dir = db.root.join("exports");
@@ -226,6 +235,24 @@ fn profile_import_keeps_reply_in_file_and_freezes_only_chosen_items() -> Result<
         .is_err()
     );
     send["chat"] = made["chat"].clone();
+    if versioned {
+        let chat=made.s("chat");
+        db.exec("UPDATE bots SET agent='codex',permission='ask' WHERE id=?",[made.s("bot")])?;
+        db.exec("UPDATE chats SET agent='codex',model='known' WHERE id=?",[chat])?;
+        let origin=|version,args| super::queue::mode_request(db,chat,version,args);
+        let submit=|p:&V| db.tx(true,||rooms::change(db,"chat.sendChecked",p,&mut Effects::default()));
+        send["nonce"]=json!("import-test");
+        db.call("chat.setInteractionMode",&origin(0,json!({"mode":"plan"}))?)?;
+        assert!(submit(&origin(1,send.clone())?).is_err());
+        db.call("chat.setInteractionMode",&origin(1,json!({"mode":"default"}))?)?;
+        assert!(submit(&origin(1,send.clone())?).is_err());
+        send=origin(2,send)?;
+        for (key,value) in [("selected",json!([1])),("botId",lab.a["bot"].clone()),("body",json!("変更"))] {
+            let mut invalid=send.clone();
+            invalid[key]=value;
+            assert!(submit(&invalid).is_err());
+        }
+    }
     db.tx(true, || {
         rooms::change(db, "chat.sendChecked", &send, &mut fx)
     })?;

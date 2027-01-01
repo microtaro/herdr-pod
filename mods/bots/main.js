@@ -3,6 +3,7 @@ import { watchOffers } from "./offer-card.js";
 import { route as offerRoute, valid as offerValid, transferOffer, saveOffer } from "./offer-state.js";
 import { afterComposition, composing } from "./compose-edit.js";
 import { goalError, goalObjective } from "./chat-goal.js";
+import { selectedMode, composerMode, modeCommand, modeError, changeMode, prepareModeChange } from "./chat-mode.js";
 import { initReader, watchReader, closeReader, receiveRows, readerKey, openFind } from "./transcript-reader.js";
 import { refreshQueueFocus } from "./queue-view.js";
 import { closeEdit, finishQueue, beginSubmission, queueAgent, queueFor } from "./queue-model.js";
@@ -22,12 +23,14 @@ import { environmentKey } from "./project-environment.js";
 import { canCreate, createProfile, creationFields, cycleFace, discoverImports, enteredHome, importNameChanged, openTemplates, paletteTemplate, profileOrigin,
   sameEditor, sourceName, templateKey, unsentBotDraft } from "./profile.js";
 import { changeControl, finishName, flushPicture, queuePicture } from "./setting-changes.js";
+import { refreshForkChoices } from "./fork-choice.js";
 import { prepareImport } from "./editor-files.js";
 import { withReply, audienceForDraft, groupPostFields, addressedQuestion } from "./reply.js";
 import { cancelConfirmation, confirmationKey } from "./confirmation.js";
 import { ChatDrafts, draftKey } from "./chat-draft.js";
-import { composerReceivesText, individualSendOrigin, sideQuestion, submitChatDraft } from "./transcript-actions.js";
-import { openedRange, remember as saveOpenItem, remembered, panelKey, itemRows, visibleItems } from "./item-list.js";
+import { composerReceivesText, individualSendOrigin, composerSwitchError, sideQuestion, submitChatDraft } from "./transcript-actions.js";
+import { openedRange, remember as saveOpenItem, remembered, panelKey, itemRows, visibleItems,
+  itemQuery, itemReadTarget, sameItemRead } from "./item-list.js";
 import { resetItems, openItem } from "./item-actions.js";
 import { openComment, submitComment } from "./item-comment.js";
 import { appearanceStep, chatActions, chatShortcuts } from "./chat-appearance.js";
@@ -86,7 +89,7 @@ import { col, row, fill, small, button, theme } from "./ui.js";
 import { editor, editorLayer, editorChanges, editorGuard, editorShortcut, startEditor, closeEditor, openTidyReview } from "./editor.js";
 import { page, popup, modal } from "./editor-parts.js";
 import { closeModels, modelPopup, discover } from "./model-picker.js";
-import { permissionRows } from "./launch-options.js";
+import { permissionRows, followCreation, moveCreation } from "./launch-options.js";
 import { updateFolderPins, menu, windowBar } from "./selection.js";
 import { sidebar, embedded, receiveSidebarEffects, sidebarCommand, sidebarFrontKey, sidebarIntent, sidebarOpenEffect, sidebarOpened } from "./sidebar.js";
 import { SidebarPicker } from "./sidebar-picker.js";
@@ -467,6 +470,7 @@ class Panel {
     this.confirmCancelFocus=cx.focus_handle();
     this.composeFocus = cx.focus_handle();
     this.composerModelFocus = cx.focus_handle();
+    this.composerPlanFocus = cx.focus_handle();
     this.attachmentFocus = Array.from({length:20}, () => cx.focus_handle());
     this.comments = new ChatDrafts(localStorage, warnDraft);
     this.transcripts = new GroupTranscripts();
@@ -790,7 +794,7 @@ class Panel {
         input.on("focus",()=>{this.itemSearchEditing=true;});
         input.on("blur",()=>{this.itemSearchEditing=false;});
         input.on("submit",(_,c)=>{
-          if (this.searchItems && !this.item && input.value().trim()) openItem(this,c,itemRows(this,visibleItems(this))[0]);
+          if (!this.item && itemQuery(this)) openItem(this,c,itemRows(this,visibleItems(this))[0]);
         });
       }
       if (k === "note") {
@@ -1035,6 +1039,7 @@ class Panel {
     this.confirmCancelFocus?.release();
     this.composeFocus?.release();
     this.composerModelFocus?.release();
+    this.composerPlanFocus?.release();
     if (this.editQueue) closeEdit(this,true);
     for (const handle of this.queueFocus?.values() || []) handle.release();
     for (const state of this.offers?.values() || []) state.release();
@@ -1085,8 +1090,9 @@ class Panel {
     }
   }
 
-  reload(cx, changed = false) {
+  reload(cx, changed = false, retryItems = null) {
     if (this.nav || this.closed) return;
+    if (retryItems && (this.offline || this.loadingKey || !sameItemRead(this,retryItems))) return;
     if (this.fleet.settings) return loadSettings(this, cx);
     if (this.tabs && !this.windowOrigin?.expectedRoot) {
       this.windowUnavailable = "元の保存先を確認できません。主画面から開き直してください。";
@@ -1117,8 +1123,12 @@ class Panel {
     this.reloadPending = false;
     const seq = ++this.seq;
     const navigation = this.navigationStamp;
+    const items = retryItems || itemReadTarget(this);
+    const retryCurrent = () => !retryItems || (!this.offline && sameItemRead(this,retryItems));
     cx.spawn(async (c) => {
+      let reading = false;
       try {
+        if (this.seq !== seq || !retryCurrent()) return;
         const since =
           changed && this.loadedKey === key && (this.rail || this.mode === "home")
             ? this.data.revision
@@ -1129,9 +1139,11 @@ class Panel {
           revision: history.revision, start: history.start, last: history.messages.at(-1)?.roomSequence,
           after: history.replyCursor,
         } : undefined;
+        reading = true;
         const snapshot = await this.rpc.call("snapshot", {
           ...(this.groupOpenOrigin && this.groupOpenOrigin.chat === this.cid ? this.groupOpenOrigin.origin : {}),
           ...this.windowOrigin,
+          ...retryItems?.origin,
           since,
           chat: compact || deferHistory ? undefined : this.cid,
           persona: !compact,
@@ -1146,10 +1158,15 @@ class Panel {
           book: this.mode === "records" ? this.book : undefined,
           editor: !compact && (!this.agentOptions || this.mode === "edit" || this.mode === "new"),
         });
-        if (this.seq !== seq) return;
+        reading = false;
+        if (this.seq !== seq || !retryCurrent()) return;
+        if (retryItems && (!windowOriginMatches(retryItems.origin, snapshot) || !Array.isArray(snapshot.items))) {
+          this.error = "仕事を読み直せません。元の接続先と保存先を確認してください。";
+          return;
+        }
         const update = await this.readGroupReplies(snapshot, this.cid, () => this.seq === seq &&
           !this.closed && this.groupTranscriptVisible());
-        if (this.seq !== seq) return;
+        if (this.seq !== seq || !retryCurrent()) return;
         if (!update) {
           if (this.groupTranscriptVisible()) this.error = "返信の読込中に会話が変わりました。もう一度読み込んでください。";
           else this.groupHistoryDeferred = true;
@@ -1249,6 +1266,11 @@ class Panel {
           }
         }
         this.data = data;
+        refreshForkChoices(this,seq,update);
+        // A room delta inherits the previous items during merge. Only a read
+        // of the requested list settles its failure, not another chat's.
+        if (Array.isArray(update.items) && this.itemReadFailures?.size && sameItemRead(this,items))
+          this.itemReadFailures.delete(items.key);
         if (!compact && Array.isArray(update.messages)) refreshQueueFocus(this,c);
         if (this.item && !compact && (!data.items.some(x=>x.id===this.item && (!this.openedItemUid || x.uid===this.openedItemUid)) ||
             old.environmentId && (old.environmentId!==data.environmentId || old.root!==data.root))) {
@@ -1343,10 +1365,7 @@ class Panel {
         }
         if (!compact && !this.fleet.settings && this.chat && !this.modelLists?.has(this.chat.agent) &&
             ["codex", "claude"].includes(this.chat.agent)) discover(this, this.chat.agent, c);
-        if (this.mode === "new" && this.chooseDefault && data.choices) {
-          this.agent = this.defaultAgent = data.choices.defaultAgent || this.agent;
-          this.chooseDefault = false;
-        }
+        if (this.mode === "new" && data.choices && sameEditor(this)) followCreation(this, data.choices, c);
         const prompts=[...data.approvals,...(data.groupQuestions||[])];
         for (const id of Object.keys(this.prompts))
           if (!prompts.some((a) => a.id === id)) {
@@ -1587,7 +1606,11 @@ class Panel {
         }
       } catch (e) {
         if (seq === this.seq) {
-          this.error = String(e);
+          if (!retryCurrent()) return;
+          if (reading && sameItemRead(this,items) && !this.offline) {
+            (this.itemReadFailures ??= new Map()).set(items.key, { message:String(e) });
+            if (this.narrow ? this.panel !== 2 : panelClosed(this)) this.error = String(e);
+          } else this.error = String(e);
           if (this.itemOpening) {
             this.itemOpening=false;
             this.itemHistoryFailed=true;
@@ -1687,7 +1710,7 @@ class Panel {
     if (this.groupEarlier) this.groupEarlier.target = null;
   }
 
-  request(cx, op, params, after, finish) {
+  request(cx, op, params, after, finish, beforeSend) {
     if (this.offline) {
       finish?.();
       this.error = "オフラインです。接続が戻ってから操作してください。";
@@ -1706,7 +1729,7 @@ class Panel {
     const mailOrigin = this.mode === "records" && ["orchestration.ask", "orchestration.send", "orchestration.reply"].includes(op)
       ? this.mailOrigin : null;
     const mailCurrent = () => !mailOrigin || sameMailView(this, mailOrigin, profileOrigin(this));
-    const submission=beginSubmission(this,op,params);
+    const submission=beginSubmission(this,op,params,beforeSend);
     this.busy = true;
     const posting = op === "room.post" ? params.room : null;
     const fork = op === "chat.fork" && Number.isSafeInteger(params.id) ?
@@ -3018,10 +3041,11 @@ class Panel {
     this.face = profile ? profile.face || "A1" : faces[Math.floor(Math.random() * faces.length)];
     this.outfit = profile?.outfit || "";
     this.color = profile?.color || colors[0];
+    if (!profile) this.agentOptions = this.data?.choices?.agents;
     this.agent = profile?.agent || this.data?.choices?.defaultAgent || "codex";
     this.chooseDefault = !profile;
     this.hostChange = this.serverTicket = null;
-    this.hostPick = null;
+    this.hostPick = this.offerSetup = null;
     this.showAllAgents = false;
     this.delegate = !!profile?.delegate;
     this.codeWork = profile?.codeWork || null;
@@ -3047,6 +3071,7 @@ class Panel {
     this.fleet.waitingHost = null;
     this.edit(null);
     this.creationEntry = mode;
+    if (!this.agentOptions) this.reload(cx);
     try { this.nudgeDismissed = localStorage.getItem("bots.importHintDismissed") === "1"; }
     catch { this.nudgeDismissed = false; }
     if (mode === "templates") openTemplates(this, cx, templateId);
@@ -3116,26 +3141,7 @@ class Panel {
         "follow",
       ])
         target[k] = source[k];
-      // The launch pick belongs to the computer where it was made. A round
-      // trip can restore it until the owner makes another explicit choice.
-      const picked = source.chatDefault ? source.hostPick : {
-        key: source.host.key, origin: source.editorOrigin.destination,
-        agent: source.agent, model: source.inputs.model.value(),
-        effort: source.effort, tier: source.serviceTier, permission: source.permission,
-      };
-      target.hostPick = picked;
-      if (picked?.key === target.host.key && picked.origin === target.editorOrigin.destination &&
-          target.agentOptions.some((a) => a.agent === picked.agent && a.installed)) {
-        target.agent = picked.agent;
-        target.inputs.model.set_value(picked.model);
-        target.effort = picked.effort;
-        target.serviceTier = picked.tier;
-        target.permission = picked.permission;
-        target.chatDefault = target.chooseDefault = false;
-      } else if (source.permission === "ask" || source.permission === "read") {
-        // A change of host must never silently lift an explicit restriction.
-        target.permission = source.permission;
-      }
+      moveCreation(source, target);
       source.popup = "";
       source.mode = source.fleet.settings ? "settings" : "home";
       source.fleet.switchHost(target, c);
@@ -3350,7 +3356,7 @@ class Panel {
         save,
       };
     } else if (updates.paused) {
-      this.confirm = { message: "受付を一時停止して実行中の仕事を停止しますか？", yes: "一時停止", save };
+      this.confirm = { message: "受付を一時停止しますか？ 実行中の会話と Worker は続行します。", yes: "一時停止", save };
     } else if (p && (p.agent !== data.agent || p.model !== data.model)) {
       this.confirm = {
         message:
@@ -3384,6 +3390,19 @@ class Panel {
       cx.notify();
       return;
     }
+    const expectedSource = this.data.forkAvailability?.source;
+    const previous = this.sideSubmission;
+    const retry = previous?.draft === draft && previous.question === question &&
+      previous.chat === source.id && previous.root === origin.expectedRoot &&
+      previous.environment === origin.expectedEnvironment;
+    // If the last reply was rewound, only an existing nonce can still succeed.
+    if (this.data.forkSourceProtocol && (expectedSource?.chat !== source.id ||
+        expectedSource.agent !== source.agent || !(Number.isSafeInteger(expectedSource.throughItemId) ||
+          retry && expectedSource.throughItemId === null))) {
+      this.error = "分岐元の返答を確認できません。会話を読み込んでから再度お試しください。";
+      cx.notify();
+      return;
+    }
     const at = focused();
     const stamp = this.navigationStamp;
     const scope = this.sidebarScope;
@@ -3396,13 +3415,14 @@ class Panel {
     };
     const placement = { current: inPlace, moved: !inPlace() };
     this.sidePlacement = placement;
-    const previous = this.sideSubmission;
-    const nonceKey = previous?.draft === draft && previous.question === question ? previous.nonce : nonce();
-    this.sideSubmission = { draft, question, nonce: nonceKey };
+    const nonceKey = retry ? previous.nonce : nonce();
+    this.sideSubmission = { draft, question, nonce: nonceKey, chat:source.id,
+      root:origin.expectedRoot, environment:origin.expectedEnvironment };
     this.error = "";
     cx.spawn(async (c) => {
       try {
-        const result = await rpc.call("chat.fork", { ...origin, chat: source.id, question, nonce: nonceKey });
+        const result = await rpc.call("chat.fork", { ...origin, chat: source.id, question, nonce: nonceKey,
+          ...(expectedSource ? { expectedSource } : {}) });
         if (typeof result.chat !== "string" || (question && !Number.isSafeInteger(result.message)))
           throw Error("分岐の受付を確認できません。");
         if (result.errors?.length) throw Error(result.errors.join("\n"));
@@ -3459,7 +3479,7 @@ class Panel {
 
   send(cx, alternate = false) {
     if (this.busy || this.editQueue || this.compose?.pending || this.compose?.stopping || queueFor(this)?.stopping || this.rewinding || !this.room && this.bot?.shareViewer || this.compose?.composing || this.compose?.paste || !this.canUseComposer()) return;
-    if (this.offline || this.composerPermissions || this.composerMore || this.composerSetup?.saving) return;
+    if (this.offline || this.composerPermissions || this.composerMore) return;
     this.saveDraft();
     const draft = this.drafts.key;
     const room = this.room,
@@ -3468,8 +3488,22 @@ class Panel {
     if (!draft || draft !== draftKey(this.host, this.data, this.chat) || (this.chat?.room && !room)) return;
     const state = this.drafts.state;
     const goalScope=!room && state.goal;
-    if (goalScope && !goalObjective(raw)) return;
     const question = !room && !goalScope && ["home", "chat"].includes(this.chat.kind) ? sideQuestion(raw) : null;
+    if (this.composerSetup?.saving && (question===null || !this.forkChoices?.has(this.composerSetup))) return;
+    const switchError=!room && composerSwitchError(this,raw);
+    if (switchError) { this.error=switchError; cx.notify(); return; }
+    const mode=!room && composerMode(this), cmd=!room && modeCommand(this,raw);
+    if (cmd) {
+      const problem=modeError(this,cmd,mode);
+      if (problem) { this.error=problem; cx.notify(); return; }
+      if (!cmd.prompt) return changeMode(this,cx,mode,cmd.mode,()=>{
+        if (this.inputs.message.value()===raw) {
+          this.inputs.message.set_value("");
+          this.drafts.edit("");
+        }
+      });
+    }
+    if (goalScope && !goalObjective(raw)) return;
     let refs;
     if (!room) {
       const error = goalError(this,raw) || attachmentReason(this);
@@ -3549,6 +3583,8 @@ class Panel {
         const here=selection(this);
         if (!here) { this.error="送信先の会話を選び直してください。"; cx.notify(); return; }
         p.expectedChat=here.expectedChat;
+        const selected=selectedMode(this);
+        if (selected && !goalScope) p.expectedChat.interactionVersion=selected.version;
         if (this.composerSetup?.saving && this.composerSetup.chat===id) {
           this.error="Agent の設定を保存中です。";cx.notify();return;
         }
@@ -3566,7 +3602,8 @@ class Panel {
       }
     }
     if (alternate && !p.steer && this.compose) this.compose.spent=true;
-    submitChatDraft(this, cx, p, draft, state, raw, command);
+    submitChatDraft(this, cx, p, draft, state, raw, command,
+      cmd ? prepareModeChange(this,mode,cmd.mode,true) : undefined);
   }
 
   checkReplyTarget(cx) {

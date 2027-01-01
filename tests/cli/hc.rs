@@ -23,6 +23,9 @@ cases!(hc:
     claude_memory,
     claude_managed_tools,
     claude_plan_wire,
+    claude_conversation_plan,
+    codex_conversation_plan,
+    codex_plan_handover_retry,
     background_declared_caller,
     codex_review_notice,
     codex_launch_controls,
@@ -130,6 +133,7 @@ cases!(hc:
     recover_core,
     take_space,
     agy_read_only,
+    agy_event_quotes,
     worker_quota,
     disconnected_cli,
     worker_permission_kinds,
@@ -255,6 +259,190 @@ fn claude_plan_wire(t:&Lab){
     assert!(text(&failed["error"]).contains("Claude が計画モードへの切替を確認しませんでした"),"{failed}");
     let observed=until(||fs::read_to_string(home.join(".plan-observed")).ok().filter(|s|s.ends_with(",closed")));
     assert_eq!(observed,"denied,closed");
+}
+
+fn claude_conversation_plan(t: &Lab) {
+    conversation_plan(t, "claude", false);
+}
+
+fn codex_conversation_plan(t: &Lab) {
+    conversation_plan(t, "codex", false);
+}
+
+fn codex_plan_handover_retry(t: &Lab) {
+    conversation_plan(t, "codex", true);
+}
+
+// Exercise the same selection and version check that a second window uses.
+// Each call opens the database again. The fixture reports the provider's actual mode.
+fn conversation_plan(t: &Lab, agent: &str, handover: bool) {
+    let b = t.call("bot.save", json!({"name":"会話ごとの計画","agent":agent,"permission":"ask"}));
+    let chat = &b["chat"];
+    if agent == "codex" {
+        t.call("bot.controls", json!({"bot":b["bot"],"revision":t.profile(&b["bot"])["revision"],
+            "updates":{"launch":{"model":"test-dispatch","options":{"effort":"medium"}}}}));
+    }
+    let selection = |view: &V| {
+        let mode = &view["composerMode"];
+        assert_eq!(mode["chat"], *chat);
+        assert_eq!(mode["agent"], agent);
+        assert!(mode["version"].is_i64());
+        let mut p = queue_origin(view, &b);
+        let current = find(&view["chats"], "id", chat);
+        for key in ["model", "agent_effort", "service_tier", "permission_choice"] {
+            p["expectedChat"][key] = current[key].clone();
+        }
+        p["expectedChat"]["interactionVersion"] = mode["version"].clone();
+        p
+    };
+    let origin = |view: &V| {
+        assert_eq!(view["composerMode"]["enabled"], true);
+        selection(view)
+    };
+    let set = |p: V, mode: &str| {
+        let changed = t.call("chat.setInteractionMode", merge(p, json!({"mode":mode})));
+        assert_eq!(changed["mode"], mode);
+        let v = t.chat(chat);
+        assert_eq!(v["composerMode"], changed);
+        v
+    };
+    let send = |p: V, body: &str| {
+        merge(p, json!({"body":body, "nonce":body, "delivery":"queue-if-active","stagedTarget":null}))
+    };
+    let before = t.chat(chat);
+    assert_eq!(before["composerMode"]["mode"], "default");
+    let old = origin(&before);
+    let plan = set(old.clone(), "plan");
+    assert_eq!(plan["messages"], before["messages"]);
+    assert_ne!(plan["composerMode"]["version"], before["composerMode"]["version"]);
+    t.reject("chat.setInteractionMode", merge(old.clone(), json!({"mode":"default"})));
+    t.reject("chat.sendChecked", send(old, "古い画面からの依頼"));
+    assert_eq!(t.chat(chat)["messages"], before["messages"]);
+    for (body, expected) in [
+        ("/plan 計画検査一", "計画検査一 plan"),
+        ("計画検査二", "計画検査二 plan"),
+        ("計画検査六", "計画検査六 plan"),
+        ("計画検査三", "計画検査三 default"),
+    ] {
+        let mut view = t.chat(chat);
+        assert_eq!(view["composerMode"]["mode"], "plan");
+        if body == "計画検査三" {
+            let previous = origin(&view);
+            let count = rows(&view["messages"]).len();
+            view = set(previous.clone(), "default");
+            assert_eq!(rows(&view["messages"]).len(), count);
+            t.reject("chat.sendChecked", send(previous, "解除前の依頼"));
+        }
+        let mut input = send(origin(&view), body);
+        if body == "計画検査六" {
+            input["targetSelection"] = json!({"agent":agent});
+        }
+        let done = t.call("chat.sendChecked", input);
+        let (after, _) = t.reply(chat, expected);
+        assert!(rows(&after["messages"]).iter().any(|m| m["id"] == done["message"] && m["body"] == body));
+        assert_eq!(after["composerMode"]["mode"], view["composerMode"]["mode"]);
+        if handover {
+            let first = t.call("chat.sendChecked", send(origin(&after), "端末終了の検証"));
+            t.wait_for(chat, "messages", |m| m["id"] == first["message"] && m["delivery"] == "running");
+            t.call("bot.controls", json!({"bot":b["bot"],"revision":t.profile(&b["bot"])["revision"],
+                "updates":{"agent":"claude","launch":{"model":"sonnet"}}}));
+            let pending = t.chat(chat);
+            let next = t.call("chat.sendChecked", send(selection(&pending), "計画検査七"));
+            assert_eq!(find(&t.chat(chat)["messages"], "id", &next["message"])["delivery"], "queued");
+            t.call("stop", json!({"chat":chat}));
+            assert_eq!(find(&t.chat(chat)["messages"], "id", &next["message"])["delivery"], "failed");
+            t.call("message.retry", json!({"id":next["message"],"chat":chat}));
+            let (done, changed) = t.reply(chat, "計画検査七 default");
+            assert_eq!(changed["agent"], "claude");
+            assert_eq!(done["composerMode"]["mode"], "default");
+            assert_eq!(rows(&done["messages"]).iter().filter(|m|
+                m["role"] == "agent" && m["body"] == "計画検査七 default").count(), 1);
+            return;
+        }
+    }
+    if agent == "codex" {
+        let selected = set(origin(&t.chat(chat)), "plan");
+        t.reject("chat.send", json!({"chat":chat,"body":"計画検査五"}));
+        t.call("chat.sendChecked", send(origin(&selected), "許可試験"));
+        let approval = t.wait_for(chat, "approvals", |a| a["chat"] == *chat);
+        let mut answer = json!({"id":approval["id"], "chat":chat, "allow":false, "alternative":"計画検査五"});
+        t.reject("approval.answer", answer.clone());
+        answer = merge(answer, json!({"expectedEnvironment":selected["environmentId"],
+            "expectedRoot":selected["root"],"expectedChat":chat,"expectedMessage":approval["message"],
+            "expectedCreated":approval["created"],"expectedRevision":1,"kind":"approval"}));
+        t.reject("approval.answer", merge(answer.clone(),json!({"chat":"other"})));
+        let receipt = t.call("approval.answer", answer.clone());
+        assert_eq!(receipt["decision"], "deny");
+        assert_eq!(t.call("approval.answer", answer), receipt);
+        let (denied, _) = t.reply(chat, "計画検査五 plan");
+        assert_eq!(denied["composerMode"]["mode"], "plan");
+        assert_eq!(rows(&denied["messages"]).iter().filter(|m|
+            m["role"] == "owner" && m["body"] == "計画検査五").count(), 1);
+        assert!(rows(&denied["messages"]).iter().any(|m| m["role"] == "agent"
+            && m["body"].as_str().is_some_and(|s| s.contains("拒否を確認"))));
+        set(origin(&denied), "default");
+        // While another turn owns the provider, enqueue a Plan request and
+        // exit Plan. The accepted request still has to run in its original mode.
+        let home = path(&t.profile(&b["bot"])["home"]).to_owned();
+        t.call("chat.sendChecked", send(origin(&t.chat(chat)), "追送設定の変更を待つ"));
+        until(|| home.join(".group-ready").exists().then_some(()));
+        let selected = set(origin(&t.chat(chat)), "plan");
+        let input = send(origin(&selected), "計画検査四");
+        let queued = t.call("chat.sendChecked", input.clone());
+        let pending = t.chat(chat);
+        assert_eq!(find(&pending["messages"], "id", &queued["message"])["delivery"], "queued");
+        set(origin(&pending), "default");
+        // The first response may be lost. An identical retry must recover
+        // the accepted ID, never re-enable Plan or admit a second turn.
+        let replay = t.call("chat.sendChecked", input.clone());
+        assert_eq!(replay["message"], queued["message"]);
+        assert_eq!(replay["replayed"], true);
+        t.reject("chat.sendChecked", merge(input, json!({"body":"別の依頼"})));
+        let stale = t.reject("chat.sendChecked", send(origin(&selected), "未着の依頼"));
+        assert!(stale.contains("interactionVersionChanged"), "{stale}");
+        fs::write(home.join(".group-release"), "").unwrap();
+        let (done, _) = t.reply(chat, "計画検査四 plan");
+        assert_eq!(done["composerMode"]["mode"], "default");
+        assert_eq!(rows(&done["messages"]).iter().filter(|m|
+            m["role"] == "owner" && m["body"] == "計画検査四").count(), 1);
+        let prior = set(origin(&done), "plan");
+        t.call("bot.controls", json!({"bot":b["bot"],"revision":t.profile(&b["bot"])["revision"],
+            "updates":{"agent":"claude","launch":{"model":"sonnet"}}}));
+        t.reject("chat.sendChecked", send(origin(&prior), "旧画面での担当"));
+        let pending = t.chat(chat);
+        assert_eq!(pending["composerMode"]["enabled"], false);
+        t.reject("chat.sendChecked", send(selection(&pending), "/plan 切替前"));
+        t.call("chat.sendChecked", send(selection(&pending), "計画検査七"));
+        let (changed, home) = t.reply(chat, "計画検査七 default");
+        assert_eq!(home["agent"], "claude");
+        assert_eq!(changed["composerMode"]["mode"], "default");
+    } else {
+        let mut view = set(origin(&t.chat(chat)), "plan");
+        for (body, allow, expected) in [
+            ("計画の拒否を検査", false, "plan"),
+            ("計画の許可を検査", true, "default"),
+        ] {
+            t.call("chat.sendChecked", send(origin(&view), body));
+            let request = t.wait_for(chat, "approvals", |a| a["chat"] == *chat);
+            assert!(text(&request["description"]).contains("会話の切替を確認する"));
+            let answer = json!({"id":request["id"],"allow":allow});
+            t.call("approval.answer", answer.clone());
+            (view, _) = t.reply(chat, &format!("{body} {expected}"));
+            assert_eq!(view["composerMode"]["mode"], expected);
+            t.reject("approval.answer", answer);
+        }
+        let selected = set(origin(&view), "plan");
+        let turn = t.call("chat.sendChecked", send(origin(&selected), "同じターンで再提案"));
+        for (i, allow) in [false, true].into_iter().enumerate() {
+            let request = t.wait_for(chat, "approvals", |a|
+                a["chat"] == *chat && a["message"] == turn["message"]
+                && text(&a["description"]).contains(&format!("会話の切替を確認する {i}")));
+            t.call("approval.answer", json!({"id":request["id"],"allow":allow}));
+        }
+        let (after, _) = t.reply(chat, "同じターンで再提案 default");
+        assert_eq!(after["composerMode"]["mode"], "default");
+    }
+    assert_eq!(t.profile(&b["bot"])["permission"], "ask");
 }
 
 fn claude_managed_tools(t: &Lab) {
@@ -2742,6 +2930,25 @@ fn all_cli_sessions(t: &Lab) {
         assert_eq!(next["agent"], agent);
         t.call("stop", json!({"chat":cid}));
     }
+}
+
+fn agy_event_quotes(t: &Lab) {
+    let b = t.create_bot(json!({"takingOver":true,"name":"引用の境界","agent":"agy"}));
+    let cid = &b["chat"];
+    t.call("automation.create", json!({
+        "chat":cid,"title":"通知","prompt":"照合 🙂 /plan","days":"event","at":"build.done",
+        "enabled":true,"bot":{"botId":b["bot"],"runsIn":"chat","resultsTo":"chat"}
+    }));
+    let event = json!({"event":"build.done","key":"line-1","subject":"check",
+                       "body":"記録 /compact 続き /tmp/example"});
+    assert_eq!(t.call("event.emit", event)["queued"], 1);
+    let (data, _) = t.reply(cid, "引用の判定完了");
+    let saved = rows(&data["messages"]).iter()
+        .find(|m| m["role"] == "automation").unwrap();
+    let body = text(&saved["body"]);
+    assert!(body.starts_with("照合 🙂 /plan"));
+    assert!(body.contains("記録 /compact 続き /tmp/example"));
+    assert!(!body.contains('\u{200b}'));
 }
 
 fn agy_read_only(t: &Lab) {

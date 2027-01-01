@@ -256,7 +256,7 @@ fn run() -> Result<V> {
         return Ok(receipt);
     }
     if op == "machine-id" {
-        return Ok(json!({"environment":servers::identity(&db)?,"root":db.root,"checkedChat":true,"groupUploads":true,"checkedNotes":true,"checkedSchedules":true,"checkedConnectors":true,"offerRuntime":rpc::active_offer_runtime(&db),"offerProtocol":1,"switchProtocol":1}));
+        return Ok(json!({"environment":servers::identity(&db)?,"root":db.root,"checkedChat":true,"groupUploads":true,"checkedNotes":true,"checkedSchedules":true,"checkedConnectors":true,"offerRuntime":rpc::active_offer_runtime(&db),"offerProtocol":1,"switchProtocol":1,"interactionProtocol":1}));
     }
     if matches!(op, "machine-link" | "machine-request" | "runtime" | "runtime-listen") {
         ensure!(env::var_os(arguments::SESSION_ENV).is_none(), "端末の所有者が操作してください");
@@ -379,7 +379,7 @@ fn call_local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Result<V> 
         ensure!(!look::owner_action(op) && !matches!(op,"local.suggest"|"bots.suggest"),
             "見回りの操作は本人または見回り専用の実行元に限ります");
     }
-    if restart::method(op) || prompts::method(op) || matches!(op,"approval.answer"|"chat.configure"|"chat.stageAgent"|"bots.sendRunAgain"|"local.again") {
+    if restart::method(op) || prompts::method(op) || matches!(op,"approval.answer"|"chat.setInteractionMode"|"chat.configure"|"chat.stageAgent"|"bots.sendRunAgain"|"local.again") {
         ensure!(claim.is_none(),"この操作は所有者が行ってください");
         offers::owner_fields(&p)?;
     }

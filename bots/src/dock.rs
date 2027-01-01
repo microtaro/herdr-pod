@@ -494,6 +494,9 @@ pub fn read(db: &Store, p: &V, output: bool) -> Result<V> {
     };
     let more = messages.len() > take as usize;
     messages.truncate(take as usize);
+    for row in &mut messages {
+        context::input::for_output(row)?;
+    }
     let next = messages.last().filter(|_| more).map(|m| m["id"].clone());
     let mut data = json!({"worker":row,"setup":setup::receipt(db,id)?,"projection":row,"messages":messages,"next":next,"cursor":next,"hasMore":more,
         "dispatches":db.rows("SELECT d.* FROM dispatches d JOIN worker_inputs i ON i.dispatch=d.id

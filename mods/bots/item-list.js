@@ -40,8 +40,41 @@ export function itemFilter(v) {
   if (!v.itemFilters.has(key)) v.itemFilters.set(key, { bots: new Set(), chats:new Set() });
   return v.itemFilters.get(key);
 }
+// One snapshot supplies the whole list. The chat selection changes which
+// read the panel describes, while Needs you and text search only hide rows.
+export function itemReadTarget(v) {
+  if (v.closed || !v.active || v.rail || v.room || v.item || v.mode !== "home" ||
+      (v.sideTab || "home") !== "home" || !v.bot || !v.rpc) return null;
+  const panel = panelKey(v);
+  const { environmentId, root } = v.data;
+  if (!panel || (v.host.environmentId && v.host.environmentId !== environmentId) ||
+      (v.tabs && (v.windowOrigin?.expectedRoot !== root ||
+        v.windowOrigin.expectedEnvironment && v.windowOrigin.expectedEnvironment !== environmentId))) return null;
+  return {
+    key: JSON.stringify([panel, [...itemFilter(v).chats].sort()]),
+    rpc: v.rpc, session: v.rpc.session, chat: v.cid, visit: v.navigationStamp,
+    origin: { expectedRoot: root, expectedEnvironment: environmentId },
+  };
+}
+export function sameItemRead(v, target) {
+  return !!target && target.rpc === v.rpc && target.session === v.rpc.session &&
+    target.chat === v.cid && target.visit === v.navigationStamp && target.key === itemReadTarget(v)?.key;
+}
 function normalized(text) {
-  return text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  return text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").normalize("NFC").toLowerCase();
+}
+export function itemQuery(v) {
+  return v.searchItems ? normalized(v.inputs.filter.value().trim()) : "";
+}
+function matchesChat(x, chats, selected) {
+  return !selected.size || selected.has(x.chat) ||
+    (chats.get(x.chat)?.kind === "home" && x.made_by && selected.has(x.made_by));
+}
+export function hasItemRows(v) {
+  if (!v.ready) return false;
+  const selected = itemFilter(v).chats;
+  const chats = selected.size && new Map(v.data.chats.map(c => [c.id,c]));
+  return v.data.items.some(x => x.bot === v.bot.id && !x.retired_bot && matchesChat(x, chats, selected));
 }
 export function matchItem(x, query) {
   const text = normalized(query.trim());
@@ -101,7 +134,7 @@ export function itemBatches(v,rows,change) {
 export function visibleItems(v) {
   const { room, bot, data } = v;
   const f = itemFilter(v);
-  const query = v.inputs.filter.value();
+  const query = itemQuery(v);
   const chats = new Map(data.chats.map(c => [c.id,c]));
   const members = room && new Set(data.chats.filter(c=>c.room===room.id && !c.closed).map(c=>c.bot));
   const rows=data.items.filter(x => {
@@ -109,7 +142,7 @@ export function visibleItems(v) {
     const via = c?.kind==="home" && x.made_by;
     if (room ? !(c?.room===room.id || (via && chats.get(via)?.room===room.id) || (f.all && members.has(x.bot))) : x.bot!==bot.id) return false;
     return !x.retired_bot && (!f.needs || x.state==="needs_you") && (!f.bots.size || f.bots.has(x.bot))
-      && (!f.chats.size || f.chats.has(x.chat) || (via && f.chats.has(via))) && matchItem(x,query);
+      && matchesChat(x,chats,f.chats) && matchItem(x,query);
   });
   if (f.all && room) {
     for (const m of room.remoteMembers||[]) {
@@ -126,7 +159,7 @@ export function visibleItems(v) {
   return rows;
 }
 export function itemRows(v, tasks, now = Date.now()) {
-  const search = v.inputs.filter.value().trim();
+  const search = itemQuery(v);
   const groups = groupItems(tasks,now);
   const rows=[];
   for (const group of sections) {

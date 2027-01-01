@@ -2379,3 +2379,93 @@ fn restored_mail_failed_spawn_notifies_once()->Result<()> {
     assert_eq!(db.one("SELECT count(*) AS n FROM messages WHERE reply_to=? AND purpose='not-started'",[mid])?.n("n"),1);
     Ok(())
 }
+
+#[test]
+fn automation_input_trigger_follows_request_without_owner_rights() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let chat = lab.a.s("chat");
+    let opening = db.add(chat,"automation","確認",true,&json!({"purpose":"normal"}))?;
+    let event = json!({"source":"github","event":"comment","actor":"A","actorId":"private-actor-42","place":"private-repo-42"});
+    let input = context::input::automation(&json!({"sentEvent":event,"instruction":"確認"}),"確認");
+    context::input::save(db,chat,opening,&input)?;
+    db.exec("UPDATE messages SET delivery='running' WHERE id=?", [opening])?;
+    let sent = send(db, json!({"from":chat,"to":"BOT:東","subject":"予定","body":"時刻は","type":"question","chat":"new","manual":true}))?;
+    let row = db.one("SELECT m.*,r.requesters FROM messages m JOIN mail_requests r ON r.message=m.id WHERE m.id=?", [sent.n("message")])?;
+    assert_eq!(context::input::request_trigger(&row),event);
+    assert_eq!(serde_json::from_str::<V>(row.s("requesters"))?,json!(["unknown"]));
+    assert!(!context::input::personal(&row));
+    assert_eq!(memorylog::turn_source(db,row.n("id"),memorylog::origin(db,&row)?)?, "another agent");
+
+    let mid = row.n("id");
+    let receiver = row.s("chat");
+    let hidden = |out: &V| {
+        let value = out.to_string();
+        for key in ["hostInput","requestTrigger","private-actor-42","private-repo-42"] {
+            assert!(!value.contains(key), "internal field escaped: {key}");
+        }
+    };
+    let request = |out: &V| -> V {
+        hidden(out);
+        out["messages"].as_array().unwrap().iter().find(|m| m["id"] == mid).unwrap().clone()
+    };
+    let peek = json!({"chat":receiver,"peek":true});
+    let first = change(db, "local.check", peek.clone())?;
+    assert!(request(&first)["card"].is_null());
+    assert!(request(&first).yes("unread"));
+    // SQL rows return JSON text. A transcript decodes the same visible card.
+    let original = json!({"correction":1,"details":{"text":"保持"}});
+    db.exec("UPDATE messages SET card=json_patch(card,?) WHERE id=?",params![original,mid])?;
+    let check_encoded = |m:&V| -> Result<()> {
+        assert!(m["card"].is_string());
+        assert_eq!(serde_json::from_str::<V>(m.s("card"))?,original);
+        Ok(())
+    };
+    for args in [peek, json!({"chat":receiver}), json!({"chat":receiver,"all":true})] {
+        let page = change(db,"local.check",args)?;
+        check_encoded(&request(&page))?;
+    }
+    assert_eq!(change(db,"local.check",json!({"chat":receiver}))?["count"],0);
+    check_encoded(&request(&mail::inbox(db,&json!({"chat":receiver}),false)?))?;
+    for cid in [chat,receiver] {
+        let view = db.call("snapshot",&json!({"chat":cid,"book":{"tab":"mail"}}))?;
+        hidden(&view);
+        check_encoded(&request(&view["book"]))?;
+        if cid == receiver {
+            assert_eq!(request(&view)["card"],original);
+        } else {
+            assert!(view["messages"].as_array().unwrap().iter().any(|m|m["card"]["botRequest"]["messageId"]==mid.to_string()));
+        }
+        let result = mail::outcome(db,&json!({"chat":cid,"message":mid}))?;
+        hidden(&result);
+        check_encoded(&result["request"])?;
+    }
+    assert!(mail::outcome(db,&json!({"chat":lab.c["chat"],"message":mid})).is_err());
+    let other = change(db,"local.check",json!({"chat":lab.c["chat"],"all":true}))?;
+    assert!(other["messages"].as_array().unwrap().iter().all(|m|m["id"]!=mid));
+
+    let reopened = Store::open(&db.root)?;
+    let stored = reopened.one("SELECT * FROM messages WHERE id=?", [mid])?;
+    assert_eq!(context::input::request_trigger(&stored),event);
+    assert!(!context::input::personal(&stored));
+    reopened.exec("UPDATE messages SET delivery='running' WHERE id=?", [mid])?;
+    let next = send(&reopened,json!({"from":receiver,"to":"BOT:西","subject":"次の時刻","body":"時刻は","type":"question","chat":"new","manual":true}))?;
+    let forwarded = reopened.one("SELECT * FROM messages WHERE id=?", [next.n("message")])?;
+    assert_eq!(context::input::request_trigger(&forwarded),event);
+    hidden(&change(&reopened,"local.check",json!({"chat":forwarded["chat"],"peek":true}))?);
+    Ok(())
+}
+
+#[test]
+fn automation_input_worker_history_hides_internal_card() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let w = worker(&lab)?;
+    let mid = w.n("message");
+    context::input::save(db,w.s("chat"),mid,&json!({"origin":"internal-only"}))?;
+    let history = dock::read(db,&json!({"worker":w["chat"],"chat":lab.a["chat"]}),false)?;
+    assert!(history["messages"].as_array().unwrap().iter().any(|row|row["id"]==mid));
+    assert!(!history.to_string().contains("hostInput"));
+    assert_eq!(context::input::fields(&db.one("SELECT card FROM messages WHERE id=?",[mid])?)["origin"],"internal-only");
+    Ok(())
+}

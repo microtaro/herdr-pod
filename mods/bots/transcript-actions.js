@@ -1,4 +1,9 @@
 import { afterComposition } from "./compose-edit.js";
+import { individualSendOrigin, selection, pendingHomeSwitch } from "./queue-model.js";
+import { selectedMode } from "./chat-mode.js";
+import { agentName, stagedAgent } from "./launch-options.js";
+import { changingForkAgent } from "./fork-choice.js";
+export { individualSendOrigin } from "./queue-model.js";
 const lineBreak = /\r\n|[\r\n\u2028\u2029]/g;
 const sideToken = /^\/(?:side|btw)(?=\s|$)/i;
 
@@ -12,12 +17,7 @@ export function showMessageActions({ active, latest, owner, forking, copied }) {
   return !!(active || latest || copied || (!owner && forking));
 }
 
-export function individualSendOrigin(host, data) {
-  if (!data.root || !data.environmentId || (host.environmentId && host.environmentId !== data.environmentId)) return null;
-  return { expectedRoot: data.root, expectedEnvironment: data.environmentId };
-}
-
-export function submitChatDraft(v, cx, params, draft, state, raw, command) {
+export function submitChatDraft(v, cx, params, draft, state, raw, command, beforeSend) {
   const done=params.room ? undefined : v.drafts.submittingDraft(draft,state);
   v.request(cx, params.room ? "room.post" : params.goalScope ? "chat.sendGoal" : params.references?.length ? "chat.sendReferenced" : "chat.sendChecked", params, () => {
     try {
@@ -45,20 +45,37 @@ export function submitChatDraft(v, cx, params, draft, state, raw, command) {
       v.page = 0;
       v.toEnd = true;
     }
-  },done);
+  },done,beforeSend);
 }
 
 export function importPlanAction(v, m) {
   const scope = v.sidebarScope, origin = individualSendOrigin(v.host, v.data);
+  const mode=selectedMode(v), host=v.host.key;
   const key = JSON.stringify([scope, m.chat, m.id]);
   v.importOmissions ||= {};
   const skip = (v.importOmissions[key] ||= {});
-  const current = () => !v.closed && v.sidebarScope === scope && v.cid === m.chat && !v.page;
+  const current = () => !v.closed && v.sidebarScope === scope && v.cid === m.chat && !v.page &&
+    v.host.key===host && origin?.expectedRoot===v.data.root && origin?.expectedEnvironment===v.data.environmentId;
   return { skip, send(cx) {
     if (!current() || !origin || !v.data.messages.some((row) => row.id === m.id && row.chat === m.chat &&
         row.card?.botImportPlan) || v.data.messages.some((row) => row.chat === m.chat && row.id > m.id && row.role === "owner")) {
       v.error = "取り込み計画と保存先を確認してから開き直してください。";
       return;
+    }
+    let target=origin;
+    if (mode || v.data.composerMode) {
+      const here=selection(v), now=selectedMode(v);
+      if (!here || !mode || !now || now.version!==mode.version || now.agent!==mode.agent ||
+          v.chat.pending_agent || v.chat.staged_target) {
+        v.error="会話の設定を確認してから計画を開き直してください。";
+        return;
+      }
+      if (now.mode==="plan") {
+        v.error="項目を取り込む前に計画モードを解除してください。";
+        return;
+      }
+      here.expectedChat.interactionVersion=now.version;
+      target=here;
     }
     const plan = m.card.botImportPlan;
     const selected = [], dropped = [];
@@ -71,7 +88,7 @@ export function importPlanAction(v, m) {
     const body = dropped.length
       ? "選択した項目を取り込んでください。次の項目は除外してください。\n" + dropped.join("\n")
       : "計画どおりすべて取り込んでください。";
-    v.request(cx, "chat.sendChecked", { ...origin, chat: m.chat, body, importPlan: m.id, selected, nonce: "import-" + m.id }, () => {
+    v.request(cx, "chat.sendChecked", { ...target, chat: m.chat, body, importPlan: m.id, selected, nonce: "import-" + m.id }, () => {
       if (current()) v.toEnd = true;
       delete v.importOmissions[key];
     });
@@ -97,6 +114,28 @@ export function confirmForkRun(v, cx, fork, target, id) {
   };
   v.editorFocus.focus();
   cx.notify();
+}
+
+export function composerSwitchError(v,raw) {
+  const chat=v.chat, home=pendingHomeSwitch(chat), next=v.compose?.nextAgent;
+  const changing=changingForkAgent(v);
+  if (!home && !next && !chat?.staged_target && !changing) return "";
+  if (home && next) return "ホームの切替待ちです。次の発言の Agent 指定を解除してください。";
+  const question=!v.drafts.state.goal && ["home","chat"].includes(chat?.kind) ? sideQuestion(raw) : null;
+  if (question!==null) {
+    // An empty fork does not send a message. A quoted passage alone is a question.
+    if (!question) return "";
+    const pending=home && (chat.pending_agent || v.bot.agent);
+    if (changing || [pending, next?.agent, stagedAgent(chat,v.bot)?.agent].some(target=>target && target!==chat.agent)) {
+      const label=agentName(chat.agent)+(chat.model?"（"+chat.model+"）":"");
+      return "分岐先は "+label+" を使います。Agent の指定を戻すか、通常の発言で切り替えてから質問してください。";
+    }
+    return "";
+  }
+  if (!home) return "";
+  if (selectedMode(v)?.mode==="plan" && raw.trimStart().startsWith("/"))
+    return "ホームの切替先にはコマンドを付けずに本文を送信してください。";
+  return "";
 }
 
 export function sideQuestion(raw) {

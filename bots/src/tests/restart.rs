@@ -757,6 +757,33 @@ fn claude_denial_replays_without_another_turn() -> Result<()> {
 }
 
 #[test]
+fn composer_plan_restart_captures_choice_only_on_admission() -> Result<()> {
+    for before in ["default","plan"] {
+        let lab=Lab::new()?;
+        let db=&lab.db;
+        let cid=lab.a.s("chat");
+        db.exec("UPDATE bots SET agent='claude',permission='ask' WHERE id=?",[lab.a.s("bot")])?;
+        db.exec("UPDATE chats SET agent='claude' WHERE id=?",[cid])?;
+        let id=interrupted(&lab,cid,true,false)?;
+        let later=if before=="plan" {"default"} else {"plan"};
+        db.exec("UPDATE messages SET interaction_mode=? WHERE id=?",params![later,id])?;
+        let offer=db.call("agentSession.restartResumable",&json!({}))?["sessions"][0].clone();
+        let select=json!({"sessionIds":[cid],"markers":{(cid):offer["marker"]}});
+        let first=db.tx(true,||restart::reserve(db,&select,None))?;
+        db.exec("UPDATE chats SET plan_mode=?,plan_version=1 WHERE id=?",params![before,cid])?;
+        let mid=db.tx(true,||restart::enqueue(db,&first[0]))?;
+        db.exec("UPDATE chats SET plan_mode=?,plan_version=2 WHERE id=?",params![later,cid])?;
+        let m=db.one("SELECT * FROM messages WHERE id=?",[mid])?;
+        assert_eq!(m["interaction_mode"].as_str().unwrap_or("default"),before);
+        let c=db.chat(cid)?;
+        let settings=provider::settings(&c,&db.bot(c.s("bot"))?,&m);
+        provider::claude_mode::validate(&c,&m,&settings)?;
+        restart::verify(db,&c,&m)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn claude_mode_continuation_preserves_plan() -> Result<()> {
     let lab = Lab::new()?;
     let db = &lab.db;

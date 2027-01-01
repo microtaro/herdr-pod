@@ -1,5 +1,5 @@
 import { attachTemplate } from "./profile.js";
-import { agentName, chooseSetup } from "./launch-options.js";
+import { agentName, followCreation } from "./launch-options.js";
 import { route, valid, destination, asked, agentCheck, checked, recover, readHome, keyOf } from "./offer-state.js";
 import { row, button, small, title, card, icon, fill, theme } from "./ui.js";
 
@@ -84,8 +84,8 @@ function start(v,cx,m,state,edit) {
       panel.proposalTarget=selected;
       panel.offeredWorktrees=panel===v ? o.worktrees : null;
       panel.fromOffer={...keyOf(o),notify:true};
-      if (!panel.agentOptions.some(a=>a.agent===agent && a.installed) ||
-          !chooseSetup(panel,"model",agent,o.model || "",o.effort || "")) {
+      panel.offerSetup = { agent, model: o.model || "", effort: o.effort || "" };
+      if (!followCreation(panel, data.choices)) {
         edit=true;
         panel.error="提案された Agent を利用できません。実行先の Agent を選んでください。";
       }

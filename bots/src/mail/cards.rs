@@ -10,7 +10,7 @@ fn eligible(db: &Store, c: &V, to: &V) -> Result<bool> {
 }
 
 pub(super) fn prepare(db: &Store, c: &V, to: &V, worker: &V, p: &V, kind: &str) -> Result<V> {
-    let turn=db.rows("SELECT id,root,role,purpose,source FROM messages WHERE chat=? AND delivery='running' ORDER BY id LIMIT 1",[c.s("id")])?
+    let turn=db.rows("SELECT id,root,role,purpose,source,card FROM messages WHERE chat=? AND delivery='running' ORDER BY id LIMIT 1",[c.s("id")])?
         .pop().unwrap_or_default();
     let key = if worker["id"].is_number() {
         Some(format!("dispatch:{}", worker["id"]))
@@ -72,7 +72,7 @@ pub(super) fn prepare(db: &Store, c: &V, to: &V, worker: &V, p: &V, kind: &str) 
         requesters.push(json!("unknown"));
     }
     if requesters.is_empty() {
-        requesters.push(json!(if turn["role"] == "owner"
+        requesters.push(json!(if turn["role"] == "owner" && context::input::personal(&turn)
             || p["_mailActor"].is_null() && turn.is_null()
         {
             "owner"
@@ -83,7 +83,8 @@ pub(super) fn prepare(db: &Store, c: &V, to: &V, worker: &V, p: &V, kind: &str) 
     let target = db.bot(to.s("bot"))?;
     Ok(
         json!({"sendKey":send_key,"rootKey":root_key,"root":root,"depth":depth,
-        "requesters":requesters,"show":eligible(db,c,to)?,"parents":parents.iter().map(|m|m.n("id")).collect::<Vec<_>>(),
+        "requesters":requesters,"triggeredBy":context::input::request_trigger(&turn),
+        "show":eligible(db,c,to)?,"parents":parents.iter().map(|m|m.n("id")).collect::<Vec<_>>(),
         "toBotId":target["id"],"toBotName":target["name"],"purpose":kind,
         "subject":routing::units(p.s("subject"),300)}),
     )
@@ -117,6 +118,9 @@ pub(super) fn store(db: &Store, from: &V, to: &V, out: i64, mid: i64, meta: &V) 
         "UPDATE messages SET depth=?,root=coalesce(?,root) WHERE id=?",
         params![meta["depth"], meta["root"], mid],
     )?;
+    if meta["triggeredBy"].is_object() {
+        context::input::save(db, to.s("id"), mid, &json!({"requestTrigger":meta["triggeredBy"]}))?;
+    }
     if meta.yes("show") {
         let card = json!({"botRequest":{"toBotId":meta["toBotId"],"toBotName":meta["toBotName"],"purpose":meta["purpose"],
             "subject":meta["subject"],"messageId":mid.to_string(),"chatId":to["id"]}});

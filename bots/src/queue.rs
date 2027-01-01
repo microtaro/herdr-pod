@@ -13,40 +13,48 @@ fn personal(c: &V) -> bool {
 fn ordinary(m: &V) -> bool {
     m["role"] == "owner"
         && m["item"].is_null()
-        && m["source"].is_null()
+        && context::input::personal(m)
         && m["purpose"]
             .as_str()
             .is_some_and(|s| s.is_empty() || s == "retry")
 }
 fn command(m: &V) -> bool {
     store::chat_goal::guarded(m) || m.s("body").trim_start().starts_with('/')
-        || m["interaction_mode"] == "plan" && provider::claude_mode::plan_text(m.s("body")).is_some()
+        || !m["interaction_mode"].is_null() && provider::claude_mode::command("codex",m.s("body")).is_some()
 }
-pub(super) fn check_claude_mode(db: &Store, c: &V, op: &str, p: &V) -> Result<()> {
+pub(super) fn check_interaction_mode(db: &Store, c: &V, op: &str, p: &V) -> Result<()> {
     store::offers::owner(p)?;
-    let plain = match provider::claude_mode::plan_text(p.s("body")) {
-        Some(text) => p["options"]["interactionMode"] == "plan" && !text.starts_with('/'),
+    let plain = match provider::claude_mode::command(c.s("agent"),p.s("body")) {
+        Some((mode,text)) => p["options"]["interactionMode"] == mode && !text.trim().is_empty()
+            && !text.trim_start().starts_with('/'),
         None => !p.s("body").trim_start().starts_with('/'),
     };
     ensure!(
         matches!(op, "chat.sendChecked" | "chat.sendReferenced")
             && personal(c)
-            && c["agent"] == "claude"
+            && (c["agent"]=="claude" || c["agent"]=="codex" && p["expectedChat"]["interactionVersion"].is_i64())
             && c["bot"] == p["botId"]
-            && p["expectedChat"]["agent"] == "claude"
+            && p["expectedChat"]["agent"] == c["agent"]
             && p["expectedChat"]["effectivePermission"].is_string()
             && p["expectedChat"]["effectivePermission"] != "read"
             && p["expectedChat"]["botRevision"].is_i64()
-            && p["optionsAgent"] == "claude"
+            && p["optionsAgent"] == c["agent"]
+            && matches!(c.s("launch_arguments"), ""|"[]")
+            && !db.has("SELECT 1 FROM settings WHERE name IN ('chat.target/'||?1,'chat.switch/'||?1,'chat.blockedSwitch/'||?1)",[c.s("id")])?
             && matches!(p["options"].s("interactionMode"), "plan" | "default")
             && p["options"].as_object().is_some_and(|o| o.len() == 1)
             && p["permissionMode"].is_null()
-            && p["targetSelection"].is_null() && p["targetAgent"].is_null()
+            && (p["targetSelection"].is_null()
+                || p["targetSelection"]==json!({"agent":c["agent"]})
+                    && p["expectedChat"]["interactionVersion"].is_i64()
+                    && p["options"]["interactionMode"]=="plan"
+                    && provider::claude_mode::command("codex",p.s("body")).is_none())
+            && p["targetAgent"].is_null()
             && p["stagedTarget"].is_null() && p["importPlan"].is_null()
             && !p.yes("firstMessage") && !p.yes("forceSteer")
             && plain
             && !context::github_chat(db, c.s("id"))?,
-        "Claude の個別の会話と実行条件を確認してください"
+        "計画モードの個別の会話と実行条件を確認してください"
     );
     Ok(())
 }
@@ -117,7 +125,7 @@ pub(super) fn capacity(
     Ok(())
 }
 
-pub(super) fn admission(db: &Store, c: &V, p: &V) -> Result<Option<V>> {
+pub(super) fn previous_input(db: &Store, c: &V, p: &V, receipt: Option<&str>) -> Result<Option<V>> {
     if !personal(c) {
         return Ok(None);
     }
@@ -127,7 +135,7 @@ pub(super) fn admission(db: &Store, c: &V, p: &V) -> Result<Option<V>> {
         let key = fingerprint(chat, p.s("body"), &p["attachments"]);
         if let Some(row) = db
             .rows(
-                "SELECT m.id,m.chat,m.role,m.delivery,m.body,m.attachments,m.interaction_mode,
+                "SELECT m.id,m.chat,m.role,m.delivery,m.body,m.attachments,m.interaction_mode,m.interaction_receipt,
                 coalesce(m.queue_pos,m.id) AS position,q.original_hash,q.paused,q.origin_chat,q.admission
             FROM messages m LEFT JOIN queue_cards q ON q.message=m.id WHERE m.nonce=?",
                 [nonce],
@@ -149,8 +157,10 @@ pub(super) fn admission(db: &Store, c: &V, p: &V) -> Result<Option<V>> {
                     params![row["chat"], c["bot"]],
                 )?;
             ensure!(
-                row["role"] == "owner" && (row["chat"] == chat || moved) && (row["admission"]=="queued" || key == original)
-                    && row["interaction_mode"] == p["options"]["interactionMode"],
+                row["role"] == "owner" && (row["chat"] == chat || moved)
+                    && row["interaction_receipt"].as_str()==receipt
+                    && (receipt.is_some() || (row["admission"]=="queued" || key == original)
+                        && row["interaction_mode"] == p["options"]["interactionMode"]),
                 "messageIdReused: この送信番号は使用済みです"
             );
             return Ok(Some(
@@ -169,7 +179,9 @@ pub(super) fn admission(db: &Store, c: &V, p: &V) -> Result<Option<V>> {
                             "SELECT 1 FROM chats WHERE id=? AND bot=?",
                             params![row["chat"], c["bot"]]
                         )?)
-                    && (row.yes("queued") || row["original_hash"] == key),
+                    && row["interaction_receipt"].as_str()==receipt
+                    && (receipt.is_some() || (row.yes("queued") || row["original_hash"] == key)
+                        && row["interaction_mode"] == p["options"]["interactionMode"]),
                 "messageIdReused: この送信番号は使用済みです"
             );
             return Ok(Some(
@@ -177,6 +189,17 @@ pub(super) fn admission(db: &Store, c: &V, p: &V) -> Result<Option<V>> {
             ));
         }
     }
+    Ok(None)
+}
+
+pub(super) fn admission(db: &Store, c: &V, p: &V) -> Result<Option<V>> {
+    if !personal(c) {
+        return Ok(None);
+    }
+    if let Some(result)=previous_input(db,c,p,None)? {
+        return Ok(Some(result));
+    }
+    let chat = c.s("id");
     agent::validate(db, c, p)?;
     // A stale source agent never supplies model, effort or permission options.
     ensure!(
@@ -201,9 +224,15 @@ pub(super) fn record(db: &Store, c: &V, p: &V, id: i64) -> Result<V> {
     let chat = c.s("id");
     let bot = db.bot(c.s("bot"))?;
     if let Some(mode) = p["options"]["interactionMode"].as_str() {
-        ensure!(c["agent"] == "claude" && db.exec(
-            "UPDATE messages SET interaction_mode=?,steer=0 WHERE id=? AND chat=? AND role='owner'",
-            params![mode,id,chat])? == 1, "Claude の送信先が変わりました");
+        ensure!(matches!(c.s("agent"),"claude"|"codex") && db.exec(
+            "UPDATE messages SET interaction_mode=?,interaction_agent=?,interaction_model=?,interaction_version=?,
+             interaction_permission=?,steer=0 WHERE id=? AND chat=? AND role='owner'",
+            params![mode,c["agent"],c["model"],p["expectedChat"]["interactionVersion"],
+                p["expectedChat"]["effectivePermission"],id,chat])? == 1, "送信先が変わりました");
+    } else if c["plan_mode"]=="plan" && c["kind"]=="home" && c["switch_permission"].is_string()
+        && p["expectedChat"]["interactionVersion"].is_i64() {
+        db.exec("UPDATE messages SET home_target=?,steer=0 WHERE id=? AND chat=? AND role='owner'",
+            params![bot["agent"],id,chat])?;
     }
     let explicit = agent::explicit(p);
     let choice = explicit
@@ -256,6 +285,7 @@ pub(super) fn pause(db: &Store, c: &V, reason: &str) -> Result<()> {
     db.exec("INSERT INTO queue_cards(message,paused)
         SELECT id,?1 FROM messages WHERE chat=?2 AND delivery='queued' AND steer<>2
         AND role='owner' AND purpose IN ('','retry') AND item IS NULL AND source IS NULL AND coalesce(nonce,'') NOT LIKE 'goal/%'
+        AND json_extract(card,'$.hostInput.origin') IS NULL AND coalesce(json_extract(card,'$.hostInput.memorySource'),'')=''
         AND (?1<>'stopped' OR NOT EXISTS(SELECT 1 FROM queue_cards a WHERE a.message=messages.id AND a.admission='immediate'))
         AND NOT EXISTS(SELECT 1 FROM interrupted_inputs i WHERE i.message=messages.id AND i.stopped=1)
         ON CONFLICT(message) DO UPDATE SET paused=excluded.paused,revision=revision+1",
@@ -352,7 +382,8 @@ pub(super) fn blocked(db: &Store, c: &V, m: &V, b: &V, turn: Option<i64>) -> Res
             return Ok(true);
         }
         if let Some(running) = turn {
-            if !m["interaction_mode"].is_null() || card.yes("explicit") && card["agent"]!=c["agent"] || db.has("SELECT 1 FROM queue_live_turns WHERE message=? AND state IN ('pending','confirmed')",[running])?
+            if !m["interaction_mode"].is_null() || m["home_target"].is_string()
+                || card.yes("explicit") && card["agent"]!=c["agent"] || db.has("SELECT 1 FROM queue_live_turns WHERE message=? AND state IN ('pending','confirmed')",[running])?
                 || card["target"].is_i64() && card.n("target") != running
                 || command(m)
                 || c["switch_permission"].is_string()
@@ -375,7 +406,7 @@ pub(super) fn blocked(db: &Store, c: &V, m: &V, b: &V, turn: Option<i64>) -> Res
 }
 
 fn running(db: &Store, c: &V) -> Result<V> {
-    Ok(db.rows("SELECT id,role,body,attachments,purpose,nonce,item,source,interaction_mode FROM messages WHERE chat=? AND delivery='running' ORDER BY id LIMIT 1",[c.s("id")])?.pop().unwrap_or_default())
+    Ok(db.rows("SELECT id,role,body,attachments,purpose,nonce,item,source,card,interaction_mode FROM messages WHERE chat=? AND delivery='running' ORDER BY id LIMIT 1",[c.s("id")])?.pop().unwrap_or_default())
 }
 fn stop_key(c: &V, active: &V, last: &V) -> String {
     hash(
@@ -402,7 +433,7 @@ pub(super) fn stop_fence(db: &Store, c: &V) -> Result<String> {
 }
 pub(super) fn snapshot(db: &Store, c: &V) -> Result<V> {
     let chat = c.s("id");
-    let mut rows=db.rows("SELECT m.id,m.chat,m.role,m.body,m.attachments,m.nonce,m.delivery,m.purpose,m.steer,m.item,m.source,m.interaction_mode,
+    let mut rows=db.rows("SELECT m.id,m.chat,m.role,m.body,m.attachments,m.nonce,m.delivery,m.purpose,m.steer,m.item,m.source,m.card,m.interaction_mode,m.home_target,
         coalesce(m.queue_pos,m.id) AS position,q.revision,q.held,q.paused,q.agent,q.explicit,q.settings_hash,q.permission,q.target,
         EXISTS(SELECT 1 FROM queue_edits e WHERE e.message=m.id AND e.expires>?2) AS editing
         FROM messages m LEFT JOIN queue_cards q ON q.message=m.id WHERE m.chat=?1
@@ -510,6 +541,7 @@ pub(super) fn snapshot(db: &Store, c: &V) -> Result<V> {
         permissions &= allowed;
         let steer = own
             && m["interaction_mode"].is_null()
+            && m["home_target"].is_null()
             && can_steer
             && same_audience(c, &active, m)
             && !another
@@ -545,6 +577,7 @@ pub(super) fn snapshot(db: &Store, c: &V) -> Result<V> {
         let movable = own && !split && !sending && !store::chat_goal::guarded(m);
         batch &= movable
             && m["interaction_mode"].is_null()
+            && m["home_target"].is_null()
             && (Some(m.n("id")) != leading || available)
             && allowed
             && !command
@@ -563,7 +596,7 @@ pub(super) fn snapshot(db: &Store, c: &V) -> Result<V> {
         }
         let fingerprint = fingerprint(chat, m.s("body"), &files);
         cards.push(json!({"chat":chat,"id":m["id"],"role":m["role"],"body":if automation {V::Null}else{m["body"].clone()},
-            "attachments":if automation{json!([])}else{files},"interactionMode":m["interaction_mode"],
+            "attachments":if automation{json!([])}else{files},"interactionMode":m["interaction_mode"],"homeTarget":m["home_target"],
             "position":m["position"],"fingerprint":fingerprint,"nonce":if automation {V::Null}else{m["nonce"].clone()},
             "agent":if explicit {m["agent"].clone()} else {V::Null},"groupAgent":group_agent,"another":another,"interrupt":interrupt,"steer":m["steer"],"delivery":m["delivery"],
             "held":m.yes("held"),"editing":m.yes("editing"),"returned":m["paused"]=="stopped",
@@ -574,7 +607,8 @@ pub(super) fn snapshot(db: &Store, c: &V) -> Result<V> {
     Ok(
         json!({"chat":chat,"version":version,"cards":cards,"leading":leading,"batch":batch,"pause":pause,
         "limit":limit,"permissions":permissions,"scheduled":scheduled,"asking":asks,
-        "interruptible":interruptible,"interruptState":live["state"],"liveTurnId":live["turn"],"generation":live["generation"],"stopping":stopping,"turn":active["id"],"setup":active["role"]=="setup","stopFence":fence}),
+        "interruptible":interruptible,"interruptState":live["state"],"liveTurnId":live["turn"],"generation":live["generation"],"stopping":stopping,
+        "turn":active["id"],"turnInteractionMode":active["interaction_mode"],"setup":active["role"]=="setup","stopFence":fence}),
     )
 }
 
@@ -603,6 +637,7 @@ pub(super) fn restart(db: &Store, c: &V, through: i64) -> Result<()> {
         WHERE admission='queued' AND paused IS NULL AND held=0 AND message IN
         (SELECT id FROM messages WHERE chat=? AND id<=? AND delivery='queued'
         AND role='owner' AND item IS NULL AND source IS NULL AND purpose IN ('','retry') AND steer<>2
+        AND json_extract(card,'$.hostInput.origin') IS NULL AND coalesce(json_extract(card,'$.hostInput.memorySource'),'')=''
         AND coalesce(nonce,'') NOT LIKE 'goal/%')",
         params![c["id"], through],
     )?;

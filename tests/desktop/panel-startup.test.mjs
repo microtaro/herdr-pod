@@ -10,7 +10,8 @@ async function loadPanel() {
     load(url, context, next) {
       const loaded = next(url, context);
       if (url !== main.href) return loaded;
-      const source = loaded.source.toString().replace(/^import \{[^}]*\} from "[^"]+";$/gm, "");
+      const source = loaded.source.toString().replace(/^import \{[^}]*\} from "([^"]+)";$/gm,
+        (line, name) => name === "./item-list.js" ? line : "");
       return {
         ...loaded,
         format: "module",
@@ -32,7 +33,7 @@ async function firstSnapshot(Panel, initial) {
     seq: 0,
     error: "",
     groupOpenOrigin: null,
-    data: { chats: [], rooms: [] },
+    data: { bots: [], chats: [], rooms: [] },
     fleet: { settings: false },
     ...initial,
   });

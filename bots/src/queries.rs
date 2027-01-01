@@ -631,6 +631,9 @@ pub fn book(db: &Store, c: &V, book: &V) -> Result<V> {
                 (SELECT body FROM messages a WHERE a.reply_to=m.id AND a.role IN ('answer','failure') ORDER BY a.id DESC LIMIT 1) AS answer
                 FROM chat_messages m WHERE (m.chat=?1 OR m.source=?1) AND m.role IN ('notice','peer','handoff','report')
                 AND m.id<?2 ORDER BY m.id DESC LIMIT 21",params![id,before(book)])?,&args);
+            for row in mail["messages"].as_array_mut().into_iter().flatten() {
+                context::input::for_output(row)?;
+            }
             mail["roster"] = chats(db, "bots.roster", &args)?["roster"].clone();
             mail
         }

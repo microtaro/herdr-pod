@@ -54,6 +54,22 @@ pub(crate) fn side_status(db: &Store, p: &V) -> Result<V> {
 }
 
 // Called inside the owner mutation transaction. Never replay work, tool calls or approvals.
+// The selection belongs to the snapshot that the user saw. A second window
+// can replace the agent or append a reply while a draft is still open.
+pub(crate) fn side_source(db: &Store, c: &V) -> Result<V> {
+    let row = db.one(
+        "SELECT (SELECT id FROM messages WHERE chat=?1 AND id>?2 AND role='agent'
+          AND delivery IN ('sent','saved') AND item IS NULL AND purpose='' AND source IS NULL
+          AND (body!='' OR attachments!='[]') ORDER BY id DESC LIMIT 1) AS throughItemId,
+          EXISTS(SELECT 1 FROM settings WHERE name='chat.target/'||?1) OR
+          (EXISTS(SELECT 1 FROM settings WHERE name IN ('chat.switch/'||?1,'chat.blockedSwitch/'||?1))
+           AND EXISTS(SELECT 1 FROM bots WHERE id=?3 AND agent<>?4)) AS switching",
+        params![c.s("id"), c.n("launch"), c["bot"], c["agent"]],
+    )?;
+    Ok(json!({"chat":c["id"],"agent":c["agent"],"model":c["model"],"launch":c["launch"],
+              "throughItemId":row["throughItemId"],"switching":row.yes("switching")}))
+}
+
 pub(super) fn branch(db: &Store, p: &V, rewind: bool, fx: &mut Effects) -> Result<V> {
     let id = p.s("chat");
     let c = db.chat(id)?;
@@ -116,13 +132,15 @@ pub(super) fn branch(db: &Store, p: &V, rewind: bool, fx: &mut Effects) -> Resul
         "作業または確認が終わってから操作してください"
     );
     let mid = if side.is_some() {
-        let latest = db.rows(
-            "SELECT id FROM messages WHERE chat=? AND id>? AND role='agent'
-             AND delivery IN ('sent','saved') AND item IS NULL AND purpose='' AND source IS NULL
-             AND (body!='' OR attachments!='[]') ORDER BY id DESC LIMIT 1",
-            params![id, c.n("launch")],
-        )?.pop().context("まだ分岐できる返答がありません")?;
-        latest.n("id")
+        // Replays were handled above. Never retarget a new submission.
+        let source = side_source(db, &c)?;
+        if let Some(expected) = p.get("expectedSource") {
+            ensure!(expected == &source,
+                "元の会話が変わりました。最新の返答と Agent を確認してから分岐してください。");
+            ensure!(question.is_none() || !source.yes("switching"),
+                "Agent の指定を戻すか、通常の発言で切り替えてから質問してください。");
+        }
+        source["throughItemId"].as_i64().context("まだ分岐できる返答がありません")?
     } else {
         p.n("id")
     };

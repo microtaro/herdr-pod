@@ -70,9 +70,11 @@ pub(crate) fn frame_owner(frame: &V) -> Result<()> {
     }
     if restart::method(method)
         || prompts::method(method)
+        || method == "chat.setInteractionMode"
         || method == "chat.queue" && values["action"] == "edit"
         || matches!(method, "chat.sendChecked" | "chat.sendReferenced")
-            && (!values["options"]["interactionMode"].is_null()
+            && (values["expectedChat"].get("interactionVersion").is_some()
+                || !values["options"]["interactionMode"].is_null()
                 || values["expectedChat"]["agent"] == "claude"
                     && provider::claude_mode::plan_text(values.s("body")).is_some())
         || matches!(

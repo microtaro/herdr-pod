@@ -96,7 +96,7 @@ fn check_relay(frame: &V) -> Result<()> {
         ensure!(frame["destination"]==frame["params"].field("expectedEnvironment",128)?,
             "登録済みの提案先を確認してください");
     }
-    if matches!(method,"chat.stageAgent"|"chat.configure"|"bots.offer.answer"|"offer.answer") {
+    if matches!(method,"chat.stageAgent"|"chat.configure"|"chat.setInteractionMode"|"bots.offer.answer"|"offer.answer") {
         offers::owner(frame)?;
         offers::owner_fields(&frame["params"])?;
         frame["params"].field("expectedRoot",LIMIT)?;
@@ -390,7 +390,7 @@ pub(super) fn dispatch(
                 check_offer_peers(&offer_peers,job.params["request"]["destination"].as_str())?;
                 check_request_target(&mut job.params)?;
                 let method=job.params["request"].s("method");
-                if (offers::restricted(method) || matches!(method,"bots.agentChoices"|"chat.stageAgent"|"chat.configure"|"project.host"))
+                if (offers::restricted(method) || matches!(method,"bots.agentChoices"|"chat.stageAgent"|"chat.configure"|"chat.setInteractionMode"|"project.host"))
                     && let Some(id)=job.params["request"]["destination"].as_str() {
                     let db=routes.lock().map_err(|_|anyhow!("サーバーの登録を確認できません"))?;
                     ensure!(job.params["core"]==servers::verify_route(&db,id,&job.params)?,"実行先が変わりました");
@@ -499,6 +499,10 @@ fn check_request_target(p: &mut V) -> Result<()> {
     ensure!(request["destination"].is_null() || request["destination"] == expected,
         "接続先が変更されました。もう一度開いてください");
     let target=machine_identity(p)?;
+    if request["method"]=="chat.setInteractionMode"
+        || params["expectedChat"].get("interactionVersion").is_some() {
+        ensure!(target["interactionProtocol"]==1,"計画モードを確認できる Pod に更新してください");
+    }
     let runtime=if let Some(routes)=p.get("expectedOfferRoutes"){
         let selected=routes.as_array().and_then(|rows|rows.iter().find(|row|row["environmentId"]==expected))
             .context("提案先の登録を確認してください")?;

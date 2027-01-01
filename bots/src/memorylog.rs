@@ -84,7 +84,8 @@ pub fn counts(before: &str, after: &str) -> (usize, usize) {
     )
 }
 mod sources;
-pub use sources::{origin, turn_source};
+pub use sources::{automation_label, origin, turn_source};
+pub(crate) use sources::cleaned;
 pub fn tag_new(before: &str, after: &str, label: Option<&str>) -> String {
     let label = label.map(memory::single).unwrap_or_default();
     let lines = before.lines().collect::<Vec<_>>();

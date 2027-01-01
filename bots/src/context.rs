@@ -3,6 +3,7 @@
 //! infer a delta from a file the provider might not have received.
 use super::*;
 mod carried;
+pub(crate) mod input;
 mod notes;
 mod questions;
 pub(crate) mod stopped;
@@ -82,7 +83,7 @@ pub fn owner(c: &V, m: &V) -> bool {
     matches!(c.s("kind"), "home" | "chat")
         && c["room"].is_null()
         && m["role"] == "owner"
-        && m["source"].is_null()
+        && input::personal(m)
         && !c.yes("githubScoped")
         && !person_command(c, m)
         && matches!(m.s("purpose"), "" | "task" | "owner")
@@ -96,7 +97,7 @@ pub fn command(m: &V) -> bool {
 pub fn person_command(c: &V, m: &V) -> bool {
     matches!(c.s("kind"), "home" | "chat")
         && matches!(m.s("role"), "owner" | "copy")
-        && m["source"].is_null()
+        && input::personal(m)
         && matches!(m.s("purpose"), "" | "owner")
         && command(m)
         && (!c.yes("githubScoped")
@@ -275,7 +276,9 @@ pub fn audience(c: &V, m: &V) -> Audience {
 pub fn only_owner(db: &Store, opener: i64) -> Result<bool> {
     Ok(!db.has(
         "SELECT 1 FROM turn_inputs a JOIN messages m ON m.id=a.message WHERE a.opener=?1 AND
-         (m.role NOT IN ('owner','copy') OR m.source IS NOT NULL OR m.purpose='github')
+         (m.role NOT IN ('owner','copy') OR m.source IS NOT NULL OR m.purpose IN ('github','takeover','offer-answer','greeting','greeting-retry')
+          OR json_extract(m.card,'$.hostInput.origin') IS NOT NULL
+          OR coalesce(json_extract(m.card,'$.hostInput.memorySource'),'')!='')
          UNION ALL SELECT 1 FROM messages m JOIN settings s ON s.name='chat.github-context/'||m.chat
          WHERE m.id=?1 LIMIT 1",
         [opener],
@@ -540,7 +543,8 @@ impl Plan {
         }
         let state = quoted_json(c.s("agent"), &ctx.to_string());
         let sections = self.text();
-        format!("今回の状態 {state}\n{sections}\n{room}今回の発言者 {role}\n{body}")
+        let lead = format!("今回の状態 {state}\n{sections}\n{room}今回の発言者 {role}\n");
+        input::escape(c.s("agent"), &lead) + body
     }
 
     pub fn inputs(&mut self, db: &Store, b: &V, c: &V, m: &V, ctx: &mut V) -> Result<()> {
@@ -619,7 +623,7 @@ impl Plan {
                 })
             ));
         }
-        if c["kind"]=="home" && m["source"].is_null() && m["memorySource"].is_null()
+        if c["kind"]=="home" && m["source"].is_null() && !input::has_memory_source(m)
             && (person || m["role"]=="owner" && m["purpose"]=="takeover"
                 || m["role"]=="setup" && matches!(m.s("purpose"),"greeting"|"greeting-retry"))
             && db.has("SELECT 1 FROM bots b JOIN chats c ON c.bot=b.id WHERE c.id=? AND c.kind='home' AND b.first_run=1",[c.s("id")])?{

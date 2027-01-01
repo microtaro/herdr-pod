@@ -1,6 +1,6 @@
 mod history;
 pub(crate) mod home_recovery;
-pub(crate) use history::{branch_context, side_status};
+pub(crate) use history::{branch_context, side_source, side_status};
 pub(crate) use history::verify_fork_run;
 pub(crate) mod write_answers;
 use super::*;
@@ -660,6 +660,7 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
     let id = p.s("chat");
     match op {
         "chat.queue" => return queue::change(db, p, fx),
+        "chat.setInteractionMode" => return store::interaction::set(db,p),
         "chat.configure" | "chat.stageAgent" => return chats::configure(db, p, op=="chat.stageAgent"),
         "chat.tab" => {
             if p.yes("ifPresent") && p.yes("visible") &&
@@ -917,11 +918,22 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
             db.ready(&c)?;
             ensure!(p["botId"].is_null() || p["botId"] == c["bot"], "送信先のボットが変わりました");
             ensure!(c["room"].is_null(), "部屋の宛先を指定してください");
+            let receipt=store::interaction::receipt(&c,p,op)?;
+            if let Some(signature)=receipt.as_deref() {
+                if let Some(result)=queue::previous_input(db,&c,p,Some(signature))? {
+                    return Ok(result);
+                }
+                ensure!(p["expectedChat"]["interactionVersion"]==c["plan_version"],
+                    "interactionVersionChanged: 未受付のまま計画モードが変わりました。会話を開き直してください");
+            }
             if matches!(op, "chat.sendChecked" | "chat.sendReferenced" | "chat.sendGoal") {
                 store::composer::verify_selection(db, &c, p)?;
             }
+            let selected = store::interaction::input(db,&c,p,op)?;
             let mut plan;
-            let p = if matches!(op, "chat.sendChecked" | "chat.sendReferenced")
+            let p = if let Some(selected)=selected.as_ref() {
+                selected
+            } else if matches!(op, "chat.sendChecked" | "chat.sendReferenced")
                 && c["agent"] == "claude"
                 && provider::claude_mode::plan_text(p.s("body")).is_some() {
                 ensure!((p["options"].is_null() || p["options"] == json!({"interactionMode":"plan"}))
@@ -933,7 +945,7 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
                 &plan
             } else { p };
             if !p["options"]["interactionMode"].is_null() {
-                queue::check_claude_mode(db, &c, op, p)?;
+                queue::check_interaction_mode(db, &c, op, p)?;
             }
             store::composer::references(db, &c, p)?;
             let goal = op=="chat.sendGoal";
@@ -971,6 +983,9 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
                 chats::apply_target(db,&c,p,op)?
             } else {c};
             let mid = db.add(id, "owner", body, true, &data)?;
+            if let Some(signature)=receipt {
+                db.exec("UPDATE messages SET interaction_receipt=? WHERE id=?",params![signature,mid])?;
+            }
             if !goal && p.yes("forceSteer") && p.yes("steer") && c["room"].is_null() {
                 db.exec("UPDATE messages SET steer=3 WHERE id=?", [mid])?;
             }

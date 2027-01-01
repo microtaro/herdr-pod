@@ -1,4 +1,5 @@
 import { profileOrigin, sameEditor } from "./profile.js";
+import { followCreation } from "./launch-options.js";
 
 export function hostPinned(panel) {
   return !!((panel.fromOffer && !panel.proposalSource) || panel.pendingTransfer || panel.tabs || panel.fleet.fixed || panel.importFolder || panel.pictureLoading ||
@@ -94,12 +95,12 @@ export function loadHostChoices(source, target, cx, apply, deadline = null) {
 
 export function retryAgents(panel,cx) {
   if (panel.hostChange || panel.busy) return;
-  loadHostChoices(panel,panel,cx,(snapshot) => {
+  loadHostChoices(panel,panel,cx,(snapshot,c) => {
     panel.data.choices = snapshot.choices;
     panel.data.createProtocol = snapshot.createProtocol;
     panel.data.wslHost = snapshot.wslHost;
     panel.agentOptions = snapshot.choices.agents;
-    if (panel.chooseDefault) panel.agent = snapshot.choices.defaultAgent || panel.agent;
+    followCreation(panel, snapshot.choices, c);
   });
 }
 

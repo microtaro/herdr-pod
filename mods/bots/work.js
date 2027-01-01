@@ -1,6 +1,7 @@
 import { lookSuggestions } from "./look.js";
-import { answerText, itemFilter, visibleItems, panelKey, questionKey, sourceForRow, rowKey } from "./item-list.js";
-import { chooseMove, moveItems, cancelStale, showFilters, selectionBar, moveMenu, itemListKey, itemLine, back } from "./item-actions.js";
+import { answerText, itemFilter, visibleItems, panelKey, questionKey, sourceForRow, rowKey,
+  itemQuery, hasItemRows, itemReadTarget, sameItemRead } from "./item-list.js";
+import { chooseMove, moveItems, cancelStale, showFilters, resetItems, selectionBar, moveMenu, itemListKey, itemLine, back } from "./item-actions.js";
 import { itemLinks } from "./item-links.js";
 import { chatScope } from "./chat-list.js";
 import { profileOrigin } from "./profile.js";
@@ -685,8 +686,17 @@ function plans(v, pane) {
   }
 }
 
+function clearItemSearch(v) {
+  v.inputs.filter.set_value("");
+  v.inputs.filter.focus();
+}
+
 function panelHeader(v, pane) {
   const { data, room, bot: b } = v;
+  const canSearch = !!room || hasItemRows(v);
+  // Offline chips are read-only. Keep the header menu available to clear
+  // a local filter even when the selected chat has no items.
+  const canFilter = canSearch || (v.offline && v.ready && (itemFilter(v).needs || itemFilter(v).chats.size > 0));
   const people = room ? groupMembers(v) : [];
   const state = !room
     ? status(b, data, v.terms)
@@ -728,14 +738,17 @@ function panelHeader(v, pane) {
         .child(room ? threadSwitch(v) : clip(b.name).font_semibold())
         .child(small(stateText + (room ? " · " + subjects : " · " + v.host.name), statusColor(state)).truncate()),
     )
-    .when(!!room || !!v.searchItems || data.items.some((x) => x.bot === b.id), (el) => el.child(
+    .when(canSearch || !!v.searchItems, (el) => el.child(
       button("search-items", icon("search"), () => {
         v.searchItems = !v.searchItems;
-        if (v.searchItems) v.inputs.filter.focus();
-        else v.inputs.filter.set_value("");
+        if (v.searchItems) clearItemSearch(v);
+        else {
+          v.inputs.filter.set_value("");
+          v.itemSearchFocus.focus();
+        }
       })
         .track_focus(v.itemSearchFocus).px(4).tooltip("仕事を検索"),
-    ).child(button("filter-items",icon("filter"),()=>{v.showItemFilters=!v.showItemFilters;},
+    )).when(canFilter, el => el.child(button("filter-items",icon("filter"),()=>{v.showItemFilters=!v.showItemFilters;},
           v.showItemFilters ? "selected" : "quiet").px(4).tooltip("項目をフィルター")))
     .when(!!room || !b.shareViewer, (el) => el.child(
       button("open-settings", icon("gear"), (cx) => {
@@ -766,14 +779,11 @@ function panelHeader(v, pane) {
     pane.child(
       row(3)
         .child(field(v.inputs.filter).flex_1().h(30))
-        .child(
-          button("clear-filter", "×", () => {
-            v.inputs.filter.set_value("");
-            v.inputs.filter.focus();
-          }),
-        ),
+        .when(!!v.inputs.filter.value(), el => el.child(
+          button("clear-filter", "×", () => clearItemSearch(v)).tooltip("検索をクリア"),
+        )),
     );
-  if (v.showItemFilters) showFilters(v,pane);
+  if (canFilter && v.showItemFilters) showFilters(v,pane);
   if (!v.options || v.offline || (!room && b.shareViewer)) return;
   pane.child(line());
   if (!room) {
@@ -866,6 +876,40 @@ function panelHeader(v, pane) {
   pane.child(line());
 }
 
+function itemListNotices(v, append) {
+  const target = itemReadTarget(v);
+  if (!target) return;
+  const filter = itemFilter(v);
+  if (v.ready && (filter.needs || filter.chats.size)) {
+    const chips = row(3).flex_wrap();
+    const chip = (id, name, remove) => chips.child(v.offline ? small(name) :
+      button("remove-filter-"+id, clip(name+"　×"), () => {
+        if (v.offline || !sameItemRead(v,target) || filter !== itemFilter(v)) return;
+        resetItems(v);
+        remove();
+      }, "raised").max_w(v.right-36).tooltip(name+" の絞り込みを解除"));
+    for (const id of filter.chats) {
+      const chat = v.data.chats.find(c => c.id===id && c.bot===v.bot.id);
+      chip("chat-"+id, chat?.title || "チャット", () => filter.chats.delete(id));
+    }
+    if (filter.needs) chip("needs", names.needs_you, () => { filter.needs=false; });
+    append(chips);
+  }
+  const failure = v.itemReadFailures?.get(target.key);
+  if (!failure) return;
+  const message = v.ready ? "項目を更新できませんでした。最後に読み込んだ内容を表示しています。" :
+    "項目を読み込めませんでした。";
+  const disabled = v.offline || v.loadingKey || !target.session;
+  append(row(4).id("items-read-failed")
+    .child(small(message).flex_1().min_w(0).tooltip(failure.message))
+    .child(disabled ? small("再試行").opacity(0.5) :
+      button("retry-items", "再試行", c => {
+        if (v.itemReadFailures?.get(target.key) === failure && !v.offline && !v.loadingKey && sameItemRead(v,target))
+          v.reload(c,false,target);
+      }, "raised")));
+  return true;
+}
+
 function list(v, pane, cx) {
   let index=0;
   const append=el=>{index++;pane.child(el);};
@@ -950,7 +994,8 @@ function list(v, pane, cx) {
         ),
     );
   }
-  const search = i.filter.value().trim().toLowerCase();
+  const failed = !room && itemListNotices(v, append);
+  const search = itemQuery(v);
   const tasks = visibleItems(v);
   const approvals = data.approvals.flatMap((a) => {
     const chat = data.chats.find((c) => c.id === a.chat);
@@ -967,9 +1012,13 @@ function list(v, pane, cx) {
       append(button("item-auth-"+c.id,"サインインを確認　"+c.title,cx=>v.select(cx,c.id),"raised"));
   }
   if (!tasks.length && !approvals.length) {
-    if (!v.ready) append(small("仕事を読み込んでいます…"));
-    else if (v.offline) append(button("retry-items","仕事を再読込",cx=>v.reload(cx)));
-    else if (search) append(small("一致する項目はありません。").py(12));
+    if (!v.ready) {
+      if (!failed) append(small("仕事を読み込んでいます…"));
+    } else if (room && v.offline) append(button("retry-items","仕事を再読込",cx=>v.reload(cx)));
+    else if (search) {
+      append(small("一致する項目はありません。").py(12));
+      if (!v.offline) append(button("clear-item-search","検索をクリア",()=>clearItemSearch(v),"raised"));
+    }
     else if (itemFilter(v).needs || itemFilter(v).bots.size || itemFilter(v).chats.size)
       append(small("選択した条件に合う仕事はありません。").py(12));
     else if (room) {
@@ -1107,9 +1156,11 @@ function list(v, pane, cx) {
     )
   )
     plans(v, pane);
-  if (!search && !v.searchItems && !v.room && v.data.features?.automations !== false) lookSuggestions(v,pane,cx);
-  if (!search && !v.searchItems) jobRows(v, pane,groups.needs_you.some(r=>r.kind==="connector"));
-  if (!search && !v.searchItems && !v.room && !v.offline) projectHome(v, pane, b);
+  if (!search && !room) {
+    if (!v.offline) projectHome(v, pane, b);
+    jobRows(v, pane,groups.needs_you.some(r=>r.kind==="connector"));
+    if (data.features?.automations !== false) lookSuggestions(v,pane,cx);
+  }
   return pane;
 }
 

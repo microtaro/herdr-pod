@@ -237,6 +237,12 @@ fn process(agent: &str, prompt: &str, rid: &V, resumed: bool) -> String {
 }
 
 fn respond(agent: &str, prompt: &str, rid: &V, resumed: bool) -> String {
+    if agent == "agy" && prompt.contains("照合 🙂") {
+        assert!(prompt.contains("照合 🙂 /plan"));
+        assert!(prompt.contains("記録 /\u{200b}compact 続き /tmp/example"));
+        assert!(!prompt.contains("記録 /compact"));
+        return "引用の判定完了".into();
+    }
     if let Some(instructions) = prompt.strip_prefix("/compress") {
         assert!(matches!(agent, "qwen" | "hermes"));
         assert_eq!(instructions, " 引き継ぐ");
@@ -1030,6 +1036,9 @@ pub fn agent(name: &str) {
         match req["method"].as_str().unwrap_or_default() {
             _ if name=="claude" && req["type"]=="control_request" => {
                 assert_eq!(req["request"]["subtype"],"set_permission_mode");
+                for subtype in ["hook_started","hook_progress","hook_response"] {
+                    send(json!({"type":"system","subtype":subtype,"hook_name":"SessionStart"}));
+                }
                 let refused=Path::new(".deny-plan").is_file();
                 if !refused { mode=text(&req["request"]["mode"]).to_owned(); }
                 else {
@@ -1041,6 +1050,10 @@ pub fn agent(name: &str) {
                     "request_id":req["request_id"],"subtype":if refused {"error"}else{"success"},
                     "error":if refused {json!("not available")}else{V::Null}
                 }}));
+            }
+            "initialize" if name == "codex" => {
+                assert_eq!(params["capabilities"]["experimentalApi"], true);
+                send(json!({"id":id,"result":{}}));
             }
             "initialize" | "session/set_model" => send(json!({"id":id,"result":{}})),
             "config/read" => send(json!({"id":id,"result":{"config":{},"origins":{}}})),
@@ -1172,7 +1185,11 @@ pub fn agent(name: &str) {
                     resumed=true;
                     continue;
                 }
-                let answer = if prompt.ends_with("追送設定の変更を待つ") {
+                let answer = if let Some(label) = mode_probe(prompt) {
+                    let collaboration = &params["collaborationMode"];
+                    assert_eq!(collaboration["settings"]["model"], "test-dispatch");
+                    format!("{label} {}", text(&collaboration["mode"]))
+                } else if prompt.ends_with("追送設定の変更を待つ") {
                     fs::write(".group-ready", "").unwrap();
                     let at = std::time::Instant::now();
                     while !Path::new(".group-release").exists() {
@@ -1260,6 +1277,35 @@ pub fn agent(name: &str) {
                 assert!(env::args().any(|arg| arg == "-p"));
                 send(json!({"type":"system","subtype":"init","session_id":"claude-session"}));
                 let prompt = text(&req["message"]["content"][0]["text"]);
+                if let Some((label, choices)) = [
+                    ("計画の拒否を検査", &["deny"][..]),
+                    ("計画の許可を検査", &["allow"][..]),
+                    ("同じターンで再提案", &["deny", "allow"][..]),
+                ].into_iter().find(|(label, _)| prompt.ends_with(*label)) {
+                    for (i, choice) in choices.iter().enumerate() {
+                        assert_eq!(mode, "plan");
+                        let id = format!("owner-plan-{i}");
+                        send(json!({"type":"control_request","request_id":id,
+                            "request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode",
+                                "input":{"plan":format!("会話の切替を確認する {i}")}}}));
+                        let mut reply = read().unwrap();
+                        if reply["type"] == "control_request" {
+                            assert_eq!(reply["request"]["subtype"], "set_permission_mode");
+                            mode = text(&reply["request"]["mode"]).to_owned();
+                            send(json!({"type":"control_response","response":{
+                                "request_id":reply["request_id"],"subtype":"success"}}));
+                            reply = read().unwrap();
+                        }
+                        assert_eq!(reply["response"]["request_id"], id);
+                        assert_eq!(reply["response"]["response"]["behavior"], *choice);
+                    }
+                    send(json!({"type":"result","session_id":"claude-session","result":format!("{label} {mode}")}));
+                    continue;
+                }
+                if let Some(label) = mode_probe(prompt) {
+                    send(json!({"type":"result","session_id":"claude-session","result":format!("{label} {mode}")}));
+                    continue;
+                }
                 if prompt.contains("仮の計画を作る") || prompt.contains("通常モードに戻る") || prompt.contains("拒否時送信禁止") {
                     assert!(!prompt.contains("/plan"));
                     assert!(!prompt.contains("拒否時送信禁止"));
@@ -1329,4 +1375,11 @@ pub fn agent(name: &str) {
         let mut file=fs::OpenOptions::new().append(true).open(".plan-observed").unwrap();
         file.write_all(b",closed").unwrap();
     }
+}
+
+fn mode_probe(prompt: &str) -> Option<&'static str> {
+    ["計画検査一", "計画検査二", "計画検査三", "計画検査四", "計画検査五", "計画検査六", "計画検査七"]
+        .into_iter()
+        .find(|label| prompt.ends_with(*label))
+        .inspect(|label| assert!(!prompt.ends_with(&format!("/plan {label}"))))
 }

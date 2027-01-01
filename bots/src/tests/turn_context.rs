@@ -118,6 +118,8 @@ fn personal_lists() -> Result<()> {
         ("role", json!("setup")),
         ("role", json!("automation")),
         ("role", json!("report")),
+        ("card", json!({"hostInput":{"memorySource":"GitHub"}})),
+        ("card", json!({"hostInput":{"origin":"card-answer"}})),
         ("body", json!("/command")),
         ("attachments", json!("[1]")),
         ("purpose", json!("github")),
@@ -2464,6 +2466,50 @@ fn direct_memory_write_preserves_original_rows_and_reuses_first_source() -> Resu
 }
 
 #[test]
+fn side_chat_rejects_stale_source_without_losing_accepted_receipt() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let chat = lab.a.s("chat");
+    let source = || -> Result<V> {
+        Ok(db.call("snapshot", &json!({"chat":chat}))?["forkAvailability"]["source"].clone())
+    };
+    let fork = |input: &V| db.tx(true, || rooms::change(db, "chat.fork", input, &mut Effects::default()));
+    let count = || db.one("SELECT COUNT(*) n FROM chats", []);
+    let before = count()?;
+    let first = db.add(chat,"agent","古い回答",false,&json!({}))?;
+    let mut p = json!({"chat":chat,"question":"続き","nonce":"first","expectedSource":source()?});
+    assert_eq!(p["expectedSource"]["throughItemId"],first);
+    let second = db.add(chat,"agent","他の窓の回答",false,&json!({}))?;
+    assert!(fork(&p).is_err());
+    p["expectedSource"]=source()?;
+    assert_eq!(p["expectedSource"]["throughItemId"],second);
+    let original = db.chat(chat)?;
+    let other = if original["agent"]=="codex" { "claude" } else { "codex" };
+    db.exec("UPDATE chats SET agent=? WHERE id=?",params![other,chat])?;
+    assert!(fork(&p).is_err());
+    db.exec("UPDATE chats SET agent=? WHERE id=?",params![original["agent"],chat])?;
+    db.exec("INSERT INTO settings(name,value) VALUES('chat.target/'||?,?)",
+        params![chat,json!({"chat":chat,"agent":other}).to_string()])?;
+    assert!(fork(&p).is_err());
+    p["expectedSource"]=source()?;
+    assert_eq!(p["expectedSource"]["switching"],true);
+    assert!(fork(&p).is_err());
+    assert_eq!(before,count()?);
+    let mut empty=p.clone();
+    empty["question"]=json!("");
+    empty["nonce"]=json!("empty");
+    assert!(fork(&empty)?["message"].is_null());
+    db.exec("DELETE FROM settings WHERE name='chat.target/'||?",[chat])?;
+    p["expectedSource"]=source()?;
+    let receipt = fork(&p)?;
+    let after = count()?;
+    db.add(chat,"agent","さらに新しい回答",false,&json!({}))?;
+    assert_eq!(receipt,fork(&p)?);
+    assert_eq!(after,count()?);
+    Ok(())
+}
+
+#[test]
 fn side_chat_saves_and_tracks_the_question_only_in_its_new_conversation() -> Result<()> {
     let lab = Lab::new()?;
     let db = &lab.db;
@@ -2575,6 +2621,12 @@ fn actions_fork_keeps_pending_home_switch_permission_and_utf8_title() -> Result<
     assert_eq!(original["switch_permission"], "read");
     assert_eq!(db.bot(bot)?["permission"], "standard");
 
+    let snapshot = db.call("snapshot", &json!({"chat":source}))?;
+    let expected = &snapshot["forkAvailability"]["source"];
+    assert_eq!(expected["switching"], true);
+    let checked = json!({"chat":source,"question":"切替前の質問","nonce":uid(),"expectedSource":expected});
+    assert!(db.call("chat.fork", &checked).is_err());
+    // Older callers fork the saved source with its original restrictions.
     for command in [V::Null, json!(""), json!("読み取りの質問")] {
         let mut fx = Effects::default();
         let params = json!({"chat":source,"id":response,"question":command,"nonce":uid()});
@@ -2715,5 +2767,35 @@ fn actions_fork_notice_uses_active_runs_and_transfer_requires_explicit_operation
     assert_eq!(db.one("SELECT chat FROM messages WHERE id=?", [report])?["chat"], dst);
     assert_eq!(db.one("SELECT chat FROM runs WHERE id=?", [runs[2]])?["chat"], source);
     assert_eq!(db.one("SELECT chat FROM runs WHERE id=?", [runs[3]])?["chat"], other);
+    Ok(())
+}
+
+#[test]
+fn automation_input_personal_queue_and_mixed_turn() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let chat = db.chat(lab.a.s("chat"))?;
+    let cid = chat.s("id");
+    for (role, purpose, origin) in [
+        ("setup", "greeting", "bot-created"),
+        ("notice", "offer-answer", "card-answer"),
+        ("owner", "takeover", "took-over"),
+    ] {
+        let id = db.add(cid, role, "test", true, &json!({"purpose":purpose}))?;
+        let m = db.one("SELECT * FROM messages WHERE id=?", [id])?;
+        assert_eq!(context::input::fields(&m)["origin"], origin);
+        assert!(!context::input::personal(&m));
+        db.exec("UPDATE messages SET delivery='sent' WHERE id=?", [id])?;
+    }
+    let opening = lab.post(&chat, "本人")?;
+    let other = lab.post(&chat, "背景更新")?;
+    context::input::save(db,cid,other.n("id"),&json!({"memorySource":"GitHub"}))?;
+    let rows = crate::queue::snapshot(db,&chat)?;
+    assert!(rows["cards"].as_array().unwrap().iter().any(|r| r["id"] == opening["id"]));
+    assert!(rows["cards"].as_array().unwrap().iter().all(|r| r["id"] != other["id"]));
+    assert!(context::only_owner(db, opening.n("id"))?);
+    db.exec("INSERT INTO turn_inputs VALUES(?,?,'mail')",params![opening["id"],other["id"]])?;
+    assert!(!context::only_owner(db, opening.n("id"))?);
+    assert_eq!(memorylog::turn_source(db,opening.n("id"),None)?,"GitHub");
     Ok(())
 }

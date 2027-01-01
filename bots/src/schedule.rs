@@ -667,6 +667,9 @@ fn enqueue(db: &Store, j: &V, slot: Option<&str>, fx: &mut Effects) -> Result<()
         true,
         &json!({"item":j["item"],"nonce":nonce,"purpose":j["kind"]}),
     )?;
+    if j["kind"] == "normal" {
+        context::input::save(db, cid, mid, &context::input::automation(&spec, &body))?;
+    }
     db.exec(
         "INSERT INTO executions(job,chat,message,slot,created,prompt,spec) VALUES(?,?,?,?,?,?,?)",
         params![id, cid, mid, slot, now(), j["prompt"], spec],
@@ -1327,6 +1330,11 @@ pub fn local_change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> 
             (SELECT 1 FROM resends r WHERE r.execution=executions.id AND r.message=executions.message)",
             params![e["id"],e["message"]])?==1,"再送できません");
         ensure!(jobs::dispatch::valid(db,&db.chat(e.s("chat"))?,e.n("message"))?,"実行先か権限が変わりました");
+        // The owner resends this run. Keep its instructions and memory source
+        // without stamping the original actor on the new delivery.
+        db.exec("UPDATE messages SET card=json_remove(card,'$.hostInput.triggeredBy')
+            WHERE id=? AND chat=? AND role='automation' AND card IS NOT NULL",
+            params![e["message"],e["chat"]])?;
         db.exec("UPDATE timings SET dispatch_failure=NULL WHERE message=?",[e.n("message")])?;
         out["sessionId"] = e["chat"].clone();
         return Ok(out);

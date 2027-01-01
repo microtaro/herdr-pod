@@ -6,6 +6,7 @@ import { row, col, card, button, clip, small, fill, title, theme } from "./ui.js
 import { upcoming, scheduleText } from "./automation-draft.js";
 import { runInstruction, waitStatus, pendingJob, scheduleOrigin, stillHere, hiddenJob, deleteJob, switchJob, runJob, openJob, refreshCard, appendScheduleDraft } from "./automation-actions.js";
 import { dateTime } from "./model.js";
+import { itemQuery } from "./item-list.js";
 
 export const announceJob = (title) => notify({ title, body: "オートメーション" });
 
@@ -22,7 +23,7 @@ export function jobRows(v, pane, connector=false) {
   const visit=[v.mode,v.cid,v.navigationStamp];
   const restore=(id,index)=>()=>{
     if (!v.active || v.closed || v.confirm || v.bot?.id!==b.id || v.jobOrder?.bot!==b.id ||
-        JSON.stringify(visit)!==JSON.stringify([v.mode,v.cid,v.navigationStamp]) || v.searchItems ||
+        JSON.stringify(visit)!==JSON.stringify([v.mode,v.cid,v.navigationStamp]) || itemQuery(v) || v.itemSearchEditing ||
         v.popup || v.openModels || v.composeFocus?.is_focused()) return;
     if (!stillHere(v,origin)) {
       if (v.offline && origin && v.rpc===origin.rpc && v.host.key===JSON.parse(origin.key)[0])

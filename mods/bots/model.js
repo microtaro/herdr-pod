@@ -316,13 +316,19 @@ export class GroupTranscripts {
     return entry?.messages ?? entry ?? [];
   }
   merge(data, update) {
+    // Home snapshots omit editor choices. Keep the host default together
+    // with its candidates, and only within the same backing store.
+    const sameStore = data.root && data.environmentId &&
+      data.root === update.root && data.environmentId === update.environmentId;
     if (!update.changedRooms) {
       if (data.revision !== update.revision || data.root !== update.root)
         for (const [key, rows] of this.recent) if (Array.isArray(rows)) this.recent.delete(key);
-      return update;
+      return sameStore && data.choices && !("choices" in update) ? { ...update, choices: data.choices } : update;
     }
     const rooms = new Set(update.changedRooms);
     const next = { ...data, ...update };
+    if (!("choices" in update) && (next.root !== data.root || next.environmentId !== data.environmentId))
+      delete next.choices;
     delete next.changedRooms;
     for (const key of ["rooms", "chats"]) {
       const rows = new Map(update[key].map((row) => [row.id, row]));

@@ -15,6 +15,8 @@ import {
   searchModels,
   botSetup,
   chooseSetup,
+  chooseChatDefault,
+  rememberCreation,
   chooseEffort,
   setupParts,
   saveChoice,
@@ -77,14 +79,16 @@ function syncSlider(v) {
     }
     return;
   }
-  v.effortBar?.state.release();
+  const old = v.effortBar;
   v.effortBar = null;
+  old?.state.release();
   if (levels.length < 2 || value < 0) return;
   const state = SliderState.new({ min: 0, max: levels.length - 1, step: 1, value });
   v.effortBar = { tag, state, value };
   state.on("change", (_, c) => c.notify());
   state.on("release", (index, c) => {
     if (key !== v.openModels || state !== v.effortBar?.state || levels[index] === undefined) return;
+    if (key === "model" && v.mode === "new" && (v.agent !== agent || v.inputs.model.value().trim() !== id)) return;
     if (!chooseEffort(v, key, agent, id, levels[index], c)) return;
     if (key === "model" && v.mode === "edit") {
       v.modelBrowse = "";
@@ -127,8 +131,16 @@ function effortSlider(bar, levels) {
     .accessibility_label("推論レベル " + name);
 }
 
+function creationPickerChanged(v, cx) {
+  v.modelCursor = null;
+  v.manualModel = v.permissionMenu = false;
+  syncSlider(v);
+  discover(v, v.agent, cx);
+}
+
 export function openModels(v, key, cx) {
   v.openModels = key;
+  if (key === "model" && v.mode === "new") v.creationPickerChanged = creationPickerChanged;
   v.modelBrowse = "";
   v.permissionMenu = v.allModels = v.manualModel = false;
   v.popup = "";
@@ -137,7 +149,6 @@ export function openModels(v, key, cx) {
   v.inputs.customId.set_value("");
   v.modelCursor = null;
   v.modelScroll.scroll_to_item(0);
-  v.chooseDefault = false;
   syncSlider(v);
   discover(v, botSetup(v, key).agent, cx);
   (key === "composerModel" && v.composerSetup?.room
@@ -215,7 +226,7 @@ export function permissionOptions(v, detailed) {
         cell,
         (c) => {
           v.permission = key;
-          if (v.mode === "new") v.chatDefault = false;
+          if (v.mode === "new") rememberCreation(v);
           else if (detailed && v.mode === "edit") changeControl(v, c, { permission: key });
           v.permissionMenu = false;
         },
@@ -300,11 +311,8 @@ export function modelPopup(v) {
             .child(clip("●  チャット既定"))
             .child(small(v.chatDefault ? "✓" : "", t.accent)),
           (cx) => {
-            const a = v.defaultAgent || v.data.choices?.defaultAgent || agent;
-            chooseSetup(v, key, a, "", "");
-            v.permission = "standard";
-            v.chatDefault = true;
-            discover(v, a, cx);
+            chooseChatDefault(v);
+            discover(v, v.agent, cx);
             close();
           },
         ).h(29),
@@ -508,7 +516,7 @@ export function modelPopup(v) {
         target.serviceTier = fast ? "default" : tier;
         if (composer) saveChoice(v, cx);
         else {
-          v.chatDefault = false;
+          rememberCreation(v);
           if (editing) changeLaunch(v, cx);
         }
       },

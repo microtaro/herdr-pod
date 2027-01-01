@@ -1,4 +1,5 @@
 import { sameEditor, profileOrigin, pictureKeys, currentPicture } from "./profile.js";
+import { queueForkChoice, acceptForkChoice } from "./fork-choice.js";
 
 export function finishName(v, cx, cancel = false) {
   const p = v.profile;
@@ -106,6 +107,7 @@ export function changeControl(v, cx, changes, onSaved) {
     if (key in patch) patch[key] = { ...queue.pending[key], ...patch[key] };
   }
   Object.assign(queue.pending, patch);
+  if (patch.agent) queueForkChoice(v,queue,profile.id,null,patch.agent);
   if (onSaved) queue.onSaved = onSaved;
   if (queue.saving) return;
   queue.saving = true;
@@ -128,6 +130,7 @@ export function changeControl(v, cx, changes, onSaved) {
         const result = await queue.inflight;
         queue.inflight = null;
         if (result.bot !== profile.id) throw Error("設定の反映先を確認してください。");
+        if (updates.agent) acceptForkChoice(v,queue,result.agent ?? updates.agent,result.revision);
         profile.revision = result.revision;
         if (v.profile !== profile || v.controlQueue !== queue || !sameEditor(v)) break;
         if (result.warnings?.length || result.errors?.length)
@@ -216,6 +219,7 @@ export function changeControl(v, cx, changes, onSaved) {
         v.openModels = null;
       }
     } finally {
+      v.forkChoices?.delete(queue);
       queue.inflight = null;
       queue.saving = false;
       const after = queue.onSaved;
@@ -236,7 +240,7 @@ export function changeSwitch(v, cx, key) {
   };
   if (key === "paused" && !v.schedule.paused) {
     v.confirm = {
-      message: "受付を一時停止して実行中の仕事を停止しますか？",
+      message: "受付を一時停止しますか？ 実行中の会話と Worker は続行します。",
       yes: "一時停止",
       cancel: "戻る",
       save: apply,

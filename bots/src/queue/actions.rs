@@ -114,8 +114,8 @@ fn edit(db: &Store, c: &V, p: &V, card: &V) -> Result<V> {
     } else {
         p.field("body", 32_000)?
     };
-    if c["agent"] == "claude" || card["groupAgent"] == "claude" || !card["interactionMode"].is_null() {
-        provider::claude_mode::check_edit(text)?;
+    if matches!(c.s("agent"),"claude"|"codex") || card["groupAgent"] == "claude" || !card["interactionMode"].is_null() {
+        provider::claude_mode::check_edit(c.s("agent"),text)?;
     }
     if let Some(agent) = card["agent"].as_str() {
         agent::available(
@@ -140,8 +140,8 @@ fn withdraw(db: &Store, card: &V, combined: Option<i64>) -> Result<()> {
         look::defer(db,id)?;
         db.exec("UPDATE executions SET status='canceled',canceled_at=? WHERE message=? AND status IS NULL",params![now(),id])?;
     } else {
-        db.exec("INSERT INTO queue_withdrawals(message,chat,nonce,original_hash,combined,origin_chat,queued)
-            SELECT id,chat,nonce,coalesce(q.original_hash,?1),?2,q.origin_chat,q.admission IS 'queued' FROM messages m LEFT JOIN queue_cards q ON q.message=m.id WHERE m.id=?3",
+        db.exec("INSERT INTO queue_withdrawals(message,chat,nonce,original_hash,combined,origin_chat,queued,interaction_mode,interaction_receipt)
+            SELECT id,chat,nonce,coalesce(q.original_hash,?1),?2,q.origin_chat,q.admission IS 'queued',m.interaction_mode,m.interaction_receipt FROM messages m LEFT JOIN queue_cards q ON q.message=m.id WHERE m.id=?3",
             params![card["fingerprint"],combined,id])?;
         ensure!(
             db.exec("DELETE FROM messages WHERE id=?", [id])? == 1,
@@ -429,11 +429,13 @@ fn change_one(db: &Store, c: &V, p: &V, s: &V, fx: &mut Effects) -> Result<V> {
                 }
             } else {
                 ensure!(
-                    !card.yes("returned") && (!steer || !card.yes("command") && card["interactionMode"].is_null()),
+                    !card.yes("returned") && (!steer || !card.yes("command")
+                        && card["interactionMode"].is_null() && card["homeTarget"].is_null()),
                     "待機中の通常の発言を確認してください"
                 );
             }
-            let desired = if steer && !card.yes("command") && !card.yes("another") && card["interactionMode"].is_null() {
+            let desired = if steer && !card.yes("command") && !card.yes("another")
+                && card["interactionMode"].is_null() && card["homeTarget"].is_null() {
                 3
             } else {
                 0

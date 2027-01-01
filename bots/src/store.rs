@@ -1,6 +1,7 @@
 use super::*;
 pub(super) mod changes;
 pub(crate) mod composer;
+pub(crate) mod interaction;
 pub(crate) mod chat_goal;
 pub(crate) mod offers;
 const CHAT_ROWS:&str="SELECT c.*, (SELECT placement FROM dispatches WHERE worker=c.id ORDER BY id DESC LIMIT 1) AS workerPlacement, (SELECT due FROM continuations WHERE chat=c.id) AS resume_at, (SELECT MAX(id) FROM messages WHERE chat=c.id) AS latest,
@@ -213,6 +214,7 @@ impl Store {
         include_str!("../v73.sql"),
         include_str!("../v74.sql"),
         include_str!("../v75.sql"),
+        include_str!("../v76.sql"),
     ];
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_checked(path, None)
@@ -532,6 +534,17 @@ impl Store {
             params![c, role, if body.is_empty() && attachments!="[]"{body}else{text(body, if !send || p.yes("group") { 400000 } else if p.yes("batch") { 256 * 1024 } else { 48000 })?}, now(), if send { "queued" } else { "saved" }, p["item"], p["question"], p["source"], p["reply_to"], p["nonce"], p.n("depth"), root, p.s("purpose"), attachments, p.yes("steer")],
         )?;
         let id = self.last();
+        if send {
+            let origin = match (role, p.s("purpose")) {
+                ("setup", "greeting" | "greeting-retry") => Some("bot-created"),
+                ("notice", "offer-answer") => Some("card-answer"),
+                ("owner", "takeover") => Some("took-over"),
+                _ => None,
+            };
+            if let Some(origin) = origin {
+                context::input::save(self, c, id, &json!({"origin":origin}))?;
+            }
+        }
         if root.is_none() {
             self.exec("UPDATE messages SET root=id WHERE id=?", [id])?;
             if send
@@ -615,6 +628,7 @@ impl Store {
             }
             if let Some(s) = m["card"].as_str() {
                 m["card"] = serde_json::from_str(s)?;
+                context::input::for_output(m)?;
                 if m["role"] == "system" && m["purpose"] == "tool-added" && m["chat"] == c["id"]
                     && m["card"]["toolAdded"]["bot"] == c["bot"] && let Ok(b) = self.bot(c.s("bot"))
                     && let Ok(own) = mcp::parse_owned(self, b.s("tools")) {
@@ -914,6 +928,9 @@ impl Store {
                 let allowed=!context::github_chat(self,id)?;
                 if !c.yes("closed") && !p.yes("shareViewer") && p["viewerChat"].is_null(){
                     out["queue"]=queue::snapshot(self,&c)?;
+                    if offers::owner(p).is_ok() && let Some(mode) = interaction::snapshot(self, &c)? {
+                        out["composerMode"] = mode;
+                    }
                 }
                 if allowed {
                     out["composerGoal"] = chat_goal::read(self, &c).unwrap_or_default();
@@ -923,6 +940,9 @@ impl Store {
                     "workingDirectory":Path::new(c.s("cwd")).is_dir(),
                     "allowed":allowed,
                 });
+                if allowed && !c.yes("closed") && offers::owner(p).is_ok() {
+                    out["forkAvailability"]["source"] = rooms::side_source(self, &c)?;
+                }
             }
             if p["book"].is_object() {
                 out["book"] = queries::book(self, &c, &p["book"])?;
@@ -951,6 +971,7 @@ impl Store {
         )?);
         out["environmentId"] = json!(servers::identity(self)?);
         out["groupBindingProtocol"] = json!(1);
+        out["forkSourceProtocol"] = json!(1);
         out["peerWorkers"] = json!(peer::worker_rows(self)?);
         out["sidebarPeerEnds"] = json!(self.rows(
             "SELECT i.chat,MAX(q.finished) AS at FROM peer_questions q
@@ -1311,7 +1332,7 @@ impl Store {
             };
             let publication = self.signal_room(changed_room.as_deref()).and_then(|_| self.journal());
             if let Err(error) = publication {
-                if !closing && !matches!(op, "bot.save" | "bot.controls" | "room.create" | "room.update" | "room.thread" | "local.rename" | "room.post" | "room.delete" | "room.stop" | "local.reset" | "local.adopt" | "local.home" | "chat.queue" | "stop" | "chat.sendChecked" | "chat.sendReferenced")
+                if !closing && !matches!(op, "bot.save" | "bot.controls" | "room.create" | "room.update" | "room.thread" | "local.rename" | "room.post" | "room.delete" | "room.stop" | "local.reset" | "local.adopt" | "local.home" | "chat.queue" | "stop" | "chat.sendChecked" | "chat.sendReferenced" | "chat.setInteractionMode")
                     && !(op == "chat.fork" && p["question"].is_string())
                 {
                     return Err(error);
@@ -1837,6 +1858,9 @@ impl Store {
                     )? > 0,
                     "確認は終了しました"
                 );
+                if row["plan_version"].is_i64() {
+                    interaction::answer(self,&row,p)?;
+                }
                 let dispatch=self.rows("SELECT id,parent,worker FROM dispatches WHERE worker=?1 AND (?2 IS NULL OR id=?2) ORDER BY id DESC LIMIT 1",params![row["chat"],p["dispatch"]])?.pop().unwrap_or_default();
                 let mut reason_id = None;
                 if !p["alternative"].is_null() {
@@ -1849,12 +1873,8 @@ impl Store {
                         "個別の会話で拒否するときだけ、別の指示を送れます"
                     );
                     // Queue it in this transaction. A stale decision cannot send a second turn.
-                    rooms::change(
-                        self,
-                        "chat.send",
-                        &json!({"chat":row["chat"],"body":p.field("alternative",32000)?}),
-                        fx,
-                    )?;
+                    let (method, input) = interaction::alternative(self,&row,p)?;
+                    rooms::change(self,method,&input,fx)?;
                 }
                 if p["chat"].is_string()
                     && p["chat"] == dispatch["parent"]

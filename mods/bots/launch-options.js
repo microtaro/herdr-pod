@@ -1,4 +1,5 @@
 // Kept separate from GPUI so the launch choices can be tested without a window.
+import { queueForkChoice, acceptForkChoice } from "./fork-choice.js";
 const agyLevels = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 const levels = [...agyLevels, "ultra", "persistent"];
 const agyLevelSuffix = new RegExp(`^(.+[-:])(${agyLevels.join("|")})$`);
@@ -168,7 +169,7 @@ export function botSetup(v, key) {
   return { agent: v.agent, effort: v.effort };
 }
 
-export function chooseSetup(v, key, agent, model, effort) {
+function applySetup(v, key, agent, model, effort) {
   const previous = botSetup(v, key);
   const input = v.inputs[key];
   const changed = previous.agent !== agent;
@@ -189,8 +190,6 @@ export function chooseSetup(v, key, agent, model, effort) {
       : effort ?? (!changed && (!selectedModelChanged || (next && choices.includes(prior))) ? prior : "");
   if (key === "model") {
     if (resetSpeed) v.serviceTier = null;
-    v.hostPick = null;
-    v.chooseDefault = v.chatDefault = false;
     v.agent = agent;
     v.effort = value;
     if (changed) v.permissionMenu = false;
@@ -213,6 +212,73 @@ export function chooseSetup(v, key, agent, model, effort) {
   }
   if (next !== input.value()) input.set_value(next);
   return true;
+}
+
+// A check beside Chat default describes what is shown. Only an explicit
+// click on that row suppresses the original offer on every computer.
+function defaultShown(v) {
+  return v.agent === v.defaultAgent && !v.inputs.model?.value().trim() && !v.effort &&
+    !v.serviceTier && v.permission === "standard";
+}
+
+export function rememberCreation(v) {
+  if (v.mode !== "new") return;
+  v.hostPick = {
+    key: v.host.key, origin: v.editorOrigin.destination, agent: v.agent,
+    model: v.inputs.model.value(), effort: v.effort, tier: v.serviceTier, permission: v.permission,
+  };
+  v.chooseDefault = true;
+  v.chatDefault = defaultShown(v);
+}
+
+export function chooseSetup(v, key, agent, model, effort) {
+  if (!applySetup(v, key, agent, model, effort)) return false;
+  if (key === "model") rememberCreation(v);
+  return true;
+}
+
+export function chooseChatDefault(v) {
+  v.hostPick = "chat-default";
+  v.chooseDefault = true;
+  v.permission = "standard";
+  followCreation(v, v.data.choices);
+}
+
+export function moveCreation(v, target) {
+  target.hostPick = v.hostPick;
+  target.offerSetup = v.offerSetup;
+  // Never silently make a read-only or approval-only draft writable.
+  if (v.permission === "ask" || v.permission === "read") target.permission = v.permission;
+  followCreation(target, target.data.choices);
+}
+
+// Resolve from the original offer and the one latest pick, never from a
+// transient fallback. Import and project takeover can pin their own agent.
+export function followCreation(v, choices, cx) {
+  if (v.mode !== "new" || v.chooseDefault === false) return false;
+  const previous = v.agent;
+  const model = v.inputs.model?.value();
+  const available = choices?.agents?.filter(a => a.installed) || [];
+  const runnable = agent => available.some(a => a.agent === agent);
+  v.defaultAgent = (runnable(choices?.defaultAgent) && choices.defaultAgent) ||
+    available[0]?.agent || choices?.defaultAgent || v.defaultAgent || v.agent;
+  const pick = v.hostPick;
+  const own = pick && pick.key === v.host.key && pick.origin === v.editorOrigin?.destination;
+  const seed = !own && pick !== "chat-default" && v.offerSetup;
+  const saved = own ? pick : seed;
+  const useSaved = saved && runnable(saved.agent) &&
+    applySetup(v, "model", saved.agent, saved.model, saved.effort);
+  if (!useSaved) {
+    if (v.inputs.model) applySetup(v, "model", v.defaultAgent, "", "");
+    else v.agent = v.defaultAgent;
+  }
+  v.serviceTier = own && useSaved ? pick.tier : null;
+  if (own && useSaved) v.permission = pick.permission;
+  else if (!["ask", "read"].includes(v.permission)) v.permission = "standard";
+  v.chatDefault = !(seed && useSaved) && defaultShown(v);
+  if (cx && v.openModels === "model" && (previous !== v.agent || model !== v.inputs.model?.value()))
+    v.creationPickerChanged?.(v, cx);
+  return !!useSaved;
 }
 
 export function chooseEffort(v, key, agent, model, effort, cx) {
@@ -359,6 +425,8 @@ function enqueueChoice(v, cx, setup, update) {
     pending.pop();
   }
   pending.push(update);
+  if (!setup.room && v.data?.switchProtocol===1 && (update.agent!==setup.expected.agent || setup.target))
+    queueForkChoice(v,setup,setup.expected.bot,setup.chat,update.agent);
   if (setup.saving) return;
   setup.saving = true;
   const rpc=v.rpc, session=rpc.session, origin=scope(v,setup);
@@ -388,6 +456,8 @@ function enqueueChoice(v, cx, setup, update) {
           if (stage && pending.length && live()) continue;
           throw error;
         }
+        if (stage && result.chat===setup.chat && (result.staged===null || typeof result.staged==="string"))
+          acceptForkChoice(v,setup,update.agent);
         if (!live()) throw Error("会話の実行先が変わりました。");
         if (stage) {
           if (result.chat!==setup.chat || result.staged!==null && typeof result.staged!=="string")
@@ -434,6 +504,7 @@ function enqueueChoice(v, cx, setup, update) {
         v.composerPermissions = false;
       }
     } finally {
+      v.forkChoices?.delete(setup);
       setup.saving = false;
       setup.inFlight = null;
       if (!v.closed) v.reload(c);
@@ -445,7 +516,7 @@ function enqueueChoice(v, cx, setup, update) {
 export function setupParts(v, key) {
   const { agent, effort } = botSetup(v, key);
   const id = v.inputs[key].value().trim();
-  if (key === "model" && v.chatDefault && !id && !effort) {
+  if (key === "model" && v.chatDefault && !id && !effort && !v.serviceTier && v.permission === "standard") {
     const label = "●  チャット既定";
     return { agent: "", name: label, level: "", label };
   }

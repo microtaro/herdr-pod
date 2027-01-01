@@ -33,6 +33,7 @@ The interface runs in Herdr on Windows. Rust and [herdr-core (hc)](https://githu
 
 | Herdr Pod | Orca reference and release date (JST) | What we adopted |
 | --- | --- | --- |
+| [Development](https://github.com/microtaro/herdr-pod/compare/v0.1.10...main) | [1.4.329](https://github.com/stablyai/orca/tree/v1.4.329) · Dec 31, 2026 | [Side chats](https://github.com/stablyai/orca/blob/v1.4.329/src/renderer/src/components/native-chat/composer/pickers/use-native-chat-side-chat-command.ts) keep the question in the composer while a different agent is selected for the next turn. Bot creation distinguishes a proposed setup, a manual choice and the host default. |
 | [Development](https://github.com/microtaro/herdr-pod/compare/v0.1.10...main) | [1.4.326](https://github.com/stablyai/orca/tree/v1.4.326) · Dec 29, 2026 | Registered hosts exchange receipts for [direct questions and replies](https://github.com/stablyai/orca/blob/v1.4.326/src/main/runtime/rpc/methods/orchestration/federation/peer-mail-methods.ts). [Project sharing](https://github.com/stablyai/orca/blob/v1.4.326/src/main/runtime/repositories/runtime-project-host-setup-controller.ts) covers environment variable declarations only. Configure values and permissions on each host. |
 | [0.1.10](https://github.com/microtaro/herdr-pod/compare/v0.1.9...v0.1.10) · Dec 31, 2026 | Windows app 1.4.327 and [1.4.326 source](https://github.com/stablyai/orca/tree/v1.4.326) (Dec 29) | Hover over a message to copy or reply. In a one-to-one chat, branch from a bot’s answer or rewind to your own message. Model and reasoning choices in the home chat update the bot. Changes in a project chat apply only to that chat. Pod supplies SOUL.md and MEMORY.md when a session starts and sends updates as they change. WSL connection reuse is specific to Pod. |
 | [0.1.9](https://github.com/microtaro/herdr-pod/compare/v0.1.8...v0.1.9) · Dec 30, 2026 | [1.4.326](https://github.com/stablyai/orca/releases/tag/v1.4.326) · Dec 29, 2026 | Group repositories in a [project](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/workspaces/bot-project-session-context.ts) and check Worker paths and permissions. Updated [session instructions](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/turns/bot-preamble.ts), [context updates between turns](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/turns/bot-turn-context.ts) and [memory upkeep](https://github.com/stablyai/orca/blob/v1.4.326/src/main/bots/soul-memory/bot-memory-tidy-up.ts). Pod adds per-contact LAN bot sharing, notifications and per-request approval. |
@@ -98,11 +99,11 @@ Both installers default to `%USERPROFILE%\.config\herdr-app\mods\bots`. They sto
 
 ### Updating to the development version
 
-On first launch, the development version updates the 0.1.10 database from v64 to v75. Back up the data directory before updating the mod and executable on each host. Update both Windows and WSL for groups spanning the two hosts. To return to 0.1.10, stop the updated runtime and restore the pre-upgrade data directory together with the earlier executable and mod.
+On first launch, the development version updates the 0.1.10 database from v64 to v76. Back up the data directory before updating the mod and executable on each host. Update both Windows and WSL for groups spanning the two hosts. To return to 0.1.10, stop the updated runtime and restore the pre-upgrade data directory together with the earlier executable and mod.
 
 ### Upgrade from 0.1.8 or earlier
 
-Finish any work, stop the timer, close Herdr and the Bots terminals, and wait for the background processes to exit. Back up the [data directory](#data-and-permissions) and the old mod. Update both the mod and the Rust executable on each host. The first launch applies all database updates through v75. Keep your pre-upgrade backup for rollback.
+Finish any work, stop the timer, close Herdr and the Bots terminals, and wait for the background processes to exit. Back up the [data directory](#data-and-permissions) and the old mod. Update both the mod and the Rust executable on each host. The first launch applies all database updates through v76. Keep your pre-upgrade backup for rollback.
 
 If you have a pending Worker proposal from 0.1.8 or earlier, ask the bot to propose it again so you can verify the working directory and permissions.
 
@@ -131,7 +132,13 @@ Start a separate thread with **＋** above the group chat. Click the group name 
 
 To see Bots in the sidebar, switch to the `bots` layout. Use the arrows to swap Bots and the usual Spaces and Agents sections. If the installer could not derive that layout from your default, you can still use the Bots tab.
 
-In the development version, send `/plan identify affected files` in your personal Claude chat. Pod waits for Claude to confirm plan mode before sending the request. If the switch fails, the request stays unsent. Start a new request to use `/plan` on a queued message.
+On the development branch, send `/plan` by itself in a personal Claude or Codex chat to enter plan mode without adding a message. Send `/plan identify affected files` to start with a request. Plan mode stays on for that conversation. Select **Plan** in the composer to exit. Queued requests keep the mode they had when submitted.
+
+Select a model first for Codex. Plan mode is unavailable in read-only chats and groups. Changing modes leaves the bot’s permissions unchanged.
+
+In an individual chat, send `/side question` or `/btw question` to branch from the last reply. Picking a suggestion completes the command. If you chose another agent, send a regular message first or switch back. Updated hosts keep the draft if another window changes the source before submission.
+
+**Differences from 1.4.329**  Pausing a bot in Pod leaves running chats and workers active. Existing groups keep their models when you change the home model. Custom ACP agent registration is unavailable.
 
 ## Work across repositories in one request
 

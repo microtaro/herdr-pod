@@ -197,7 +197,7 @@ pub(crate) fn original(db: &Store, seat: &V, m: &V) -> Result<Option<V>> {
     if m["purpose"] != "mention" || seat["room"].is_null() {
         return Ok(None);
     }
-    Ok(db.rows("SELECT root.body,root.attachments,root.role, json_extract(src.at_turn,'$.name') speaker,
+    Ok(db.rows("SELECT root.body,root.attachments,root.role,root.card, json_extract(src.at_turn,'$.name') speaker,
          json_extract(curr.at_turn,'$.name') recipient
          FROM messages curr JOIN messages src ON src.id=curr.reply_to
          JOIN messages root ON root.id=curr.root JOIN chats c ON c.id=root.chat

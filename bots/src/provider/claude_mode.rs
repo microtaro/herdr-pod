@@ -36,35 +36,44 @@ fn reply_parts(text: &str) -> (&str, &str) {
     ("", text)
 }
 
-fn plan_command(text: &str) -> Option<&str> {
+pub(crate) fn command<'a>(agent: &str, text: &'a str) -> Option<(&'static str,&'a str)> {
     let (_, text) = reply_parts(text);
-    let tail = text.get(5..)?;
-    if !text[..5].eq_ignore_ascii_case("/plan")
-        || !tail.is_empty() && !tail.starts_with(char::is_whitespace)
-    {
+    let token = text.split(char::is_whitespace).next()?;
+    let mode = if token.eq_ignore_ascii_case("/plan") {
+        PLAN
+    } else if agent=="codex" && token.eq_ignore_ascii_case("/default") {
+        ASK
+    } else {
         return None;
+    };
+    let mut tail = &text[token.len()..];
+    // After a line break, discard blank lines only. The first line of
+    // the actual prompt may contain significant indentation.
+    let mut multiline = false;
+    while let Some((line,next))=tail.split_once('\n') {
+        if !line.trim().is_empty() { break; }
+        multiline = true;
+        tail = next;
     }
-    Some(tail.trim_start())
+    Some((mode,if multiline { tail } else { tail.trim_start() }))
 }
 
 pub(crate) fn plan_text(text: &str) -> Option<&str> {
-    plan_command(text).filter(|prompt| !prompt.is_empty())
+    command("claude",text).map(|(_,text)|text).filter(|prompt| !prompt.trim().is_empty())
 }
 
-pub(crate) fn check_edit(text: &str) -> Result<()> {
+pub(crate) fn check_edit(agent: &str, text: &str) -> Result<()> {
     ensure!(
-        plan_command(text).is_none(),
-        "送信待ちの本文に /plan は追加できません。計画モードで新しく送信してください"
+        command(agent,text).is_none(),
+        "送信待ちの本文で計画モードは変更できません。新しく送信してください"
     );
     Ok(())
 }
 
 pub(crate) fn prompt_message(m: &V) -> Option<V> {
-    if m["interaction_mode"] != PLAN {
-        return None;
-    }
     let body = m.s("body");
-    let text = plan_text(body)?;
+    let (mode,text) = command(m.s("interaction_agent"),body)?;
+    if m["interaction_mode"] != mode || text.trim().is_empty() { return None; }
     let (quote, _) = reply_parts(body);
     let mut prompt = m.clone();
     prompt["body"] = json!(format!("{quote}{text}"));
@@ -190,7 +199,7 @@ fn accepted(reply: &V) -> bool {
 }
 
 fn personal(c: &V, m: &V) -> bool {
-    c["agent"] == "claude"
+    matches!(c.s("agent"), "claude"|"codex")
         && matches!(c.s("kind"), "home" | "chat")
         && c["room"].is_null()
         && !c.yes("githubScoped")
@@ -202,7 +211,7 @@ fn personal(c: &V, m: &V) -> bool {
 }
 
 fn only_permission_changed(old: &V, new: &V, c: &V, m: &V) -> bool {
-    if !personal(c, m)
+    if c["agent"] != "claude" || !personal(c, m)
         || m["purpose"] == "continuation"
         || c["permission_choice"] != "full-access"
         || new["permission"] != "full-access"
@@ -226,10 +235,13 @@ pub(crate) fn validate(c: &V, m: &V, settings: &V) -> Result<()> {
     if !m["interaction_mode"].is_null() {
         ensure!(
             personal(c, m)
+                && c.s("agent")==m["interaction_agent"].as_str().unwrap_or("claude")
+                && (c["agent"]!="codex" || !settings.s("model").trim().is_empty())
+                && (m["interaction_permission"].is_null() || m["interaction_permission"]==settings["permission"])
                 && settings["permission"] != "read"
                 && matches!(settings.s("launchArgs"), "" | "[]")
                 && matches!(m.s("interaction_mode"), PLAN | ASK),
-            "Claude の会話または権限が変わりました。実行条件を確認してください"
+            "計画モードの会話または権限が変わりました。実行条件を確認してください"
         );
     }
     Ok(())
@@ -262,6 +274,24 @@ fn write_requests(
 }
 
 impl Live {
+    /// Write before the approval. Its acknowledgement is not confirmation
+    /// that the process left Plan: re-establish the mode on the next input.
+    pub(super) fn leave_approved_plan(&mut self, sink: &mut impl Sink) -> Result<()> {
+        if self.claude_mode.interaction==Some(PLAN) {
+            sink.before_start()?;
+            // Keep prompting for individual tools if the actual build
+            // permission is inherited or broader than an explicit Ask.
+            let mode = match self.config.s("permission") {
+                "accept-edits"=>"acceptEdits",
+                "auto"=>AUTO,
+                _=>ASK,
+            };
+            let _ = self.write(json!({"type":"control_request","request_id":uid(),
+                "request":{"subtype":"set_permission_mode","mode":mode}}));
+        }
+        Ok(())
+    }
+
     pub(super) fn compatible(&self, c: &V, m: &V, config: &V) -> bool {
         if self.claude_mode.interaction == Some(PLAN)
             && m["interaction_mode"] != PLAN
@@ -318,9 +348,16 @@ impl Live {
         while replies.iter().any(V::is_null) && start.elapsed() < Duration::from_secs(10) {
             match self.rx.recv_timeout(Duration::from_millis(250)) {
                 Ok(packet) => {
+                    // Session hooks can run before the first permission response.
+                    // A notification cannot acknowledge the request or start a turn.
+                    if packet["type"] == "system"
+                        && matches!(packet.s("subtype"), "status" | "hook_started" | "hook_response" | "hook_progress")
+                    {
+                        sink.before_start()?;
+                        continue;
+                    }
                     ensure!(
-                        packet["type"] == "control_response"
-                            || packet["type"] == "system" && packet["subtype"] == "status",
+                        packet["type"] == "control_response",
                         "Claude の権限変更中に別の応答がありました"
                     );
                     answer(&ids, &mut replies, &packet);

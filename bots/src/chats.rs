@@ -470,14 +470,29 @@ pub(super) fn follow_home_agent(
     message: &V,
     release_provider: impl FnOnce(),
 ) -> Result<Option<&'static str>> {
+    // A post admitted during a pending profile change must never fall
+    // through to the former Agent if that reservation was canceled.
+    let target=message["home_target"].as_str();
+    let stale=target.map(|_| "受付後にホームの切替先が変わりました。送信先を確認してください");
+    if let Some(agent)=target {
+        if c["agent"]==agent {
+            return Ok(None);
+        }
+        if bot["agent"]!=agent {
+            return Ok(stale);
+        }
+    }
+    // Stop returns an admitted card with purpose='retry'. Only a card
+    // bound to this reservation can still initiate that profile change.
+    let retry=target.is_some() && message["purpose"]=="retry";
     if c["kind"] != "home"
         || c["agent"] == bot["agent"]
         || message["role"] != "owner"
-        || !message.s("purpose").is_empty()
+        || !message.s("purpose").is_empty() && !retry
         || (matches!(message.s("attachments"), "" | "[]")
             && mentions::command(message.s("body").trim_start()).is_some())
     {
-        return Ok(None);
+        return Ok(stale);
     }
     let id = c.s("id");
     let key = format!("chat.switch/{id}");
@@ -486,11 +501,11 @@ pub(super) fn follow_home_agent(
         .rows("SELECT value FROM settings WHERE name IN (?1,?2) ORDER BY name=?1", [&key,&blocked])?
         .pop()
     else {
-        return Ok(None);
+        return Ok(stale);
     };
     let saved: V = serde_json::from_str(saved.s("value"))?;
     if message.n("id") <= saved.n("after") {
-        return Ok(None);
+        return Ok(stale);
     }
     let current = provider::settings(c, bot, message);
     let mode = current.s("permission");

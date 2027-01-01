@@ -1,11 +1,15 @@
 import { composerPermission } from "./launch-options.js";
-import { individualSendOrigin } from "./transcript-actions.js";
 import { nonce } from "./model.js";
+
+export function individualSendOrigin(host, data) {
+  if (!data.root || !data.environmentId || (host.environmentId && host.environmentId !== data.environmentId)) return null;
+  return { expectedRoot: data.root, expectedEnvironment: data.environmentId };
+}
 
 export function composeScope(v) {
   const c=v.chat;
   return JSON.stringify([v.host?.key,v.data.environmentId,v.data.root,v.drafts.key,v.cid,
-    c?.bot,c?.session,c?.launch,c?.cwd,c?.agent,c?.model,c?.agent_effort,c?.service_tier,c?.permission_choice,c?.switch_permission,
+    c?.bot,c?.session,c?.launch,c?.cwd,c?.agent,c?.model,c?.agent_effort,c?.service_tier,c?.permission_choice,c?.switch_permission,c?.pending_agent,
     v.bot?.revision,v.bot?.permission,v.bot?.agent]);
 }
 export function selection(v) {
@@ -18,16 +22,20 @@ export function selection(v) {
         effectivePermission:composerPermission(v.chat,v.bot)} : {})} };
 }
 
+export function pendingHomeSwitch(chat) {
+  return chat?.kind==="home" && (chat.pending_agent!=null || chat.switch_permission!=null);
+}
 export function chooseQueueAgent(v,agent) {
   const s=v.compose;
-  if (!s || !selection(v) || v.busy || v.editQueue || s.pending || !queueFor(v)) return;
-  if (agent && !v.agentOptions?.some(a=>a.agent===agent && a.installed)) return;
+  if (!s || !selection(v) || v.busy || v.editQueue || s.pending) return;
+  if (agent && (pendingHomeSwitch(v.chat) || !queueFor(v) || !v.agentOptions?.some(a=>a.agent===agent && a.installed))) return;
   s.nextAgent=agent ? {agent,scope:composeScope(v)} : null;
   s.agentMenu=false;
 }
 export function queueAgent(v,p) {
   const target=v.compose?.nextAgent;
   if (!target) return;
+  if (pendingHomeSwitch(v.chat)) return "ホームの切替待ちです。次の発言の Agent 指定を解除してください。";
   if (!selection(v) || target.scope!==composeScope(v) ||
       !v.agentOptions?.some(a=>a.agent===target.agent && a.installed))
     return "会話または実行条件が変わりました。次の Agent を選び直してください。";
@@ -163,8 +171,8 @@ export function checkSubmission(v,cx,again=false) {
     }
   });
 }
-export function beginSubmission(v,op,params) {
-  if (!params.nonce || !params.expectedChat ||
+export function beginSubmission(v,op,params,beforeSend) {
+  if (!params.nonce || !params.expectedChat || params.importPlan!=null ||
       !["chat.sendChecked","chat.sendReferenced"].includes(op)) return;
   const key=submissionKey(v), s=v.compose;
   const signature=JSON.stringify([op,params.body,params.attachments,params.references,params.targetSelection,params.stagedTarget]);
@@ -180,9 +188,12 @@ export function beginSubmission(v,op,params) {
       return null;
     }};
   }
-  if (!s || !queueFor(v)) return;
+  if (!s || !queueFor(v) && !beforeSend && !prior) return;
   const receipts=(v.queueReceipts ||= new Map());
-  if (prior) params.nonce=prior.nonce;
+  if (prior) {
+    params.nonce=prior.nonce;
+    if (prior.interactionVersion!=null) params.expectedChat.interactionVersion=prior.interactionVersion;
+  }
   const item={nonce:params.nonce,key,body:params.body,scope:composeScope(v),origin:selection(v),rpc:v.rpc,
     cancel() {
       item.removing=true;
@@ -191,11 +202,19 @@ export function beginSubmission(v,op,params) {
     },
     beforeWrite() {item.started=true;},
     async send() {
+      let posting=false;
       try {
         if (item.cancelled || !item.origin || !current(v,item.scope,item.rpc) || s!==v.compose || !v.active ||
             !selection(v) || params.chat!==item.origin.chat || params.botId!==item.origin.botId ||
             params.expectedRoot!==item.origin.expectedRoot || params.expectedEnvironment!==item.origin.expectedEnvironment)
           return null;
+        // A lost receipt reuses the admitted version. Repeating the setting
+        // write would undo a later change from another window.
+        if (beforeSend && !prior) {
+          params.expectedChat.interactionVersion=await beforeSend();
+          if (item.cancelled || s!==v.compose || !current(v,item.scope,item.rpc) || !v.active || !selection(v)) return null;
+        }
+        posting=true;
         const r=await item.rpc.call(op,params,undefined,item);
         if (item.cancelled && !r) return null;
         const canceled=()=>{
@@ -222,10 +241,17 @@ export function beginSubmission(v,op,params) {
         if (params.targetSelection?.agent===s.nextAgent?.agent) s.nextAgent=null;
         return r;
       } catch (error) {
-        if (error.requestSent!==false && ["agent_session_operation_unknown","remote_runtime_unavailable"].includes(error.code)) {
+        if (posting && error.requestSent!==false && ["agent_session_operation_unknown","remote_runtime_unavailable"].includes(error.code)) {
           const pending=receipts.get(key) || new Map();
-          pending.set(signature,{signature,nonce:item.nonce,removing:item.removing,cancelId:item.cancelId});
+          pending.set(signature,{signature,nonce:item.nonce,removing:item.removing,cancelId:item.cancelId,
+            interactionVersion:params.expectedChat.interactionVersion});
           receipts.set(key,pending);
+        } else if (posting && prior?.interactionVersion!=null && error.requestSent!==false &&
+            error.message?.startsWith("interactionVersionChanged:")) {
+          // The host checks for an existing post before returning this refusal.
+          // Release the number, but only a new user action may submit again.
+          forgetReceipt(v,key,item.nonce);
+          throw Error("前の送信は未受付です。計画モードを確認し、もう一度送信してください。");
         }
         throw error;
       } finally {

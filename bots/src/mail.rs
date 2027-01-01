@@ -111,7 +111,7 @@ pub fn outcome(db: &Store, p: &V) -> Result<V> {
     if public && !db.has("SELECT 1 FROM mail_requests WHERE message=?",[mid])? {
         return Ok(json!({"outcome":null,"answer":null,"mailIds":[],"chatId":null}));
     }
-    let Some(request) = db
+    let Some(mut request) = db
         .rows(
             "SELECT * FROM messages WHERE id=? AND role IN ('notice','peer')",
             [mid],
@@ -127,11 +127,15 @@ pub fn outcome(db: &Store, p: &V) -> Result<V> {
             request["chat"] == p["chat"] && db.has("SELECT 1 FROM chat_messages WHERE id=?",[mid])?,
         "別の依頼です"
     );
-    let answers = db.rows(
+    context::input::for_output(&mut request)?;
+    let mut answers = db.rows(
         "SELECT * FROM messages WHERE reply_to=?1 AND chat=?2 AND role IN ('answer','failure')
          AND (mail_thread IS NULL OR mail_thread=coalesce(?3,CAST(?1 AS TEXT))) ORDER BY id",
         params![mid,request["source"],request["mail_thread"]],
     )?;
+    for row in &mut answers {
+        context::input::for_output(row)?;
+    }
     let fold=db.has("SELECT 1 FROM mail_requests r JOIN messages m ON r.outgoing=m.id WHERE r.message=?
         AND m.card IS NOT NULL AND json_type(m.card,'$.botRequest')='object'",[mid])?;
     let ids=if fold{answers.iter().map(|a|a.n("id").to_string()).collect::<Vec<_>>()}else{vec![]};
@@ -784,6 +788,7 @@ pub fn inbox(db: &Store, p: &V, check: bool) -> Result<V> {
         rows.sort_unstable_by_key(|m| m.n("id"));
     }
     for m in &mut rows {
+        context::input::for_output(m)?;
         m["options"] = serde_json::from_str(m.s("mail_options")).unwrap_or(V::Null);
         if !m["mail_body"].is_null() {
             m["body"] = m["mail_body"].clone();

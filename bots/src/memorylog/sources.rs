@@ -17,7 +17,7 @@ impl Source {
         }
     }
 }
-fn cleaned(s: &str) -> String {
+pub(crate) fn cleaned(s: &str) -> String {
     let mut used = 0;
     s.split(|c: char| c.is_whitespace() || matches!(c, '·' | '<' | '>'))
         .filter(|s| !s.is_empty())
@@ -90,7 +90,37 @@ impl Sources {
     }
 }
 
+pub fn automation_label(spec: &V, event: &V) -> V {
+    let mut sources = Sources::default();
+    let service = match event.s("source") {
+        "github" => "GitHub",
+        other => other,
+    };
+    let place = event.s("place");
+    let mut label = if service.is_empty() {
+        format!("Automation {}", spec.s("title"))
+    } else if place.is_empty() {
+        service.to_owned()
+    } else if place == service || place.strip_prefix(service).is_some_and(|rest| rest.starts_with(' ')) {
+        place.to_owned()
+    } else {
+        format!("{service} {place}")
+    };
+    if !event.s("actor").is_empty() {
+        label.push_str(&format!(", {}",event.s("actor")));
+    }
+    sources.add(Some(Source::new(&label, "", event.s("url"))));
+    sources.label()
+}
+
 pub fn origin(db: &Store, m: &V) -> Result<Option<Source>> {
+    let input = context::input::fields(m);
+    let label = input.s("memorySource");
+    if !label.is_empty() {
+        let (place, url) = label.strip_suffix('>').and_then(|s|s.rsplit_once(" <"))
+            .unwrap_or((label, ""));
+        return Ok(Some(Source::new(place, "", url)));
+    }
     if m["purpose"] == "github" {
         let entry=db.rows("SELECT g.author,g.url,r.repo FROM github_inbox g JOIN github_routes r ON r.id=g.route WHERE g.message=? AND g.chat=?",params![m["id"],m["chat"]])?.pop();
         return Ok(Some(if let Some(entry) = entry {
