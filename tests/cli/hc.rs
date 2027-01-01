@@ -5825,18 +5825,32 @@ fn github_events(t: &Lab) {
 
 fn group_waiting_checkback_questions(t: &Lab) {
     let db = t.db();
+    // The runtime scans once per 15 minutes. Make all four items eligible
+    // before the same scan instead of assuming a new process on each tick.
+    let mut rooms = vec![];
     for agent in ["codex", "claude"] {
         let bot = t.call("bot.save", json!({"name":agent,"agent":agent}));
         let room = t.call("room.create", json!({"name":agent,"members":[bot["bot"]]}));
         let seat = &room["chat"];
+        let mut expected = vec![];
         for allow in [true, false] {
             let reason = if allow { "対話試験" } else { "見送り試験" };
             let item = t.add_job(seat, "再確認");
             t.call("item.set", json!({"item":item,"state":"waiting","reason":reason}));
             db.execute("UPDATE events SET created=1 WHERE item=?", [num(&item)]).unwrap();
-            t.call("tick", json!({}));
+            expected.push((item,allow));
+        }
+        rooms.push((agent,bot,room,expected));
+    }
+    t.call("tick", json!({}));
+    for (agent,bot,room,mut expected) in rooms {
+        let seat = &room["chat"];
+        while !expected.is_empty() {
             let q = t.wait_for(seat, "approvals", |a| a["chat"] == *seat && a["questions"].is_string());
             let mid = num(&q["message"]);
+            let target: i64 = db.query_row("SELECT item FROM messages WHERE id=?", [mid], |r|r.get(0)).unwrap();
+            let position = expected.iter().position(|(id,_)|num(id)==target).expect("unexpected checkback");
+            let (item,allow) = expected.remove(position);
             assert!(db.query_row("SELECT m.item=? AND m.purpose='checkback' AND m.operation IS NULL
                 AND m.delivery='running' AND NOT EXISTS(SELECT 1 FROM executions WHERE message=m.id)
                 FROM messages m WHERE m.id=?", [num(&item),mid], |r| r.get::<_,bool>(0)).unwrap());

@@ -1045,7 +1045,10 @@ impl Sink for Turn<'_> {
         if let Some(id) = self.answered.take() {
             // Never repeat an answer because the receipt could not be saved.
             if let Err(err)=self.db.delivery_tx(self.writes,||{
-                self.db.exec("UPDATE approvals SET handed_off=? WHERE id=? AND chat=? AND message=? AND state IN ('allowed','denied') AND handed_off IS NULL",
+                // Skipping a question sends a protocol refusal, not an answer.
+                // Keep the cancellation and still record a failed write below.
+                self.db.exec("UPDATE approvals SET handed_off=? WHERE id=? AND chat=? AND message=?
+                    AND (state='allowed' OR (state='denied' AND questions IS NULL)) AND handed_off IS NULL",
                     params![ok,id,self.c["id"],self.m["id"]])?;
                 if !ok {
                     self.db.exec("UPDATE prompt_receipts SET unconfirmed=? WHERE prompt=?",params![now(),id])?;
