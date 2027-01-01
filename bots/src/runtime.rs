@@ -732,6 +732,13 @@ pub(super) fn wake_failed(db:&Store,id:&str,error:&str,writes:Option<&GroupWrite
     })
 }
 fn flush_inner(db: &Store, fx: Effects, queued_only: bool, writes: Option<&GroupWrites>) -> Vec<String> {
+    flush_effects(db, fx, queued_only, writes, None)
+}
+// A bot's proposed delegation is only an actual start after the launch receipt.
+pub(super) fn flush_turn(db: &Store, fx: Effects, launch: &mut V) -> Vec<String> {
+    flush_effects(db, fx, false, None, Some(launch))
+}
+fn flush_effects(db: &Store, fx: Effects, queued_only: bool, writes: Option<&GroupWrites>, mut launch: Option<&mut V>) -> Vec<String> {
     let mut errors = vec![];
     for c in fx.stop {
         if let Err(e) = stop_owned(db, &c, writes) {
@@ -748,6 +755,9 @@ fn flush_inner(db: &Store, fx: Effects, queued_only: bool, writes: Option<&Group
             Ok(v) => {
                 if let Some(es) = v["errors"].as_array() {
                     errors.extend(es.iter().map(|e| e.to_string()))
+                }
+                if let Some(receipt) = launch.as_deref_mut() {
+                    *receipt = v;
                 }
             }
             Err(e) => {

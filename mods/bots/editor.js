@@ -8,6 +8,7 @@ import { memoryEditor } from "./editor-memory.js";
 import { noteButton, saveSoul, leaveNotes, reloadNote } from "./note-tab.js";
 import { useTheirSoul, refreshUpkeep, runUpkeep, tidyTimes, roleWordCount } from "./note-edits.js";
 import { TextView } from "gpui-base";
+import { workChoices, workRow } from "./work-intro.js";
 import { changeControl, changeLaunch, changeSwitch } from "./setting-changes.js";
 import { div, Background, PathBuilder } from "gpui-kit";
 import { window as appWindow } from "herdr";
@@ -117,6 +118,7 @@ function signature(v) {
     if (!v.profile) return key === "agent" && !v.hostPick && !v.offerSetup && v.chooseDefault ? null : raw;
     if (key === "name" || pictureKeys.includes(key)) return raw === (v.profile[key] || "") ? null : raw;
     if (key === "memory" || key === "role") return raw === v.savedNotes[key] ? null : raw;
+    if (key === "codeWork" || key === "questions") return raw === (v.profile[key] ?? null) ? null : raw;
     if (key === "hostMcp") return raw === !!v.profile.host_mcp ? null : raw;
     if (key === "delegate") return raw === !!v.profile.delegate ? null : raw;
     return ["agent", "model", "effort", "permission", "project"].includes(key) &&
@@ -596,17 +598,29 @@ function rootSettings(v, panel) {
         .child(line())
         .child(switchRow("active", "アクティブ", "paused", true)),
     );
-  for (const [key, name, options] of [
-    ["codeWork","コード作業",[["workers","Worker に依頼"],["self","自分で作業"]]],
-    ["questions","仕事と質問",[["needs-you","タスクに記録"],["chat","チャットで確認"]]],
-  ]) {
-    const choices = row(4).flex_wrap();
-    for (const [id,label] of [[null,"既定"],...options]) {
-      choices.child(button("choice-" + key + "-" + id, label, () => {v[key]=id;}, v[key] === id ? "selected" : "quiet"));
+  const defaults = v.profile?.workDefaults || v.data.workDefaults;
+  if (defaults) {
+    const rows = settingBox();
+    for (const [key] of workChoices) {
+      const { label, own, checked, next } = workRow(key, v, defaults);
+      const set = (c, value) => {
+        if (v.controlQueue.saving || !sameEditor(v)) return;
+        if (v.profile) changeControl(v, c, { [key]: value });
+        else v[key] = value;
+      };
+      const details = col(2).flex_1().child(clip(label).font_semibold());
+      if (own) details.child(row(4).flex_wrap()
+        .child(small("この Bot のみ"))
+        .child(button("reset-" + key, "既定に戻す", c => set(c, null)).px(3).py(2).text_size(12)
+          .accessibility_label(label + "を既定に戻す")));
+      if (key === "questions") rows.child(line());
+      rows.child(row(5).flex_none().px(10).py(5)
+        .when(v.workTopic === key, el => el.bg(theme().selected))
+        .child(details)
+        .when(!own, el => el.child(small("既定")))
+        .child(toggle("choice-" + key, checked, label, c => set(c, next))));
     }
-    const def = (v.profile?.workDefaults || v.data.workDefaults)?.[key] || options[0][0];
-    const blurb = options.find(([id])=>id===def)?.[1];
-    body.child(group(name + "　既定は「" + blurb + "」")).child(settingBox().child(choices));
+    body.child(rows);
   }
   const project = settingBox()
     .p(10)

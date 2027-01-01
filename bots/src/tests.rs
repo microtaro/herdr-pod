@@ -2729,3 +2729,88 @@ fn sidebar_folder_heading_keeps_hidden_unsaved_rows_in_the_manual_order() -> Res
     }
     Ok(())
 }
+
+#[test]
+fn work_intro_card_merge_and_scope() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    lab.work("item.add", json!({"chat":lab.a["chat"],"title":"継続中"}), &mut Effects::default())?;
+    assert_eq!(db.call("snapshot",&json!({}))?["workIntro"],json!([]));
+    // An existing database at upgrade time has no decision yet.
+    db.exec("DELETE FROM settings WHERE name='botWorkIntro'",[])?;
+    assert_eq!(db.call("bots.list",&json!({}))?["workIntro"],"card");
+    assert!(db.call("snapshot",&json!({"shareViewer":true}))?.get("workIntro").is_none());
+    for p in [
+        json!({"workIntro":["bogus"]}),json!({"workIntro":null}),
+        json!({"workIntro":["questions"],"callerSessionId":lab.a["chat"]}),
+        json!({"workIntro":["questions"],"expectedEnvironment":"wrong"}),
+        json!({"workIntro":["questions"],"teammate":true}),
+    ] {
+        assert!(call_owner(db,"mods.workIntro",p).is_err());
+    }
+    assert!(call_local(db,"mods.workIntro",json!({"workIntro":["codeWork"]}),Some("fake.token")).is_err());
+    let second = Store::open(&db.root)?;
+    let update = |db:&Store, v:V| call_owner(db,"mods.workIntro",json!({"workIntro":v}));
+    assert_eq!(update(db,json!(["questions"]))?,json!({"workIntro":["questions"]}));
+    assert_eq!(update(&second,json!("card"))?["workIntro"],json!(["questions"]));
+    assert_eq!(update(&second,json!(["codeWork"]))?["workIntro"],json!(["questions","codeWork"]));
+    assert_eq!(db.call("snapshot",&json!({}))?["workIntro"],json!(["questions","codeWork"]));
+    db.exec("INSERT INTO settings VALUES('mods/off/bots','true')",[])?;
+    assert!(update(db,json!([])).is_err());
+    assert!(db.call("snapshot",&json!({}))?.get("workIntro").is_none());
+    Ok(())
+}
+
+#[test]
+fn work_intro_chosen_defaults_and_lan() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    db.exec("INSERT INTO lan_contacts(id,public,name,address,enabled) VALUES('c','key','A','host',1)",[])?;
+    db.exec("INSERT INTO lan_shares(contact,bot,recipient) VALUES('c',?,'r')",params![lab.a["bot"]])?;
+    db.exec("UPDATE bots SET preferences='{\"questions\":\"needs-you\"}' WHERE id=?",params![lab.a["bot"]])?;
+    call_owner(db,"mods.workDefaults",json!({"codeWork":"workers"}))?;
+    let list = || db.call("bots.list",&json!({}));
+    assert_eq!(list()?["workIntro"],json!(["codeWork"]));
+    db.exec("DELETE FROM lan_shares",[])?;
+    assert_eq!(list()?["workIntro"],json!(["codeWork","questions"]));
+    Ok(())
+}
+
+#[test]
+fn work_intro_successful_owner_turn_only() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let chat = lab.a.s("chat");
+    let begin = |role:&str| -> Result<i64> {
+        db.exec("UPDATE messages SET delivery='sent' WHERE chat=? AND delivery='running'",[chat])?;
+        let mid = db.add(chat,role,"進めて",true,&V::Null)?;
+        db.exec("UPDATE messages SET delivery='running' WHERE id=?",[mid])?;
+        Ok(mid)
+    };
+    let worker = |mid:i64, state:&str| {
+        let mut out = json!({"state":state,"next":"続き"});
+        work_intro::tip(db,chat,mid,"orchestration.workerStart",&V::Null,&mut out);
+        out
+    };
+    let ask = |mid:i64, text:&str| {
+        let mut out = json!({"eventId":"e1"});
+        work_intro::tip(db,chat,mid,"bots.items.set",&json!({"status":"needs_you","comment":text}),&mut out);
+        out
+    };
+    assert_eq!(worker(begin("automation")?,"ready")["next"],"続き");
+    let mid = begin("owner")?;
+    db.exec("INSERT INTO lan_contacts(id,public,name,address,enabled) VALUES('c','key','A','host',1)",[])?;
+    db.exec("INSERT INTO lan_mail(contact,id,incoming,reply,body,state,created,chat) VALUES('c','m',1,'','依頼','read',1,?)",[chat])?;
+    assert!(ask(mid,"進めますか？")["intro"].is_null());
+    db.exec("DELETE FROM lan_mail",[])?;
+    assert_eq!(worker(mid,"outcome_unknown")["next"],"続き");
+    assert!(ask(mid,"確認中 https://example.com/?a")["intro"].is_null());
+    assert!(worker(mid,"ready").s("next").starts_with("続き "));
+    assert!(ask(mid,"進めますか？")["intro"].is_null());
+    let next = begin("owner")?;
+    assert_eq!(worker(next,"ready")["next"],"続き");
+    assert!(ask(next,"進めますか？").s("intro").contains("bot-settings:questions"));
+    assert!(ask(begin("owner")?,"進めますか？")["intro"].is_null());
+    assert_eq!(db.call("bots.list",&json!({}))?["workIntro"],json!(["codeWork","questions"]));
+    Ok(())
+}

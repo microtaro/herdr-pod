@@ -87,6 +87,7 @@ mod turns;
 #[cfg_attr(windows, path = "wakeup_windows.rs")]
 mod wakeup;
 mod work;
+mod work_intro;
 mod worker_cli;
 mod workers;
 mod workspace;
@@ -539,7 +540,7 @@ fn call_local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Result<V> 
         }
         ensure!(!matches!(op, "memory.forget" | "local.avatar" | "machine.call" | "machine.callChecked" | "local.forget"
             | "bots.kickoff.retry" | "local.kickoff" | "local.home" | "bots.chat.open" | "local.plan" | "local.done" | "bots.create" | "bots.update" | "bots.delete" | "bots.avatar.upload"
-            | "bot.save" | "bot.controls" | "bot.toggle" | "mods.workDefaults" | "mods.follow" | "mods.setEnabled"),
+            | "bot.save" | "bot.controls" | "bot.toggle" | "mods.workDefaults" | "mods.workIntro" | "mods.follow" | "mods.setEnabled"),
             "ボットの設定は本人が変更してください");
     }
     if claim.is_some() {
@@ -561,6 +562,22 @@ fn call_local(db: &Store, op: &str, mut p: V, claim: Option<&str>) -> Result<V> 
         let p = arguments::local(db, op, p, claim)?;
         let result = db.call(op, &p)?;
         return response::present(db, op, &p, result);
+    }
+    if let Some((chat, _)) = claim.and_then(|s| s.split_once('.'))
+        && matches!(op, "orchestration.workerStart" | "bots.items.set")
+    {
+        // Use only the live actor authenticated above. Bind before waiting for readiness.
+        let opener = if op == "orchestration.workerStart" {
+            p["_delegationMessage"].as_i64()
+        } else {
+            db.rows("SELECT id FROM messages WHERE chat=? AND delivery='running' LIMIT 2", [chat])
+                .ok().filter(|rows| rows.len()==1).map(|rows| rows[0].n("id"))
+        };
+        let mut out = call_owner(db, op, p.clone())?;
+        if let Some(mid) = opener {
+            work_intro::tip(db, chat, mid, op, &p, &mut out);
+        }
+        return Ok(out);
     }
     call_owner(db, op, p)
 }

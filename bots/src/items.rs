@@ -1,6 +1,7 @@
 //! Local item commands. A multipart edit, its events, and the mailbox entries
 //! for the responsible chat are committed by the same Store transaction.
 use super::*;
+pub(super) mod advice;
 pub(super) mod answers;
 pub(super) mod assign;
 pub(super) mod cli;
@@ -1475,9 +1476,15 @@ fn mutate(db: &Store, p: &V, fx: &mut Effects) -> Result<V> {
         && op == "bots.items.set"
         && args["state"] == "needs_you"
         && (!p.s("comment").trim().is_empty() || !p["ask"].is_null())
-        && catalog::work_choices(db, &db.bot(row.s("bot"))?)?["questions"] == "chat"
     {
-        outcome["advice"] = json!({"codes":[],"tip":"質問はチャットで受け取る設定です。そこで質問し、この仕事を進行中に戻すか完了してください。"});
+        if catalog::work_choices(db, &db.bot(row.s("bot"))?)?["questions"] == "chat" {
+            outcome["advice"] = json!({"codes":[],"tip":"質問はチャットで受け取る設定です。そこで質問し、この仕事を進行中に戻すか完了してください。"});
+        } else if !who.is_empty() {
+            let advice = advice::advice(p);
+            if !advice.is_null() {
+                outcome["advice"] = advice;
+            }
+        }
     }
     Ok(outcome)
 }

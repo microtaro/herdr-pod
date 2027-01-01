@@ -154,6 +154,8 @@ export function changeControl(v, cx, changes, onSaved) {
           profile.service_tier = result.serviceTier ?? updates.launch?.options.serviceTier ?? null;
           profile.agent = result.agent ?? updates.agent;
         }
+        for (const key of ["codeWork", "questions"])
+          if (key in updates) v[key] = profile[key] = updates[key];
         if ("permission" in updates) profile.permission = result.permission ?? updates.permission ?? "standard";
         if (updates.skillProjects) {
           profile.skillProjects = updates.skillProjects;

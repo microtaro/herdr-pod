@@ -274,7 +274,8 @@ impl Turn<'_> {
             }
             proposals::prepare(db,&self.c,op)?
         }else{V::Null};
-        let result = db.delivery_tx(self.writes, || {
+        let mut fresh = false;
+        let mut result = db.delivery_tx(self.writes, || {
             self.valid()?;
             if let Some(r) = db.rows("SELECT result FROM receipts WHERE msg=? AND key=?", params![oid, key])?.first() {
                 return Ok(serde_json::from_str(r.s("result"))?);
@@ -375,6 +376,7 @@ impl Turn<'_> {
                 }
                 _ => bail!("この会話で使用できない操作です"),
             };
+            fresh = true;
             db.exec("INSERT INTO receipts VALUES(?,?,?)", params![oid, key, result.to_string()])?;
             Ok(result)
         })?;
@@ -383,8 +385,17 @@ impl Turn<'_> {
         }
         db.signal()?;
         db.journal()?;
-        let errors = runtime::flush(db, fx);
+        let mut start = V::Null;
+        let errors = runtime::flush_turn(db, fx, &mut start);
         if errors.is_empty() {
+            if fresh && op["op"]=="worker.start" && start["state"]=="ready" {
+                work_intro::tip(db,self.c.s("id"),self.opener,"worker.start",op,&mut start);
+                if start["next"].is_string() {
+                    result["next"] = start["next"].take();
+                }
+            } else if fresh && matches!(op.s("op"), "item.ask" | "item.set") {
+                work_intro::tip(db,self.c.s("id"),self.opener,op.s("op"),op,&mut result);
+            }
             Ok(result)
         } else {
             Ok(json!({"stored":result,"deliveryErrors":errors}))

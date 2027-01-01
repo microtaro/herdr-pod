@@ -711,6 +711,7 @@ fn create(db: &Store, p: &V, actor: Option<&V>, fx: &mut Effects) -> Result<V> {
     } else {
         "planned"
     };
+    work_intro::before_item(db);
     db.exec("INSERT INTO items(bot,chat,title,goal,description,state,updated,run,personal) VALUES(?,?,?,?,?,?,?,?,?)", params![c["bot"], c["id"], title, p.s("goal"), p.s("description"), state, now(), run, personal])?;
     let id = db.last();
     if run.is_some() {

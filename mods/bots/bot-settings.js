@@ -1,4 +1,5 @@
 import { projectSettings } from "./project-admission.js";
+import { workChoices, workRow } from "./work-intro.js";
 import { profileOrigin } from "./profile.js";
 import { serversPage, refreshMachines } from "./servers.js";
 import { lanPage, loadLan } from "./lan.js";
@@ -117,6 +118,12 @@ function openProfile(fleet, p, bot, cx) {
       const profile = await rpc.call("profile", { ...origin, bot: bot.id, toolSummary: true, requesterRoutes: true, editor: true });
       if (rpc !== p.rpc || JSON.stringify(profileOrigin(p)) !== JSON.stringify(origin) || profile.id !== bot.id) return;
       if (fleet.section !== section || p.offline || !p.data.bots.some((b) => b.id === bot.id)) return;
+      const topic = props()?.workTopic;
+      if (topic && workChoices.some(([key]) => key === topic) && props()?.botId === bot.id &&
+          props()?.initialHost === p.host.key) {
+        if (!workRow(topic, profile, profile.workDefaults).own) return;
+        p.workTopic = topic;
+      } else p.workTopic = null;
       p.agentOptions = profile.choices.agents;
       p.data.folders = profile.folders;
       p.data.projects = profile.projects || [];
@@ -490,17 +497,16 @@ function botsPage(fleet, p, index, box) {
     box.child(button("projects-"+index,"プロジェクトを管理…",()=>settingsEditor(fleet,p,"projects"),"raised"));
   const origin = profileOrigin(p);
   if (origin && p.data.features?.bots !== false && p.data.workDefaults) {
-    for (const [key, label, yes, no] of [
-      ["codeWork", "コード作業に Worker を使う", "workers", "self"],
-      ["questions", "仕事と質問をタスクに記録する", "needs-you", "chat"],
-    ]) {
+    for (const [key, label, yes, no, detail] of workChoices) {
       const checked = p.data.workDefaults[key] === yes;
       box.child(
-        toggle("defaults-" + index + "-" + key, label, checked, (cx) =>
-          p.request(cx, "mods.workDefaults", { ...origin, [key]: checked ? no : yes }, (d) => {
+        toggle("defaults-" + index + "-" + key, label, checked, cx => {
+          if (p.busy || p.offline || JSON.stringify(origin) !== JSON.stringify(profileOrigin(p))) return;
+          p.request(cx, "mods.workDefaults", { ...origin, [key]: checked ? no : yes }, d => {
             if (JSON.stringify(origin) === JSON.stringify(profileOrigin(p))) p.data.workDefaults = d;
-          }),
-        ),
+          });
+        }, detail).when(props()?.initialHost === p.host.key && props()?.workTopic === key,
+          el => el.bg(theme().selected).rounded(6)),
       );
     }
     if (typeof p.data.resumeWorkOnRestart === "boolean") {
@@ -739,7 +745,12 @@ export function modSettings(fleet) {
   else if (key === "lan") lanPage(fleet.panels[0], list);
   else {
     list.child(title(names[key])).child(card().child(showControl(key, display)));
-    for (const [i, p] of fleet.panels.entries()) list.child(hostPage(fleet, p, i, key));
+    const panels = [...fleet.panels.entries()];
+    if (key === "bots" && props()?.workSettings) {
+      const host = props().initialHost;
+      panels.sort(([, a], [, b]) => Number(b.host.key === host) - Number(a.host.key === host));
+    }
+    for (const [i, p] of panels) list.child(hostPage(fleet, p, i, key));
     if (key === "github")
       for (const [i, rows] of accountGroups(fleet.panels).entries()) list.child(accountGroup(fleet, rows, i));
   }

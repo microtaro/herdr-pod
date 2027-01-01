@@ -6,6 +6,7 @@ import { remoteFace } from "./remote-members.js";
 import { groupFace } from "./groups.js";
 import { firstBot, openNewMenu } from "./sidebar-menu.js";
 import { openGitHub } from "./github.js";
+import { introPlan, syncWorkIntro } from "./work-intro.js";
 import { openModSettings } from "./bot-settings.js";
 import { hiddenHosts, optionButton, popped, sidebarView, pruneHostScope, adoptSidebarView } from "./sidebar-options.js";
 import { activityByRow, arrangeRows, displayRows, sidebarRows } from "./sidebar-list.js";
@@ -27,6 +28,7 @@ import {
 } from "./sidebar-reveal.js";
 import {
   col,
+  card,
   row,
   fill,
   title,
@@ -819,6 +821,36 @@ function collapsedFaces(v, cx, catalog, scene, normalRows, height, pins) {
     }));
 }
 
+function workNotice(v) {
+  const fleet = v.fleet;
+  if (fleet.workCardClosed || fleet.fixed || v.tabs || v.nav || v.findOpen || v.botsFolded ||
+      v.confirm || v.menu || v.height < 245 || (!v.rail && embedded())) return;
+  const { card: due, source, hosts } = introPlan(fleet);
+  if (!due) return;
+  const target = source || hosts.find(h => h.p.host.primary);
+  const dismiss = c => syncWorkIntro(fleet, c, true);
+  const open = c => {
+    const current = introPlan(fleet);
+    if (fleet.workCardClosed || !current.card || !target ||
+        (current.source || current.hosts.find(h => h.p.host.primary))?.id !== target.id) return;
+    const opened = openOverlay({
+      kind: "dialog", mod: "bots", width: 760, height: 620,
+      props: { initialHost: target.p.host.key, requiredHost: target.p.host.key, origin: target.origin,
+        section: "bots", workSettings: true },
+    });
+    if (opened) dismiss(c);
+  };
+  return card().p(8).gap(5).child(row()
+    .child(clip("Bots").font_semibold())
+    .child(defaultButton("intro-close", "×", dismiss).py(1).accessibility_label("案内を閉じる")))
+    .child(defaultButton("intro-options", col(3).flex_1()
+      .child(row().child(clip("Worker を使う")).child(small("オン")))
+      .child(row().child(clip("仕事と質問を記録")).child(small("オン"))), open, "raised").text_size(12))
+    .child(small("Bot 自身にコード作業を任せたり、タスクの記録をオフにしたりできます。"))
+    .child(target ? defaultButton("intro-settings", "設定を開く →", open, "selected").py(3) :
+      defaultButton("intro-done", "閉じる", dismiss).py(3));
+}
+
 export function sidebar(v, cx) {
   const t = theme(),
     i = v.inputs,
@@ -1216,6 +1248,8 @@ export function sidebar(v, cx) {
     const faces = collapsedFaces(v, cx, catalog.rows, scene, normalRows, height, pins);
     if (faces) botPanel.child(faces);
   }
+  const notice = workNotice(v);
+  if (notice) botPanel.child(notice);
   if (list.drag?.started && list.drag.item.folder && !list.drag.folder)
     botPanel.child(target(v, row().id("no-folder").h(height || 32).justify_center()
       .border_1().border_color(t.border).rounded(6).child(small("フォルダーなし")),

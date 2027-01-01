@@ -1031,7 +1031,11 @@ impl Store {
         if let Some(shared)=flight{
             return shared.run(||self.call_impl(op,p,None),|_|Ok(()));
         }
-        self.call_impl(op, p, None)
+        let mut out = self.call_impl(op, p, None)?;
+        if op == "bots.list" || matches!(op, "snapshot" | "bots.connectors.inventory") && out["workDefaults"].is_object() {
+            work_intro::list(self, p, &mut out);
+        }
+        Ok(out)
     }
     fn call_impl(&self, op: &str, p: &V, receipt: Option<&rooms::write_answers::Receipt<'_>>) -> Result<V> {
         if op.starts_with("bots.items.") || op.starts_with("item.") || op=="local.items" {
@@ -1428,7 +1432,7 @@ impl Store {
     }
     fn change(&self, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
         if matches!(op, "project.task" | "worker.start" | "local.worker" | "local.reset" | "bot.save" | "bot.controls" | "local.avatar" | "local.kickoff" | "bot.toggle" | "skill.link"
-            | "mods.workDefaults" | "mods.follow" | "mods.setEnabled") {
+            | "mods.workDefaults" | "mods.workIntro" | "mods.follow" | "mods.setEnabled") {
             rooms::verify_origin(self, p)?;
         }
         match op {
@@ -1450,6 +1454,7 @@ impl Store {
                 return Ok(json!({"queue":queue}));
             }
             "mods.workDefaults" => return catalog::set_defaults(self, p),
+            "mods.workIntro" => return work_intro::update(self, p),
             "connection.set" => return github::connection(self, p),
             "mods.setEnabled" => return features::set(self, p, fx),
             "note.save" => return memory::save_note(self, p),
@@ -1485,6 +1490,8 @@ impl Store {
                                 | "projectSecretGrants"
                                 | "skillProjects"
                                 | "permission"
+                                | "codeWork"
+                                | "questions"
                                 | "muted"
                                 | "paused"
                                 | "notifications"

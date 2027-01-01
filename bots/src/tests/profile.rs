@@ -791,3 +791,35 @@ fn profile_same_agent_scoped_edit_requires_catalog() -> Result<()> {
     assert_eq!(reopened["permission"], bot["permission"]);
     Ok(())
 }
+
+#[test]
+fn work_switches_follow_defaults_after_reset() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let id = &lab.a["bot"];
+    let read = || db.call("profile", &json!({"bot": id}));
+    let before = read()?;
+    call_owner(db, "mods.workDefaults", json!({"codeWork":"self", "questions":"chat"}))?;
+    let edit = |updates: V| {
+        let profile = read()?;
+        db.call("bot.controls", &json!({"bot":id,"revision":profile["revision"],"updates":updates}))
+    };
+    edit(json!({"codeWork":"workers"}))?;
+    edit(json!({"questions":"needs-you"}))?;
+    let explicit = read()?;
+    assert_eq!(explicit["codeWork"], "workers");
+    assert_eq!(explicit["questions"], "needs-you");
+    assert_eq!(explicit["workDefaults"]["codeWork"], "self");
+    assert_eq!(explicit["delegate"], before["delegate"]);
+    assert!(edit(json!({"questions":"wrong"})).is_err());
+    edit(json!({"codeWork":null}))?;
+    assert!(read()?["codeWork"].is_null());
+    assert_eq!(catalog::work_choices(db, &db.bot(lab.a.s("bot"))?)?,
+        json!({"codeWork":"self", "questions":"needs-you"}));
+    edit(json!({"questions":null}))?;
+    let inherited = read()?;
+    assert!(inherited["questions"].is_null());
+    assert_eq!(catalog::work_choices(db, &db.bot(lab.a.s("bot"))?)?, inherited["workDefaults"]);
+    assert_eq!(inherited["delegate"], before["delegate"]);
+    Ok(())
+}

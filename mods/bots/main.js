@@ -92,6 +92,7 @@ import { page, popup, modal } from "./editor-parts.js";
 import { closeModels, modelPopup, discover } from "./model-picker.js";
 import { permissionRows, followCreation, moveCreation } from "./launch-options.js";
 import { updateFolderPins, menu, windowBar } from "./selection.js";
+import { syncWorkIntro } from "./work-intro.js";
 import { sidebar, embedded, receiveSidebarEffects, sidebarCommand, sidebarFrontKey, sidebarIntent, sidebarOpenEffect, sidebarOpened } from "./sidebar.js";
 import { SidebarPicker } from "./sidebar-picker.js";
 import { pendingWindowChat, revealWindowState, windowChatScope, windowCreatedChat, windowOriginMatches, windowViewAvailable } from "./sidebar-reveal.js";
@@ -369,6 +370,8 @@ export default class Bots extends View {
         });
       }
     }
+    if (!this.fixed && !this.active.tabs && !this.active.nav && !this.active.document &&
+        (this.active.rail || !embedded())) syncWorkIntro(this, cx);
     const content = this.active.render(cx);
     if (!this.active.document) receiveSidebarEffects(this.active, cx);
     return content;

@@ -8,6 +8,7 @@ import { openTask } from "./start-task-view.js";
 import { chatScope, orderedTabs, startSideChat, panelClosed, setPanelClosed, historyRequest } from "./chat-list.js";
 import { transferFacts } from "./project-transfer.js";
 import { offerCard } from "./offer-card.js";
+import { workTopic } from "./work-intro.js";
 import { profileOrigin } from "./profile.js";
 import { messageActions, replyPreview, selectMessageText } from "./message-actions.js";
 import { splitReply, audienceForDraft } from "./reply.js";
@@ -672,6 +673,26 @@ function entries(v, size, waiting = false) {
       const detail = v.room && m.expandable && m.turnId && v.groupTurns.get(groupTurnScope(v), m);
       const expanded = detail?.body !== undefined;
       const markdown = expanded ? detail.body : m.body;
+      const textView = TextView.markdown(
+        "message-" + m.id + "-" + size + (expanded ? "-full" : ""), markdown,
+      ).text_size(size).raw_html(false).selectable(true)
+        .on_selection_change((selected, cx) => selectMessageText(v, m, selected, markdown, cx));
+      if (markdown?.includes("bot-settings:")) {
+        const origin = profileOrigin(v), host = v.host.key;
+        textView.on_link_click((url, c) => {
+          const topic = workTopic(url);
+          if (!topic) {
+            if (/^(https?:|mailto:)/i.test(url)) c.open_url(url);
+            return;
+          }
+          const bot = actor && d.bots.find(b => b.id === actor.bot);
+          if (!bot || bot.shareViewer || v.room || v.offline || !origin || host !== v.host.key ||
+              JSON.stringify(origin) !== JSON.stringify(profileOrigin(v))) return;
+          openOverlay({ kind: "dialog", mod: "bots", width: 760, height: 620,
+            props: { initialHost: host, requiredHost: host, origin, section: "bots",
+              shortcut: "profile", botId: bot.id, workSettings: true, workTopic: topic } });
+        });
+      }
       group
         .child(
           row()
@@ -683,15 +704,7 @@ function entries(v, size, waiting = false) {
           div()
             .pl(1)
             .child(
-              markHit(v,m,TextView.markdown(
-                "message-" + m.id + "-" + size + (expanded ? "-full" : ""),
-                markdown,
-              )
-                .text_size(size)
-
-                .raw_html(false)
-                .selectable(true)
-                .on_selection_change((selected, cx) => selectMessageText(v, m, selected, markdown, cx)),markdown),
+              markHit(v, m, textView, markdown),
             ),
         );
       if (v.room && m.expandable && m.turnId)

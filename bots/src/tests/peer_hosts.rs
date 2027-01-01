@@ -311,14 +311,18 @@ fn orca_choices_open_ask_and_connection_switch() -> Result<()> {
     assert!(db.has("SELECT 1 FROM github_accounts", [])?);
     enable(true)?;
     assert_eq!(github::summary(db)?["connected"], 1);
-    assert!(
-        call_owner(
-            db,
-            "bots.connection.set",
-            json!({"botId":lab.b["bot"],"source":"github","id":"123","on":false})
-        )
-        .is_err()
-    );
+    // An owner may repeat "off" on a bot without this connection. It must
+    // never disable the same repository on a different bot.
+    let other = lab.b.s("bot");
+    let revision = db.bot(other)?["revision"].clone();
+    call_owner(db, "bots.connection.set",
+        json!({"botId":other,"source":"github","id":"123","on":false}))?;
+    assert_eq!(db.bot(other)?["revision"], revision);
+    assert!(github::settings(db, other)?.is_null());
+    assert_eq!(github::summary(db)?["connected"], 1);
+    assert!(db.has("SELECT 1 FROM github_routes WHERE bot=? AND repo_id='123' AND enabled=1",[id])?);
+    assert!(call_owner(db, "bots.connection.set",
+        json!({"botId":other,"source":"github","id":"missing","on":false})).is_err());
     Ok(())
 }
 
