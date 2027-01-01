@@ -1479,7 +1479,7 @@ fn codex_speed_is_opt_in_and_scoped_to_the_selected_model_and_thread() -> Result
 }
 
 #[test]
-fn home_picks_are_local_but_bot_launch_edits_reach_existing_chats_and_groups() -> Result<()> {
+fn home_picks_sync_group_seats_but_only_profile_edits_reach_side_chats() -> Result<()> {
     let lab = Lab::new()?;
     let db = &lab.db;
     let bot = lab.a.s("bot");
@@ -1510,12 +1510,48 @@ fn home_picks_are_local_but_bot_launch_edits_reach_existing_chats_and_groups() -
         )
     };
     pick(side.s("chat"), "second")?;
+    let inherited = db.call(
+        "chat.new",
+        &json!({"bot":bot,"title":"Inherited","inheritLaunch":true}),
+    )?;
+    let other = seats.iter().find(|s| s["bot"] != bot).unwrap();
+    let before = db.chat(other.s("id"))?;
+    let settings = |id: &str| -> Result<V> {
+        Ok(provider::settings(&db.chat(id)?, &db.bot(bot)?, &V::Null))
+    };
+    let id = seat.s("id");
     pick(home, "from-composer")?;
+    assert_eq!(settings(id)?["model"], "from-composer");
+    assert_eq!(settings(id)?["effort"], "low");
+    assert!(db.chat(id)?["agent_effort"].is_null());
+    let room = seat.s("room");
+    db.call(
+        "chat.configure",
+        &json!({"chat":id,"expected":compose_expected(db,id)?,"room":room,
+            "groupRevision":db.one("SELECT revision FROM rooms WHERE id=?", [room])?["revision"],
+            "model":"seat-only","effort":"medium","serviceTier":"priority"}),
+    )?;
+    pick(home, "from-composer")?;
+    assert_eq!(settings(id)?["effort"], "medium");
+    for effort in ["high", ""] {
+        db.call(
+            "chat.configure",
+            &json!({"chat":home,"expected":compose_expected(db,home)?,"effort":effort}),
+        )?;
+        let current = settings(id)?;
+        assert_eq!(current["model"], "seat-only");
+        assert_eq!(current["effort"], effort);
+        assert_eq!(current["serviceTier"], "priority");
+    }
+    pick(home, "new-model")?;
+    assert_eq!(settings(id)?["model"], "new-model");
+    assert_eq!(settings(id)?["effort"], "low");
+    assert!(settings(id)?["serviceTier"].is_null());
+    assert_eq!(db.chat(other.s("id"))?["model"], before["model"]);
+    assert_eq!(db.chat(other.s("id"))?["agent_effort"], before["agent_effort"]);
     assert_eq!(db.chat(side.s("chat"))?["model"], "second");
-    let mut member = db.chat(seat.s("id"))?;
-    chats::follow_group_member(db, &mut member, &db.bot(bot)?)?;
-    assert_eq!(member["model"], "first");
-    assert_eq!(member["agent_effort"], "high");
+    assert_eq!(settings(inherited.s("chat"))?["model"], "first");
+    assert_eq!(settings(inherited.s("chat"))?["effort"], "high");
     apply("from-settings", "medium")?;
     let mut member = db.chat(seat.s("id"))?;
     chats::follow_group_member(db, &mut member, &db.bot(bot)?)?;

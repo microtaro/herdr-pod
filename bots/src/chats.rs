@@ -199,7 +199,7 @@ pub fn configure(db: &Store, p: &V, stage: bool) -> Result<V> {
             if b.s("agent") != agent {
                 reset_group_choices(db, b.s("id"))?;
             } else if b["model"] != model || b["effort"] != effort || b["service_tier"] != tier {
-                keep_existing_picks(db, &b)?;
+                sync_home_pick(db, &b, &model, &effort, &tier)?;
             }
             let mut pref: V = serde_json::from_str(b.s("preferences"))?;
             catalog::replace_launch_seed(&mut pref, &model, &effort, &tier);
@@ -549,19 +549,34 @@ pub(super) fn follow_home_agent(
     Ok(None)
 }
 
-// A home composer pick seeds future conversations. Materialize the previous
-// inherited settings before changing the seed. A profile edit is different.
-fn keep_existing_picks(db: &Store, b: &V) -> Result<()> {
-    if let Some(tier) = b["service_tier"].as_str() {
-        db.exec("INSERT OR REPLACE INTO settings(name,value)
-            SELECT 'chat.speed/'||id,? FROM chats WHERE bot=? AND agent=? AND kind='group' AND agent_effort IS NULL",
-            params![tier,b["id"],b["agent"]])?;
-    }
+// A Home pick leaves existing side chats on their previous launch. Group
+// seats take the full launch for a model edit, otherwise only the edited keys.
+fn sync_home_pick(db: &Store, old: &V, model: &str, effort: &str, tier: &V) -> Result<()> {
+    let agent = old.s("agent");
     db.exec(
-        "UPDATE chats SET model=?2,agent_effort=?3 WHERE bot=?4 AND agent=?1
-        AND agent_effort IS NULL AND (kind='group' OR (kind='chat' AND model=?2))",
-        params![b["agent"], b["model"], b.s("effort"), b["id"]],
+        "UPDATE chats SET agent_effort=? WHERE bot=? AND agent=? AND kind='chat'
+         AND agent_effort IS NULL AND model=?",
+        params![old.s("effort"), old["id"], agent, old["model"]],
     )?;
+    if old["model"] == model {
+        return sync_group_options(db, old, agent, model, effort, tier);
+    }
+    let restored = restore_launch_default(old, agent, model);
+    for seat in db.rows(
+        "SELECT id,agent,model,agent_effort FROM chats
+         WHERE bot=? AND agent=? AND kind='group' AND closed=0",
+        params![old["id"], agent],
+    )? {
+        let (next_model, next_effort) = rested_options(&seat, old, model, effort, restored.as_ref());
+        // Keep a resolved CLI default local so follow_group_member won't
+        // replace it with an empty model on the next turn.
+        let pinned = (next_model != model).then_some(next_effort.unwrap_or(""));
+        db.exec(
+            "UPDATE chats SET model=?,agent_effort=? WHERE id=?",
+            params![next_model, pinned, seat["id"]],
+        )?;
+        set_tier(db, &format!("chat.speed/{}", seat.s("id")), agent, &V::Null)?;
+    }
     Ok(())
 }
 
@@ -604,7 +619,7 @@ fn rested_options<'a>(
     }
 }
 
-// Only the owner's explicit bot settings page fans out launch changes.
+// Only the owner's explicit bot settings page updates existing side chats.
 // Skip dispatched work, automation sessions, and chats on other agents.
 pub fn sync_launch(
     db: &Store,
@@ -672,48 +687,59 @@ pub fn sync_launch(
         }
     }
     if model_changed {
-        reset_group_choices(db, id)?;
+        return reset_group_choices(db, id);
+    }
+    sync_group_options(db, old, agent, model, effort, next_tier)
+}
+
+fn sync_group_options(
+    db: &Store,
+    old: &V,
+    agent: &str,
+    model: &str,
+    effort: &str,
+    next_tier: &V,
+) -> Result<()> {
+    let id = old.s("id");
+    // A single option change must not discard an unrelated room model.
+    let rows = if agent == "codex" {
+        models::cached_codex_rows()
     } else {
-        // A single option change must not discard an unrelated room model.
-        let rows = if agent == "codex" {
-            models::cached_codex_rows()
-        } else {
-            vec![]
-        };
-        for seat in db.rows(
-            "SELECT id,model FROM chats WHERE bot=? AND kind='group' AND agent=?
-            AND closed=0 AND agent_effort IS NOT NULL",
-            params![id, agent],
-        )? {
-            let same_model = seat["model"] == model;
-            let capability = rows
-                .iter()
-                .find(|r| r["id"] == seat["model"])
-                .unwrap_or(&V::Null);
-            if old["effort"] != effort
-                && (same_model
-                    || effort.is_empty()
-                    || models::codex_effort(capability, effort) == Some(effort))
-            {
-                db.exec(
-                    "UPDATE chats SET agent_effort=? WHERE id=?",
-                    params![effort, seat["id"]],
-                )?;
-            }
-            if next_tier != &old["service_tier"]
-                && (same_model
-                    || next_tier.is_null()
-                    || next_tier.as_str().is_some_and(|tier| {
-                        models::codex_tier(&rows, capability, tier, "") == tier
-                    }))
-            {
-                set_tier(
-                    db,
-                    &format!("chat.speed/{}", seat.s("id")),
-                    agent,
-                    next_tier,
-                )?;
-            }
+        vec![]
+    };
+    for seat in db.rows(
+        "SELECT id,model FROM chats WHERE bot=? AND kind='group' AND agent=?
+        AND closed=0 AND agent_effort IS NOT NULL",
+        params![id, agent],
+    )? {
+        let same_model = seat["model"] == model;
+        let capability = rows
+            .iter()
+            .find(|r| r["id"] == seat["model"])
+            .unwrap_or(&V::Null);
+        if old["effort"] != effort
+            && (same_model
+                || effort.is_empty()
+                || models::codex_effort(capability, effort) == Some(effort))
+        {
+            db.exec(
+                "UPDATE chats SET agent_effort=? WHERE id=?",
+                params![effort, seat["id"]],
+            )?;
+        }
+        if next_tier != &old["service_tier"]
+            && (same_model
+                || next_tier.is_null()
+                || next_tier.as_str().is_some_and(|tier| {
+                    models::codex_tier(&rows, capability, tier, "") == tier
+                }))
+        {
+            set_tier(
+                db,
+                &format!("chat.speed/{}", seat.s("id")),
+                agent,
+                next_tier,
+            )?;
         }
     }
     Ok(())

@@ -5,6 +5,30 @@ import { sameEditor, profileOrigin } from "./profile.js";
 import { changeControl, replaceNote } from "./setting-changes.js";
 
 export const noteNames = { role: "SOUL.md", memory: "MEMORY.md" };
+// Whitespace delimits ordinary words. In mixed text, count each Japanese
+// or Chinese letter and each run of other letters/digits as one unit.
+export function roleWordCount(text) {
+  const single = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}ー]/u;
+  let count = 0;
+  for (const part of text.split(/\s+/)) {
+    if (!part) continue;
+    if (!single.test(part)) {
+      count++;
+      continue;
+    }
+    let inWord = false;
+    for (const ch of part) {
+      if (single.test(ch)) {
+        count++;
+        inWord = false;
+      } else if (/[\p{L}\p{N}]/u.test(ch)) {
+        if (!inWord) count++;
+        inWord = true;
+      } else if (!/\p{M}/u.test(ch)) inWord = false;
+    }
+  }
+  return count;
+}
 export const hasWords = (s) => !!s.trim().replace(/^[\s*\-:：–—]+$/, "");
 export const findFact = (rows, target) => {
   if (!target) return null;

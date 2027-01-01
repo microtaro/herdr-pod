@@ -78,7 +78,7 @@ test("machine watches refresh subscriptions, forget canceled watches and resume 
   await rt.subscribe("orchestration.workerDockSubscribe",{},p=>updates.push(p.frames[0]));
   const x=await rt.subscribe("orchestration.workerApprovalsSubscribe",{},()=>assert.fail("canceled"));
   await rt.call("orchestration.workerApprovalsUnsubscribe",{subscription:x.subscriptionId});
-  await rt.run({ sleep:async()=>{} },(_,revision)=>revisions.push(revision),(_,e)=>errors.push(e.message));
+  await rt.run({ sleep:async()=>{} },(_,revision)=>{ assert.equal(rt.offline,false); revisions.push(revision); },(_,e)=>errors.push(e.message));
   assert.deepEqual(errors,["offline"]);
   assert.deepEqual(revisions,["1",null]);
   assert.deepEqual(updates,[1,3]);

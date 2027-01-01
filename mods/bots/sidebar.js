@@ -773,14 +773,14 @@ function rememberActiveWorkspace(catalog, scene) {
   }
 }
 
-function collapsedFaces(v, cx, catalog, scene, normalRows, height) {
+function collapsedFaces(v, cx, catalog, scene, normalRows, height, pins) {
   const list = listState(v);
   const visible = new Set(normalRows.map((item) => item.key));
   const activity = new Map(v.fleet.panels.map((panel) =>
     [panel, activityByRow(panel.data, panel, scene, true)]));
   const facts = faceRows(catalog.filter((row) => visible.has(row.key)).map((row) => ({
     ...row, faceSignal: activity.get(row.panel).get(row.key)?.signal ?? 3,
-  })));
+  })), pins.keys);
   if (!facts.length) return null;
   const { chat } = front(v);
   const active = facts.findIndex(({ row }) => chat?.kind === "bot" && chat.host === row.host &&
@@ -1213,7 +1213,7 @@ export function sidebar(v, cx) {
     mixedRows(v, nav, q, arrangement, pins);
     botPanel.child(entries);
   } else {
-    const faces = collapsedFaces(v, cx, catalog.rows, scene, normalRows, height);
+    const faces = collapsedFaces(v, cx, catalog.rows, scene, normalRows, height, pins);
     if (faces) botPanel.child(faces);
   }
   if (list.drag?.started && list.drag.item.folder && !list.drag.folder)

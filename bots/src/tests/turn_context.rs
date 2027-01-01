@@ -1826,6 +1826,87 @@ fn pilot_files_and_permissions() -> Result<()> {
     Ok(())
 }
 #[test]
+fn tidy_recent_reserves_then_redistributes() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let bot = lab.a.s("bot");
+    let side = db.call("chat.new", &json!({"bot":bot,"title":"side"}))?;
+    let at = now();
+    let insert = |chat: &str, text: &str, stamp: i64| -> Result<i64> {
+        db.exec(
+            "INSERT INTO messages(chat,role,body,created,delivery) VALUES(?,'owner',?,?,'sent')",
+            params![chat, text, stamp],
+        )?;
+        Ok(db.last())
+    };
+    let older = insert(side.s("chat"), &"y".repeat(5_000), at - 1)?;
+    let newer = insert(lab.a.s("chat"), &"x".repeat(45_000), at)?;
+    db.exec(
+        "UPDATE chats SET title=? WHERE id=?",
+        params![format!("{}eyJsample0102.test_input.sample-sig", "t".repeat(60)), side["chat"]],
+    )?;
+    let rows = tidy::recent(db, bot, at)?;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1]["title"], memorylog::MASKED);
+    assert_eq!(rows[0]["body"], "x".repeat(36_000));
+    assert_eq!(rows[1]["body"], "y".repeat(4_000));
+
+    // "Owner: z" leaves 39,992 units. A split surrogate leaves one unused.
+    db.exec("UPDATE messages SET body='z' WHERE id=?", [older])?;
+    let suffix = "a".repeat(39_991);
+    db.exec(
+        "UPDATE messages SET body=? WHERE id=?",
+        params![format!("start🚌{suffix}"), newer],
+    )?;
+    let rows = tidy::recent(db, bot, at)?;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["body"], suffix);
+    assert_eq!(rows[1]["body"], "z");
+
+    // A reply takes the separator, "You: " and its single normalized line.
+    db.exec(
+        "INSERT INTO messages(chat,role,body,created,delivery,reply_to)
+         VALUES(?,'agent',?,?,'saved',?)",
+        params![lab.a["chat"], " A\n B ", at, newer],
+    )?;
+    let rows = tidy::recent(db, bot, at)?;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["body"], "a".repeat(39_983));
+    assert_eq!(rows[1]["body"], "A B");
+    assert_eq!(rows[2]["body"], "z");
+    Ok(())
+}
+
+#[test]
+fn tidy_recent_twenty_chats_and_long_thread() -> Result<()> {
+    let lab = Lab::new()?;
+    let db = &lab.db;
+    let bot = lab.a.s("bot");
+    let at = now();
+    for age in 1..=20 {
+        let side = db.call("chat.new", &json!({"bot":bot,"title":age.to_string()}))?;
+        db.exec(
+            "INSERT INTO messages(chat,role,body,created,delivery) VALUES(?,'owner',?,?,'sent')",
+            params![side["chat"], age.to_string(), at - age],
+        )?;
+    }
+    db.exec(
+        "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<801)
+         INSERT INTO messages(chat,role,body,created,delivery)
+         SELECT ?,'owner',n,?,'sent' FROM seq",
+        params![lab.a["chat"], at],
+    )?;
+    let rows = tidy::recent(db, bot, at)?;
+    assert_eq!(rows.len(), 801 + 19);
+    assert_eq!(rows[0]["body"], "1");
+    assert_eq!(rows[800]["body"], "801");
+    for (i, row) in rows[801..].iter().enumerate() {
+        assert_eq!(row["body"], (i + 1).to_string());
+    }
+    Ok(())
+}
+
+#[test]
 fn tidy_owner_and_draft() -> Result<()> {
     let lab = Lab::new()?;
     let db = &lab.db;

@@ -120,8 +120,10 @@ export class MachineRuntime {
         const restarted=this.offerRuntime!==undefined &&
           (this.offerRuntime?.kind!==runtime?.kind || this.offerRuntime?.id!==runtime?.id);
         this.offerRuntime=runtime;
-        const reload = rev !== since || this.offline || restarted;
-        if (reload) changed(cx, this.offline || restarted ? null : rev);
+        const reconnected = this.offline || restarted;
+        this.offline = false;
+        const reload = rev !== since || reconnected;
+        if (reload) changed(cx, reconnected ? null : rev);
         for (const [key, w] of [...this.watches]) {
           if (this.stopped || this.watches.get(key) !== w || (!reload && Date.now() < w.due)) continue;
           const frame = await this.call(w.method, w.params);
@@ -131,7 +133,6 @@ export class MachineRuntime {
           w.update(frame);
         }
         since = rev;
-        this.offline = false;
         delay = 700;
       } catch (error) {
         if (this.stopped) return;

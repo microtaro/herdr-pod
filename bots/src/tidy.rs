@@ -795,6 +795,41 @@ pub fn busy(db: &Store, id: &str) -> Result<bool> {
 pub fn tick(db: &Store, ms: i64, fx: &mut Effects) -> Result<()> {
     state::tick(db, ms, fx)
 }
+// Rows arrive newest first. Charge the same labels and separators as Orca
+// 1.4.329 tidyUpChatsText, but keep Pod's structured role and body fields.
+fn speaker_units(role: &str) -> usize {
+    if role == "owner" {
+        "Owner: ".len()
+    } else {
+        "You: ".len()
+    }
+}
+
+fn chat_tail(rows: &[V], limit: usize, mut emit: impl FnMut(&V, &str)) -> usize {
+    let mut left = limit;
+    for (i, row) in rows.iter().enumerate() {
+        if i > 0 {
+            left = left.saturating_sub(1);
+        }
+        if left == 0 {
+            break;
+        }
+        let text = row.s("body");
+        for (start, ch) in text.char_indices().rev() {
+            if ch.len_utf16() > left {
+                if start + ch.len_utf8() < text.len() {
+                    emit(row, &text[start + ch.len_utf8()..]);
+                }
+                return limit - left;
+            }
+            left -= ch.len_utf16();
+        }
+        emit(row, text);
+        left = left.saturating_sub(speaker_units(row.s("role")));
+    }
+    limit - left
+}
+
 pub fn recent(db: &Store, bot: &str, ms: i64) -> Result<Vec<V>> {
     // Use persisted origin and accepted turns. A reply after consuming outside
     // messages isn't evidence that the owner said what that reply contains.
@@ -803,14 +838,10 @@ pub fn recent(db: &Store, bot: &str, ms: i64) -> Result<Vec<V>> {
       WHERE c.bot=? AND c.kind IN ('chat','home','group') AND m.created BETWEEN ? AND ?
         AND m.role='owner' AND m.delivery='sent' AND m.source IS NULL AND m.purpose IN ('','task','owner') AND m.compact IS NULL
       GROUP BY c.id ORDER BY stamp DESC,c.id LIMIT 20",params![bot,since,ms])?;
-    let mut total = 40_000;
-    let mut out = vec![];
-    for c in chats {
-        let mut remaining = total.min(4000);
-        if remaining == 0 {
-            break;
-        }
-        let records=db.rows("SELECT c.id AS chatId,c.title,m.role,substr(m.body,-4000) AS body,m.created AS at FROM messages m JOIN chats c ON c.id=m.chat
+    let mut spare = 40_000;
+    let mut reserved = Vec::new();
+    let mut stmt = db.conn.prepare_cached(
+        "SELECT m.role,m.body,m.created FROM messages m JOIN chats c ON c.id=m.chat
           LEFT JOIN messages q ON q.id=m.reply_to AND q.chat=m.chat
           WHERE c.id=?1 AND m.id>coalesce(c.launch,0) AND m.created BETWEEN ?2 AND ?3 AND
           ((m.role='owner' AND m.delivery='sent' AND m.source IS NULL AND m.purpose IN ('','task','owner') AND m.compact IS NULL)
@@ -819,41 +850,51 @@ pub fn recent(db: &Store, bot: &str, ms: i64) -> Result<Vec<V>> {
              AND NOT EXISTS(SELECT 1 FROM turn_inputs i LEFT JOIN messages s ON s.id=i.message WHERE i.opener=q.id
                 AND (i.kind!='steer' OR s.id IS NULL OR s.role!='owner' OR s.source IS NOT NULL OR s.purpose!=''))
              AND NOT EXISTS(SELECT 1 FROM messages s WHERE s.reply_to=q.id AND s.steer=1 AND s.delivery='sent' AND (s.role!='owner' OR s.source IS NOT NULL))))
-          ORDER BY m.id DESC LIMIT 800",params![c["id"],since,ms])?;
-        let mut lines = vec![];
-        for mut r in records {
-            if remaining <= 8 {
-                break;
-            }
-            if look::sensitive(r.s("body")) {
-                continue;
-            }
-            let mut cost = 8;
-            let text = r
-                .s("body")
-                .chars()
-                .rev()
-                .take_while(|c| {
-                    if cost + c.len_utf16() > remaining {
-                        return false;
-                    }
-                    cost += c.len_utf16();
-                    true
-                })
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<String>();
-            if text.trim().is_empty() {
-                continue;
-            }
-            r["body"] = json!(text);
-            r["title"] = json!(context::inline(r.s("title"), 80));
-            lines.push(r);
-            remaining -= cost;
-            total -= cost;
+          ORDER BY m.id DESC",
+    )?;
+    for c in chats {
+        if spare == 0 {
+            break;
         }
-        out.extend(lines.into_iter().rev())
+        let mut records = stmt.query(params![c["id"], since, ms])?;
+        let mut rows = vec![];
+        let mut length = 0;
+        while length < spare {
+            let Some(record) = records.next()? else { break };
+            let body: String = record.get(1)?;
+            if look::sensitive(&body) {
+                continue;
+            }
+            let text = body.split_whitespace().collect::<Vec<_>>().join(" ");
+            if text.is_empty() {
+                continue;
+            }
+            let role: String = record.get(0)?;
+            length += usize::from(!rows.is_empty())
+                + speaker_units(&role)
+                + text.encode_utf16().count();
+            let at: i64 = record.get(2)?;
+            rows.push(json!({"role":role,"body":text,"at":at}));
+        }
+        let share = chat_tail(&rows, spare.min(4_000), |_, _| {});
+        spare -= share;
+        reserved.push((c, rows, share));
+    }
+    let mut out = vec![];
+    for (chat, rows, share) in reserved {
+        let start = out.len();
+        let title = if look::sensitive(chat.s("title")) {
+            memorylog::MASKED.to_owned()
+        } else {
+            context::inline(chat.s("title"), 80)
+        };
+        let limit = share + spare;
+        let used = chat_tail(&rows, limit, |row, body| {
+            out.push(json!({"chatId":chat["id"],"title":title,"role":row["role"],
+                "body":body,"at":row["at"]}));
+        });
+        out[start..].reverse();
+        spare = limit - used;
     }
     Ok(out)
 }

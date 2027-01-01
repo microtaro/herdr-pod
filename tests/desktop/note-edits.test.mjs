@@ -2,7 +2,15 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { profileOrigin } from "../../mods/bots/profile.js";
 import { noteAction, showHistory, dayName, draftFact, findFact, hasWords, nextDraft, refreshNotes, refreshUpkeep,
-  saveFocus, saveNotes, saveOnClose, soulRequest, sourceLink, tidyTimes, useTheirSoul } from "../../mods/bots/note-edits.js";
+  roleWordCount, saveFocus, saveNotes, saveOnClose, soulRequest, sourceLink, tidyTimes, useTheirSoul } from "../../mods/bots/note-edits.js";
+
+test("role word count keeps ordinary whitespace words and splits mixed Japanese text", () => {
+  for (const [text, count] of [
+    ["\n  ", 0], ["日本語 AI", 4], ["Bot2をレビュー。", 6], ["か\u3099く AI2026", 3],
+    ["a-b 3.2.1 ###", 3], ["𠮷野・API/v2", 4], ["日本e\u0301cole62😀", 3],
+    ["中文\nhello-world", 3], ["作業ログA1+B2", 6],
+  ]) assert.equal(roleWordCount(text), count, text);
+});
 
 function field(text = "") {
   return { value: () => text, set_value: (value) => { text = value; } };

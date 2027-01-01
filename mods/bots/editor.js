@@ -6,7 +6,7 @@ import { flushPicture, memberChange, queuePicture } from "./setting-changes.js";
 import { loadSkills, leaveProject, projectGrants, repositories, taskForm } from "./projects.js";
 import { memoryEditor } from "./editor-memory.js";
 import { noteButton, saveSoul, leaveNotes, reloadNote } from "./note-tab.js";
-import { useTheirSoul, refreshUpkeep, runUpkeep, tidyTimes } from "./note-edits.js";
+import { useTheirSoul, refreshUpkeep, runUpkeep, tidyTimes, roleWordCount } from "./note-edits.js";
 import { TextView } from "gpui-base";
 import { changeControl, changeLaunch, changeSwitch } from "./setting-changes.js";
 import { div, Background, PathBuilder } from "gpui-kit";
@@ -759,7 +759,7 @@ function soulPage(v, panel) {
   }).child(text ? TextView.markdown("soul-" + p.id + "-" + p.roleHash, text).raw_html(false).selectable(true)
     : small("人物像はまだありません。")));
   box.child(small((text ? text.split("\n").length : 0) + " 行　" +
-    (text.trim() ? text.trim().split(/\s+/).length : 0) + " 語"));
+    roleWordCount(text) + " 語"));
   panel.child(box);
   const revisions = p.history.filter((h) => h.file === "SOUL.md");
   if (revisions.length) panel.child(group("変更履歴"));

@@ -12,7 +12,12 @@ static SECRET: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)(?:\b(?:[a-z0-9_]+_)?(?:access[_-]?token|refresh[_-]?token|password|secret|api[_-]?key|client[_-]?secret|account[_-]?key|access[_-]?key|private[_-]?key|authorization|token|signature|auth)(?:\\?["'])?\s*[:=]\s*\S+|(?-u:\b)[a-z0-9._%+-]+:[a-z0-9._%+-]+@[^/\s]+|Bearer\s+\S{8,}|-----BEGIN [A-Z ]*PRIVATE KEY|(?:gh[pousr]_|github_pat_|glpat-|sk-)[a-z0-9_-]{12,}|(?:xox[baprse]-|xapp-\d-)[a-z0-9-]{10,}|(?-iu:\bAKIA[0-9A-Z]{16}\b))"#).unwrap()
 });
 pub fn sensitive(s: &str) -> bool {
-    SECRET.is_match(s)
+    // Unlabelled tokens also occur in pasted links and prose. Match their
+    // ASCII form without trying to decode the contents or verify a signature.
+    static JWT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"eyJ[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]{10,}){2}").unwrap()
+    });
+    SECRET.is_match(s) || JWT.is_match(s)
 }
 // Never keep session links in suggestions or replay them in later prompts.
 fn credential_name(name: &str) -> bool {

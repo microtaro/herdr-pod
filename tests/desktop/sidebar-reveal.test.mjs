@@ -105,6 +105,20 @@ test("cycling uses displayed Home rows with open pins, skips groups and wraps ac
   assert.deepEqual(cycleRows(folded, [], false, true).map((r) => r.row.id), ["a", "c"]);
 });
 
+test("collapsed faces keep attention first, then pins in saved order across hosts", () => {
+  const x = host("X"), y = host("Y");
+  const row = (panel, id, faceSignal, props) => ({ ...owner(panel, id), faceSignal, ...props });
+  const rows = [
+    row(x,"a",1), row(x,"b",0), row(y,"a",3), row(x,"c",2),
+    row(y,"b",0), row(y,"e",0,{ writable:false }), row(x,"d",1), row(y,"r",0,{ kind:"room" })
+  ];
+  const pins = [rows[2],rows[7],rows[4],rows[3],rows[2]].map(r=>r.key);
+  const faces = faceRows(rows, pins);
+  assert.deepEqual(faces.map(f=>f.row), [4,1,2,3,0,6,5].map(i=>rows[i]));
+  assert.deepEqual(faces.map(f=>f.signal), [0,0,3,2,1,1,3]);
+  assert.equal(rows[0].id, "a");
+});
+
 test("collapsed faces use Home unread and activity, omit groups and retain the original tie order", () => {
   const panel = host("A");
   const a = owner(panel, "a"), b = owner(panel, "b"), c = owner(panel, "c"), d = owner(panel, "d");

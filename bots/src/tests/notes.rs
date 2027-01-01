@@ -867,11 +867,21 @@ fn maintenance_secrets_and_preceding_lines() -> Result<()> {
     let bot = lab.a.s("bot");
     let b = db.bot(bot)?;
     let path = Path::new(b.s("home"));
+    for ordinary in [
+        "eyJshort.payload.sig",
+        "eyJ123456789.1234567890.1234567890",
+        "eyJ1234567890.1234567890.123456789",
+        "EYJ1234567890.1234567890.1234567890",
+    ] {
+        assert!(!look::sensitive(ordinary));
+    }
     for secret in [
         "refresh_token=sample",
         "TEAM_API_KEY=sample",
         r#"{"password":"sample"}"#,
         "https://user:sample@example.org",
+        "https://example.org/callback?jwt=eyJsample0102.test_input.sample-sig&view=1",
+        "メモeyJsample0102.test_input.sample-sig。",
     ] {
         assert!(look::sensitive(secret));
         let before = format!("- {secret}\n- old\n");

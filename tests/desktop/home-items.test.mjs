@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { test } from "node:test";
+import { MachineRuntime } from "../../mods/bots/fleet.js";
 import { GroupTranscripts } from "../../mods/bots/model.js";
 import { itemFilter, itemQuery, itemReadTarget, visibleItems } from "../../mods/bots/item-list.js";
 import { guardedTab } from "../../mods/bots/profile.js";
@@ -25,7 +26,8 @@ async function loadHome() {
   `;
   const stub = "data:text/javascript,"+encodeURIComponent(native);
   const files = new Map([
-    ["main.js", [["./item-list.js","./sidebar-reveal.js"], `
+    ["main.js", [["./item-list.js","./sidebar-reveal.js","./snapshot-retry.js","./fork-choice.js"], `
+      const window=()=>null;
       class View {}
       const noop=()=>{}, sidebarIntent="bots.sidebarIntent", shared=()=>null, setShared=noop, kept=noop, remember=()=>"[]", embedded=()=>true,
         panelClosed=()=>false, replacementHome=noop, syncPostFocus=noop, refreshHistory=noop,
@@ -347,5 +349,133 @@ test("a narrow split retries its own origin, never a replaced host, session, cha
       assert.ok(failure);
       assert.equal(f.v.itemReadFailures.get(key),failure);
     }
+  }
+});
+
+function pairedHome() {
+  const h = home();
+  h.v.host.primary = false;
+  const timers = [];
+  h.cx.timer = { after(ms, fire) {
+    const timer = { ms, fire, cancel(){ this.cancelled = true; } };
+    timers.push(timer);
+    return timer;
+  }};
+  return {...h, timers, tick(ms) {
+    const timer = timers.shift();
+    assert.equal(timer.ms, ms);
+    if (!timer.cancelled) timer.fire(h.cx);
+  }};
+}
+
+test("a connected peer retries a failed snapshot five times with the original binding", async () => {
+  const h = pairedHome();
+  await h.fail();
+  for (const ms of [2000,4000,8000,16000,30000]) {
+    h.tick(ms);
+    await h.jobs.shift()();
+    const { method,p } = h.calls.at(-1);
+    assert.equal(method,"snapshot");
+    assert.equal(p.expectedRoot,"/pod");
+    assert.equal(p.expectedEnvironment,"one");
+    assert.equal(p.chat,"c");
+    assert.equal(p.since,undefined);
+  }
+  assert.equal(h.timers.length,0);
+  assert.equal(h.calls.length,6);
+  assert.ok(at(h.render(),"retry-items"));
+  await h.fail();
+  h.v.reply = () => ({ ...h.v.data,items:[] });
+  h.tick(2000);
+  await h.jobs.shift()();
+  assert.equal(at(h.render(),"items-read-failed"),undefined);
+  assert.equal(h.timers.length,0);
+});
+
+test("permission, host replacement, navigation and an explicit read supersede remote retries", async () => {
+  for (const condition of ["method_not_found","forbidden","bot_not_found","pairing_refused",
+    "runtime_environment_changed","保存先が変更されました","権限がありません"]) {
+    const h = pairedHome();
+    h.v.reply = () => { throw Object.assign(Error(condition),{ code:condition }); };
+    await h.fail();
+    assert.equal(h.timers.length,0,condition);
+  }
+  for (const change of [v=>v.rpc.session={},v=>v.cid="other",v=>Object.defineProperty(v,"navigationStamp",{value:"next"}),
+    v=>v.data.root="/elsewhere",v=>v.data.environmentId="two",v=>v.closed=true,v=>v.offline=true]) {
+    const h = pairedHome();
+    await h.fail();
+    change(h.v);
+    h.tick(2000);
+    assert.equal(h.jobs.length,0);
+  }
+  const h = pairedHome();
+  await h.fail();
+  h.v.reply=()=>({...h.v.data,items:[]});
+  h.v.reload(h.cx);
+  await h.jobs.shift()();
+  assert.ok(h.timers[0].cancelled);
+  h.tick(2000);
+  assert.equal(h.calls.length,2);
+  assert.equal(h.jobs.length,0);
+  h.v.host.primary = true;
+  h.v.reply=()=>{throw Error("transient");};
+  await h.fail();
+  assert.equal(h.timers.length,0);
+});
+
+test("hidden and queued snapshot retries wait for a visible, current panel", async () => {
+  const h = pairedHome();
+  await h.fail();
+  h.v.snapshotRetry.target.visible=()=>false;
+  h.tick(2000);
+  assert.equal(h.jobs.length,0);
+  h.v.snapshotRetry.resume(h.cx);
+  assert.equal(h.timers.length,0);
+  h.v.snapshotRetry.target.visible=()=>true;
+  h.v.snapshotRetry.resume(h.cx);
+  h.tick(0);
+  await h.jobs.shift()();
+  assert.equal(h.calls.length,2);
+  assert.equal(h.timers[0].ms,4000);
+
+  const homes=[pairedHome(),pairedHome(),pairedHome(),pairedHome()];
+  homes[3].v.rail=true;
+  for (const f of homes) { await f.fail(); f.tick(2000); }
+  assert.deepEqual(homes.map(f=>f.jobs.length),[1,1,0,1]);
+  homes[2].v.cid="other";
+  for (const f of homes) if (f.jobs.length) await f.jobs.shift()();
+  assert.equal(homes[2].calls.length,1);
+});
+
+test("discovery and the first snapshot after a watch reconnect both retry on the registered host", async () => {
+  for (const known of [true,false]) {
+    const h = pairedHome();
+    h.v.host.machine = "paired";
+    h.v.host.environmentId = "one";
+    h.v.offline = true;
+    if (!known) {
+      h.v.rail = true;
+      h.v.ready = false;
+      h.v.data = { bots:[], chats:[], rooms:[] };
+    }
+    const routes=[];
+    h.v.rpc = new MachineRuntime({
+      session:{},
+      async call(route, params) {
+        routes.push([route,params]);
+        throw Error("transient");
+      }
+    },h.v.host);
+    h.v.rpc.offline = false;
+    await h.fail();
+    h.tick(2000);
+    await h.jobs.shift()();
+    assert.equal(routes.length,2);
+    const [route,{request}] = routes[1];
+    assert.equal(route,known ? "machine.callChecked" : "machine.call");
+    assert.equal(request.destination,"one");
+    assert.equal(request.params.expectedRoot,known ? "/pod" : undefined);
+    assert.equal(request.params.expectedEnvironment,known ? "one" : undefined);
+    assert.equal(h.v.offline,true);
   }
 });

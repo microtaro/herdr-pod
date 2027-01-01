@@ -82,6 +82,7 @@ import {
 } from "herdr";
 import { kept, remember } from "./fleet.js";
 import { executionHosts, openRuntime } from "./host.js";
+import { clearSnapshotRetry, scheduleSnapshot, snapshotTarget } from "./snapshot-retry.js";
 import { WorkerSubscriptions } from "./rpc.js";
 import { colors, faces, nonce, groupMessageId, GroupTranscripts, readBoundGroupReplies, groupTranscriptPage,
   joinGroupTranscript, warningText, watchRequests, sameMailView, showConversationPanel, syncPostFocus } from "./model.js";
@@ -298,6 +299,7 @@ export default class Bots extends View {
   }
   render(cx) {
     if (this.sidebarPicker) return this.sidebarPicker.render();
+    for (const panel of this.panels) panel.snapshotRetry?.resume(cx);
     if (!checking() && !this.fixed && this.panels[0]?.ready) {
       const key = JSON.stringify(machines().map((m) => m.name).filter(Boolean).sort());
       if (this.machineNames !== key && !this.refreshing && !this.savingServer) {
@@ -973,6 +975,7 @@ class Panel {
         this.reload(c, revision !== null);
       },
       (c, error) => {
+        clearSnapshotRetry(this);
         this.groupTurns.cancelPending();
         this.workerUpdates?.close();
         this.workerUpdates = null;
@@ -1074,6 +1077,7 @@ class Panel {
     this.faceScroll?.release();
     discardGroupImages(this);
     this.closed = true;
+    clearSnapshotRetry(this);
     this.groupTurns.cancelPending();
     this.seq++;
     this.scheduleTask?.cancel();
@@ -1090,8 +1094,9 @@ class Panel {
     }
   }
 
-  reload(cx, changed = false, retryItems = null) {
+  reload(cx, changed = false, retryItems = null, retry = null) {
     if (this.nav || this.closed) return;
+    clearSnapshotRetry(this);
     if (retryItems && (this.offline || this.loadingKey || !sameItemRead(this,retryItems))) return;
     if (this.fleet.settings) return loadSettings(this, cx);
     if (this.tabs && !this.windowOrigin?.expectedRoot) {
@@ -1122,13 +1127,21 @@ class Panel {
     this.loadingKey = key;
     this.reloadPending = false;
     const seq = ++this.seq;
+    const target = snapshotTarget(this, compact, () => window()?.visible !== false);
     const navigation = this.navigationStamp;
     const items = retryItems || itemReadTarget(this);
-    const retryCurrent = () => !retryItems || (!this.offline && sameItemRead(this,retryItems));
+    const retryCurrent = () => (!retryItems || (!this.offline && sameItemRead(this,retryItems))) &&
+      (!retry || retry.target.current());
     cx.spawn(async (c) => {
       let reading = false;
       try {
         if (this.seq !== seq || !retryCurrent()) return;
+        if (retry && !retry.target.visible()) {
+          retry.hidden = true;
+          retry.target.seq = seq;
+          this.snapshotRetry = retry;
+          return;
+        }
         const since =
           changed && this.loadedKey === key && (this.rail || this.mode === "home")
             ? this.data.revision
@@ -1141,6 +1154,7 @@ class Panel {
         } : undefined;
         reading = true;
         const snapshot = await this.rpc.call("snapshot", {
+          ...retry?.target.origin,
           ...(this.groupOpenOrigin && this.groupOpenOrigin.chat === this.cid ? this.groupOpenOrigin.origin : {}),
           ...this.windowOrigin,
           ...retryItems?.origin,
@@ -1160,6 +1174,8 @@ class Panel {
         });
         reading = false;
         if (this.seq !== seq || !retryCurrent()) return;
+        if (this.snapshotError && this.error === this.snapshotError) this.error = "";
+        this.snapshotError = null;
         if (retryItems && (!windowOriginMatches(retryItems.origin, snapshot) || !Array.isArray(snapshot.items))) {
           this.error = "仕事を読み直せません。元の接続先と保存先を確認してください。";
           return;
@@ -1611,12 +1627,17 @@ class Panel {
             (this.itemReadFailures ??= new Map()).set(items.key, { message:String(e) });
             if (this.narrow ? this.panel !== 2 : panelClosed(this)) this.error = String(e);
           } else this.error = String(e);
+          if (reading && target) {
+            this.snapshotError = String(e);
+            if (!retryItems) scheduleSnapshot(this, c, target, e, retry?.attempt);
+          }
           if (this.itemOpening) {
             this.itemOpening=false;
             this.itemHistoryFailed=true;
           }
         }
       } finally {
+        retry?.release();
         if (seq === this.seq) {
           this.loadingKey = null;
           if (this.reloadPending) this.reload(c, this.pendingChange);

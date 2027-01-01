@@ -187,9 +187,15 @@ export function nextCycleRow(rows, current, direction) {
     (index + direction + rows.length) % rows.length];
 }
 
-export function faceRows(rows) {
+export function faceRows(rows, pins = []) {
+  const position = new Map();
+  for (const key of pins) if (!position.has(key)) position.set(key, position.size);
   return rows.filter((row) => row.kind === "bot").map((row, index) => {
     const signal = !row.writable ? 3 : row.faceSignal ?? row.signal;
     return { row, index, signal };
-  }).sort((a, b) => a.signal - b.signal || a.index - b.index);
+  }).sort((a, b) => {
+    const rank = item => item.signal === 0 ? 0 : position.has(item.row.key) ? 1 : item.signal + 1;
+    const order = item => position.get(item.row.key) ?? position.size + item.index;
+    return rank(a) - rank(b) || order(a) - order(b);
+  });
 }

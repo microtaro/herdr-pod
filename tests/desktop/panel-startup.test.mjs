@@ -11,7 +11,7 @@ async function loadPanel() {
       const loaded = next(url, context);
       if (url !== main.href) return loaded;
       const source = loaded.source.toString().replace(/^import \{[^}]*\} from "([^"]+)";$/gm,
-        (line, name) => name === "./item-list.js" ? line : "");
+        (line, name) => ["./item-list.js","./snapshot-retry.js"].includes(name) ? line : "");
       return {
         ...loaded,
         format: "module",
