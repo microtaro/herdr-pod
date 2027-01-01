@@ -1,5 +1,103 @@
 // Preview locally so an incomplete message is not sent to the execution
 // host. The Rust router resolves the original text again at posting time.
+// Match complete blocks first. A sample may contain shorter fences, or
+// quote the closing marker in its own source. Incomplete examples also
+// allow a closing marker directly after the last line of pasted code.
+function blockEnds(text) {
+  const spans = new Map();
+  let open = null, offset = 0;
+  for (const line of text.split("\n")) {
+    const run = /^( {0,3})(\x60{3,}|~{3,})(.*)$/.exec(line.replace(/\r$/, ""));
+    if (!open && !run && /\x60{3}/.test(line)) return new Map();
+    if (run) {
+      const start = offset + run[1].length;
+      if (!open) {
+        if (run[2][0] !== "\x60" || !run[3].includes("\x60")) open = { start, marker:run[2] };
+      } else if (run[2].startsWith(open.marker) && !run[3].trim()) {
+        spans.set(open.start, start + run[2].length);
+        open = null;
+      } else if (run[2][0] === "\x60" && /^\S/.test(run[3])) return new Map();
+    }
+    offset += line.length + 1;
+  }
+  return open ? new Map() : spans;
+}
+
+function codeExamples(text) {
+  const complete = blockEnds(text);
+  const marker = /\x60{3,}|~{3,}/g;
+  const chunks = [];
+  let copied = 0, lineStart = 0;
+  for (let match; (match = marker.exec(text)); ) {
+    const at = match.index, token = match[0];
+    const ticks = token[0] === "\x60";
+    const next = text.indexOf("\n", at);
+    const stop = next < 0 ? text.length : next;
+    lineStart = text.lastIndexOf("\n", at - 1) + 1;
+    const lineHead = /^[ \t]*(?:(?:[-+*]|\d+[.)])[ \t]+)*$/.test(text.slice(lineStart, at));
+    if (!ticks && !lineHead) continue;
+    let end = complete.get(at);
+    if (!end && !ticks) {
+      const inline = text.indexOf("~~~", marker.lastIndex);
+      if (inline >= 0 && inline < stop) end = inline + 3;
+      else {
+        const closer = /^[ \t]*(~{3,})/gm;
+        closer.lastIndex = stop;
+        let found;
+        while ((found = closer.exec(text))) {
+          if (found[1].length >= token.length) {
+            end = closer.lastIndex;
+            break;
+          }
+        }
+      }
+    } else if (!end) {
+      const plain = token.slice(0, 3);
+      const headed = lineHead && !text.slice(marker.lastIndex, stop).includes("\x60");
+      const width = headed ? Math.min(token.length, 20) : 3;
+      const equal = text.indexOf(token.slice(0, width), at + width);
+      const found = equal >= 0 ? equal : text.indexOf(plain, at + 3);
+      if (found >= 0) {
+        end = found + (equal >= 0 ? width : 3);
+        if (headed) while (text[end] === "\x60") end++;
+      }
+    }
+    end ??= text.length;
+    chunks.push(text.slice(copied, at), " ".repeat(end - at));
+    copied = marker.lastIndex = end;
+  }
+  return chunks.join("") + text.slice(copied);
+}
+
+// Preserve the punctuation around examples so a real adjacent address
+// retains its original boundary. An apostrophe in a word opens no quote.
+function quotedExamples(text) {
+  const pair = { "'":"'", "‘":"’", "「":"」", "『":"』", "«":"»", "„":"“" };
+  const letter = /[\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}\p{Script=Hebrew}\p{Script=Armenian}]/u;
+  const word = c => letter.test(c || "") || /[\p{N}_]/u.test(c || "");
+  const chars = text.split("");
+  for (let i = 0; i < chars.length; i++) {
+    const open = chars[i], close = pair[open];
+    if (!close) continue;
+    const prior = chars[i-1];
+    if (open === "'" && (word(prior) || (prior && !/[\s([{]/.test(prior) &&
+      chars[i+1] === "s" && !letter.test(chars[i+2] || "")))) continue;
+    if (open === "«" && prior && !/[\s([{]/.test(prior)) continue;
+    for (let j = i+1; j < chars.length; j++) {
+      const c = chars[j];
+      if (c !== close && c === open) break;
+      if ((c === "\n" || c === "\r") && open !== "「" && open !== "『") break;
+      if (c !== close && !(open === "„" && c === "”")) continue;
+      if ((open === "'" || open === "‘") && letter.test(chars[j-1]) && letter.test(chars[j+1] || "")) continue;
+      if (open === "'" && (word(chars[j+1]) || /[\s([{]/.test(chars[j-1]))) break;
+      for (let k = i+1; k < j; k++) if (chars[k] === "@") chars[k] = " ";
+      i = j;
+      break;
+    }
+  }
+  return chars.join("");
+}
+
 function visibleText(raw) {
   let seen = false,
     gap = false,
@@ -17,26 +115,36 @@ function visibleText(raw) {
       return indented ? line.replace(/@/g, " ") : line;
     })
     .join("\n");
-  return text.replace(
-    /@"[^"\n]*"|@(?:[\\/~]|[a-zA-Z]:[\\/])\S*|\x60{3}[\s\S]*?(?:\x60{3}|(?![\s\S]))|^[ \t]*(?:[-*+] )?~~~[\s\S]*?(?:~~~|(?![\s\S]))|\x60\x60[^\n]*?\x60\x60|\x60[^\x60\n]*\x60|^[ \t]*>[^\n]*|"[^"\n]*"|“[^”]*”/gm,
-    (s) => " ".repeat(s.length),
+  const masked = codeExamples(text).replace(
+    /@"[^"\n]*"|@(?:[\\/~]|[a-zA-Z]:[\\/])\S*|\x60\x60[^\n]*?\x60\x60|\x60[^\x60\n]*\x60|^[ \t]*>[^\n]*|"(?:[^"\\\n]|\\[^\n])*"|"[^"\n]*"|“[^”]*”/gm,
+    (s) => {
+      // A trailing backslash in a quoted Windows directory is not the
+      // first half of a pair of escaped quotes in a JSON string.
+      if (s[0] === '"' && (s.match(/\\"/g)?.length || 0) % 2 === 1) {
+        const close = s.indexOf('"', 1) + 1;
+        return " ".repeat(close) + s.slice(close);
+      }
+      return " ".repeat(s.length);
+    },
   );
+  return quotedExamples(masked);
 }
-// Scan addresses once in text order. CJK punctuation ends a URL, so the
-// next Japanese sentence can address a bot without an intervening space.
+
+// Each address is visited at most once as the draft is scanned.
 function mentionStarts(text) {
-  const urls = /https?:\/\/[^\s\u3000-\u303f\uff00-\uff0f\uff1a-\uff20]*/giu;
-  let url = urls.exec(text);
-  return (i) => {
+  const urls = /https?:\/\/(?:[^\s<>()\u3000-\u303f\uff00-\uff0f\uff1a-\uff20]|\([^\s<>()\u3000-\u303f\uff00-\uff0f\uff1a-\uff20]*(?:\)|(?=[\u3000-\u303f\uff00-\uff0f\uff1a-\uff20])))*/giu;
+  const links = /[/?#&]\S*/gu;
+  let url = urls.exec(text), link = links.exec(text);
+  return (i, prior = -1) => {
     if (!i) return true;
     const previous = text.slice(Math.max(0, i - 2), i);
-    if (/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}ー]$/u.test(previous)) {
-      while (url && urls.lastIndex <= i - 1) url = urls.exec(text);
-      return !url || url.index >= i;
-    }
-    return (
-      !/[\p{L}\p{N}_.@]$/u.test(previous) && !/[/=?#&]\S*[/=#]$/.test(text.slice(Math.max(0, i - 256), i))
-    );
+    const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}ー]$/u.test(previous);
+    if (!cjk && /[\p{L}\p{N}_.@]$/u.test(previous)) return false;
+    if (i - 1 <= prior) return true;
+    while (url && urls.lastIndex <= i - 1) url = urls.exec(text);
+    while (link && links.lastIndex <= i - 1) link = links.exec(text);
+    if (url && url.index < i && (cjk || /[?&+,]$/.test(previous))) return false;
+    return !(link && link.index < i && /[/=#]$/.test(previous));
   };
 }
 const glued = (s) => /^[，、。：；！？）\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(s);
@@ -174,13 +282,13 @@ export function groupAudience(raw, mode, bots, manual = [], hasFiles = false) {
     const match = /^([\s,:!?，、：！？]*)\/compact(?:\s|$)/i.exec(raw.slice(from));
     return !!match && (from!==0 || !match[1].trim()) && !/\n(?: {4}| *\t)/.test(match[1]);
   };
-  let leading = 0;
+  let leading = 0, prior = -1;
   let command = isCommand(0);
   if (!command) {
     const roster = [...bots, { id: null, name: "everyone" }];
     const beforeName = mentionStarts(text);
     for (let i = text.indexOf("@"); i >= 0; i = text.indexOf("@", i + 1)) {
-      if (!beforeName(i)) continue;
+      if (!beforeName(i, prior)) continue;
       const first = leading !== null && /^[\s,:!?，、：！？]*$/.test(text.slice(leading, i));
       const source = text.slice(i + 1, i + 180);
       const part = fold(source);
@@ -211,6 +319,7 @@ export function groupAudience(raw, mode, bots, manual = [], hasFiles = false) {
       )
         width++;
       i += width;
+      prior = i + 1;
       leading = first ? i + 1 : null;
       if (first && isCommand(i + 1)) {
         command = true;

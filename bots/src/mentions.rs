@@ -91,20 +91,14 @@ fn blank(input: &str, pattern: &Regex) -> String {
         .into_owned()
 }
 fn prose(body: &str, reply: bool) -> String {
-    static QUOTED: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?ms)@"[^"\n]*"|@(?:[\\/~]|[a-zA-Z]:[\\/])\S*|```.*?(?:```|\z)|^[ \t]*(?:[-*+] )?~~~.*?(?:~~~|\z)|``[^\n]*?``|`[^`\n]*`|^[ \t]*>[^\n]*|"[^"\n]*"|“[^”]*”"#).unwrap()
-    });
     static HISTORY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?s)<quoted_room_history>.*?(?:</quoted_room_history>|\z)").unwrap()
     });
     if reply {
-        static STRINGS: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r#"@"[^"\n]*"|@(?:[\\/~]|[a-zA-Z]:[\\/])\S*|"[^"\n]*"|“[^”]*”"#).unwrap()
-        });
-        return blank(&blank(&markdown::mask(body), &HISTORY), &STRINGS);
+        return markdown::mention_data(&blank(&markdown::mask(body), &HISTORY), true);
     }
     let masked = body;
-    let mut text = blank(masked, &QUOTED);
+    let mut text = markdown::mention_data(masked, false);
     let mut start = 0;
     let mut seen = false;
     let mut indented = false;
@@ -158,8 +152,10 @@ pub fn reach(body: &str, seats: &[V], reply: bool, images: bool, default: bool) 
     static CJK: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^[\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}ー]$").unwrap());
     static WEB: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)https?://[^\s\x{3000}-\x{303f}\x{ff00}-\x{ff0f}\x{ff1a}-\x{ff20}]*")
-            .unwrap()
+        let stop = r"\x{3000}-\x{303f}\x{ff00}-\x{ff0f}\x{ff1a}-\x{ff20}";
+        let part = format!(r"[^\s<>(){stop}]");
+        // An open parenthesis followed by CJK punctuation ends the URL there.
+        Regex::new(&format!(r"(?i)https?://(?:{part}|\({part}*\))*(?:\({part}*[{stop}])?")).unwrap()
     });
     let mut addresses = WEB.find_iter(&plain).peekable();
     let mut link = false;
@@ -207,7 +203,8 @@ pub fn reach(body: &str, seats: &[V], reply: bool, images: bool, default: bool) 
             addresses.next();
         }
         let cjk = CJK.is_match(&plain[boundary..index]);
-        let in_url = cjk && addresses.peek().is_some_and(|url| url.start() <= boundary);
+        let in_url = (cjk || before.is_some_and(|c| "?&+,".contains(c)))
+            && addresses.peek().is_some_and(|url| url.start() <= boundary);
         if previous.is_some_and(|end| index < end)
             || before.is_some_and(|c| {
                 c.is_alphanumeric() && !cjk
