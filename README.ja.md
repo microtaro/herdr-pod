@@ -1,8 +1,8 @@
-# Herdr Pod 0.1.14
+# Herdr Pod 0.1.15
 
 [English](README.md) ・ **日本語**
 
-**0.1.14 の変更** · 過去の作業を検索し、ホストごとの作業場所から会話を開けます。Worker への依頼と報告の手順も拡充しました。 [更新方法](#0114-への更新)
+**0.1.15 の変更** · Claude が裏で続けた仕事の結果を、元の依頼の下に1回だけ表示します。次の質問の答えとずれる問題を修正しました。 [更新方法](#0115-への更新)
 
 **Windows版 [Herdr Desktop](https://github.com/herdrdev/herdr-app) で、役割の違うAIボットを同じ会話に招き、仕事を分担できる非公式modです。**
 
@@ -30,6 +30,7 @@ Windows版Herdrで Herdr Pod 0.1.0 を撮影しました。会話と仕事は架
 
 | Herdr Pod | 参照した Orca と公開日（日本時間） | 取り込んだところ |
 | --- | --- | --- |
+| [0.1.15](https://github.com/microtaro/herdr-pod/compare/v0.1.14...v0.1.15) · 2027-01-02 | [1.4.329](https://github.com/stablyai/orca/tree/v1.4.329) · 2026-12-31 | 裏の仕事を終えた Claude の続きの返答、その途中での中断、巻き戻し、計画モードの切替、グループと Worker での受け取りを修正。グループの裏の仕事が求めた許可は、確認画面を出さずに拒否します。 |
 | [0.1.14](https://github.com/microtaro/herdr-pod/compare/v0.1.13...v0.1.14) · 2027-01-02 | [1.4.329](https://github.com/stablyai/orca/tree/v1.4.329) · 2026-12-31 | 会話履歴の検索、作業場所の切替と整理、Worker の委任と復旧のガイド。本文検索はホストごとに有効化し、整理は1件ずつ確認します。 |
 | [0.1.13](https://github.com/microtaro/herdr-pod/compare/v0.1.12...v0.1.13) · 2027-01-01 | [1.4.329](https://github.com/stablyai/orca/tree/v1.4.329) · 2026-12-31 | スキルの選択と再検出、Bot と Worker の操作ガイド、個別会話の成果物、別ホストへの委任と状況確認、作業場所と計画の CLI。成果物は静的な HTML の一部を表示します。 |
 | [0.1.12](https://github.com/microtaro/herdr-pod/compare/v0.1.11...v0.1.12) · 2027-01-01 | [1.4.329](https://github.com/stablyai/orca/tree/v1.4.329) · 2026-12-31 | 画像とファイルの貼り付け、別ホストの個別会話への転送、@ 指名、応答の中断、Git 作業ファイルの復元、Windows のフォルダー複数選択、グループの追加回答、Worker の作業先指定と追答、応答中の権限変更。 |
@@ -96,6 +97,10 @@ bash scripts/bots-mod.sh --install
 ```
 
 どちらも既定の配置先は `%USERPROFILE%\.config\herdr-app\mods\bots` です。既に同名のmodがある場合は上書きせずに止まります。
+
+### 0.1.15 への更新
+
+裏で続いている仕事も含めて作業を終え、各ホストの[記録](#記録と権限)、実行ファイル、mod を退避します。更新や再起動をすると、裏で実行中の仕事は引き継がれません。config.js と hosts.js は残し、画面の mod と各ホストの Pod を更新します。0.1.14 からの更新では DB は v78 のままです。
 
 ### 0.1.14 への更新
 

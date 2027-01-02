@@ -468,7 +468,7 @@ pub(super) fn snapshot(db: &Store, c: &V) -> Result<V> {
         .map(str::to_owned);
     let limit = limit_held(c);
     let live = if matches!(c.s("agent"), "codex" | "claude")
-        && ordinary(&active)
+        && (ordinary(&active) || active["role"] == "woken" && personal(c))
         && !command(&active)
         && c["token"].is_string()
     {

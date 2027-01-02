@@ -1327,6 +1327,11 @@ pub fn agent(name: &str) {
                     send(json!({"type":"result","uuid":"ended","session_id":"claude-session","subtype":"success","result":"背景作業を完了しました"}));
                     continue;
                 }
+                if let Some(kind)=["手渡し","通知だけ","許可","失敗","割込","止めた子","重なる","重なる中断","重なる先着","重なる二度","重なる旧版","重なる旧版先着","落ちる","計画"].into_iter()
+                    .find(|kind|prompt.ends_with(&format!("裏の担当に頼む {kind}"))) {
+                    late_reply(kind);
+                    continue;
+                }
                 if prompt.ends_with("Claude 権限の代替") {
                     send(json!({"type":"system","subtype":"init","permissionMode":"default","session_id":"claude-session"}));
                     for expected in ["default","auto"] {
@@ -1483,6 +1488,154 @@ pub fn agent(name: &str) {
         let mut file=fs::OpenOptions::new().append(true).open(".plan-observed").unwrap();
         file.write_all(b",closed").unwrap();
     }
+}
+
+// Frame order recorded from Claude Code on 2027-01-02. A subagent hand-back
+// replays as a user frame, and an empty zero-turn result can follow the reply.
+fn late_reply(kind: &str) {
+    static ROUND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let round = ROUND.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let id = |name: &str| format!("{name}-{round}");
+    let root = |mut frame: V| {
+        frame["session_id"] = json!("claude-session");
+        send(frame);
+    };
+    let say = |text: &str| {
+        root(json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start"}}));
+        root(json!({"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"text","text":text}]}}));
+    };
+    root(json!({"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":id("late"),"name":"Agent"}]}}));
+    root(json!({"type":"system","subtype":"task_started","task_id":id("helper"),"tool_use_id":id("late"),
+        "task_type":"local_agent","is_backgrounded":true,"run_id":"run-1"}));
+    root(json!({"type":"user","parent_tool_use_id":null,"message":{"content":[{"type":"tool_result","tool_use_id":id("late"),"content":"Async agent launched"}]}}));
+    say("頼みました");
+    root(json!({"type":"result","subtype":"success","uuid":id("first"),"is_error":false,"num_turns":2,"result":"頼みました"}));
+    let home = std::path::PathBuf::from(env::var_os("HERDR_BOTS_HOME").unwrap());
+    if kind == "計画" {
+        // The child speaks between the request and its answer.
+        let change = read().expect("missing mode change");
+        assert_eq!(change["request"], json!({"subtype":"set_permission_mode","mode":"plan"}));
+        root(json!({"type":"assistant","parent_tool_use_id":id("late"),"message":{"content":[{"type":"text","text":"子の途中経過"}]}}));
+        root(json!({"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":id("helper")}]}));
+        send(json!({"type":"control_response","response":{"request_id":change["request_id"],"subtype":"success"}}));
+        return;
+    }
+    let begin = std::time::Instant::now();
+    while !home.join("release-helper").is_file() {
+        let waited = begin.elapsed();
+        assert!(waited.as_secs() < 90);
+        // Child output keeps arriving while nobody is talking to the lead.
+        root(json!({"type":"assistant","parent_tool_use_id":id("late"),"message":{"content":[{"type":"text","text":"子の途中経過"}]}}));
+        thread::sleep(Duration::from_millis(if waited.as_secs() < 1 { 2 } else { 200 }));
+    }
+    fs::remove_file(home.join("release-helper")).unwrap();
+    if kind == "落ちる" {
+        std::process::exit(0);
+    }
+    // The next input is already waiting when the late answer begins.
+    let waiting = kind.starts_with("重なる").then(|| read().expect("missing overlapping input"));
+    let status = if kind == "止めた子" { "stopped" } else { "completed" };
+    root(json!({"type":"system","subtype":"task_updated","task_id":id("helper"),"patch":{"status":status}}));
+    root(json!({"type":"system","subtype":"task_notification","task_id":id("helper"),"tool_use_id":id("late"),"status":status,"run_id":"run-1"}));
+    let old = kind.starts_with("重なる旧版");
+    root(json!({"type":"system","subtype":"init","capabilities":if old {json!([])} else {json!(["interrupt_cancel_queued_v1"])}}));
+    let origin = if kind == "手渡し" {
+        root(json!({"type":"user","parent_tool_use_id":null,"isReplay":true,"origin":{"kind":"peer","senderTaskId":id("helper")},
+            "message":{"content":[{"type":"text","text":"[Subagent hand-back] 3 files"}]}}));
+        json!({"kind":"peer","senderTaskId":id("helper")})
+    } else {
+        json!({"kind":"task-notification","runId":"run-1"})
+    };
+    if kind == "失敗" {
+        root(json!({"type":"result","subtype":"error_during_execution","uuid":id("late-end"),"is_error":true,
+            "num_turns":1,"result":"裏の返答に失敗しました","origin":origin}));
+        return;
+    }
+    if kind == "許可" {
+        root(json!({"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"touch","name":"Bash","input":{"command":"touch done.flag"}}]}}));
+        send(json!({"type":"control_request","request_id":"late-ask","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"touch done.flag"}}}));
+        let answer = read().expect("missing late permission answer");
+        assert_eq!(answer["type"], "control_response");
+        assert_eq!(answer["response"]["request_id"], "late-ask");
+        assert_eq!(answer["response"]["response"]["behavior"], "allow");
+        root(json!({"type":"user","parent_tool_use_id":null,"message":{"content":[{"type":"tool_result","tool_use_id":"touch","content":"ok"}]}}));
+    }
+    say("結果は 3 件");
+    // An older version answers the stopped input anyway. It is stopped twice.
+    let stop_again = |next: &V, before: &dyn Fn()| {
+        let stop = read().expect("missing overlapping interrupt");
+        assert_eq!(stop["request"], json!({"subtype":"interrupt"}));
+        send(json!({"type":"control_response","response":{"request_id":stop["request_id"],"subtype":"success",
+            "response":{"still_queued":[next["uuid"]]}}}));
+        before();
+        root(json!({"type":"system","subtype":"init","user_message_uuids":[next["uuid"]]}));
+        let mut echo = next.clone();
+        echo["isReplay"] = json!(true);
+        root(echo);
+        say("止めた質問への答え");
+        let stop = read().expect("missing second interrupt");
+        assert_eq!(stop["request"], json!({"subtype":"interrupt"}));
+        send(json!({"type":"control_response","response":{"request_id":stop["request_id"],"subtype":"success","response":{"still_queued":[]}}}));
+        root(json!({"type":"result","subtype":"error_during_execution","uuid":id("own-end"),"is_error":true,"num_turns":1}));
+    };
+    if kind == "重なる旧版" {
+        stop_again(waiting.as_ref().unwrap(), &|| root(json!({"type":"result","subtype":"error_during_execution",
+            "uuid":id("late-end"),"is_error":true,"num_turns":1,"origin":origin})));
+        return;
+    }
+    if kind == "重なる中断" {
+        let stop = read().expect("missing overlapping interrupt");
+        assert_eq!(stop["request"], json!({"subtype":"interrupt","cancel_queued":true}));
+        send(json!({"type":"control_response","response":{"request_id":stop["request_id"],"subtype":"success",
+            "response":{"still_queued":[],"cancelled":[waiting.unwrap()["uuid"]]}}}));
+        root(json!({"type":"result","subtype":"error_during_execution","uuid":id("late-end"),"is_error":true,"num_turns":1,"origin":origin}));
+        return;
+    }
+    if kind == "割込" {
+        fs::write(home.join("late-open"), b"").unwrap();
+        let stop = read().expect("missing late interrupt");
+        // Nothing of the owner waits, so reports of other work must survive.
+        assert_eq!(stop["request"], json!({"subtype":"interrupt"}));
+        send(json!({"type":"control_response","response":{"request_id":stop["request_id"],"subtype":"success"}}));
+        root(json!({"type":"result","subtype":"error_during_execution","uuid":id("late-end"),"is_error":true,"num_turns":1,"origin":origin}));
+        return;
+    }
+    root(json!({"type":"result","subtype":"success","uuid":id("late-end"),"is_error":false,"num_turns":1,"result":"結果は 3 件","origin":origin}));
+    if kind == "重なる旧版先着" {
+        stop_again(waiting.as_ref().unwrap(), &|| ());
+        return;
+    }
+    if kind == "重なる二度" {
+        // Stop arrives during a second answer that nobody asked for.
+        say("もう一つの結果");
+        let stop = read().expect("missing interrupt of the second answer");
+        send(json!({"type":"control_response","response":{"request_id":stop["request_id"],"subtype":"success",
+            "response":{"still_queued":[],"cancelled":[waiting.unwrap()["uuid"]]}}}));
+        thread::sleep(Duration::from_millis(300));
+        root(json!({"type":"result","subtype":"error_during_execution","uuid":id("second-end"),"is_error":true,"num_turns":1,"origin":origin}));
+        return;
+    }
+    if kind == "重なる先着" {
+        // Stop arrives after the late answer and before the waiting input.
+        let stop = read().expect("missing early interrupt");
+        assert_eq!(stop["request"]["cancel_queued"], true);
+        send(json!({"type":"control_response","response":{"request_id":stop["request_id"],"subtype":"success",
+            "response":{"still_queued":[],"cancelled":[waiting.unwrap()["uuid"]]}}}));
+        return;
+    }
+    if let Some(mut next) = waiting {
+        next["isReplay"] = json!(true);
+        root(next.clone());
+        say("重なった質問への答え");
+        root(json!({"type":"result","subtype":"success","uuid":id("own-end"),"is_error":false,"num_turns":1,
+            "result":"重なった質問への答え","user_message_uuid":next["uuid"],"user_message_uuids":[next["uuid"]]}));
+    }
+    if kind == "手渡し" {
+        root(json!({"type":"system","subtype":"init"}));
+        root(json!({"type":"result","subtype":"success","uuid":id("late-empty"),"is_error":false,"num_turns":0,"result":"",
+            "origin":{"kind":"task-notification","runId":"run-1"}}));
+    }
+    fs::write(home.join("late-sent"), b"").unwrap();
 }
 
 fn mode_probe(prompt: &str) -> Option<&'static str> {

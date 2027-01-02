@@ -221,11 +221,11 @@ impl GroupWork {
             opened: None,
         }
     }
+    pub(super) fn answering(&self) -> bool {
+        // bot-group-turn-operation.ts gives an announced answer ten minutes.
+        self.opened.is_some_and(|at| now() - at < 10 * 60_000)
+    }
     fn read(&mut self, packet: &V, session: &str) -> Result<Option<V>> {
-        ensure!(
-            packet["type"] != "control_request",
-            "背景作業からの新たな操作は承認できません"
-        );
         if session.is_empty()
             || packet["session_id"] != session
             || !packet["parent_tool_use_id"].is_null()
@@ -242,7 +242,12 @@ impl GroupWork {
                 self.opened = Some(now());
             }
         }
-        if packet["type"] == "user" {
+        // Claude replays the subagent's report and its own tool results before
+        // it answers. Only another input takes the answer away.
+        if packet["type"] == "user"
+            && packet.yes("isReplay")
+            && !matches!(packet["origin"].s("kind"), "peer" | "task-notification")
+        {
             self.opened = None;
         }
         if packet["type"] != "result" {
@@ -274,7 +279,32 @@ impl Live {
         let Some(work) = self.group_work.as_mut() else {
             return Ok(None);
         };
-        while let Ok(frame) = self.rx.try_recv() {
+        loop {
+            let frame = match self.rx.try_recv() {
+                Ok(frame) => frame,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    // Nothing can answer any more. Let the seat rest.
+                    self.group_work = None;
+                    return Ok(None);
+                }
+            };
+            if let Some(late) = &mut self.late {
+                late.observe(&frame, &self.session);
+            }
+            if frame["type"] == "control_request" {
+                // No running group turn can show this request to its owner.
+                // Refuse it, so that the work can still end with an answer.
+                let refusal = json!({"type":"control_response","response":{"subtype":"success",
+                    "request_id":frame["request_id"],"response":{"behavior":"deny",
+                    "message":"グループの裏の作業からは新しい許可を確認できません"}}});
+                let input = self.stdin.as_mut().context("接続が終了しました")?;
+                if writeln!(input, "{refusal}").and_then(|()| input.flush()).is_err() {
+                    self.group_work = None;
+                    return Ok(None);
+                }
+                continue;
+            }
             if let Some(reply) = work.read(&frame, &self.session)? {
                 if !work.tasks.pending() {
                     self.group_work = None;

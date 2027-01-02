@@ -42,8 +42,30 @@ pub fn interrupt<'a>(
     request(child.session, turn, child.fence)
 }
 
-pub fn claude_request(id: &str) -> V {
-    json!({"type":"control_request","request_id":id,"request":{"subtype":"interrupt"}})
+/// Claude can be busy with an answer that nobody asked for while the owner's
+/// input waits. Stop withdraws that input too, or its answer would come later.
+pub const CANCEL_QUEUED: &str = "interrupt_cancel_queued_v1";
+
+pub fn claude_request(id: &str, cancel_queued: bool) -> V {
+    let mut request = json!({"subtype":"interrupt"});
+    if cancel_queued {
+        request["cancel_queued"] = json!(true);
+    }
+    json!({"type":"control_request","request_id":id,"request":request})
+}
+
+fn names(packet: &V, list: &str, input: &str) -> bool {
+    packet["response"]["response"][list]
+        .as_array()
+        .is_some_and(|ids| ids.iter().any(|id| id == input))
+}
+pub fn claude_withdrew(packet: &V, input: &str) -> bool {
+    names(packet, "cancelled", input)
+}
+/// Older versions answer the waiting input right after the interrupt. Asking
+/// to cancel it comes too late, so it must be stopped once it has begun.
+pub fn claude_still_queued(packet: &V, input: &str) -> bool {
+    names(packet, "still_queued", input)
 }
 
 pub fn claude_response(packet: &V, request: &str, turn: &str) -> Option<V> {
@@ -148,7 +170,7 @@ fn current_turn_only() -> Result<()> {
         .is_err()
     );
     assert_eq!(
-        claude_request("req")["request"],
+        claude_request("req", false)["request"],
         json!({"subtype":"interrupt"})
     );
     let mut reply =
@@ -165,4 +187,16 @@ fn current_turn_only() -> Result<()> {
         json!({"cancelled":false,"refusal":{"detail":"refused"}})
     );
     Ok(())
+}
+
+#[test]
+fn stop_also_withdraws_the_waiting_input() {
+    assert_eq!(claude_request("a", false)["request"], json!({"subtype":"interrupt"}));
+    assert_eq!(claude_request("a", true)["request"], json!({"subtype":"interrupt","cancel_queued":true}));
+    let reply = |response: V| json!({"type":"control_response","response":{"request_id":"a","subtype":"success","response":response}});
+    assert!(claude_withdrew(&reply(json!({"cancelled":["one"]})), "one"));
+    assert!(!claude_withdrew(&reply(json!({"still_queued":["one"],"cancelled":[]})), "one"));
+    assert!(claude_still_queued(&reply(json!({"still_queued":["one"]})), "one"));
+    assert!(!claude_still_queued(&reply(json!({"still_queued":["two", null]})), "one"));
+    assert!(!claude_still_queued(&reply(V::Null), "one"));
 }

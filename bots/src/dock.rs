@@ -488,7 +488,7 @@ pub fn read(db: &Store, p: &V, output: bool) -> Result<V> {
         Vec::new()
     } else {
         db.rows(
-            "SELECT * FROM chat_messages WHERE chat=? AND id>=? AND id<? ORDER BY id DESC LIMIT ?",
+            "SELECT * FROM chat_messages WHERE chat=? AND id>=? AND id<? AND (role!='woken' OR delivery='failed') ORDER BY id DESC LIMIT ?",
             params![id, first, before, take + 1],
         )?
     };

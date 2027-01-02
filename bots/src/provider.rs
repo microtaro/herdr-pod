@@ -6,6 +6,7 @@ mod claude_tools;
 pub(crate) mod claude_mode;
 mod droid;
 mod edits;
+mod late;
 mod policy;
 pub(crate) mod skills;
 pub(crate) mod turn_interrupt;
@@ -14,7 +15,7 @@ use base64::Engine;
 pub use edits::Edits;
 use std::{
     process::{Child, ChildStdin},
-    sync::mpsc::{self, Receiver, RecvTimeoutError},
+    sync::mpsc::{self, Receiver, RecvTimeoutError, TrySendError},
 };
 pub const API_KEYS: [&str; 4] = [
     "ANTHROPIC_API_KEY",
@@ -55,6 +56,10 @@ pub struct Live {
     config: V,
     claude_mode: claude_mode::State,
     group_work: Option<automation::GroupWork>,
+    late: Option<late::Late>,
+    answered_request: bool,
+    cancel_queued: bool,
+    ended: bool,
     deferred: std::collections::VecDeque<V>,
     pub(crate) codex_additional: bool,
     sent_soul: Option<(String, V)>,
@@ -81,7 +86,11 @@ pub trait Sink {
         else { Ok(if self.approve(description)? { Approval::Once } else { Approval::Deny }) }
     }
     fn group_task_origin(&self) -> Option<(i64,String)> { None }
-    fn group_notify(&self) -> Option<String> { None }
+    /// Wakes the conversation when Claude speaks while nobody is waiting for it.
+    fn idle_notify(&self) -> Option<String> { None }
+    /// The message whose background work may answer later in this conversation.
+    fn late_turn(&self) -> Option<i64> { None }
+    fn late_reply(&mut self, _origin: Option<i64>, _frame: &V) -> Result<()> { Ok(()) }
     fn wait_for_background(&self) -> bool { false }
     fn watch_background(&mut self, _active: bool) {}
     fn check_background(&self) -> Result<()> { Ok(()) }
@@ -561,7 +570,7 @@ impl Live {
         });
         let (tx, rx) = mpsc::sync_channel(512);
         let mut first_frame=policy.first_frame;
-        let group_notify=(a=="claude").then(||sink.group_notify()).flatten();
+        let idle_notify=(a=="claude").then(||sink.idle_notify()).flatten();
         thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
                 let Ok(l)=line else {
@@ -571,12 +580,23 @@ impl Live {
                 };
                 if let Ok(event) = serde_json::from_str::<V>(&l) {
                     if let Some(signal)=first_frame.take() {let _=signal.send(());}
-                    let notify=group_notify.as_ref().filter(|_|matches!(event.s("type"),"result"|"control_request")
-                        || event["subtype"]=="task_notification");
-                    if tx.send(event).is_err() {break;}
+                    let notify=idle_notify.as_ref().filter(|_|late::wakes(&event));
+                    match tx.try_send(event) {
+                        Ok(())=>{}
+                        Err(TrySendError::Disconnected(_))=>break,
+                        // Nobody reads between turns. A full queue would stop
+                        // the CLI, and the work in its background with it.
+                        Err(TrySendError::Full(event))=>{
+                            if let Some(token)=&idle_notify {wakeup::notify(token);}
+                            if tx.send(event).is_err() {break;}
+                        }
+                    }
                     if let Some(token)=notify {wakeup::notify(token);}
                 }
             }
+            // Work that was still expected can no longer answer.
+            drop(tx);
+            if let Some(token)=&idle_notify {wakeup::notify(token);}
         });
         let mut client = Self {
             claude_launch:policy.attempt,
@@ -599,6 +619,10 @@ impl Live {
             config: config.clone(),
             claude_mode: Default::default(),
             group_work: None,
+            late: None,
+            answered_request: false,
+            cancel_queued: false,
+            ended: false,
             deferred: Default::default(),
             codex_additional: false,
             sent_soul: None,
@@ -795,6 +819,7 @@ impl Live {
             ),
         };
         self.claude_launch=None;
+        if let Some(late)=&mut self.late {late.observe(&v,&self.session);}
         sink.check_background()?;
         self.goal.observe(&self.agent, &self.session, &v);
         if v["method"] == "session/update"
@@ -812,6 +837,7 @@ impl Live {
         }
         if !v["id"].is_null() && !v["method"].is_null() || v["type"] == "control_request" {
             self.respond(&v, sink, permission)?;
+            self.answered_request = true;
             return Ok(None);
         }
         Ok(Some(v))
@@ -1092,7 +1118,7 @@ impl Live {
                 } else {
                     format!("{command} {note}")
                 };
-                self.run_inner(&input, &[], sink, true, None)
+                self.run_inner(&input, &[], sink, true, false, None)
             }
             _ => bail!("この Agent では /compact は使えません"),
         }
@@ -1104,7 +1130,7 @@ impl Live {
         sink: &mut impl Sink,
         additional: Option<context::codex::Additional>,
     ) -> Result<String> {
-        self.run_inner(body, images, sink, false, additional)
+        self.run_inner(body, images, sink, false, false, additional)
     }
     fn run_inner(
         &mut self,
@@ -1112,6 +1138,7 @@ impl Live {
         images: &[String],
         sink: &mut impl Sink,
         compact: bool,
+        woken: bool,
         additional: Option<context::codex::Additional>,
     ) -> Result<String> {
         self.limit = None;
@@ -1154,8 +1181,15 @@ impl Live {
         }
         let mut turn = String::new();
         let mut request = 0;
-        sink.submitting()?;
+        let input = Uuid::new_v4().to_string();
+        if agent == "claude" && let Some(id) = sink.late_turn() {
+            self.late.get_or_insert_default().begin(id, if woken { "" } else { &input });
+        }
+        self.answered_request = false;
+        self.ended = false;
+        if !woken { sink.submitting()?; }
         match agent.as_str() {
+            _ if woken => {}
             "codex" => {
                 let configured_model = self.config.s("model");
                 let row=policy::codex_row(&self.codex_models,configured_model,&self.codex_options);
@@ -1197,7 +1231,7 @@ impl Live {
             _ if agents::acp(&agent) => {
                 request = self.request("session/prompt", json!({"sessionId":sid,"prompt":parts}))?
             }
-            _ => self.write(json!({"type":"user","message":{"role":"user","content":parts}}))?,
+            _ => self.write(json!({"type":"user","uuid":input,"message":{"role":"user","content":parts}}))?,
         }
         let mut denials = std::collections::HashSet::new();
         let mut stream = String::new();
@@ -1213,7 +1247,13 @@ impl Live {
         let mut terminal = None;
         let mut replay: Option<(String, i64, Instant)> = None;
         let mut claude_ready = false;
-        let mut claude_verified=false;
+        // The process already proved its session before it could be woken.
+        let mut claude_verified=woken;
+        let mut speaking=false;
+        let mut finished=String::new();
+        let mut withdrawn=false;
+        let mut other_ended=false;
+        let mut requeued:Option<Instant>=None;
         let mut group_tasks = (agent == "claude" && !compact && sink.group_task_origin().is_some())
             .then(automation::Tasks::default);
         let mut tasks = (agent == "claude" && !compact && sink.wait_for_background())
@@ -1236,12 +1276,21 @@ impl Live {
             }
             if let Some((_, sent)) = &claude_interrupt {
                 ensure!(interrupted || sent.elapsed() < Duration::from_secs(3), "cancelUnconfirmed: Claude の中断を確認できません");
+                // A withdrawn input has no result to wait for.
+                if withdrawn && sent.elapsed() >= Duration::from_secs(5) {
+                    sink.interrupt_result(&turn, "confirmed", "")?;
+                    bail!("本人が応答を中断しました");
+                }
+            } else if let Some(since) = requeued {
+                ensure!(since.elapsed() < Duration::from_secs(90), "cancelUnconfirmed: Claude の中断を確認できません");
             } else if agent == "claude" && claude_ready && !compact && replay.is_none()
                 && interrupt_check.elapsed() >= Duration::from_millis(75) {
                 interrupt_check = Instant::now();
                 if sink.interrupt_requested(&turn)? {
                     let id = uid();
-                    self.write(turn_interrupt::claude_request(&id))?;
+                    // It would also drop the reports of other work that wait.
+                    let withdraw = self.cancel_queued && self.late.as_ref().is_some_and(late::Late::unread);
+                    self.write(turn_interrupt::claude_request(&id,withdraw))?;
                     claude_interrupt = Some((id, Instant::now()));
                 }
             }
@@ -1273,6 +1322,7 @@ impl Live {
                 && claude_ready
                 && !permission.uncertain
                 && claude_interrupt.is_none()
+                && requeued.is_none()
                 && self.deferred.is_empty()
                 && replay.is_none()
                 && let Some((mid, body)) = sink.follow()?
@@ -1292,7 +1342,14 @@ impl Live {
                 );
             }
             let Some(mut v) = self.next_for_turn(sink, (!compact && claude_interrupt.is_none())
-                .then_some(&mut permission))? else { continue };
+                .then_some(&mut permission))? else {
+                // A subagent can ask for permission while the lead is at rest.
+                // Its answer ends this turn. The lead speaks in a later one.
+                if woken && !speaking && self.answered_request { return Ok(String::new()); }
+                continue
+            };
+            speaking |= matches!(v.s("type"), "assistant" | "stream_event" | "result")
+                && !v["parent_tool_use_id"].is_string();
             if let Some(action) = permission.observe(&v) {
                 self.finish_permission(&mut permission, action, sink);
                 // A superseding pick may have been committed while the reply
@@ -1300,22 +1357,55 @@ impl Live {
                 permission_check = None;
                 continue;
             }
+            // The end of another answer does not end this one.
+            let stray = agent == "claude" && v["type"] == "result" && (late::placeholder(&v)
+                || !woken && self.late.as_ref().is_some_and(|late| late.foreign(&v)));
+            if stray {
+                other_ended = true;
+            } else if matches!(v.s("type"), "assistant" | "stream_event") && !v["parent_tool_use_id"].is_string() {
+                other_ended = false;
+            }
+            if requeued.is_some() && v["type"] == "user" && v["uuid"] == input {
+                // The stopped input begins now. Stop it for good.
+                requeued = None;
+            }
             // Claude may send result before the interrupt reply. Drain both
             // for this turn before reusing its process for a queued message.
             if let Some((id, _)) = &claude_interrupt {
+                let (mut over, mut queued) = (false, false);
                 if !interrupted && let Some(reply) = turn_interrupt::claude_response(&v, id, &turn) {
                     interrupted = reply.yes("cancelled");
-                    if !interrupted {
+                    if interrupted {
+                        withdrawn = turn_interrupt::claude_withdrew(&v, &input);
+                        over = withdrawn && other_ended;
+                        queued = other_ended && turn_interrupt::claude_still_queued(&v, &input);
+                    } else {
                         sink.interrupt_result(&turn, "rejected", reply["refusal"].s("detail"))?;
                         claude_interrupt = None;
                     }
-                    let Some(result) = terminal.take() else { continue };
-                    v = result;
-                } else if v["type"] == "result" && !interrupted {
+                    if !over && !queued {
+                        let Some(result) = terminal.take() else { continue };
+                        v = result;
+                    }
+                } else if v["type"] == "result" && !interrupted && !stray {
                     terminal = Some(v);
                     continue;
                 }
-                if interrupted && v["type"] == "result" {
+                let other = stray && !late::placeholder(&v);
+                if interrupted && other {
+                    // An answer that ended before Stop reached it is kept.
+                    let origin = self.late.as_mut().and_then(late::Late::take_origin);
+                    if !v.yes("is_error") { sink.late_reply(origin, &v)?; }
+                }
+                if interrupted && !withdrawn && (queued || other) {
+                    answer.clone_from(&finished);
+                    stream.clear();
+                    claude_interrupt = None;
+                    interrupted = false;
+                    requeued = Some(Instant::now());
+                    continue;
+                }
+                if interrupted && (over || v["type"] == "result" && (!stray || withdrawn)) {
                     ensure!(v["session_id"].is_null() || v["session_id"] == self.session,
                         "Claude の中断対象が変わりました");
                     sink.interrupt_result(&turn, "confirmed", "")?;
@@ -1329,6 +1419,9 @@ impl Live {
                 let same_session = self.session.is_empty() || self.session == session;
                 sink.event("session",session)?;
                 self.session=session.to_owned();
+                // A later report can omit the list without taking it back.
+                self.cancel_queued |= v["capabilities"].as_array()
+                    .is_some_and(|list|list.iter().any(|name|name==turn_interrupt::CANCEL_QUEUED));
                 let settle = self.claude_mode.root_init(&v, self.config.s("permission"));
                 sink.selected_model(v.s("model"));
                 if settle && same_session && !compact && claude_interrupt.is_none() && replay.is_none() {
@@ -1360,10 +1453,10 @@ impl Live {
                 sink.accepted()?;
             }
             if agent == "claude" {
-                if let Some(tasks) = &mut tasks {
+                if let Some(tasks) = &mut tasks && !stray {
                     tasks.observe(&v, &self.session)?;
                 }
-                if let Some(tasks) = &mut group_tasks {
+                if let Some(tasks) = &mut group_tasks && !stray {
                     tasks.observe_group(&v, &self.session)?;
                 }
                 self.edits.claude(&cwd, &v);
@@ -1384,6 +1477,7 @@ impl Live {
                     if sink.steered(*id, true, prior)? {
                         answer.clear();
                         stream.clear();
+                        finished.clear();
                     }
                     replay = None;
                     continue;
@@ -1558,6 +1652,18 @@ impl Live {
                         }
                     }
                     "result" => {
+                        if late::placeholder(&v) { continue; }
+                        if !woken && let Some(late)=&mut self.late && late.foreign(&v) {
+                            // Background work answered just before this input
+                            // was read. Our own answer is still to come.
+                            let origin=late.take_origin();
+                            // Stop can end that answer before its receipt.
+                            if claude_interrupt.is_none() || !v.yes("is_error") {sink.late_reply(origin,&v)?;}
+                            answer.clone_from(&finished);
+                            stream.clear();
+                            continue;
+                        }
+                        self.ended = true;
                         ensure!(
                             !v.yes("is_error"),
                             "Claude {} {}",
@@ -1569,6 +1675,8 @@ impl Live {
                             }
                         );
                         if replay.is_some() {
+                            // Our answer is complete, but a follow-up is on its way.
+                            finished = if v.s("result").is_empty() {answer.clone()} else {v.s("result").to_owned()};
                             continue;
                         }
                         if let Some(tasks)=group_tasks.take().filter(automation::Tasks::pending)
@@ -1612,6 +1720,7 @@ impl Live {
         if answer.is_empty() {
             answer = stream;
         }
+        if woken { return Ok(answer); }
         if compact && agents::acp(&agent) {
             return compaction_status(&agent, &answer, boundary);
         }

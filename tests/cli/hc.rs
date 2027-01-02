@@ -109,6 +109,17 @@ cases!(hc:
     rerun_keeps_occurrence_and_cancellation_is_local,
     owner_kickoff_and_failed_automation,
     claude_automation_background,
+    claude_late_reply_keeps_its_question,
+    claude_late_reply_endings,
+    claude_late_reply_outlives_idle,
+    claude_worker_waits_for_late_reply,
+    claude_worker_overlapping_late_reply,
+    claude_rewind_discards_late_reply,
+    claude_interrupt_withdraws_waiting_input,
+    claude_group_ended_process_rests,
+    claude_background_allows_mode_change,
+    claude_late_reply_that_cannot_start,
+    claude_group_handback_reply,
     owner_suggestion_to_task_and_tidy,
     owner_session_dispatch_and_gate,
     owner_manual_reply_delivery,
@@ -2413,6 +2424,258 @@ fn claude_automation_background(t: &Lab) {
     let failed=run("自動化の背景切断");
     t.wait_for(&failed,"executions",|e|e["chat"]==failed && e["delivery"]=="failed");
     assert!(!t.chat(&failed).to_string().contains("今回の自動化だけの返答"));
+}
+
+// The late answer must reach the conversation by itself, and the next question
+// must never be answered with it.
+fn claude_late_reply_keeps_its_question(t: &Lab) {
+    let bot=t.create_bot(json!({"takingOver":true,"name":"裏の担当","agent":"claude"}));
+    let cid=bot["chat"].clone();
+    let prompt="裏の担当に頼む 手渡し";
+    t.send(&cid,prompt);
+    t.reply(&cid,"頼みました");
+    std::fs::write(t.home.join("release-helper"),b"").unwrap();
+    until(|| t.home.join("late-sent").is_file().then_some(()));
+    thread::sleep(std::time::Duration::from_millis(600));
+    t.send(&cid,"次の質問");
+    until(|| {
+        let data=t.chat(&cid);
+        let asked=rows(&data["messages"]).iter().find(|m|m["role"]=="owner" && m["body"]=="次の質問")?.clone();
+        (asked["delivery"]=="sent").then_some(())
+    });
+    let data=t.chat(&cid);
+    let messages=rows(&data["messages"]);
+    let asked=messages.iter().find(|m|m["role"]=="owner" && m["body"]=="次の質問").unwrap();
+    let answers=messages.iter().filter(|m|m["role"]=="agent").map(|m|(text(&m["body"]),m["reply_to"]==asked["id"])).collect::<Vec<_>>();
+    eprintln!("{answers:?}");
+    assert!(answers.iter().filter(|a|a.1).all(|a|a.0.contains("次の質問")),"{answers:?}");
+    assert_eq!(answers.iter().filter(|a|a.0=="結果は 3 件" && !a.1).count(),1,"{answers:?}");
+}
+
+fn claude_late_reply_endings(t: &Lab) {
+    for kind in ["通知だけ", "許可", "失敗", "割込", "止めた子"] {
+        for name in ["late-open", "late-sent"] {
+            let _ = std::fs::remove_file(t.home.join(name));
+        }
+        let bot = t.create_bot(json!({"takingOver":true,"name":format!("裏の担当 {kind}"),"agent":"claude","follow":"queue"}));
+        let id = &bot["chat"];
+        t.send(id, &format!("裏の担当に頼む {kind}"));
+        let (_, before) = t.reply(id, "頼みました");
+        std::fs::write(t.home.join("release-helper"), b"").unwrap();
+        match kind {
+            "許可" => {
+                let asked = t.wait_for(id, "approvals", |a| a["chat"] == *id);
+                assert!(text(&asked["description"]).contains("touch done.flag"), "{asked}");
+                t.call("approval.answer", json!({"id":asked["id"],"allow":true}));
+                t.reply(id, "結果は 3 件");
+            }
+            "失敗" => {
+                let failed = t.wait_for(id, "messages", |m| m["role"] == "woken" && m["delivery"] == "failed");
+                assert!(text(&failed["error"]).contains("裏の返答に失敗しました"), "{failed}");
+                // Nobody sent this turn, so there is nothing to send again.
+                t.reject("message.retry", json!({"id":failed["id"],"chat":id}));
+            }
+            "割込" => {
+                until(|| t.home.join("late-open").is_file().then_some(()));
+                let view = until(|| {
+                    let v = t.chat(id);
+                    (v["queue"]["interruptible"] == true).then_some(v)
+                });
+                let q = &view["queue"];
+                let c = find(&view["chats"], "id", id);
+                let b = find(&view["bots"], "id", &bot["bot"]);
+                let stopped = t.call("chat.queue", json!({"action":"interrupt","operationId":"裏の応答を止める","chat":id,"botId":b["id"],
+                    "expectedEnvironment":view["environmentId"],"expectedRoot":view["root"],
+                    "expectedChat":{"session":c["session"],"launch":c["launch"],"agent":c["agent"],"cwd":c["cwd"],
+                        "botRevision":b["revision"],"effectivePermission":b["permission"]},
+                    "turn":q["turn"],"generation":q["generation"],"liveTurnId":q["liveTurnId"]}));
+                assert_eq!(stopped["status"], "pending", "{stopped}");
+                // Recorded like any turn that a person stopped.
+                let ended = t.wait_for(id, "messages", |m| m["role"] == "woken" && m["delivery"] == "failed");
+                assert_eq!(ended["manual_stop"], 1, "{ended}");
+            }
+            _ => {
+                t.reply(id, "結果は 3 件");
+            }
+        }
+        t.send(id, "次の質問");
+        let (data, after) = t.reply(id, "次の質問");
+        let messages = rows(&data["messages"]);
+        let asked = messages.iter().find(|m| m["role"] == "owner" && m["body"] == "次の質問").unwrap();
+        for m in messages.iter().filter(|m| m["role"] == "agent" && m["reply_to"] == asked["id"]) {
+            assert!(text(&m["body"]).contains("次の質問"), "{kind}: {m}");
+        }
+        assert_eq!(messages.iter().filter(|m| m["body"] == "結果は 3 件").count(), usize::from(!matches!(kind, "失敗" | "割込")), "{kind}: {messages:?}");
+        // A failed or stopped answer must not end the other background work.
+        assert_eq!(after["pid"], before["pid"], "{kind}");
+    }
+}
+
+// A minute without input must not end a process that still owes an answer.
+fn claude_late_reply_outlives_idle(t: &Lab) {
+    let bot = t.create_bot(json!({"takingOver":true,"name":"長い裏の仕事","agent":"claude","idle":1}));
+    let id = &bot["chat"];
+    assert_eq!(t.db().query_row("SELECT idle FROM bots WHERE id=?", [text(&bot["bot"])], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    t.send(id, "裏の担当に頼む 通知だけ");
+    let (_, before) = t.reply(id, "頼みました");
+    assert!(before["pid"].is_number());
+    for _ in 0..16 {
+        thread::sleep(std::time::Duration::from_secs(4));
+        assert_eq!(find(&t.chat(id)["chats"], "id", id)["pid"], before["pid"]);
+    }
+    std::fs::write(t.home.join("release-helper"), b"").unwrap();
+    let (_, after) = t.reply(id, "結果は 3 件");
+    assert_eq!(after["pid"], before["pid"]);
+}
+
+fn claude_worker_waits_for_late_reply(t: &Lab) {
+    let c = t.parent("裏の仕事を持つ担当");
+    let w = t.call(
+        "orchestration.workerStart",
+        json!({"from":c,"spec":"裏の担当に頼む 通知だけ","worktree":"current","agent":"claude"}),
+    );
+    t.reply(&w["chat"], "頼みました");
+    let stopped = || rows(&t.chat(&c)["messages"]).iter()
+        .filter(|m| m["source"] == w["chat"] && m["purpose"] == "worker_stopped").cloned().collect::<Vec<_>>();
+    thread::sleep(std::time::Duration::from_millis(3_000));
+    assert_eq!(stopped(), Vec::<V>::new());
+    std::fs::write(t.home.join("release-helper"), b"").unwrap();
+    t.reply(&w["chat"], "結果は 3 件");
+    let notice = t.wait_for(&c, "messages", |m| m["source"] == w["chat"] && m["purpose"] == "worker_stopped");
+    assert!(text(&notice["body"]).contains("結果は 3 件"), "{notice}");
+    assert_eq!(stopped().len(), 1);
+}
+
+// The parent must hear from the worker even when a late answer was recorded
+// after the instruction that the worker then left without a report.
+fn claude_worker_overlapping_late_reply(t: &Lab) {
+    let c = t.parent("返事が重なる担当");
+    let w = t.call(
+        "orchestration.workerStart",
+        json!({"from":c,"spec":"裏の担当に頼む 重なる","worktree":"current","agent":"claude"}),
+    );
+    t.reply(&w["chat"], "頼みました");
+    std::fs::write(t.home.join("release-helper"), b"").unwrap();
+    until(|| (!t.home.join("release-helper").exists()).then_some(()));
+    t.send(&w["chat"], "次の指示");
+    let (data, _) = t.reply(&w["chat"], "重なった質問への答え");
+    let messages = rows(&data["messages"]);
+    let asked = messages.iter().find(|m| m["role"] == "owner" && m["body"] == "次の指示").unwrap();
+    let answers = messages.iter().filter(|m| m["role"] == "agent" && m["reply_to"] == asked["id"]).map(|m| text(&m["body"])).collect::<Vec<_>>();
+    assert_eq!(answers, ["重なった質問への答え"]);
+    assert_eq!(messages.iter().filter(|m| m["role"] == "agent" && m["body"] == "結果は 3 件").count(), 1);
+    let notice = t.wait_for(&c, "messages", |m| m["source"] == w["chat"] && m["purpose"] == "worker_stopped");
+    assert!(text(&notice["body"]).contains("重なった質問への答え"), "{notice}");
+}
+
+// Orca stops the agent when its conversation is rewound.
+fn claude_rewind_discards_late_reply(t: &Lab) {
+    let bot = t.create_bot(json!({"takingOver":true,"name":"巻き戻す担当","agent":"claude"}));
+    let id = &bot["chat"];
+    t.send(id, "裏の担当に頼む 通知だけ");
+    let (data, before) = t.reply(id, "頼みました");
+    assert!(before["pid"].is_number());
+    let messages = rows(&data["messages"]);
+    let asked = messages.iter().find(|m| m["role"] == "owner" && m["body"] == "裏の担当に頼む 通知だけ").unwrap();
+    let last = messages.iter().map(|m| m["id"].as_i64().unwrap()).max();
+    t.call("chat.rewind", json!({"chat":id,"id":asked["id"],"last":last}));
+    until(|| find(&t.chat(id)["chats"], "id", id)["pid"].is_null().then_some(()));
+    std::fs::write(t.home.join("release-helper"), b"").unwrap();
+    thread::sleep(std::time::Duration::from_millis(1_500));
+    let (data, after) = { t.send(id, "新しい質問"); t.reply(id, "新しい質問") };
+    assert_ne!(after["pid"], before["pid"]);
+    assert!(!rows(&data["messages"]).iter().any(|m| m["body"] == "結果は 3 件" || m["role"] == "woken"), "{data}");
+}
+
+// Stop during a late answer also takes back the question that was waiting.
+fn claude_interrupt_withdraws_waiting_input(t: &Lab) {
+    for (kind, kept) in [("重なる中断", 0), ("重なる先着", 1), ("重なる二度", 1), ("重なる旧版", 0), ("重なる旧版先着", 1)] {
+    let bot = t.create_bot(json!({"takingOver":true,"name":format!("{kind}を止める"),"agent":"claude","follow":"queue"}));
+    let id = &bot["chat"];
+    t.send(id, &format!("裏の担当に頼む {kind}"));
+    let (_, before) = t.reply(id, "頼みました");
+    std::fs::write(t.home.join("release-helper"), b"").unwrap();
+    until(|| (!t.home.join("release-helper").exists()).then_some(()));
+    t.send(id, "止める質問");
+    let view = until(|| {
+        let v = t.chat(id);
+        (v["queue"]["interruptible"] == true).then_some(v)
+    });
+    let q = &view["queue"];
+    t.call("chat.queue", merge(queue_origin(&view, &bot), json!({"action":"interrupt","operationId":kind,
+        "turn":q["turn"],"generation":q["generation"],"liveTurnId":q["liveTurnId"]})));
+    let ended = t.wait_for(id, "messages", |m| m["body"] == "止める質問" && m["delivery"] == "failed");
+    assert_eq!(ended["manual_stop"], 1, "{ended}");
+    t.send(id, "次の質問");
+    let (data, after) = t.reply(id, "次の質問");
+    assert!(!rows(&data["messages"]).iter().any(|m| m["role"] == "agent" && m["reply_to"] == ended["id"]), "{data}");
+    assert_eq!(rows(&data["messages"]).iter().filter(|m| m["body"] == "結果は 3 件").count(), kept, "{kind}");
+    assert!(!rows(&data["messages"]).iter().any(|m| m["body"] == "止めた質問への答え"
+        || m["role"] == "woken" && m["delivery"] == "failed"), "{kind}: {data}");
+    assert_eq!(after["pid"], before["pid"], "{kind}");
+    }
+}
+
+// A late answer that fails before it is read must not fail again and again.
+fn claude_late_reply_that_cannot_start(t: &Lab) {
+    let bot = t.create_bot(json!({"takingOver":true,"name":"始められない続き","agent":"claude","follow":"queue"}));
+    let id = &bot["chat"];
+    t.send(id, "裏の担当に頼む 通知だけ");
+    t.reply(id, "頼みました");
+    // Settings that only the next turn finds out to be unreadable.
+    t.db().execute("UPDATE bots SET tools='[]' WHERE id=?", [text(&bot["bot"])]).unwrap();
+    std::fs::write(t.home.join("release-helper"), b"").unwrap();
+    let count = || t.db().query_row("SELECT count(*) FROM messages WHERE role='woken' AND delivery='failed'", [], |r| r.get::<_, i64>(0)).unwrap();
+    until(|| (count() > 0).then_some(()));
+    thread::sleep(std::time::Duration::from_secs(1));
+    let failed = count();
+    assert_eq!(failed, 1);
+}
+
+// The next message first changes the mode of a process whose child speaks.
+fn claude_background_allows_mode_change(t: &Lab) {
+    let bot = t.call("bot.save", json!({"name":"裏の仕事と計画","agent":"claude","permission":"ask"}));
+    let chat = &bot["chat"];
+    t.send(chat, "裏の担当に頼む 計画");
+    let (_, before) = t.reply(chat, "頼みました");
+    t.call("chat.sendChecked", merge(queue_origin(&t.chat(chat), &bot),
+        json!({"nonce":"plan-late","body":"/plan 変更後の質問","stagedTarget":null,"delivery":"queue-if-active"})));
+    let (_, after) = t.reply(chat, "変更後の質問");
+    assert_eq!(after["pid"], before["pid"]);
+}
+
+fn claude_group_handback_reply(t: &Lab) {
+    let bot = t.call("bot.save", json!({"name":"担当","agent":"claude"}))["bot"].take();
+    let room = t.call("room.create", json!({"name":"報告","members":[bot]}))["room"].take();
+    let first = t.call("room.post", json!({"room":room,"members":[bot],"body":"裏の担当に頼む 手渡し"}));
+    let chat=&first["turns"][0]["sessionId"];
+    t.reply(chat,"頼みました");
+    std::fs::write(t.home.join("release-helper"),b"").unwrap();
+    t.reply(chat,"結果は 3 件");
+    // The empty result that closed the hand-back must not end the next turn's record.
+    let posts=|| rows(&t.chat(chat)["messages"]).iter().filter(|m|m["role"]=="agent" && m["body"]=="結果は 3 件").count();
+    assert_eq!(posts(),1);
+    until(|| t.home.join("late-sent").is_file().then_some(()));
+    t.call("room.post", json!({"room":room,"members":[bot],"body":"もう一度、裏の担当に頼む 手渡し"}));
+    until(|| (rows(&t.chat(chat)["messages"]).iter().filter(|m|m["role"]=="agent" && m["body"]=="頼みました").count()==2).then_some(()));
+    std::fs::write(t.home.join("release-helper"),b"").unwrap();
+    until(|| (posts()==2).then_some(()));
+}
+
+// The process ended with its work unfinished. The seat must still go to rest.
+fn claude_group_ended_process_rests(t: &Lab) {
+    let bot = t.call("bot.save", json!({"name":"担当","agent":"claude","idle":1}))["bot"].take();
+    let room = t.call("room.create", json!({"name":"終了","members":[bot]}))["room"].take();
+    let first = t.call("room.post", json!({"room":room,"members":[bot],"body":"裏の担当に頼む 落ちる"}));
+    let chat=&first["turns"][0]["sessionId"];
+    let (_, before)=t.reply(chat,"頼みました");
+    assert!(before["pid"].is_number());
+    std::fs::write(t.home.join("release-helper"),b"").unwrap();
+    let begin=std::time::Instant::now();
+    while find(&t.chat(chat)["chats"],"id",chat)["pid"].is_number() {
+        assert!(begin.elapsed().as_secs()<80,"the seat kept an ended process");
+        thread::sleep(std::time::Duration::from_secs(3));
+    }
 }
 
 fn owner_kickoff_and_failed_automation(t: &Lab) {
@@ -6228,7 +6491,8 @@ fn queue_claude_ready(t:&Lab) {
         ids.push(sent["message"].clone());
     }
     let submit=|v:&V|merge(queue_origin(v,&bot),json!({"action":"sendAll","ids":ids,"operationId":"merge",
-        "version":v["queue"]["version"],"turn":v["queue"]["turn"]}));
+        "version":v["queue"]["version"],"turn":v["queue"]["turn"],
+        "liveTurnId":v["queue"]["liveTurnId"],"generation":v["queue"]["generation"]}));
     let before=t.chat(id);
     assert_eq!(before["queue"]["batch"],false);
     t.reject("chat.queue",submit(&before));

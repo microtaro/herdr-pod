@@ -210,7 +210,7 @@ pub(crate) fn rewind_check(db: &Store, p: &V) -> Result<V> {
         params![mid, chat],
     )?;
     ensure!(!db.has("SELECT 1 FROM messages WHERE chat=? AND id>=? AND
-        (role NOT IN ('owner','agent','tool') OR source IS NOT NULL OR item IS NOT NULL OR question IS NOT NULL OR purpose!='')",params![chat,mid])?,
+        (role NOT IN ('owner','agent','tool','woken') OR source IS NOT NULL OR item IS NOT NULL OR question IS NOT NULL OR purpose NOT IN ('','woken'))",params![chat,mid])?,
         "別の仕事が関係する発言は巻き戻せません");
     let images: Vec<String> = serde_json::from_str(row.s("attachments"))?;
     let paths = returned_files(db, &row, &images)?;

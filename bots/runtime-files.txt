@@ -192,6 +192,7 @@ bots/src/provider/claude_mode/ladder.rs
 bots/src/provider/claude_tools.rs
 bots/src/provider/droid.rs
 bots/src/provider/edits.rs
+bots/src/provider/late.rs
 bots/src/provider/live_permission.rs
 bots/src/provider/policy.rs
 bots/src/provider/skills.rs
@@ -283,6 +284,7 @@ bots/src/tidy/pilot.rs
 bots/src/tidy/salvage.rs
 bots/src/tidy/state.rs
 bots/src/turns.rs
+bots/src/turns/late.rs
 bots/src/turns/live_permission.rs
 bots/src/visuals.rs
 bots/src/wakeup.rs

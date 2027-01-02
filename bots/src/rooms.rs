@@ -1435,6 +1435,7 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
                 params![p["id"], id],
             )?;
             ensure!(!store::chat_goal::guarded(&m), "現在の目標を確認して操作を選び直してください");
+            ensure!(m["role"]!="woken", "この応答は再送できません。続きを新しく依頼してください");
             if m["role"]=="peer" && m["purpose"]=="handoff" && m["source"].is_string() {
                 ensure!(!db.has("SELECT 1 FROM mail_requests WHERE message=? AND
                     (target<>? OR outcome<>'' OR ended IS NOT NULL)",

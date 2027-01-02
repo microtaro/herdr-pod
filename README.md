@@ -1,8 +1,8 @@
-# Herdr Pod 0.1.14
+# Herdr Pod 0.1.15
 
 **English** · [日本語](README.ja.md)
 
-**New in 0.1.14** · Search past work, open a chat from its workspace, and use expanded guides for assigning and reviewing Worker tasks. [Upgrade instructions](#upgrade-to-0114)
+**New in 0.1.15** · When Claude finishes work it left in the background, the result now appears once under the request that started it. It no longer shifts the answers to later questions. [Upgrade instructions](#upgrade-to-0115)
 
 **Give each AI bot a role, bring the team into a group chat and share work in [Herdr Desktop](https://github.com/herdrdev/herdr-app) for Windows.**
 
@@ -31,6 +31,7 @@ The interface runs in Herdr on Windows. Rust and [herdr-core (hc)](https://githu
 
 | Herdr Pod | Orca reference and release date (JST) | What we adopted |
 | --- | --- | --- |
+| [0.1.15](https://github.com/microtaro/herdr-pod/compare/v0.1.14...v0.1.15) · Jan 2, 2027 | [1.4.329](https://github.com/stablyai/orca/tree/v1.4.329) · Dec 31, 2026 | Fixes for answers that Claude gives after background work, including interrupting them, rewinding, switching to plan mode, and receiving them in groups and Workers. In a group, permission requests from background work are declined without a prompt. |
 | [0.1.14](https://github.com/microtaro/herdr-pod/compare/v0.1.13...v0.1.14) · Jan 2, 2027 | [1.4.329](https://github.com/stablyai/orca/tree/v1.4.329) · Dec 31, 2026 | Session search, workspace switching and cleanup, and guides to Worker delegation and recovery. Full-text search is opt-in per host. Cleanup requires confirmation for each worktree. |
 | [0.1.13](https://github.com/microtaro/herdr-pod/compare/v0.1.12...v0.1.13) · Jan 1, 2027 | [1.4.329](https://github.com/stablyai/orca/tree/v1.4.329) · Dec 31, 2026 | Skill selection and rediscovery, bot and Worker guides, private chat reports, remote delegation and status checks, plus workspace and plan commands. Reports display a static subset of HTML. |
 | [0.1.12](https://github.com/microtaro/herdr-pod/compare/v0.1.11...v0.1.12) · Jan 1, 2027 | [1.4.329](https://github.com/stablyai/orca/tree/v1.4.329) · Dec 31, 2026 | Image and file paste, cross-host attachments for direct chats, @ mentions, reply interruption, Git file restoration, multi-folder selection on Windows, additional group answers, Worker placement and follow-ups, and permission changes during a reply. |
@@ -97,6 +98,10 @@ bash scripts/bots-mod.sh --install
 ```
 
 Both installers default to `%USERPROFILE%\.config\herdr-app\mods\bots`. They stop if that folder already exists.
+
+### Upgrade to 0.1.15
+
+Finish active work, including anything still running in the background, and back up the [data directory](#data-and-permissions), executable and mod on each host. Background work does not survive an upgrade or restart. Update the desktop mod and Pod on all hosts together, keeping config.js and hosts.js. The database stays at v78 when upgrading from 0.1.14.
 
 ### Upgrade to 0.1.14
 

@@ -379,6 +379,13 @@ impl Live {
                         sink.before_start()?;
                         continue;
                     }
+                    // Work in the background keeps talking while the owner's
+                    // next message first changes the permission.
+                    if !live && self.late.is_some() && packet["type"] != "control_response" {
+                        sink.before_start()?;
+                        self.deferred.push_back(packet);
+                        continue;
+                    }
                     if live && packet["type"] != "control_response" {
                         // Preserve stream events in order. A permission card or
                         // terminal frame must be processed before another send.

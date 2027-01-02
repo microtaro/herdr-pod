@@ -845,7 +845,7 @@ function entries(v, size, waiting = false) {
         const again=resendState(v,delivery,sendAgainTarget(delivery));
         if (again?.text) group.child(small(again.text));
         else if (again?.send) group.child(button("again-"+delivery.id,"同じ依頼を再送",again.send));
-      } else if (delivery.delivery === "failed" && !queueFor(v)?.cards.some(r=>r.id===delivery.id))
+      } else if (delivery.delivery === "failed" && m.role !== "woken" && !queueFor(v)?.cards.some(r=>r.id===delivery.id))
         group.child(
           button("retry-" + delivery.id, (targetName ? targetName + " に" : "") + "再送する", (cx) =>
             currentTarget() && v.confirmAction(

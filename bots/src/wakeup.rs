@@ -84,7 +84,8 @@ impl Listener {
             if let Some(s) = &self.0
                 && fds[1].revents & libc::POLLIN != 0
             {
-                let _ = s.recv(&mut [0]);
+                // The queue is authoritative. One pass covers every signal so far.
+                while s.recv(&mut [0]).is_ok() {}
                 return Ok(Event::Ready);
             }
         }

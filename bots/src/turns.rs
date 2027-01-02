@@ -1,5 +1,6 @@
 use super::*;
 use provider::{Live, Sink};
+mod late;
 mod live_permission;
 
 fn status(s: &str) {
@@ -876,8 +877,14 @@ impl Sink for Turn<'_> {
     fn claude_usage(&mut self, frame: &V, session: &str) {
         self.usage.claude(frame, session);
     }
-    fn group_notify(&self) -> Option<String> {
-        (self.c["kind"]=="group").then(||self.c.s("token").to_owned())
+    fn idle_notify(&self) -> Option<String> {
+        (self.c["kind"]=="group" || !self.quiet).then(||self.c.s("token").to_owned())
+    }
+    fn late_turn(&self) -> Option<i64> {
+        (!self.quiet).then(||self.m.n("id"))
+    }
+    fn late_reply(&mut self, origin: Option<i64>, frame: &V) -> Result<()> {
+        self.record_late(origin, frame)
     }
     fn group_task_origin(&self) -> Option<(i64,String)> {
         (!self.quiet && self.c["kind"]=="group" && self.m["operation"].is_string()
@@ -1015,8 +1022,7 @@ impl Sink for Turn<'_> {
                     data["session"]=self.db.chat(&cid)?["session"].clone();
                     self.db.exec("INSERT OR REPLACE INTO settings(name,value) VALUES('chat.fallback/'||?,?)",params![cid,data])?;
                 }
-                "claudeReady" | "checkpoint" if !self.quiet && (self.c["kind"]=="worker"
-                    || self.m["role"]=="owner" && matches!(self.c.s("kind"),"chat"|"home")) => {
+                "claudeReady" | "checkpoint" if !self.quiet && interruptible(&self.c,&self.m) => {
                     let (agent, thread, turn) = if kind=="claudeReady" {
                         self.db.exec("UPDATE queue_cards SET ready_pid=(SELECT pid FROM chats WHERE id=? AND agent='claude') WHERE message=?",params![cid,mid])?;
                         ("claude",self.db.chat(&cid)?["session"].clone(),json!(body))
@@ -1140,8 +1146,7 @@ impl Sink for Turn<'_> {
         }
     }
     fn interrupt_requested(&self, turn:&str) -> Result<bool> {
-        if self.quiet || self.c["kind"]!="worker" &&
-            (self.m["role"]!="owner" || !matches!(self.c.s("kind"),"home"|"chat")) {
+        if self.quiet || !interruptible(&self.c,&self.m) {
             return Ok(false);
         }
         let requested=self.db.has("SELECT 1 FROM queue_live_turns q JOIN chats c
@@ -1527,6 +1532,12 @@ pub(super) fn claim(
     }
     Ok(claimed)
 }
+// A person can stop their own turn, a worker's turn and a late answer without
+// ending the process, which may still have work in its background.
+fn interruptible(c: &V, m: &V) -> bool {
+    c["kind"]=="worker" || matches!(m.s("role"),"owner"|late::ROLE) && matches!(c.s("kind"),"home"|"chat")
+}
+
 fn run_turn(
     db: &Store,
     writes: Option<&runtime::GroupWrites>,
@@ -1546,8 +1557,9 @@ fn run_turn(
     let m = plan_prompt.as_ref().unwrap_or(&*active);
     let cid = c.s("id");
     let mid = m.n("id");
+    let woken = m["role"] == late::ROLE;
     ensure!(c["bot"].is_string() && c["bot"] == b["id"] && m["chat"] == c["id"], "実行する会話とボットが一致しません");
-    if matches!(c.s("kind"), "worker" | "auto") {
+    if !woken && matches!(c.s("kind"), "worker" | "auto") {
         setup::before_turn(db, c, m)?;
     }
     if m["role"] == "automation" && !jobs::precheck(db, c, m, writes)? {
@@ -1667,10 +1679,13 @@ fn run_turn(
     if !quiet && !c.yes("githubScoped") && Turn::system_rules(c) {
         settings["instructions"] = json!(turn.protocol()?);
     }
+    // The late answer already belongs to this process. Changed settings apply
+    // to the next input.
     let reuse = !quiet
         && slot
             .as_mut()
-            .is_some_and(|live| live.reusable(c, m, &settings));
+            .is_some_and(|live| woken || live.reusable(c, m, &settings));
+    ensure!(reuse || !woken, "裏の作業を続けていた担当が終了しました");
     turn.update(|| db.exec(
         "INSERT OR REPLACE INTO timings(message,started,reused) VALUES(?1,
             CASE WHEN ?4 THEN max(?2,coalesce((SELECT started+1 FROM timings WHERE message=?1),0))
@@ -1770,7 +1785,7 @@ fn run_turn(
     let live = slot.as_mut().unwrap();
     ensure!(m["purpose"]!="continuation" || !c.s("session").is_empty() && c["session"]==live.session,
         "続行先のセッションが変わりました");
-    if c["agent"] == "claude"
+    if c["agent"] == "claude" && !woken
         && let Err(error) = live.prepare_claude(c, m, &claude_permission, &mut turn) {
         turn.refused(false)?;
         return Err(error);
@@ -1838,12 +1853,12 @@ fn run_turn(
     } else {
         Some(turn.update(|| memorylog::Window::start(db, b, c, m))?)
     };
-    if !quiet && compact.is_none() && attachments.is_empty() {
+    if !quiet && !woken && compact.is_none() && attachments.is_empty() {
         turn.notes = jobs::notes::prepare(db, c, m)?;
         turn.stopped = context::stopped::prepare(db, c, m)?;
         turn.provider_handoff = context::ProviderHandoff::prepare(db, c, m)?;
     }
-    let body = if compact.is_some() {
+    let body = if compact.is_some() || woken {
         String::new()
     } else if !quiet && command {
         m.s("body").to_owned()
@@ -1881,12 +1896,14 @@ fn run_turn(
         ensure!(body==m.s("body") && compact.is_none() && attachments.is_empty(), "目標の操作を確認してください");
         store::chat_goal::verify_delivery(db,&db.chat(cid)?,m,live.pid(),&live.goal)?;
     }
-    let response = if let Some(note) = &compact {
+    let response = if woken {
+        live.run_late(&mut turn)
+    } else if let Some(note) = &compact {
         live.compact(note, &mut turn)
     } else {
         live.run(&body, &attachments, &mut turn, plan.additional.take())
     };
-    if c["kind"]=="worker" || m["role"]=="owner" && matches!(c.s("kind"), "home"|"chat") {
+    if interruptible(c,m) {
         db.delivery_tx(writes,|| {
             db.exec("UPDATE queue_cards SET live_settings=NULL,ready_pid=NULL WHERE message=?",[mid])?;
             db.exec("UPDATE queue_live_turns SET state='ended' WHERE message=? AND state='ready'",[mid])?;
@@ -2181,7 +2198,7 @@ fn failed(
         }
         if let Some(timer)=background{
             timer.pause(db,m.n("id"),e,reset)?;
-        }else if reset.is_some()||limit::is_limit(e){
+        }else if m["role"]!=late::ROLE && (reset.is_some()||limit::is_limit(e)){
             db.exec("UPDATE chats SET retry_at=?,retry_message=? WHERE id=? AND token=? AND EXISTS(SELECT 1 FROM messages WHERE id=? AND delivery='running')",params![reset.filter(|n|*n>0),m["id"],c["id"],c["token"],m["id"]])?;
         }
         let unknown=db.exec("UPDATE queue_live_turns SET state='unknown' WHERE message=? AND state='pending'",[m.n("id")])?==1;
@@ -2221,8 +2238,14 @@ pub fn serve(db: &Store, id: &str, token: &str) -> Result<()> {
     let admission = matches!(current.s("kind"), "home" | "chat")
         .then(|| runtime::GroupWrites::new(db)).transpose()?;
     let mut slot: Option<Live> = None;
+    let mut was_busy = false;
     loop {
         runtime::reload_if_replaced(|| slot = None)?;
+        if writes.is_none() && let Some(live) = &slot && live.discarded(db.chat(id)?.s("session")) {
+            slot = None;
+            db.exec("UPDATE chats SET pid=NULL WHERE id=? AND token=?", params![id, token])?;
+            db.signal()?;
+        }
         if let (Some(writes),Some(live))=(writes,slot.as_mut()) {
             while let Some(reply)=live.group_completion()? {
                 let key=db.delivery_tx(Some(writes),||{
@@ -2239,9 +2262,17 @@ pub fn serve(db: &Store, id: &str, token: &str) -> Result<()> {
             }
         }
         let mut deferred = false;
-        if let Some((c, b, mut m)) = claim(db, admission.as_ref().or(writes), id, token, &mut deferred, &mut slot)? {
+        // A late answer goes first. The next input would otherwise read it.
+        let late = if writes.is_none() { slot.as_mut().and_then(Live::late_output) } else { None };
+        let next = match late {
+            Some(origin) => late::open(db, admission.as_ref().or(writes), id, token,
+                slot.as_ref().map_or("", |live| &live.session), origin)?,
+            None => claim(db, admission.as_ref().or(writes), id, token, &mut deferred, &mut slot)?,
+        };
+        if let Some((c, b, mut m)) = next {
+            was_busy = false;
             status("working");
-            say(&format!("› {}", m.s("body")));
+            say(&format!("› {}", if m["role"]==late::ROLE {"裏の作業の続き"} else {m.s("body")}));
             db.signal_room(c["room"].as_str())?;
             // Tidy up and Look around open one-off, read-only sessions.
             // Neither a result nor a failed launch replaces the owner's CLI.
@@ -2255,7 +2286,11 @@ pub fn serve(db: &Store, id: &str, token: &str) -> Result<()> {
             let clock = background.then(look::Background::start);
             if let Err(e) = run_turn(db, writes, &c, &b, &mut m, active, clock.as_ref()) {
                 let limit = active.as_ref().and_then(|s| s.limit);
-                *active = None;
+                // A failed late answer leaves the process, and with it the
+                // rest of the work that runs in its background.
+                if m["role"] != late::ROLE || !active.as_mut().is_some_and(Live::survives) {
+                    *active = None;
+                }
                 let msg = format!("{e:#}");
                 say(&msg);
                 failed(db, writes, &c, &m, &msg, limit, clock.as_ref())?;
@@ -2285,6 +2320,14 @@ pub fn serve(db: &Store, id: &str, token: &str) -> Result<()> {
             continue;
         }
         let idle = slot.as_ref().map_or(0, |s| s.idle);
+        // Work in the background still owes an answer. Keep the process, and do
+        // not report a worker as idle until the answer had time to begin.
+        let busy = slot.as_ref().is_some_and(|live| live.background_open(writes.is_some()));
+        if worker && (busy || was_busy) {
+            db.tx(true, || workers::rest::hold(db, id, now() + late::LEASE_MS))?;
+        }
+        was_busy = busy;
+        let busy_wait = (busy && worker).then(|| Duration::from_millis(late::LEASE_MS as u64 / 2));
         let until = if worker {
             dock::deadline(db, id)?
         } else {
@@ -2307,12 +2350,14 @@ pub fn serve(db: &Store, id: &str, token: &str) -> Result<()> {
             .chain(release_wait)
             .chain(rest_wait)
             .chain(limit_wait)
+            .chain(busy_wait)
             .min();
         {
             match wake.wait(wait)? {
                 wakeup::Event::Ready => {}
                 wakeup::Event::Closed => return Ok(()),
                 wakeup::Event::Elapsed => {
+                    if busy_wait == wait && busy { continue; }
                     if limit_wait == wait {
                         db.signal()?;
                         continue;
@@ -2330,6 +2375,7 @@ pub fn serve(db: &Store, id: &str, token: &str) -> Result<()> {
                         }
                         continue;
                     }
+                    if busy { continue; }
                     slot = None;
                     db.delivery_tx(writes, || {
                         db.exec("UPDATE chats SET pid=NULL WHERE id=? AND token=?",params![id,token])?;

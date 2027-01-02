@@ -612,7 +612,7 @@ impl Store {
                 "SELECT m.*, CASE WHEN m.delivery='failed' THEN
                     (SELECT dispatch_failure FROM timings WHERE message=m.id) END AS dispatchFailure
                  FROM chat_messages m JOIN chats c ON m.chat=c.id
- WHERE (c.id=? OR c.room=?) AND m.role!='copy' AND m.id<? ORDER BY m.id DESC LIMIT ?",
+ WHERE (c.id=? OR c.room=?) AND m.role!='copy' AND (m.role!='woken' OR c.room IS NOT NULL OR m.delivery='failed') AND m.id<? ORDER BY m.id DESC LIMIT ?",
                 params![
                     id,
                     c["room"],
