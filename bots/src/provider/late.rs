@@ -218,6 +218,9 @@ impl Live {
     /// Read what arrived since the last turn. Some means that Claude is
     /// answering by itself, with the message that launched the work if known.
     pub(crate) fn late_output(&mut self) -> Option<Option<i64>> {
+        if self.agent == "codex" {
+            return self.goal_output();
+        }
         let late = self.late.as_mut()?;
         loop {
             let frame = match self.deferred.pop_front() {
@@ -259,6 +262,9 @@ impl Live {
     /// Claude can still be woken by work it left running. A group reads idle
     /// output only for the operation that group_completion follows.
     pub(crate) fn background_open(&self, group: bool) -> bool {
+        if self.agent == "codex" {
+            return !group && self.goal_open();
+        }
         let pending = self.late.as_ref().is_some_and(Late::pending);
         if group {
             self.group_work.as_ref().is_some_and(|work| pending || work.answering())
@@ -269,7 +275,7 @@ impl Live {
     /// The owner rewound the conversation. This process remembers the
     /// discarded turns, so it may neither answer nor go on with their work.
     pub(crate) fn discarded(&self, session: &str) -> bool {
-        self.late.is_some() && self.session != session
+        (self.late.is_some() || self.goal_runs()) && self.session != session
     }
     /// The last answer failed, but the process is ready for the next one.
     pub(crate) fn survives(&mut self) -> bool {

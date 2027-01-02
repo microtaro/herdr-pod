@@ -175,6 +175,11 @@ impl Capture {
             V::Null
         });
     }
+    /// What Codex is working towards by itself right now.
+    pub(crate) fn pursuing(&self) -> Option<&str> {
+        let goal = self.change.as_ref()?;
+        (self.agent == "codex" && goal["status"] == "active").then(|| goal.s("objective"))
+    }
     // Called only after the open thread and turn have been checked.
     pub(crate) fn codex_usage(&mut self, p: &V) {
         let usage = &p["tokenUsage"];

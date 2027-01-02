@@ -2454,10 +2454,14 @@ fn stop_settled_worker_follow_up_fences_delivery_and_terminal() -> Result<()> {
             params![m["id"]],
         )?;
         assert!(db.call("stop", &p).is_err());
+        // Codex may still have a goal, and the next process must not take it up.
+        db.exec("UPDATE chats SET agent='codex',session='kept' WHERE id=?", [cid])?;
+        assert!(!turns::late::goal_stopped(db, &db.chat(cid)?, i64::MAX)?);
         let p = stop()?;
         assert!(call_local(db, "stop", p.clone(), Some("agent.token")).is_err());
         let result = db.call("stop", &p)?;
         assert!(result.yes("stopped"));
+        assert!(turns::late::goal_stopped(db, &db.chat(cid)?, i64::MAX)?);
         assert_eq!(result["message"], m["id"]);
         assert!(db.call("stop", &p).is_err());
         let db = &Store::open(&db.root)?;

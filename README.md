@@ -1,8 +1,8 @@
-# Herdr Pod 0.1.15
+# Herdr Pod 0.1.16
 
 **English** · [日本語](README.ja.md)
 
-**New in 0.1.15** · When Claude finishes work it left in the background, the result now appears once under the request that started it. It no longer shifts the answers to later questions. [Upgrade instructions](#upgrade-to-0115)
+**New in 0.1.16** · Agents wait until you answer a permission request or a question, and what they say while working stays in the chat. A chat that hits a usage limit continues by itself after the reset. [Upgrade instructions](#upgrade-to-0116)
 
 **Give each AI bot a role, bring the team into a group chat and share work in [Herdr Desktop](https://github.com/herdrdev/herdr-app) for Windows.**
 
@@ -31,6 +31,7 @@ The interface runs in Herdr on Windows. Rust and [herdr-core (hc)](https://githu
 
 | Herdr Pod | Orca reference and release date (JST) | What we adopted |
 | --- | --- | --- |
+| [0.1.16](https://github.com/microtaro/herdr-pod/compare/v0.1.15...v0.1.16) · Jan 2, 2027 | [1.4.329](https://github.com/stablyai/orca/tree/v1.4.329) · Dec 31, 2026 | Permission requests, questions and plan approvals that wait for your answer. Messages written during work, failure notifications and automatic continuation after a usage limit. Codex plan text, goal turns, questions that do not pause work, MCP permissions and forms, and Antigravity questions. Recovery when only the terminal ends. |
 | [0.1.15](https://github.com/microtaro/herdr-pod/compare/v0.1.14...v0.1.15) · Jan 2, 2027 | [1.4.329](https://github.com/stablyai/orca/tree/v1.4.329) · Dec 31, 2026 | Fixes for answers that Claude gives after background work, including interrupting them, rewinding, switching to plan mode, and receiving them in groups and Workers. In a group, permission requests from background work are declined without a prompt. |
 | [0.1.14](https://github.com/microtaro/herdr-pod/compare/v0.1.13...v0.1.14) · Jan 2, 2027 | [1.4.329](https://github.com/stablyai/orca/tree/v1.4.329) · Dec 31, 2026 | Session search, workspace switching and cleanup, and guides to Worker delegation and recovery. Full-text search is opt-in per host. Cleanup requires confirmation for each worktree. |
 | [0.1.13](https://github.com/microtaro/herdr-pod/compare/v0.1.12...v0.1.13) · Jan 1, 2027 | [1.4.329](https://github.com/stablyai/orca/tree/v1.4.329) · Dec 31, 2026 | Skill selection and rediscovery, bot and Worker guides, private chat reports, remote delegation and status checks, plus workspace and plan commands. Reports display a static subset of HTML. |
@@ -98,6 +99,12 @@ bash scripts/bots-mod.sh --install
 ```
 
 Both installers default to `%USERPROFILE%\.config\herdr-app\mods\bots`. They stop if that folder already exists.
+
+### Upgrade to 0.1.16
+
+Finish active work, including anything still running in the background, and back up the [data directory](#data-and-permissions), executable and mod on each host. Update the desktop mod and Pod on all hosts together, keeping config.js and hosts.js. The database stays at v78 when upgrading from 0.1.15.
+
+[Continuing after a usage limit](#after-a-usage-limit) is on by default.
 
 ### Upgrade to 0.1.15
 
@@ -178,6 +185,14 @@ To delegate, ask for one Worker per repository in the home chat. Check each prop
 ### Share project settings
 
 Save the project, open **ホストと作業場所** (Host and working directory), then select a project on a registered Windows or WSL host. Check the destinations before confirming. Pod shares variable names, whether each variable is required and when it is used. Set values, credentials, permissions and working paths separately on each host. If a destination was offline, reconnect and choose **宣言を再送…** (Resend declarations).
+
+## After a usage limit
+
+When your request in a personal chat hits a usage limit, Pod asks the agent to continue once the limit resets. It does not send the same request again. Messages that arrive in the meantime are delivered afterwards.
+
+This works while the Bots tab is open, or while **タブを閉じても実行する** (run with the tab closed) is on under automations. Once 24 hours have passed since the reset, Pod no longer continues the chat by itself.
+
+To call it off for one chat, select **自動で続けるのをやめる** (stop continuing automatically) under the request. To turn it off everywhere, clear **使用上限の解除後に会話を自動で続ける** (continue chats after a usage limit) in **Mods 設定** (mod settings).
 
 ## Suggestions and retries
 

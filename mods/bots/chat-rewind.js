@@ -35,8 +35,9 @@ export function rewindTarget(v,m) {
   if (v.drafts?.state?.goal) return "目標の入力を解除してください。";
   if (v.busy || v.rewinding || v.chat.queued || v.chat.running || v.editQueue) return "作業が終わってから巻き戻してください。";
   if (!v.ready || v.chat.closed || v.bot.paused || !selection(v)) return "会話の準備ができていません。";
-  if (v.data.messages.some((r)=>r.id>=m.id && (r.source || r.item || r.question || r.purpose ||
-      !["owner","agent","tool"].includes(r.role)))) return "別の仕事に関係する発言は巻き戻せません。";
+  const own=(r)=>!r.purpose || ["woken","asked"].includes(r.purpose) || r.purpose==="continuation" && r.nonce?.startsWith("limit/");
+  if (v.data.messages.some((r)=>r.id>=m.id && (r.source || r.item || r.question || !own(r) ||
+      !["owner","agent","progress","tool","woken"].includes(r.role)))) return "別の仕事に関係する発言は巻き戻せません。";
   return "";
 }
 

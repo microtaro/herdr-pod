@@ -12,6 +12,7 @@ use std::{
 };
 
 mod changes;
+mod exits;
 pub(crate) mod machines;
 mod mail_waits;
 mod subscriptions;
@@ -407,6 +408,7 @@ struct Server {
     peer_updates: SyncSender<()>,
     routes: Arc<Mutex<Store>>,
     group_delivery: GroupDelivery,
+    exits: exits::Exits,
     active: Arc<AtomicUsize>,
     identity: String,
     token: String,
@@ -491,6 +493,8 @@ impl Server {
         }
         let count = active.clone();
         let flights = delivery.flights.clone();
+        let exits = exits::Exits::default();
+        let watch = (exits.clone(), Store::open_owned(&recovery.root, &flights.writes)?);
         count.fetch_add(1, Ordering::Relaxed);
         thread::spawn(move || {
             let result = flights.begin_launch(&recovery)
@@ -500,6 +504,8 @@ impl Server {
                 .unwrap_or_else(|e| json!({"errors":[e.to_string()]}));
             let retry=result.yes("retryGroups");
             let _ = startup.set(result);
+            // Recovery settled what ended while no listener was running.
+            watch.0.follow(watch.1, flights.clone());
             count.fetch_sub(1, Ordering::Relaxed);
             if retry {runtime::retry_groups(&recovery,&flights.writes);}
         });
@@ -511,6 +517,7 @@ impl Server {
             peer_updates,
             routes,
             group_delivery: delivery,
+            exits,
             active,
             identity: uid(),
             token: uid(),
@@ -724,6 +731,7 @@ pub fn listen(db: Store, hc_exec: bool) -> Result<()> {
             if active == 0 { break; }
         }
     }
+    server.exits.close();
     if !hc_exec && let Ok(f) = platform::read_regular(&path, true)
         && let Ok(info) = serde_json::from_reader::<_, V>(f.take(4096))
         && info["identity"] == server.identity

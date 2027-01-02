@@ -70,7 +70,7 @@ const JOURNAL_START: &str = "WITH RECURSIVE lineage(id,previous) AS (
 // Run the ownership check and the archive lookup in one SQLite snapshot.
 pub(crate) fn has_archive(db: &Store, d: &V) -> Result<bool> {
     db.has(
-        &format!("SELECT 1 FROM chat_messages WHERE chat=?1 AND role='agent' AND id>=({JOURNAL_START})"),
+        &format!("SELECT 1 FROM chat_messages WHERE chat=?1 AND role IN ('agent','progress') AND id>=({JOURNAL_START})"),
         params![d["worker"], d["parent"], d["id"]],
     )
 }
@@ -196,7 +196,7 @@ pub(crate) fn redact_output(out: &mut V) {
 
 fn message(row: &V, clipped: &mut bool, warnings: &mut Vec<&'static str>) -> V {
     let role = match row.s("role") {
-        "agent" => "assistant",
+        "agent" | "progress" => "assistant",
         "tool" => "tool",
         "notice" | "failure" | "system" => "system",
         _ => "user",

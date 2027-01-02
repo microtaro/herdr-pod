@@ -28,6 +28,17 @@ pub(crate) fn hold(db: &Store, id: &str, until: i64) -> Result<()> {
     Ok(())
 }
 
+/// Its terminal is gone, so no background work can answer any more.
+pub(crate) fn hurry(db: &Store, id: &str, fx: &mut Effects) -> Result<()> {
+    let at = now();
+    db.exec(
+        "UPDATE worker_rest SET due=?1 WHERE due>?1 AND dispatch IN
+         (SELECT id FROM dispatches WHERE worker=?2 AND ended IS NULL)",
+        params![at, id],
+    )?;
+    due(db, Some(id), at, fx)
+}
+
 pub(crate) fn deadline(db: &Store, id: &str) -> Result<Option<i64>> {
     Ok(db
         .rows(
@@ -87,7 +98,7 @@ pub(crate) fn due(db: &Store, worker: Option<&str>, at: i64, fx: &mut Effects) -
             continue;
         }
         if db.has("SELECT 1 FROM messages WHERE chat=?1 AND
-                (delivery IN ('queued','running','held') OR (id>?2 AND delivery='sent' AND role NOT IN ('agent','tool','outgoing','woken')))
+                (delivery IN ('queued','running','held') OR (id>?2 AND delivery='sent' AND role NOT IN ('agent','progress','tool','outgoing','woken')))
             UNION ALL SELECT 1 FROM dispatches WHERE parent=?1 AND ended IS NULL AND state IN ('running','waiting')
             UNION ALL SELECT 1 FROM approvals WHERE chat=?1 AND state='open'
             UNION ALL SELECT 1 FROM questions WHERE origin=?1 AND answer IS NULL AND canceled=0

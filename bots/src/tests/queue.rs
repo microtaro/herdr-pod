@@ -293,7 +293,7 @@ fn composer_plan_alternative_checks_live_prompt_before_admission() -> Result<()>
     let first=send(db,chat,"作業","first")?;
     db.exec("UPDATE messages SET delivery='running' WHERE id=?",params![first["message"]])?;
     db.call("chat.setInteractionMode",&mode_request(db,chat,0,json!({"mode":"plan"}))?)?;
-    for (id,created,generation) in [("expired",now()-700_000,"q"),("previous",now(),"old"),("live",now(),"q")] {
+    for (id,created,generation) in [("previous",now(),"old"),("live",now()-86_400_000,"q")] {
         db.exec("INSERT INTO approvals(id,chat,message,description,created) VALUES(?,?,?,'確認',?)",
             params![id,chat,first["message"],created])?;
         db.exec("INSERT INTO prompt_receipts(prompt,generation) VALUES(?,?)",params![id,generation])?;

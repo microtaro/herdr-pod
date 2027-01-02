@@ -116,7 +116,7 @@ pub fn apply(db: &Store, op: &str, p: &V) -> Result<V> {
                 ensure!(db.exec("DELETE FROM schedules WHERE id=? AND version=? AND chat IN del_chat",
                     params![job["id"],job["version"]])?==1,"予定が更新されました。削除対象を確認してください");
             }
-            db.exec("DELETE FROM settings WHERE name IN (SELECT 'chat.background/'||id FROM del_chat)",[])?;
+            db.exec("DELETE FROM settings WHERE name IN (SELECT 'chat.background/'||id FROM del_chat UNION ALL SELECT 'chat.work/'||id FROM del_chat UNION ALL SELECT 'chat.goal-stop/'||id FROM del_chat UNION ALL SELECT 'chat.goal-held/'||id FROM del_chat)",[])?;
             // Keep immutable owner history under its existing UID. del_item
             // still drives the cleanup of live mail, links, questions and jobs.
             db.exec("UPDATE item_identity SET retired_bot=? WHERE item IN del_item",params![bot["id"]])?;

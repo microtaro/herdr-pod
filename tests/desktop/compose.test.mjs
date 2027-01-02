@@ -187,6 +187,15 @@ test("rewind checks the turn and current store before confirmation and again at 
   const v=panel(), jobs=[], m={id:2,role:"owner",delivery:"sent",body:"text"};
   v.data.messages=[m,{id:4,role:"agent",delivery:"saved",body:"OK"}];
   assert.equal(rewindTarget(v,{...m,reply_to:1}),undefined);
+  // What followed by itself goes back with the request. Other work does not.
+  const more=v.data.messages;
+  for (const [row,allowed] of [[{role:"progress"},true],[{role:"woken",purpose:"woken"},true],[{role:"agent",purpose:"asked"},true],
+    [{role:"owner",purpose:"continuation",nonce:"limit/1/2"},true],[{role:"owner",purpose:"continuation",nonce:"continue/a"},false],
+    [{role:"peer"},false],[{role:"agent",source:"x"},false]]) {
+    v.data.messages=[...more,{id:5,delivery:"saved",body:"続き",...row}];
+    assert.equal(rewindTarget(v,m),allowed?"":"別の仕事に関係する発言は巻き戻せません。",JSON.stringify(row));
+  }
+  v.data.messages=more;
   const cx={spawn:fn=>jobs.push(fn(cx)),notify(){}};
   v.rpc={async call(method,p){assert.equal(method,"chat.rewindCheck");assert.equal(p.last,4);return {epoch:"e"};}};
   requestRewind(v,cx,m);

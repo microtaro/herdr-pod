@@ -219,7 +219,7 @@ pub(super) fn branch(db: &Store, p: &V, rewind: bool, fx: &mut Effects) -> Resul
             db.one("SELECT max(id) AS last FROM messages WHERE chat=?", [id])?["last"] == p["last"],
             "新しい発言があります。確認し直してください"
         );
-        ensure!((m.s("attachments")=="[]" || returned["draftFiles"].is_array()) && !db.has("SELECT 1 FROM messages WHERE chat=? AND id>=? AND (role NOT IN ('owner','agent','tool','woken') OR source IS NOT NULL OR item IS NOT NULL OR question IS NOT NULL OR purpose NOT IN ('','woken'))",params![id,mid])?,"添付や別の仕事が関係する発言は巻き戻せません");
+        ensure!((m.s("attachments")=="[]" || returned["draftFiles"].is_array()) && !db.has("SELECT 1 FROM messages WHERE chat=? AND id>=? AND (role NOT IN ('owner','agent','progress','tool','woken') OR source IS NOT NULL OR item IS NOT NULL OR question IS NOT NULL OR purpose NOT IN ('','woken','asked') AND NOT (purpose='continuation' AND coalesce(nonce,'') LIKE 'limit/%'))",params![id,mid])?,"添付や別の仕事が関係する発言は巻き戻せません");
         db.exec(
             "UPDATE messages SET chat=? WHERE chat=? AND id>=?",
             params![copy, id, mid],
@@ -229,6 +229,12 @@ pub(super) fn branch(db: &Store, p: &V, rewind: bool, fx: &mut Effects) -> Resul
             params![c["session"], copy],
         )?;
         db.exec("UPDATE chats SET session=NULL WHERE id=?", [id])?;
+        // The request that met a usage limit left this conversation.
+        db.exec("DELETE FROM continuations WHERE chat=? AND message>=?", params![id, mid])?;
+        db.exec(
+            "UPDATE chats SET retry_message=NULL,retry_at=NULL WHERE id=? AND retry_message>=?",
+            params![id, mid],
+        )?;
         // Work left in the background would still answer for the discarded
         // turns. The conversation ends that process as soon as it looks.
         if c["agent"] == "claude" && c["pid"].is_number() {

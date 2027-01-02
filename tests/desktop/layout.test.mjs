@@ -343,6 +343,12 @@ test("notification types are independent, preserve mute and do not replay a save
   assert.equal(notifications(before, { ...done, chats: [fail] }).length, 1);
   assert.deepEqual(notifications(before, { ...done, chats: [fail], rooms: [{ id: "r", muted: true }] }), []);
   assert.deepEqual(notifications(before, { ...done, chats: [{ ...fail, last_delivery: "stopped" }] }), []);
+  for (const kind of ["home", "chat", "group"]) {
+    const own = { ...fail, room: null, result_key: "10:" + kind };
+    assert.equal(notifications(before, { ...done, chats: [own] })[0].title, "A  ·  完了できませんでした");
+    const off = { ...bot, notification_prefs: '{"couldNotFinish":false}' };
+    assert.deepEqual(notifications(before, { ...done, bots: [off], chats: [own] }), []);
+  }
 });
 
 test("bot and group sorting keeps pending, unread, active and recent signals separate", () => {

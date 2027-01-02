@@ -160,14 +160,12 @@ fn group_question_acknowledges_only_the_current_turn() -> Result<()> {
     db.exec("UPDATE messages SET operation=?, delivery='running' WHERE id=?", params![op,id])?;
     let insert = |name: &str, age: i64| db.exec("INSERT INTO approvals(id,chat,message,description,created,questions)
         VALUES(?,?,?,'質問',?,'[{\"question\":\"どれ？\"}]')", params![name,seat["id"],id,now()-age]);
-    insert("current", 0)?;
-    insert("expired", 601_000)?;
+    insert("current", 86_400_000)?;
     let params = |approval: &str, room: &V, message: i64| -> Result<V> {
         Ok(json!({"expectedRoot":db.root,"expectedEnvironment":servers::identity(db)?,"id":approval,
             "allow":true,"answers":["これ"],"groupAnswer":{"room":room,"chat":seat["id"],"message":message}}))
     };
-    for wrong in [params("current", &seat["room"], id + 1)?, params("current", &json!("other"), id)?,
-        params("expired", &seat["room"], id)?] {
+    for wrong in [params("current", &seat["room"], id + 1)?, params("current", &json!("other"), id)?] {
         assert!(db.call("approval.answer", &wrong).is_err());
     }
     let right = params("current", &seat["room"], id)?;
@@ -216,9 +214,8 @@ fn group_checkback_question_requires_the_current_wait_and_seat() -> Result<()> {
     db.exec("UPDATE items SET checked=?,state='working' WHERE id=?", params![m["created"],item])?;
     assert!(answer().is_err());
     db.exec("UPDATE items SET state='waiting' WHERE id=?", [item])?;
-    db.exec("UPDATE approvals SET created=? WHERE id='wait'", [now()-601_000])?;
-    assert!(answer().is_err());
-    db.exec("UPDATE approvals SET created=? WHERE id='wait'", [now()])?;
+    // The owner may come back a day later.
+    db.exec("UPDATE approvals SET created=? WHERE id='wait'", [now()-86_400_000])?;
     assert_eq!(answer()?["groupAnswer"]["operationId"], format!("checkback:{}",m["id"]));
     assert!(!db.has("SELECT 1 FROM executions WHERE message=?", [m.n("id")])?);
     Ok(())
@@ -253,7 +250,7 @@ fn group_question_legacy_and_scheduled_answers_check_the_live_seat() -> Result<(
         Ok(p)
     };
     for (id, allow) in [("回答",true), ("見送り",false)] {
-        open(id, mid, 0)?;
+        open(id, mid, 86_400_000)?;
         let mut wrong = scoped(id, allow)?;
         wrong["expectedEnvironment"] = json!("different");
         assert!(call_owner(db, "approval.answer", wrong).is_err());
@@ -262,8 +259,6 @@ fn group_question_legacy_and_scheduled_answers_check_the_live_seat() -> Result<(
         assert_eq!(result["decision"], if allow { "allow" } else { "deny" });
         assert!(call_owner(db, "approval.answer", legacy(id, allow)).is_err());
     }
-    open("期限切れ", mid, 601_000)?;
-    assert!(call_owner(db, "approval.answer", legacy("期限切れ",true)).is_err());
     open("予定取消", mid, 0)?;
     db.exec("UPDATE executions SET status='canceled' WHERE message=?", [mid])?;
     assert!(call_owner(db, "approval.answer", legacy("予定取消",false)).is_err());

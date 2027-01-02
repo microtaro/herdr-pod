@@ -96,7 +96,7 @@ fn index(db: &Store, c: &V, p: &V) -> Result<V> {
     let mut rows=db.rows("SELECT id,role,body,source,purpose,item,manual_stop,delivery,card FROM messages
         WHERE chat=? AND id<? AND role!='copy' AND purpose!='offer-answer'
         AND NOT (role='setup' AND purpose IN ('greeting','greeting-retry'))
-        AND NOT (role='tool' AND EXISTS(SELECT 1 FROM messages r WHERE r.id=messages.reply_to
+        AND NOT (role IN ('tool','progress') AND EXISTS(SELECT 1 FROM messages r WHERE r.id=messages.reply_to
             AND r.chat=messages.chat AND r.role='setup' AND r.purpose IN ('greeting','greeting-retry')))
         ORDER BY id DESC LIMIT 101",
         params![id,before])?;
@@ -210,7 +210,7 @@ pub(crate) fn rewind_check(db: &Store, p: &V) -> Result<V> {
         params![mid, chat],
     )?;
     ensure!(!db.has("SELECT 1 FROM messages WHERE chat=? AND id>=? AND
-        (role NOT IN ('owner','agent','tool','woken') OR source IS NOT NULL OR item IS NOT NULL OR question IS NOT NULL OR purpose NOT IN ('','woken'))",params![chat,mid])?,
+        (role NOT IN ('owner','agent','progress','tool','woken') OR source IS NOT NULL OR item IS NOT NULL OR question IS NOT NULL OR purpose NOT IN ('','woken','asked') AND NOT (purpose='continuation' AND coalesce(nonce,'') LIKE 'limit/%'))",params![chat,mid])?,
         "別の仕事が関係する発言は巻き戻せません");
     let images: Vec<String> = serde_json::from_str(row.s("attachments"))?;
     let paths = returned_files(db, &row, &images)?;

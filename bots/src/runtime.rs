@@ -356,6 +356,15 @@ pub(super) fn interrupted(
             error='受領を確認できません。実行結果を確認してください。'
             WHERE chat=? AND role='owner' AND delivery='queued' AND steer=2",params![now(),id])?;
         if !jobs.is_empty() || unknown>0 {queue::pause(db,chat,"lost")?;}
+        // A lost request of the owner has its own offer. Mail or an automation
+        // does not stand for the work that the owner's turn left open.
+        if !jobs.iter().any(|m| matches!(m.s("role"),"owner"|"woken")) {
+            restart::ownership::capture_background(db,chat)?;
+        }
+    }
+    if chat["kind"]=="worker" && jobs.is_empty() {
+        // Nothing is left that could still wake it. Tell the parent now.
+        workers::rest::hurry(db,id,fx)?;
     }
     if !jobs.is_empty() && exited {
         workers::process_failed(db, chat, cause)?;

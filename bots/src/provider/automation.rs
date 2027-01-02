@@ -8,6 +8,8 @@ const LIMIT_MS: i64 = 30 * 60 * 1000;
 
 #[derive(Default)]
 pub(crate) struct Tasks {
+    /// The turns that answer for finished work can start more of it.
+    chain: bool,
     settled: bool,
     calls: HashSet<String>,
     running: HashMap<String, (String, bool)>,
@@ -19,6 +21,9 @@ fn identifier(value: &str) -> bool {
 }
 
 impl Tasks {
+    pub(super) fn chain() -> Self {
+        Self { chain: true, ..Self::default() }
+    }
     pub(super) fn pending(&self) -> bool {
         !self.running.is_empty()
     }
@@ -56,7 +61,7 @@ impl Tasks {
             return Ok(());
         }
         if frame["type"] == "result" {
-            self.settled = true;
+            self.settled = !self.chain;
         }
         if frame["type"] == "assistant" && !self.settled {
             for part in frame["message"]["content"].as_array().into_iter().flatten() {
@@ -200,6 +205,85 @@ fn claude_task_lifetime() -> Result<()> {
         "sid",
     )?;
     assert!(!tasks.pending());
+    Ok(())
+}
+
+/// How long Claude may take to speak after its work ended. A task that was
+/// stopped can end without an answer. CLAUDE_CHILD_WAKE_LEASE_MS in Orca.
+const WAKE: Duration = Duration::from_secs(60);
+
+/// After its first answer, a run lasts until the work it started has ended and
+/// Claude has answered for it. resolveRunBackgroundWork in Orca.
+#[derive(Default)]
+pub(super) struct Wait {
+    owed: Option<Instant>,
+    speaking: Option<Instant>,
+}
+
+impl Wait {
+    pub(super) fn over(&self, tasks: &Tasks) -> bool {
+        !tasks.pending() && self.speaking.is_none() && self.owed.is_none_or(|at| at.elapsed() >= WAKE)
+    }
+    pub(super) fn observe(&mut self, tasks: &mut Tasks, frame: &V, session: &str) -> Result<()> {
+        let open = tasks.running.len();
+        tasks.observe(frame, session)?;
+        if tasks.running.len() < open {
+            self.owed = Some(Instant::now());
+        }
+        if frame["parent_tool_use_id"].is_string() {
+            return Ok(());
+        }
+        match frame.s("type") {
+            "assistant" | "stream_event" => {
+                self.speaking.get_or_insert_with(Instant::now);
+            }
+            "result" => {
+                // Work that ended during an answer is owed another one.
+                let began = self.speaking.take();
+                if late::placeholder(frame) || began.is_none_or(|at| self.owed.is_some_and(|owed| owed <= at)) {
+                    self.owed = None;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn run_lasts_until_its_work_is_answered() -> Result<()> {
+    let call = |id: &str| json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":id}]}});
+    let start = |id: &str| json!({"type":"system","subtype":"task_started","task_id":id,"tool_use_id":id});
+    let end = |id: &str| json!({"type":"system","subtype":"task_notification","task_id":id,"tool_use_id":id,"status":"completed"});
+    let result = json!({"type":"result","result":"済み","origin":{"kind":"task-notification"},"num_turns":1});
+    let mut tasks = Tasks::chain();
+    for frame in [call("A"), start("A"), json!({"type":"result","result":"始めました"})] {
+        tasks.observe(&frame, "s")?;
+    }
+    let mut wait = Wait::default();
+    assert!(!wait.over(&tasks));
+    wait.observe(&mut tasks, &end("A"), "s")?;
+    assert!(!tasks.pending() && !wait.over(&tasks));
+    // The answer for A starts B, which ends while Claude is still speaking.
+    for frame in [call("B"), start("B"), end("B")] {
+        wait.observe(&mut tasks, &frame, "s")?;
+    }
+    wait.observe(&mut tasks, &result, "s")?;
+    assert!(!wait.over(&tasks));
+    let mut folded = result.clone();
+    folded["num_turns"] = json!(0);
+    folded["result"] = json!("");
+    wait.observe(&mut tasks, &folded, "s")?;
+    assert!(wait.over(&tasks));
+    // A stopped task can end without an answer.
+    for frame in [call("C"), json!({"type":"result","result":"次"}), start("C")] {
+        wait.observe(&mut tasks, &frame, "s")?;
+    }
+    wait.observe(&mut tasks, &end("C"), "s")?;
+    assert!(!wait.over(&tasks));
+    wait.owed = Instant::now().checked_sub(WAKE);
+    assert!(wait.over(&tasks));
     Ok(())
 }
 

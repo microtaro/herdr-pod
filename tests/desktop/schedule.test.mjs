@@ -345,6 +345,20 @@ test("A lone legacy event with a deadline ticks on time and on resume and offers
   }
 });
 
+test("A request that waits for its usage limit keeps the clock, even without automations", async () => {
+  for (const [resume_at, features, expected] of [[5, {automations:false}, 1], [null, {automations:false}, 0], [5, {bots:false}, 0]]) {
+    const calls = [], v = panel();
+    v.data = {...v.data, features, bots:[], items:[], jobs:[], chats:[{...chat, resume_at}]};
+    v.terms = [];
+    v.rpc = { call: async (...args) => { calls.push(args[0]); return {}; } };
+    let task;
+    runScheduled(v, { spawn: (fn) => { task = fn({ timer:{}, notify(){} }); } });
+    await task;
+    assert.equal(calls.filter((name) => name === "tick").length, expected);
+    assert.equal(timerControl(v).label, resume_at ? "タブを閉じても実行する" : null);
+  }
+});
+
 import { pendingJob, runJob, runInstruction, waitStatus, waitActivity, resendState } from "../../mods/bots/automation-actions.js";
 import { refreshHistory, moveRun, historyKey, openRun, canRerun, historyFor, loadHistory } from "../../mods/bots/automation-history.js";
 import { commitDigit, cronPreview, wireTime, timeKey, flipPeriod } from "../../mods/bots/automation-time.js";

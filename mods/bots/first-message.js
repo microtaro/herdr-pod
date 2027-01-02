@@ -8,7 +8,7 @@ export function firstMessage(messages) {
   if (!requests.length) return { messages };
   const ids = new Set(requests.map((m) => m.id));
   const events = messages.filter((m) => m.role === "tool" && ids.has(m.reply_to));
-  const rest = messages.filter((m) => !ids.has(m.id) && !(m.role === "tool" && ids.has(m.reply_to)));
+  const rest = messages.filter((m) => !ids.has(m.id) && !(["tool", "progress"].includes(m.role) && ids.has(m.reply_to)));
   const current = requests.at(-1);
   if (rest.some((m) => m.chat === current.chat && (m.role === "agent" ||
       m.role === "owner" && !(m.delivery === "failed" && ["refused","transport"].includes(m.dispatchFailure)))))

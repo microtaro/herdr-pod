@@ -623,7 +623,7 @@ fn planning(db: &Store, op: &str, p: &V, actor: Option<&V>, fx: &mut Effects) ->
                         "UPDATE approvals SET state='expired' WHERE message=? AND state='open'",
                         [req.n("id")],
                     )?;
-                    db.exec("DELETE FROM streams WHERE message=?", [req.n("id")])?;
+                    turns::words::settle(db, None, Some(req.n("id")))?;
                 }
                 db.exec("UPDATE dispatches SET state='canceled',ended=? WHERE item=? AND state IN ('running','waiting')", params![now(), id])?;
                 change(

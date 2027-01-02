@@ -737,7 +737,7 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
                 "UPDATE approvals SET state='expired' WHERE message=? AND state='open'",
                 [mid],
             )?;
-            db.exec("DELETE FROM streams WHERE message=?", [mid])?;
+            turns::words::settle(db, None, Some(mid))?;
             db.exec("DELETE FROM draft_memory WHERE message=?", [mid])?;
             db.exec(
                 "UPDATE executions SET status='canceled' WHERE message=?",
@@ -899,10 +899,14 @@ pub fn tick(db: &Store, fx: &mut Effects) -> Result<()> {
     files::group_upload::expire(db)?;
     files::chat_upload::expire(db)?;
     let flags = db.features()?;
-    if !flags.bots || !flags.automations {
+    if !flags.bots {
         return Ok(());
     }
+    // This continues what the owner asked for. It is no automation.
     limit::tick(db, fx)?;
+    if !flags.automations {
+        return Ok(());
+    }
     items::usage_waits(db,None)?;
     let ms = now();
     tidy::tick(db, ms, fx)?;

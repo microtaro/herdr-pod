@@ -583,6 +583,15 @@ function botsPage(fleet, p, index, box) {
         });
       }));
     }
+    if (typeof p.data.continueAfterUsageLimit === "boolean") {
+      const enabled = p.data.continueAfterUsageLimit;
+      box.child(toggle("limit-continue-" + index, "使用上限の解除後に会話を自動で続ける", enabled, (cx) => {
+        if (JSON.stringify(origin)!==JSON.stringify(profileOrigin(p))) return;
+        p.request(cx,"agentSession.continueAfterUsageLimit",{ ...origin,enabled:!enabled },result=>{
+          if (JSON.stringify(origin)===JSON.stringify(profileOrigin(p))) p.data.continueAfterUsageLimit=result.enabled;
+        });
+      }));
+    }
     box.child(toggle("defaults-follow-" + index, "ボットの作業中は追加メッセージをキューに入れる", !!p.data.queueFollow, (cx) =>
       p.request(cx, "mods.follow", { ...origin, queue: !p.data.queueFollow }, (d) => {
         if (JSON.stringify(origin) === JSON.stringify(profileOrigin(p))) p.data.queueFollow = d.queue;

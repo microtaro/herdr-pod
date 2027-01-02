@@ -280,6 +280,7 @@ pub(crate) fn stop_paused_bot(db: &Store, bot: &str, fx: &mut Effects) -> Result
         if chat["token"].is_string() {
             fx.stop.push(chat.clone());
         }
+        turns::late::goal_fence(db, &chat)?;
         // A steer already written to the provider cannot safely be replayed.
         if chat["kind"] != "group" {
             db.exec(
@@ -350,7 +351,7 @@ fn stop_with_reason(db: &Store, c: &V, fx: &mut Effects, closing: bool, verified
         "UPDATE approvals SET state='expired' WHERE state='open' AND chat=?",
         [id],
     )?;
-    db.exec("DELETE FROM streams WHERE chat=?", [id])?;
+    turns::words::settle(db, Some(id), None)?;
     if c["kind"] == "worker" {
         mail::delivery::hand_back(db, id, false, fx)?;
     }
@@ -1403,6 +1404,7 @@ pub fn change(db: &Store, op: &str, p: &V, fx: &mut Effects) -> Result<V> {
                     let m=db.one("SELECT * FROM messages WHERE id=? AND chat=? AND delivery='running'",
                         params![p["runningMessage"],id])?;
                     turns::cancel_turn(db,&chat,&m,"本人がこの応答を停止しました",fx)?;
+                    turns::late::goal_fence(db,&chat)?;
                     dock::rest(db,&chat)?;
                     return Ok(json!({"stopped":true,"dispatchId":d["id"],"message":m["id"],"processAction":"none"}));
                 }

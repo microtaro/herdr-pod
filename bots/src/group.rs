@@ -167,7 +167,7 @@ fn journal(m: &V, operation: &str) -> V {
     let mut item = m.clone();
     let role = match m.s("role") {
         "owner" | "copy" => "user",
-        "agent" => "assistant",
+        "agent" | "progress" => "assistant",
         "tool" => "tool",
         "thinking" => "reasoning",
         _ => "system",

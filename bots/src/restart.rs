@@ -7,7 +7,9 @@ const RETENTION: i64 = 600_000;
 const CONTINUE: &str = "前の処理が中断しました。中断前に完了した操作と残っている作業を確認し、完了済みの操作を繰り返さずに続けてください。";
 const ROWS:&str="SELECT o.*,p.session,p.guard,p.host,p.accepted,
     coalesce((SELECT x.body FROM turn_inputs i JOIN messages x ON x.id=i.message AND x.chat=o.chat
-        WHERE i.opener=o.message AND i.kind='steer' AND x.role='owner' AND x.delivery='sent' ORDER BY x.id DESC LIMIT 1),m.body) AS body,m.delivery,c.agent,c.model,c.bot,c.cwd,c.closed,c.title,c.token,
+        WHERE i.opener=o.message AND i.kind='steer' AND x.role='owner' AND x.delivery='sent' ORDER BY x.id DESC LIMIT 1),
+      nullif(m.body,''),(SELECT x.body FROM messages x WHERE x.id=m.reply_to AND x.chat=o.chat),'') AS body,m.delivery,
+    m.delivery='sent' AND EXISTS(SELECT 1 FROM settings s WHERE s.name='chat.work/'||o.chat AND s.value='lost/'||p.generation) AS background,c.agent,c.model,c.bot,c.cwd,c.closed,c.title,c.token,
     a.message AS attempt,a.submitted,a.admitted,n.delivery AS state,n.error,n.finished AS ended,t.dispatch_failure
     FROM restart_offers o JOIN provider_turns p ON p.message=o.message AND p.chat=o.chat
     JOIN messages m ON m.id=o.message AND m.chat=o.chat JOIN chats c ON c.id=o.chat
@@ -42,11 +44,19 @@ pub(crate) fn method(op: &str) -> bool {
             | "agentSession.restartResumableDismiss"
             | "agentSession.continueInterrupted"
             | "agentSession.resumeWorkOnRestart"
+            | "agentSession.continueAfterUsageLimit"
     )
 }
 
+/// The turn itself failed, or the work it left in the background was lost.
+fn lost(r: &V) -> bool {
+    r["delivery"] == "failed" || r.yes("background")
+}
 fn available(db: &Store, r: &V) -> Result<bool> {
     Ok(r["token"].is_null()
+        // An updated terminal lost the work, but goes on under the same token.
+        || r.yes("background")
+            && db.has("SELECT 1 FROM chats WHERE id=? AND token=? AND pid IS NULL", params![r["chat"], r["token"]])?
         || r["failed"].is_number()
             && db.has(
                 "SELECT 1 FROM restart_attempts WHERE chat=? AND marker=? AND writer=?",
@@ -73,7 +83,7 @@ pub(crate) fn wake_mail(db: &Store, chat: &str, unknown: bool) -> Result<bool> {
 fn eligible(db: &Store, r: &V) -> Result<bool> {
     let c = db.chat(r.s("chat"))?;
     Ok(!c.yes("closed") && matches!(c.s("kind"),"home"|"chat") && c["room"].is_null() &&
-        c["session"]==r["session"] && !c.s("session").is_empty() && r["delivery"]=="failed" &&
+        c["session"]==r["session"] && !c.s("session").is_empty() && lost(r) &&
         r["revision"]==1 && db.ready(&c).is_ok() && r["guard"]==guard(db,&c)? && r["host"]==ownership::host(db)? &&
         agents::ALL.contains(&c.s("agent")) && !queue::limit_held(&c) &&
         Path::new(c.s("cwd")).is_dir() && !db.has("SELECT 1 FROM continuations WHERE chat=?1
@@ -97,7 +107,7 @@ fn normalize(db: &Store) -> Result<()> {
         if r["admitted"].is_number()
             || c["session"] != r["session"]
             || r["guard"] != guard(db, &c)?
-            || r["delivery"] != "failed"
+            || !lost(&r)
         {
             db.exec("DELETE FROM restart_offers WHERE marker=?", [r.s("marker")])?;
             continue;
@@ -169,7 +179,7 @@ pub(crate) fn snapshot(db: &Store) -> Result<V> {
         let mut entry = json!({"sessionId":r["chat"],"botId":r["bot"],"title":r["title"],"agent":r["agent"],"model":r["model"],
             "workspaceId":r["cwd"],"executionHostId":environment,"latestPrompt":cut(r.s("body"),2000),
             "turnItemId":r.n("message").to_string(),"marker":r["marker"],"recordedAt":r["recorded"],
-            "trigger":"crash","work":"interrupted","exitUnproven":r.yes("uncertain"),"waitingForUser":r.yes("waiting")});
+            "trigger":"crash","work":"interrupted","background":r.yes("background"),"exitUnproven":r.yes("uncertain"),"waitingForUser":r.yes("waiting")});
         if r["failed"].is_number() {
             entry["retryable"] = json!(valid && r["outcome"] != "unconfirmed");
             entry["outcome"] = r["outcome"].clone();
@@ -244,7 +254,7 @@ pub(crate) fn reserve(db: &Store, p: &V, auto: Option<i64>) -> Result<Vec<V>> {
 }
 
 pub(crate) fn verify(db: &Store, c: &V, m: &V) -> Result<()> {
-    if m["purpose"] != "continuation" {
+    if m["purpose"] != "continuation" || limit::onward::continues(m) {
         return Ok(());
     }
     ensure!(db.has("SELECT 1 FROM restart_attempts a JOIN restart_offers o ON o.reserved=a.reservation AND o.marker=a.marker
@@ -259,7 +269,7 @@ pub(crate) fn verify(db: &Store, c: &V, m: &V) -> Result<()> {
 }
 
 pub(crate) fn submit(db: &Store, c: &V, m: &V) -> Result<()> {
-    if m["purpose"] != "continuation" {
+    if m["purpose"] != "continuation" || limit::onward::continues(m) {
         return Ok(());
     }
     db.tx(true, || {
@@ -290,26 +300,30 @@ pub(crate) fn enqueue(db: &Store, r: &V) -> Result<i64> {
         true,
         &json!({"purpose":"continuation","nonce":format!("continue/{}",r.s("reserved"))}),
     )?;
-    // This is a new admission. A later selection cannot change this row.
-    // Before the conversation had a mode, preserve the v75 per-input Plan.
-    let c = db.chat(r.s("chat"))?;
+    keep_plan(db, &db.chat(r.s("chat"))?, mid, &r["message"])?;
+    db.exec(
+        "INSERT INTO restart_attempts(message,chat,marker,reservation,created) VALUES(?,?,?,?,?)",
+        params![mid, r["chat"], r["marker"], r["reserved"], now()],
+    )?;
+    Ok(mid)
+}
+
+/// This is a new admission. A later selection cannot change this row.
+/// Before the conversation had a mode, preserve the v75 per-input Plan.
+pub(crate) fn keep_plan(db: &Store, c: &V, mid: i64, source: &V) -> Result<()> {
     if c["plan_mode"]=="plan" {
-        ensure!(store::interaction::snapshot(db,&c)?.is_some_and(|s| s.yes("enabled")),
+        ensure!(store::interaction::snapshot(db,c)?.is_some_and(|s| s.yes("enabled")),
             "計画モードで続行する条件を確認してください");
-        let policy = provider::settings(&c,&db.bot(c.s("bot"))?,&V::Null);
+        let policy = provider::settings(c,&db.bot(c.s("bot"))?,&V::Null);
         db.exec("UPDATE messages SET interaction_mode='plan',interaction_agent=?,
             interaction_version=?,interaction_permission=? WHERE id=?",
             params![c["agent"],c["plan_version"],policy["permission"],mid])?;
     } else if c.n("plan_version")==0 {
         db.exec("UPDATE messages SET interaction_mode='plan' WHERE id=? AND EXISTS
             (SELECT 1 FROM messages WHERE id=? AND chat=? AND interaction_mode='plan')",
-            params![mid,r["message"],r["chat"]])?;
+            params![mid,source,c["id"]])?;
     }
-    db.exec(
-        "INSERT INTO restart_attempts(message,chat,marker,reservation,created) VALUES(?,?,?,?,?)",
-        params![mid, r["chat"], r["marker"], r["reserved"], now()],
-    )?;
-    Ok(mid)
+    Ok(())
 }
 
 pub(crate) fn slot(db: &Store) -> Result<Option<fs::File>> {
@@ -677,6 +691,14 @@ pub(crate) fn call(db: &Store, op: &str, p: &V) -> Result<V> {
                 "INSERT OR REPLACE INTO settings(name,value) VALUES('resumeWorkOnRestart',?)",
                 [if enabled { "1" } else { "0" }],
             )?;
+            db.signal()?;
+            Ok(json!({"enabled":enabled}))
+        }
+        "agentSession.continueAfterUsageLimit" => {
+            let enabled = p["enabled"]
+                .as_bool()
+                .context("使用上限の解除後に続ける設定を指定してください")?;
+            db.tx(true, || limit::onward::enable(db, enabled))?;
             db.signal()?;
             Ok(json!({"enabled":enabled}))
         }

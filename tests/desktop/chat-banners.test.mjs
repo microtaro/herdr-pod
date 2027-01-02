@@ -7,7 +7,7 @@ import { test } from "node:test";
 async function loadConversation() {
   const entry = new URL("../../mods/bots/conversation.js", import.meta.url);
   const keep = new Set(["herdr", "gpui-kit", "gpui-base", "./chat-list.js", "./profile.js",
-    "./restart.js", "./first-message.js", "./model.js", "./chat-appearance.js", "./ui.js"]);
+    "./restart.js", "./progress-rows.js", "./asked-questions.js", "./first-message.js", "./model.js", "./chat-appearance.js", "./ui.js"]);
   const native = `
     export const notices = [], notify = n => notices.push(n), theme = () => ({}), props = () => null;
     export const spaces = () => [], run = null, pickFiles = null, openOverlay = null;
@@ -16,6 +16,7 @@ async function loadConversation() {
       return new Proxy({ nodes:[], key:null, click:undefined,
         id(key) { this.key = key; return this; },
         child(node) { this.nodes.push(node); return this; },
+        children(nodes) { this.nodes.push(...nodes); return this; },
         when(condition, apply) { return condition ? apply(this) : this; },
         on_click(fn) { this.click = cx => fn({}, cx); return this; },
       }, { get: (target, name, self) => name in target ? target[name] : () => self });
@@ -102,6 +103,87 @@ test("the pause status follows the tab strip, above Home and loading or closed h
   v.bot.paused = false;
   assert.equal(find(render(), "bot-paused-banner"), undefined);
   assert.ok(find(render(), "close").click);
+});
+
+test("a choice answers an open question with an ordinary message", async () => {
+  const { askedDock } = await import("../../mods/bots/asked-questions.js");
+  const { v, cx, calls, render } = view();
+  const sent = [];
+  let draft = "";
+  Object.assign(v, { busy:false, canUseComposer:() => true, drafts:{edit(text){ draft = text; }},
+    inputs:{message:{value:() => draft, set_value(text){ draft = text; }}},
+    send(){ sent.push(draft); draft = ""; }, request(_, op, p){ calls.push([op, p]); } });
+  const ask = (id, ...list) => ({id, chat:"h", message:7, questions:JSON.stringify(list)});
+  const color = {question:"好きな色は？\n一つだけ", options:[{label:"赤"},{label:"青"}]};
+  v.data.messages = [];
+  v.data.askedQuestions = [ask("a", color), {...ask("other", color), chat:"elsewhere"}];
+  assert.equal(find(render(), "asked-other-0-0"), undefined);
+  find(render(), "asked-a-0-1").click(cx);
+  assert.deepEqual(sent, ["> 好きな色は？ 一つだけ\n\n青"]);
+
+  // What the owner was typing is kept and not sent for them.
+  draft = "書きかけ";
+  find(render(), "asked-a-0-1").click(cx);
+  find(render(), "asked-a-0-0").click(cx);
+  assert.equal(draft, "> 好きな色は？ 一つだけ\n\n赤\n\n書きかけ");
+  assert.equal(sent.length, 1);
+
+  // One message answers everything that waits, so all of it shares one card.
+  draft = "";
+  const first = ask("first", color), second = {...ask("second", {question:"大きさは？", options:[{label:"大"},{label:"小"}]}), message:9};
+  v.data.askedQuestions = [first];
+  render();
+  v.data.askedQuestions = [first, second];
+  find(render(), "asked-first-0-1").click(cx);
+  assert.equal(sent.length, 1);
+  // A choice survives a redraw and a further question.
+  render();
+  find(render(), "asked-second-0-1").click(cx);
+  const before = find(render(), "asked-send");
+  v.data.askedQuestions = [first, second, ask("third", {question:"ほかには？", options:[]})];
+  const send = find(render(), "asked-send");
+  before.click(cx);
+  assert.equal(sent.length, 1);
+  send.click(cx);
+  assert.equal(sent.pop(), "> 好きな色は？ 一つだけ\n\n青\n\n> 大きさは？\n\n小");
+  // The turn ends before the answer is sent, and its questions move together.
+  v.data.askedQuestions = [first, second];
+  find(render(), "asked-first-0-0").click(cx);
+  find(render(), "asked-second-0-0").click(cx);
+  v.data.askedQuestions = [ask("first", color, {question:"大きさは？", options:[{label:"大"},{label:"小"}]})];
+  find(render(), "asked-send").click(cx);
+  const answer = sent.pop();
+  assert.equal(answer, "> 好きな色は？ 一つだけ\n\n赤\n\n> 大きさは？\n\n大");
+  // It waits behind the running turn. Nobody has to answer twice.
+  v.data.messages = [{id:20, chat:"h", role:"owner", delivery:"queued", body:answer, created:1}];
+  const cards = [];
+  const dock = () => { askedDock(v, {child:(card) => cards.push(card)}); return cards.length; };
+  assert.equal(dock(), 0);
+  v.data.messages[0].delivery = "failed";
+  assert.equal(dock(), 1);
+  v.data.messages = [];
+  v.data.askedQuestions = [first, second];
+  find(render(), "asked-skip").click(cx);
+  assert.deepEqual([calls.at(-1)[1].itemId, calls.at(-1)[1].message], ["second", 9]);
+
+  draft = "";
+  v.data.askedQuestions = [ask("b", color, {question:"大きさは？", options:[{label:"大"}]}, {question:"理由は？", options:[]})];
+  find(render(), "asked-b-0-0").click(cx);
+  find(render(), "asked-b-1-0").click(cx);
+  assert.equal(sent.length, 1);
+  find(render(), "asked-send").click(cx);
+  assert.equal(sent[1], "> 好きな色は？ 一つだけ\n\n赤\n\n> 大きさは？\n\n大");
+  const old = find(render(), "asked-skip");
+  old.click(cx);
+  assert.deepEqual(calls.at(-1), ["agentSession.skipAsyncQuestions",
+    {expectedRoot:"/pod", expectedEnvironment:"e", sessionId:"h", itemId:"b", promptKey:"b", message:7}]);
+  const count = calls.length;
+  v.data.askedQuestions = [];
+  old.click(cx);
+  assert.equal(calls.length, count);
+  v.data.askedQuestions = [ask("c", color)];
+  v.bot.shareViewer = true;
+  assert.equal(find(render(), "asked-c-0-0"), undefined);
 });
 
 test("a failed resume notifies, unlocks and retries only paused=false on the original host", async () => {

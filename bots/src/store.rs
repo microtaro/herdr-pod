@@ -729,6 +729,9 @@ impl Store {
         if let Some(room)=c["room"].as_str() && !c.yes("closed") && !p.yes("shareViewer") && p["viewerChat"].is_null() {
             out["groupQuestions"]=json!(group::questions::waiting(self,room)?);
         }
+        if c["room"].is_null() && matches!(c.s("kind"),"home"|"chat") && !p.yes("shareViewer") {
+            out["askedQuestions"]=json!(asked::open(self,c.s("id"))?);
+        }
         out["messages"] = V::Array(ms);
         Ok(())
     }
@@ -755,6 +758,7 @@ impl Store {
         let mut out = json!({"unseenSuggestions":self.one("SELECT count(*) AS n FROM active_suggestions WHERE seen=0",[])?.n("n"),"revision":revision,"root":self.root,"timer":schedule::state(self)});
         out["workerSettings"] = workers::preferences(self)?;
         out["resumeWorkOnRestart"]=json!(restart::enabled(self)?);
+        out["continueAfterUsageLimit"]=json!(limit::onward::enabled(self)?);
         if !p.yes("rail") && offers::owner(p).is_ok() {
             out["restart"]=restart::snapshot(self)?;
         }
@@ -1789,7 +1793,14 @@ impl Store {
                 )?;
                 manifest(&self.bot(p.s("bot"))?)?;
             }
-            "limit.schedule" | "limit.cancel" => return limit::schedule(self, op, p),
+            "limit.schedule" | "limit.cancel" => {
+                let booked = limit::schedule(self, op, p)?;
+                // Mail may have waited for what was called off.
+                if op == "limit.cancel" && self.has("SELECT 1 FROM messages WHERE chat=? AND delivery='queued'", [p.s("chat")])? {
+                    fx.wake.push(p.s("chat").into());
+                }
+                return Ok(booked);
+            }
             "folder.save" => return sidebar::folder(self, p),
             "sidebar.apply" => return sidebar::apply(self, p, fx),
             "sidebar.saveView" => return sidebar::save_view(self,p),
@@ -1814,7 +1825,7 @@ impl Store {
                 }
                 if self.has("SELECT 1 FROM chats WHERE id=? AND kind='worker'",[row.s("chat")])? {
                     queries::approvals::sanitize(&mut row);
-                    ensure!(now() < row.n("expiresAt") && (p["expectedMessage"].is_null() || p["expectedMessage"]==row["message"])
+                    ensure!((p["expectedMessage"].is_null() || p["expectedMessage"]==row["message"])
                         && (p["expectedChat"].is_null() || p["expectedChat"]==row["chat"])
                         && (p["expectedCreated"].is_null() || p["expectedCreated"]==row["created"]),
                         "approval_refused: 承認要求が変更または終了しました");
@@ -1846,8 +1857,7 @@ impl Store {
                             && scope["message"].is_i64() && scope["message"] == row["message"],
                             "対象の質問はすでに終了しました");
                     }
-                    ensure!(now().saturating_sub(row.n("created")) < 600_000
-                        && rooms::active_group_room(self, room)?, "対象の質問はすでに終了しました");
+                    ensure!(rooms::active_group_room(self, room)?, "対象の質問はすでに終了しました");
                     // Scheduled jobs have executions. A waiting-item checkback
                     // instead belongs to the same seat's current wait period.
                     let current = self.one("SELECT coalesce(nullif(m.operation,''),'execution:'||e.id,

@@ -27,6 +27,7 @@ bots/skills/pod-cli/references/worktrees.md
 bots/src/agents.rs
 bots/src/archive.rs
 bots/src/arguments.rs
+bots/src/asked.rs
 bots/src/catalog.rs
 bots/src/catalog/skill_links.rs
 bots/src/chats.rs
@@ -110,6 +111,7 @@ bots/src/lan/wire.rs
 bots/src/layout.rs
 bots/src/lifecycle.rs
 bots/src/limit.rs
+bots/src/limit/onward.rs
 bots/src/local.rs
 bots/src/look.rs
 bots/src/look/cli.rs
@@ -190,11 +192,15 @@ bots/src/provider/claude_memory.rs
 bots/src/provider/claude_mode.rs
 bots/src/provider/claude_mode/ladder.rs
 bots/src/provider/claude_tools.rs
+bots/src/provider/codex_goal.rs
 bots/src/provider/droid.rs
 bots/src/provider/edits.rs
+bots/src/provider/forms.rs
 bots/src/provider/late.rs
 bots/src/provider/live_permission.rs
 bots/src/provider/policy.rs
+bots/src/provider/prose.rs
+bots/src/provider/requests.rs
 bots/src/provider/skills.rs
 bots/src/provider/turn_interrupt.rs
 bots/src/queries.rs
@@ -213,6 +219,7 @@ bots/src/restart.rs
 bots/src/restart/ownership.rs
 bots/src/rpc.rs
 bots/src/rpc/changes.rs
+bots/src/rpc/exits.rs
 bots/src/rpc/machines.rs
 bots/src/rpc/machines/bridge.rs
 bots/src/rpc/mail_waits.rs
@@ -286,6 +293,7 @@ bots/src/tidy/state.rs
 bots/src/turns.rs
 bots/src/turns/late.rs
 bots/src/turns/live_permission.rs
+bots/src/turns/words.rs
 bots/src/visuals.rs
 bots/src/wakeup.rs
 bots/src/wakeup_windows.rs

@@ -315,6 +315,11 @@ pub(super) fn accepted_predecessor(db: &Store, chat: &str, id: i64) -> Result<()
 // A failed launch, agent mail and an individual Send don't resume other cards.
 pub(super) fn accepted(db: &Store, c: &V, m: &V) -> Result<()> {
     accepted_predecessor(db, c.s("id"), m.n("id"))?;
+    if personal(c) && limit::onward::continues(m) {
+        // The failed turn goes on, and with it what waited behind it.
+        db.exec("UPDATE queue_cards SET paused=NULL,revision=revision+1 WHERE paused='failed'
+            AND message IN (SELECT id FROM messages WHERE chat=? AND delivery='queued')",[c.s("id")])?;
+    }
     if personal(c)
         && ordinary(m)
         && !command(m)
@@ -362,7 +367,10 @@ pub(super) fn blocked(db: &Store, c: &V, m: &V, b: &V, turn: Option<i64>) -> Res
         return Ok(false);
     }
     let mid = m.n("id");
+    // Tidying and looking around use a session of their own. The limit of this
+    // conversation does not hold them.
     if limit_held(c)
+        && !provider::background(m)
         && !db.has(
             "SELECT 1 FROM queue_cards WHERE message=? AND explicit=1 AND agent<>?",
             params![mid, c["agent"]],

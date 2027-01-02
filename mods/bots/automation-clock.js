@@ -55,11 +55,13 @@ export function runScheduled(v, c, due = false) {
   const flags = v.data.features;
   if (flags?.bots === false) return;
   const github = flags?.github !== false && v.data.github?.connected;
-  if (!github && flags?.automations === false) return;
+  // A request that hit a usage limit goes on without automations too.
+  const limited = v.data.chats.some((chat) => chat.resume_at);
+  if (!github && !limited && flags?.automations === false) return;
   const origin=profileOrigin(v), rpc=v.rpc;
   if (!origin || v.offline || v.closed || !v.ready) return;
   const clock=Date.now();
-  if (!due && !github && !v.data.chats.some((chat)=>chat.resume_at) &&
+  if (!due && !github && !limited &&
       v.lastScheduleCheck <= clock && clock-v.lastScheduleCheck < 59000) return;
   if (
     !v.rail &&

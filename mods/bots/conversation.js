@@ -22,10 +22,12 @@ import { queueAction, readChats, selection, stopRunning } from "./compose-model.
 import { cancelQueue, startQueue, individualButton, composerField, suggestions, goalBanner } from "./composer-input.js";
 import { askLabel, remoteFace, pendingPeer, groupOrigin } from "./remote-members.js";
 import { firstMessage } from "./first-message.js";
+import { foldedProgress } from "./progress-rows.js";
+import { askedDock } from "./asked-questions.js";
 import { roomTimeline } from "./room-timeline.js";
 import { groupTurnScope, groupPromptChoice } from "./group-turn-state.js";
 import { workerDock, workerRetention } from "./work.js";
-import { confirmChatWorkerStop, workerOrigin, workerRemaining } from "./work-view.js";
+import { confirmChatWorkerStop, workerOrigin } from "./work-view.js";
 import { groupStart, mentionMenu } from "./group-mentions.js";
 import { threadTabs, tabChoices } from "./thread-tabs.js";
 import { composerOptions } from "./composer-options.js";
@@ -241,6 +243,9 @@ function approvalText(v, a, command) {
   const full = v.showApproval === a.id || !short;
   const text = full ? a.description : short;
   const fence = "~".repeat(Math.max(4, ...(text.match(/~+/g) || []).map((x) => x.length + 1)));
+  // A long request must not push its own buttons out of the window.
+  if (text.length > 1200 || text.split("\n").length > 16)
+    panel.id("approval-details-" + a.id).max_h(Math.max(120, Math.floor(v.height * 0.42) - 132)).overflow_y_scroll();
   panel.child(
     TextView.markdown("approval-" + a.id + full, fence + "text\n" + text + "\n" + fence)
       .raw_html(false)
@@ -345,6 +350,7 @@ function entries(v, size, waiting = false) {
   const recent = messages.slice().reverse().find(m => m.role === "agent" || m.role === "owner");
   const latest = !v.page && !v.chat.running && recent?.role === "agent" ? recent.id : null;
   const actionRows = assistantActionRows(messages);
+  const folded = foldedProgress(messages, !!v.chat.running);
   if (v.room) {
     body.on_scroll_wheel(() => v.cancelGroupHistorySearch());
     if (v.groupHistory?.earlier) body.child(v.groupEarlier
@@ -625,6 +631,18 @@ function entries(v, size, waiting = false) {
           .truncate()
           .tooltip(m.body.slice(0, 250)),
       );
+    } else if (m.role === "progress") {
+      const hit = v.reader?.open && v.reader.match?.id === m.id;
+      const open = !folded.has(m.id) || hit || v.openProgress === m.id;
+      if (folded.has(m.id) && !hit)
+        group.child(button("progress-" + m.id, clip((open ? "▾　" : "›　") + m.body.trim().split("\n")[0].slice(0, 200)).text_color(t.muted), () => {
+          v.openProgress = open ? null : m.id;
+        }));
+      if (open) {
+        const text = TextView.markdown("progress-text-" + m.id + "-" + size, m.body)
+          .text_size(size).raw_html(false).selectable(true);
+        group.child(div().pl(1).child(markHit(v, m, text, m.body)));
+      }
     } else if (m.role === "owner") {
       group.items_end();
       if (
@@ -810,11 +828,14 @@ function entries(v, size, waiting = false) {
         (!ownQueue || queueFor(v)===ownQueue && delivery.chat===v.cid && selection(v));
       if (wait && delivery.delivery === "failed" && m.role !== "peer" && !delivery.runCard) {
         const at = wait.resume_at || wait.retry_at;
+        // A personal conversation goes on. Other requests are sent again.
+        const onward = ["home", "chat"].includes(wait.kind) && !wait.room;
+        const again = onward ? "続ける" : "1回だけ再送";
         group
           .child(
             small(
               wait.resume_at
-                ? "再送予定　" + dateTime(at)
+                ? (onward ? "利用上限　解除後に自動で続けます　" : "再送予定　") + dateTime(at)
                 : at
                   ? "利用上限　解除予定 " + dateTime(at)
                   : "利用上限　解除時刻は未通知",
@@ -825,17 +846,16 @@ function entries(v, size, waiting = false) {
             button(
               "resume-limit-" + delivery.id,
               wait.resume_at
-                ? "再送予約を取り消す"
-                : wait.retry_at > Date.now()
-                  ? "上限解除後に1回だけ再送"
-                  : "15分後に1回だけ再送",
+                ? (onward ? "自動で続けるのをやめる" : "再送予約を取り消す")
+                : (wait.retry_at > Date.now() ? "上限解除後に" : "15分後に") + again,
               (cx) =>
                 currentTarget() && v.confirmAction(
                   cx,
                   wait.resume_at ? "limit.cancel" : "limit.schedule",
                   { ...retryTarget,chat: wait.id, id: delivery.id, minutes: 15 },
                   wait.resume_at
-                    ? "再送の予約を取り消しますか？"
+                    ? (onward ? "上限が解除されても続けないようにしますか？" : "再送の予約を取り消しますか？")
+                    : onward ? "新しい依頼がない場合に、中断した所から1回だけ続けますか？"
                     : "作業が途中まで反映された可能性があります。新しい依頼がない場合に1回だけ再送しますか？",
                 ),
             ),
@@ -925,6 +945,7 @@ function restartDock(v, body) {
     body.child(line);
     if (r.exitUnproven) body.child(small("前の処理の終了は未確認です。作業結果を確認してから続行してください。",theme().blocked));
     if (r.waitingForUser) body.child(small("中断時に回答待ちでした。"));
+    if (r.background) body.child(small("返事の後に裏で続けていた作業が、終わる前に止まりました。"));
     if (r.reason) body.child(small(r.reason,theme().blocked).truncate());
   }
   if (v.restartOpen && rows.length>3)
@@ -979,11 +1000,8 @@ function approvalDock(v, container) {
         dispatch: assignment?.id } : v.room ? {...groupOrigin(v), groupApproval:{
           room:v.room.id,revision:v.room.revision,chat:c.id,message:a.message,created:a.created}} :
           { ...profileOrigin(v), expectedChat:a.chat, expectedMessage:a.message, expectedCreated:a.created };
-      if (c.kind === "worker" && a.expiresAt) {
-        const summary = row(4).child(small("承認期限まで " + workerRemaining(a.expiresAt, Date.now())));
-        if (c.id !== v.cid && !a.questions) summary.child(button("view-worker-" + a.id, "Worker を開く", (cx) => v.select(cx, c.id)));
-        body.child(summary);
-      }
+      if (c.kind === "worker" && c.id !== v.cid && !a.questions)
+        body.child(row(4).child(button("view-worker-" + a.id, "Worker を開く", (cx) => v.select(cx, c.id))));
       if (a.questions && c.kind==="worker" && c.id!==v.cid) {
         const target=workerQuestionTarget(v,a,c,assignment);
         body.child(card().child(title(owner+"　担当からの質問")).child(button("view-worker-"+a.id,"Worker を開いて回答",cx=>{
@@ -1808,6 +1826,7 @@ export function conversation(v) {
       return finish();
   }
   if (!v.room) {
+    askedDock(v,body);
     restartDock(v,body);
     queueView(v,body);
   }

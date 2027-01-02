@@ -2,6 +2,25 @@
 //! provider boundary. A retry can read the receipt without writing again.
 use super::*;
 
+/// Orca 1.4.329 journal-prompt-body-bounds. A longer request is still shown to
+/// its owner, with its size in place of the rest.
+pub(crate) const MAX_TEXT: usize = 128 * 1024;
+pub(crate) fn bounded(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.len() <= MAX_TEXT {
+        return text.into();
+    }
+    let mut end = MAX_TEXT;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}\n[ここから先は省略しています。全体は {} バイトです]",
+        &text[..end],
+        text.len()
+    )
+    .into()
+}
+
 pub(crate) fn method(op: &str) -> bool {
     matches!(
         op,
@@ -21,8 +40,10 @@ pub(crate) fn call(db: &Store, op: &str, p: &V) -> Result<V> {
     if op == "agentSession.skipAsyncQuestions" {
         let changed=db.tx(true,||{
             let c=db.chat(cid)?;
-            let room=c.field("room",128)?;
-            let rows=group::questions::waiting(db,room)?;
+            let rows=match c["room"].as_str() {
+                Some(room)=>group::questions::waiting(db,room)?,
+                None=>asked::open(db,cid)?,
+            };
             let Some(q)=rows.iter().find(|q| q["chat"]==cid && p["itemId"]==q["promptKey"] &&
                 p.get("promptKey").is_none_or(|key|*key==q["promptKey"]) &&
                 p.get("message").is_none_or(|id|*id==q["message"])) else{return Ok(false)};
@@ -317,8 +338,7 @@ pub(crate) fn validate(db: &Store, p: &V, row: &V) -> Result<Option<V>> {
     }
     if receipt["generation"].is_string() {
         ensure!(db.has("SELECT 1 FROM chats c JOIN messages m ON m.chat=c.id WHERE c.id=? AND c.token=? AND c.closed=0
-            AND m.id=? AND m.delivery='running'",params![row["chat"],receipt["generation"],row["message"]])? &&
-            now().saturating_sub(row.n("created"))<=600_000,"promptOwnerEnded");
+            AND m.id=? AND m.delivery='running'",params![row["chat"],receipt["generation"],row["message"]])?,"promptOwnerEnded");
     }
     ensure!(p["allow"].is_boolean(), "optionRejected");
     if p.yes("_structuredPrompt") {

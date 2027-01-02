@@ -29,6 +29,7 @@ macro_rules! params { ($($arg:expr),+ $(,)?)=>{rusqlite::params_from_iter([$(bin
 mod agents;
 mod archive;
 mod arguments;
+mod asked;
 mod catalog;
 mod chats;
 mod checkpoint;

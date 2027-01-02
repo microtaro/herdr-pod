@@ -70,10 +70,9 @@ export function notifications(before, data, host="", routes=localRoutes) {
         !prev.queued)
     )
       continue;
-    const type = c.result_key.split(":")[1];
     if (c.last_delivery === "sent") send(c, "taskComplete", "タスク完了");
-    if (c.last_delivery === "failed" && ["worker", "automation", "auto"].includes(type))
-      send(c, "couldNotFinish", "完了できませんでした");
+    // A person's own conversation that failed is news too. Orca does not ask what kind it was.
+    if (c.last_delivery === "failed") send(c, "couldNotFinish", "完了できませんでした");
   }
   return calls;
 }

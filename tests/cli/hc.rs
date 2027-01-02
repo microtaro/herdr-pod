@@ -103,7 +103,15 @@ cases!(hc:
     group_user_input_protocols,
     group_waiting_checkback_questions,
     approval_protocols,
+    approval_waits_for_its_owner,
+    words_before_the_answer,
+    codex_plan_and_open_question,
+    codex_goal_turns,
+    form_requests,
     recover_abrupt_exit,
+    terminal_exit_is_settled_at_once,
+    claude_background_lost_with_terminal,
+    claude_card_after_a_follow_up,
     peer_independent_receipts,
     reuse_reset_and_takeover,
     rerun_keeps_occurrence_and_cancellation_is_local,
@@ -151,6 +159,7 @@ cases!(hc:
     worker_no_report,
     all_cli_sessions,
     retry_limits,
+    usage_limit_goes_on_by_itself,
     recover_core,
     take_space,
     agy_read_only,
@@ -180,11 +189,11 @@ fn profile_same_agent_catalog_cli(t: &Lab) {
     assert_eq!(set("--model","unlisted",false)["revision"], original["revision"]);
     assert_eq!(set("--model",listed,true)["model"], listed);
     assert_eq!(set("--effort","high",false)["effort"], "");
-    let saved = set("--effort","low",true);
-    assert_eq!(saved["effort"], "low");
+    let saved = set("--effort","xhigh",true);
+    assert_eq!(saved["effort"], "xhigh");
     fs::remove_file(&controls).unwrap();
     assert_eq!(set("--model",listed,true)["revision"], saved["revision"]);
-    assert_eq!(set("--effort","low",true)["revision"], saved["revision"]);
+    assert_eq!(set("--effort","xhigh",true)["revision"], saved["revision"]);
     assert_eq!(set("--effort","default",true)["effort"], "");
     assert_eq!(set("--model","default",true)["model"], "");
 }
@@ -390,6 +399,19 @@ fn claude_permission_fallback(t:&Lab) {
     t.reply(chat,"報告 default");
     t.send(chat,"Claude 次の代替");
     t.reply(chat,"再選択 auto");
+}
+
+// Claude takes no input while its card waits for the owner.
+fn claude_card_after_a_follow_up(t:&Lab) {
+    let bot=t.call("bot.save",json!({"name":"追記と許可","agent":"claude","permission":"ask","follow":"steer"}));
+    let chat=&bot["chat"];
+    t.send(chat,"追記の後の許可");
+    until(|| (t.chat(chat)["queue"]["interruptible"]==true).then_some(()));
+    t.call("chat.send",json!({"chat":chat,"body":"許可より前の追記","steer":true}));
+    let card=t.wait_for(chat,"approvals",|a|a["chat"]==*chat);
+    thread::sleep(std::time::Duration::from_millis(2600));
+    t.call("approval.answer",json!({"id":card["id"],"allow":true}));
+    t.reply(chat,"追記も許可も確認");
 }
 
 fn claude_plan_wire(t:&Lab){
@@ -2205,13 +2227,405 @@ fn approval_protocols(t: &Lab) {
     }
 }
 
+// Silence is not a refusal. Only the CLI itself can take its request back.
+fn approval_waits_for_its_owner(t: &Lab) {
+    for agent in ["codex", "claude", "agy"] {
+        let cid = t.call("bot.save", json!({"name":format!("待つ{agent}"),"agent":agent}))["chat"].take();
+        let waiting = |word: &str| t.wait_for(&cid, "approvals", |a| a["chat"] == cid && text(&a["description"]).contains(word));
+        let state = |id: &V| t.db().query_row("SELECT state FROM approvals WHERE id=?", [text(id)], |r| r.get::<_, String>(0)).unwrap();
+
+        t.send(&cid, "許可の取り下げ");
+        let first = waiting("first.txt");
+        let second = waiting("second.txt");
+        assert_eq!(state(&first["id"]), "expired", "{agent}");
+        t.reject("approval.answer", json!({"id":first["id"],"allow":true}));
+        // The owner was away for a day.
+        t.db().execute("UPDATE approvals SET created=created-86400000 WHERE id=?", [text(&second["id"])]).unwrap();
+        thread::sleep(std::time::Duration::from_millis(900));
+        assert_eq!(state(&second["id"]), "open", "{agent}");
+        t.call("approval.answer", json!({"id":second["id"],"allow":true}));
+        t.reply(&cid, "取り下げ後の許可");
+
+        t.send(&cid, "長い許可");
+        let long = waiting("長長長");
+        assert!(text(&long["description"]).len() > 19_000 && !text(&long["description"]).contains("省略"), "{agent}");
+        t.call("approval.answer", json!({"id":long["id"],"allow":true}));
+        let longer = waiting("ここから先は省略しています");
+        assert!(text(&longer["description"]).len() < 132_000, "{agent}");
+        t.call("approval.answer", json!({"id":longer["id"],"allow":true}));
+        t.reply(&cid, "長い許可を確認");
+
+        t.send(&cid, "許可待ちで終了");
+        let gone = waiting("never.txt");
+        let failed = t.wait_for(&cid, "messages", |m| m["body"] == "許可待ちで終了" && m["delivery"] == "failed");
+        assert!(text(&failed["error"]).contains("接続が終了しました"), "{failed}");
+        assert_eq!(state(&gone["id"]), "expired", "{agent}");
+    }
+}
+
+// What an agent said on the way stays readable, and the answer stays one row.
+fn words_before_the_answer(t: &Lab) {
+    for agent in ["codex", "claude", "agy"] {
+        let cid = t.call("bot.save", json!({"name":format!("説明{agent}"),"agent":agent}))["chat"].take();
+        let said = |ask: &str| {
+            let d = t.chat(&cid);
+            let all = rows(&d["messages"]);
+            let opener = all.iter().find(|m| m["body"] == ask).unwrap()["id"].clone();
+            all.iter().filter(|m| m["reply_to"] == opener)
+                .map(|m| format!("{} {}", text(&m["role"]), text(&m["body"]))).collect::<Vec<_>>()
+        };
+        t.send(&cid, "途中の説明");
+        t.reply(&cid, "直しました。");
+        assert_eq!(said("途中の説明"), ["progress まず、設定を読みます。", "tool 読む",
+            "progress 次に、原因を調べます。", "tool 調べる", "agent 直しました。"], "{agent}");
+
+        t.send(&cid, "最後に道具");
+        t.reply(&cid, "確認、しました。");
+        assert_eq!(said("最後に道具"), ["tool 片付け", "agent 確認、しました。"], "{agent}");
+
+        t.send(&cid, "途中で落ちる");
+        t.wait_for(&cid, "messages", |m| m["body"] == "途中で落ちる" && m["delivery"] == "failed");
+        assert_eq!(said("途中で落ちる"), ["progress ここまで、分かりました。", "tool 調べる", "progress 原因は、"], "{agent}");
+
+        t.send(&cid, "途中で止める");
+        t.wait_for(&cid, "streams", |s| s["chat"] == cid && text(&s["body"]) == "長い、作業を始めます。");
+        t.call("stop", json!({"chat":cid}));
+        t.wait_for(&cid, "messages", |m| m["body"] == "途中で止める" && m["delivery"] == "failed");
+        assert_eq!(said("途中で止める"), ["progress 長い、作業を始めます。"], "{agent}");
+        assert!(t.db().query_row("SELECT count(*) FROM streams", [], |r| r.get::<_, i64>(0)).unwrap() == 0);
+    }
+}
+
+// A plan is no message of the agent, and a question asked without waiting is
+// no final answer. Both stay in the answer.
+fn codex_plan_and_open_question(t: &Lab) {
+    let cid = t.call("bot.save", json!({"name":"計画と質問","agent":"codex"}))["chat"].take();
+    let said = |ask: &str| {
+        let d = t.chat(&cid);
+        let all = rows(&d["messages"]);
+        let opener = all.iter().rfind(|m| m["body"] == ask).unwrap()["id"].clone();
+        all.iter().filter(|m| m["reply_to"] == opener)
+            .map(|m| format!("{} {}", text(&m["role"]), text(&m["body"]).trim())).collect::<Vec<_>>()
+    };
+    t.send(&cid, "計画だけ返す");
+    t.reply(&cid, "1. 書く");
+    assert_eq!(said("計画だけ返す"), ["agent # 計画\n1. 書く"]);
+    t.send(&cid, "計画に一言添える");
+    t.reply(&cid, "進めてよいですか");
+    assert_eq!(said("計画に一言添える"), ["agent # 計画\n1. 書く\n\n進めてよいですか"]);
+
+    let open = || rows(&t.chat(&cid)["askedQuestions"]).to_vec();
+    for answer in [true, false] {
+        t.send(&cid, "待たずに質問");
+        t.reply(&cid, "2 + 3 = 5");
+        assert_eq!(said("待たずに質問"), ["progress 色を聞いておきます。", "tool 計算",
+            "agent 好きな色は？\n- 赤\n- 青\n\n2 + 3 = 5"]);
+        let waiting = open();
+        assert_eq!(waiting.len(), 1, "{waiting:?}");
+        let q = serde_json::from_str::<V>(text(&waiting[0]["questions"])).unwrap();
+        assert_eq!(q, json!([{"question":"好きな色は？","options":[{"label":"赤"},{"label":"青"}]}]));
+        // Compacting the conversation is no answer.
+        let db = t.db();
+        db.execute("INSERT INTO messages(chat,role,body,created,delivery,compact) VALUES(?,'owner','/compact',?,'sent',1)",
+            (text(&cid), i64::MAX / 2)).unwrap();
+        let compact = db.last_insert_rowid();
+        db.execute("INSERT INTO timings(message,started) VALUES(?,?)", [compact, i64::MAX / 2]).unwrap();
+        assert_eq!(open(), waiting);
+        db.execute("UPDATE messages SET compact=NULL WHERE id=?", [compact]).unwrap();
+        assert!(open().is_empty());
+        db.execute("DELETE FROM timings WHERE message=?", [compact]).unwrap();
+        db.execute("DELETE FROM messages WHERE id=?", [compact]).unwrap();
+        if answer {
+            t.send(&cid, "> 好きな色は？\n\n赤");
+            t.reply(&cid, "赤");
+        } else {
+            let origin = json!({"sessionId":cid,"itemId":waiting[0]["id"],"promptKey":waiting[0]["id"],"message":waiting[0]["message"]});
+            assert_eq!(t.call("agentSession.skipAsyncQuestions", origin.clone())["changed"], true);
+            assert_eq!(t.call("agentSession.skipAsyncQuestions", origin)["changed"], false);
+        }
+        assert!(open().is_empty());
+    }
+}
+
+// With a goal, Codex opens its next turn by itself. Each turn gets its own
+// answer, an input joins the open turn, and a stop holds the goal.
+fn codex_goal_turns(t: &Lab) {
+    let bot = t.create_bot(json!({"takingOver":true,"name":"目標","agent":"codex"}));
+    let cid = &bot["chat"];
+    let answer = |body: &str| t.wait_for(cid, "messages", |m| m["role"] == "agent" && m["body"] == body);
+    let asked = |id: &V| rows(&t.chat(cid)["messages"]).iter().find(|m| m["id"] == *id).cloned();
+    t.send(cid, "目標を続ける");
+    let first = answer("一");
+    let second = answer("二");
+    assert_ne!(second["reply_to"], first["reply_to"]);
+    // It belongs to the message that set the goal.
+    assert_eq!(second["root"], first["root"]);
+    let third = until(|| {
+        let v = t.chat(cid);
+        (v["queue"]["interruptible"] == true && v["queue"]["liveTurnId"].is_string()
+            && rows(&v["messages"]).iter().any(|m| m["body"] == "二") && find(&v["chats"], "id", cid)["running"] == 1).then_some(v)
+    });
+    let c = find(&third["chats"], "id", cid).clone();
+    t.call("chat.send", json!({"chat":cid,"body":"途中の質問","steer":false}));
+    fs::write(Path::new(text(&c["cwd"])).join(".goal-go"), "").unwrap();
+    answer("三");
+    let seventh = answer("七");
+    assert_eq!(asked(&seventh["reply_to"]).unwrap()["body"], "途中の質問");
+    // What Codex said before the input arrived is not lost.
+    assert!(rows(&t.chat(cid)["messages"]).iter().any(|m| m["role"] == "progress" && m["body"] == "四を数えます。"));
+    t.call("chat.send", json!({"chat":cid,"body":"目標への追記","steer":true}));
+    answer("追記を反映");
+    let view = until(|| {
+        let v = t.chat(cid);
+        (v["queue"]["interruptible"] == true && v["queue"]["liveTurnId"] == "goal-f").then_some(v)
+    });
+    let interrupt = merge(queue_origin(&view, &bot), json!({"action":"interrupt","operationId":"stop-goal",
+        "turn":view["queue"]["turn"],"generation":view["queue"]["generation"],"liveTurnId":"goal-f"}));
+    assert_eq!(t.call("chat.queue", interrupt)["status"], "pending");
+    t.wait_for(cid, "messages", |m| m["id"] == view["queue"]["turn"] && m["delivery"] == "failed");
+    t.send(cid, "止めた後の依頼");
+    let (_, after) = t.reply(cid, "止めた後に返事");
+    assert_eq!(after["pid"], c["pid"]);
+
+    // Stop ends the process, and the next one must not take the goal up again:
+    // neither after an answer, nor in the turn that set the goal, nor when the
+    // bot was paused.
+    let folder = |cid: &V| Path::new(text(&find(&t.chat(cid)["chats"], "id", cid)["cwd"])).to_owned();
+    for (ask, words) in [("目標の途中で止める", "目標を始めました"), ("最初の番で止める", "目標の作業中です"), ("最初の番で止める", "")] {
+        let bot = t.create_bot(json!({"takingOver":true,"name":format!("目標を止める {ask} {words}"),"agent":"codex"}));
+        let cid = &bot["chat"];
+        t.send(cid, ask);
+        let cwd = folder(cid);
+        until(|| fs::read_to_string(cwd.join(".goal-state")).is_ok_and(|s| s == "active").then_some(()));
+        if words.is_empty() {
+            let set = |paused: bool| t.call("bots.update", json!({"botId":bot["bot"],"updates":{"paused":paused}}));
+            set(true);
+            set(false);
+        } else {
+            until(|| t.chat(cid).to_string().contains(words).then_some(()));
+            t.call("stop", json!({"chat":cid}));
+        }
+        t.send(cid, "止めた後の依頼");
+        t.reply(cid, "止めた後に返事");
+        assert_eq!(fs::read_to_string(cwd.join(".goal-state")).unwrap(), "paused");
+        assert!(!cwd.join(".goal-went-on").exists());
+    }
+
+    // Plan mode would not reach a turn of the goal, and the goal is not lost.
+    let bot = t.create_bot(json!({"takingOver":true,"name":"目標中の計画","agent":"codex"}));
+    let cid = &bot["chat"];
+    t.call("bot.controls", json!({"bot":bot["bot"],"revision":t.profile(&bot["bot"])["revision"],
+        "updates":{"launch":{"model":"test-dispatch","options":{"effort":"medium"}}}}));
+    let checked = |mode: Option<&str>, body: &str| {
+        let origin = || {
+            let view = t.chat(cid);
+            let c = find(&view["chats"], "id", cid).clone();
+            let mut p = queue_origin(&view, &bot);
+            for key in ["model", "agent_effort", "service_tier", "permission_choice"] {
+                p["expectedChat"][key] = c[key].clone();
+            }
+            p["expectedChat"]["interactionVersion"] = view["composerMode"]["version"].clone();
+            p
+        };
+        if let Some(mode) = mode {
+            t.call("chat.setInteractionMode", merge(origin(), json!({"mode":mode})));
+        }
+        t.call("chat.sendChecked", merge(origin(), json!({"body":body,"nonce":body,"delivery":"queue-if-active","stagedTarget":null})));
+    };
+    let state = || fs::read_to_string(folder(cid).join(".goal-state")).unwrap();
+    checked(None, "目標中の計画");
+    until(|| t.chat(cid).to_string().contains("計画の前です").then_some(()));
+    checked(Some("plan"), "計画検査一");
+    fs::write(folder(cid).join(".goal-go"), "").unwrap();
+    t.reply(cid, "計画検査一 plan");
+    until(|| (state() == "active").then_some(()));
+    // A failed plan does not leave the goal paused, and a completed goal stays so.
+    let held = || t.db().query_row("SELECT count(*) FROM settings WHERE name='chat.goal-held/'||?", [text(cid)], |r| r.get::<_, i64>(0)).unwrap();
+    let failed = |body: &str| t.wait_for(cid, "messages", |m| m["body"] == body && m["delivery"] == "failed");
+    checked(None, "計画の途中で失敗");
+    failed("計画の途中で失敗");
+    until(|| (state() == "active" && held() == 0).then_some(()));
+    // A new process: Codex would open a turn before the input arrives.
+    let restart = || {
+        let c = find(&t.chat(cid)["chats"], "id", cid).clone();
+        t.run("hc", &["kill", text(&c["address"])]);
+        t.wait_for(cid, "chats", |c| c["id"] == *cid && c["pid"].is_null());
+    };
+    restart();
+    checked(None, "計画検査二");
+    t.reply(cid, "計画検査二 plan");
+    assert!(!folder(cid).join(".goal-went-on").exists());
+    until(|| (state() == "active").then_some(()));
+    // Without Plan mode, the input joins that turn.
+    restart();
+    checked(Some("default"), "計画検査三");
+    t.reply(cid, "計画検査三 default");
+    assert!(folder(cid).join(".goal-went-on").exists());
+    assert_eq!(state(), "active");
+    // The process ends during the plan. The next one lets the goal go on.
+    checked(Some("plan"), "計画の途中で終了");
+    failed("計画の途中で終了");
+    assert_eq!((state().as_str(), held()), ("paused", 1));
+    checked(None, "計画検査四");
+    t.reply(cid, "計画検査四 plan");
+    until(|| (state() == "active" && held() == 0).then_some(()));
+    checked(None, "計画の途中で完了");
+    t.reply(cid, "計画の間に目標も完了");
+    until(|| (held() == 0).then_some(()));
+    assert_eq!(state(), "complete");
+}
+
+// An MCP server asks for approval or for input, and agy asks with a form.
+fn form_requests(t: &Lab) {
+    let cid = t.call("bot.save", json!({"name":"MCPの確認","agent":"codex"}))["chat"].take();
+    t.send(&cid, "MCPの許可");
+    let mut seen = vec![];
+    for (allow, session) in [(true, false), (true, true), (false, false)] {
+        let req = t.wait_for(&cid, "approvals", |a| a["chat"] == cid && !seen.contains(&a["id"]));
+        assert!(text(&req["description"]).contains("write_note") && text(&req["description"]).contains(r#"{"text":"first"}"#), "{req}");
+        assert_eq!(req["session_option"], 1);
+        t.call("approval.answer", json!({"id":req["id"],"allow":allow,"forSession":session}));
+        seen.push(req["id"].clone());
+    }
+    let (data, _) = t.reply(&cid, "MCP ");
+    let answer = rows(&data["messages"]).iter().rfind(|m| m["role"] == "agent").unwrap()["body"].clone();
+    assert_eq!(text(&answer), format!("MCP {} {} {}", json!({"action":"accept","content":null,"_meta":null}),
+        json!({"action":"accept","content":null,"_meta":{"persist":"session"}}),
+        json!({"action":"cancel","content":null,"_meta":{"codex_approval_cancellation_reason":"user"}})));
+
+    let form = |cid: &V, prior: &V| t.wait_for(cid, "approvals", |a| a["chat"] == *cid && a["id"] != *prior);
+    let fill = |req: &V, answers: V| t.call("approval.answer", json!({"id":req["id"],"allow":true,"answers":answers}));
+    t.send(&cid, "MCPの入力欄");
+    let req = form(&cid, &V::Null);
+    fill(&req, json!([{"questionId":"q1","optionIds":["o2"]},{"questionId":"q2","optionIds":[],"other":"0"}]));
+    // The server takes no zero, so the card comes back.
+    let again = form(&cid, &req["id"]);
+    assert!(text(&again["questions"]).contains("範囲内の数値"), "{again}");
+    fill(&again, json!([{"questionId":"q1","optionIds":["o2"]},{"questionId":"q2","optionIds":[],"other":"2"}]));
+    t.reply(&cid, &format!("入力 {}", json!({"_meta":null,"action":"accept","content":{"color":"blue","count":2}})));
+
+    let cid = t.call("bot.save", json!({"name":"agyの質問","agent":"agy"}))["chat"].take();
+    t.send(&cid, "入力欄で質問");
+    let req = form(&cid, &V::Null);
+    fill(&req, json!([{"questionId":"q1","optionIds":["o2"]},{"questionId":"q2","optionIds":["o1"],"other":"ねぎ"}]));
+    t.reply(&cid, &format!("選択 {}", json!({"action":"accept","content":{"q1":"2","q2":["1"],"q2_other":"ねぎ"}})));
+}
+
+// Nobody operates the conversation after its terminal dies.
+fn terminal_exit_is_settled_at_once(t: &Lab) {
+    let db = t.db();
+    let read = |sql: &str, id: &V| db.query_row(sql, [text(id)], |r| r.get::<_, String>(0)).unwrap();
+    let cid = t.bot("見守り");
+    t.send(&cid, "端末終了の検証");
+    let c = t.wait_for(&cid, "chats", |c| c["id"] == cid && c["running"] == 1);
+    t.run("hc", &["kill", text(&c["address"])]);
+    until(|| (read("SELECT delivery FROM messages WHERE chat=? AND role='owner'", &cid) == "failed").then_some(()));
+    assert!(read("SELECT error FROM messages WHERE chat=? AND role='owner'", &cid).contains("hc による強制終了"));
+    assert_eq!(read("SELECT coalesce(token,'') FROM chats WHERE id=?", &cid), "");
+
+    // A worker that was asked directly has no plan to watch it.
+    let parent = t.parent("直接頼んだ担当の親");
+    let w = t.call("orchestration.workerStart", json!({"from":parent,"spec":"端末終了の検証","worktree":"current","agent":"codex"}));
+    let worker = t.wait_for(&w["chat"], "chats", |c| c["id"] == w["chat"] && c["running"] == 1);
+    t.run("hc", &["kill", text(&worker["address"])]);
+    let told = until(|| db.query_row("SELECT body FROM messages WHERE chat=? AND source=? ORDER BY id DESC LIMIT 1",
+        [text(&parent), text(&w["chat"])], |r| r.get::<_, String>(0)).ok());
+    eprintln!("{told}");
+    assert_ne!(read("SELECT state FROM dispatches WHERE worker=? ORDER BY id DESC LIMIT 1", &w["chat"]), "running");
+}
+
+// The turn was answered, but Claude left work running that owed one more
+// answer. Losing the terminal must not lose that silently.
+fn claude_background_lost_with_terminal(t: &Lab) {
+    let offer = |cid: &V| rows(&t.call("agentSession.restartResumable", json!({}))["sessions"])
+        .iter().find(|o| o["sessionId"] == *cid).cloned();
+    let ask = |cid: &V, body: &str| {
+        t.send(cid, body);
+        let (_, c) = t.reply(cid, "頼みました");
+        let db = t.db();
+        until(|| db.query_row("SELECT 1 FROM settings WHERE name='chat.work/'||?", [text(cid)], |_| Ok(())).ok());
+        assert!(offer(cid).is_none());
+        c
+    };
+    let go_on = |cid: &V, body: &str| {
+        let lost = until(|| offer(cid));
+        assert_eq!((&lost["background"], &lost["exitUnproven"]), (&json!(true), &json!(false)), "{lost}");
+        assert_eq!(lost["latestPrompt"], body);
+        let ids = json!({"sessionIds":[cid],"markers":{(text(cid)):lost["marker"]}});
+        let result = t.call("agentSession.restartContinue", ids);
+        assert_eq!(result["continued"][0]["sessionId"], *cid, "{result}");
+        let done = t.wait_for(cid, "messages", |m| m["purpose"] == "continuation" && m["delivery"] == "sent");
+        assert!(text(&done["body"]).contains("中断しました"), "{done}");
+        assert!(offer(cid).is_none());
+        // The original request ran once, and its answer stays.
+        let data = t.chat(cid);
+        let asked = rows(&data["messages"]).iter().filter(|m| m["role"] == "owner" && m["body"] == body).collect::<Vec<_>>();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0]["delivery"], "sent");
+    };
+    let bot = t.create_bot(json!({"takingOver":true,"name":"裏の仕事が消える","agent":"claude"}));
+    let c = ask(&bot["chat"], "裏の担当に頼む 手渡し");
+    t.run("hc", &["kill", text(&c["address"])]);
+    go_on(&bot["chat"], "裏の担当に頼む 手渡し");
+
+    // Mail that was answered in the meantime does not hide what was lost.
+    let bot = t.create_bot(json!({"takingOver":true,"name":"裏の仕事の間に連絡","agent":"claude"}));
+    let cid = &bot["chat"];
+    let c = ask(cid, "裏の担当に頼む 間に連絡");
+    mail(t, cid, "別の担当からの連絡");
+    t.reply(cid, "連絡を受けました");
+    t.run("hc", &["kill", text(&c["address"])]);
+    go_on(cid, "裏の担当に頼む 間に連絡");
+
+    // Nor does mail that was still being answered.
+    let bot = t.create_bot(json!({"takingOver":true,"name":"連絡の途中で落ちる","agent":"claude"}));
+    let cid = &bot["chat"];
+    let c = ask(cid, "裏の担当に頼む 間に連絡");
+    let note = mail(t, cid, "返事の途中で落ちる連絡");
+    let db = t.db();
+    until(|| db.query_row("SELECT 1 FROM provider_turns WHERE message=? AND accepted IS NOT NULL", [note], |_| Ok(())).ok());
+    t.run("hc", &["kill", text(&c["address"])]);
+    go_on(cid, "裏の担当に頼む 間に連絡");
+
+    // An update closes the process as well, but keeps its terminal.
+    #[cfg(unix)]
+    {
+        let cli = t.root.join("versioned-bots");
+        let stage = t.root.join("next-bots");
+        t.run("/bin/cp", &[CLI, cli.to_str().unwrap()]);
+        let bot = t.create_bot(json!({"takingOver":true,"name":"更新で裏の仕事が消える","agent":"claude"}));
+        let cid = &bot["chat"];
+        let input = json!({"chat":cid,"body":"裏の担当に頼む 手渡し"});
+        t.run(cli.to_str().unwrap(), &["chat.send", &input.to_string()]);
+        let (_, before) = t.reply(cid, "頼みました");
+        let db = t.db();
+        until(|| db.query_row("SELECT 1 FROM settings WHERE name='chat.work/'||?", [text(cid)], |_| Ok(())).ok());
+        t.run("/bin/cp", &[CLI, stage.to_str().unwrap()]);
+        fs::rename(stage, &cli).unwrap();
+        t.run("hc", &["send", text(&before["address"]), "bots-wake"]);
+        go_on(cid, "裏の担当に頼む 手渡し");
+        assert_eq!(find(&t.snapshot()["chats"], "id", cid)["address"], before["address"]);
+    }
+
+    // A worker has no owner who could press a button. Its parent hears at once.
+    let parent = t.parent("裏の仕事が消えた担当の親");
+    let w = t.call("orchestration.workerStart", json!({"from":parent,"spec":"裏の担当に頼む 手渡し","worktree":"current","agent":"claude"}));
+    let (_, worker) = t.reply(&w["chat"], "頼みました");
+    thread::sleep(std::time::Duration::from_secs(3));
+    let told = || rows(&t.chat(&parent)["messages"]).iter().any(|m| m["source"] == w["chat"] && m["purpose"] == "worker_stopped");
+    assert!(!told());
+    t.run("hc", &["kill", text(&worker["address"])]);
+    until(|| told().then_some(()));
+}
+
 fn recover_abrupt_exit(t: &Lab) {
     let cid = t.bot("異常終了");
     t.send(&cid, "端末終了の検証");
     let c = t.wait_for(&cid, "chats", |c| c["id"] == cid && c["running"] == 1);
     t.run("hc", &["kill", text(&c["address"])]);
     until(|| (t.terminal(&c)["state"] == "finished").then_some(()));
-    assert_eq!(t.call("recover", json!({}))["interrupted"], 1);
+    // The listener can settle the exit before this explicit recovery does.
+    assert!(t.call("recover", json!({}))["interrupted"].as_i64().unwrap() <= 1);
     assert_eq!(t.chat(&cid)["messages"][0]["delivery"], "failed");
     t.send(&cid, "復旧を確認");
     t.reply(&cid, "復旧を確認");
@@ -2414,16 +2828,19 @@ fn claude_automation_background(t: &Lab) {
     thread::sleep(std::time::Duration::from_millis(200));
     let data=t.chat(&cid);
     assert!(rows(&data["messages"]).iter().any(|m|m["role"]=="automation" && m["delivery"]=="running"));
-    assert!(!data.to_string().contains("今回の自動化だけの返答"));
+    assert!(!rows(&data["messages"]).iter().any(|m|m["role"]=="agent"));
     std::fs::write(t.home.join("release-child"),b"").unwrap();
+    // "Started" and the steps between stay readable. Only the last answer is the result.
     let (done,_)=t.reply(&cid,"今回の自動化だけの返答");
-    assert!(!done.to_string().contains("別の遅延回答"));
+    let said=|v:&V,role:&str|rows(&v["messages"]).iter().filter(|m|m["role"]==role).map(|m|text(&m["body"]).to_owned()).collect::<Vec<_>>();
+    assert_eq!(said(&done,"agent"),["今回の自動化だけの返答"]);
+    assert_eq!(said(&done,"progress"),["始めました","一つ目、終わり"]);
     t.send(&cid,"本人の次の入力");
     let (next,_)=t.reply(&cid,"本人の次の入力");
-    assert!(!next.to_string().contains("別の遅延回答"));
+    assert_eq!(said(&next,"agent").len(),2);
     let failed=run("自動化の背景切断");
     t.wait_for(&failed,"executions",|e|e["chat"]==failed && e["delivery"]=="failed");
-    assert!(!t.chat(&failed).to_string().contains("今回の自動化だけの返答"));
+    assert!(!rows(&t.chat(&failed)["messages"]).iter().any(|m|m["role"]=="agent"));
 }
 
 // The late answer must reach the conversation by itself, and the next question
@@ -2505,7 +2922,10 @@ fn claude_late_reply_endings(t: &Lab) {
         for m in messages.iter().filter(|m| m["role"] == "agent" && m["reply_to"] == asked["id"]) {
             assert!(text(&m["body"]).contains("次の質問"), "{kind}: {m}");
         }
-        assert_eq!(messages.iter().filter(|m| m["body"] == "結果は 3 件").count(), usize::from(!matches!(kind, "失敗" | "割込")), "{kind}: {messages:?}");
+        // Stopped words stay readable, but never as an answer.
+        let result: Vec<_> = messages.iter().filter(|m| m["body"] == "結果は 3 件").map(|m| text(&m["role"])).collect();
+        let expected = match kind { "失敗" => vec![], "割込" => vec!["progress"], _ => vec!["agent"] };
+        assert_eq!(result, expected, "{kind}: {messages:?}");
         // A failed or stopped answer must not end the other background work.
         assert_eq!(after["pid"], before["pid"], "{kind}");
     }
@@ -2609,8 +3029,11 @@ fn claude_interrupt_withdraws_waiting_input(t: &Lab) {
     t.send(id, "次の質問");
     let (data, after) = t.reply(id, "次の質問");
     assert!(!rows(&data["messages"]).iter().any(|m| m["role"] == "agent" && m["reply_to"] == ended["id"]), "{data}");
-    assert_eq!(rows(&data["messages"]).iter().filter(|m| m["body"] == "結果は 3 件").count(), kept, "{kind}");
-    assert!(!rows(&data["messages"]).iter().any(|m| m["body"] == "止めた質問への答え"
+    let said = |role: &str| rows(&data["messages"]).iter().filter(|m| m["role"] == role && m["body"] == "結果は 3 件").count();
+    assert_eq!((said("agent"), said("progress")), (kept, 1 - kept), "{kind}");
+    // The words of the stopped late answer are not about the withdrawn question.
+    assert!(!rows(&data["messages"]).iter().any(|m| m["reply_to"] == ended["id"] && m["body"] != "止めた質問への答え"), "{kind}: {data}");
+    assert!(!rows(&data["messages"]).iter().any(|m| m["role"] == "agent" && m["body"] == "止めた質問への答え"
         || m["role"] == "woken" && m["delivery"] == "failed"), "{kind}: {data}");
     assert_eq!(after["pid"], before["pid"], "{kind}");
     }
@@ -3465,6 +3888,178 @@ fn agy_read_only(t: &Lab) {
     );
 }
 
+// Orca continues a limited chat itself once the known reset passed, up to five
+// times in a row. The request is never sent twice.
+/// A message that waits in the chat, as another agent or the owner left it.
+fn waiting(t: &Lab, chat: &V, role: &str, body: &str) -> i64 {
+    let db = t.db();
+    db.execute("INSERT INTO messages(chat,role,body,created,delivery) VALUES(?,?,?,0,'queued')", [text(chat), role, body]).unwrap();
+    let id = db.last_insert_rowid();
+    db.execute("UPDATE messages SET root=id WHERE id=?", [id]).unwrap();
+    id
+}
+fn mail(t: &Lab, chat: &V, body: &str) -> i64 {
+    let id = waiting(t, chat, "peer", body);
+    t.call("wake", json!({"chat":chat}));
+    id
+}
+
+fn usage_limit_goes_on_by_itself(t: &Lab) {
+    let db = t.db();
+    let count = |sql: &str, id: &V| db.query_row(sql, [text(id)], |r| r.get::<_, i64>(0)).unwrap();
+    let limited = |cid: &V| {
+        let c = t.wait_for(cid, "chats", |c| c["id"] == *cid && c["resume_at"].is_number());
+        assert_eq!(c["resume_at"].as_i64().unwrap(), c["retry_at"].as_i64().unwrap() + 15_000);
+        c
+    };
+    let pass = || {
+        db.execute("UPDATE continuations SET due=due-700000", []).unwrap();
+        t.call("tick", json!({}));
+    };
+    for agent in ["claude", "codex"] {
+        let bot = t.create_bot(json!({"takingOver":true,"name":format!("続ける {agent}"),"agent":agent}));
+        let cid = &bot["chat"];
+        t.send(cid, "最初の依頼");
+        t.reply(cid, "最初の依頼");
+        t.send(cid, "利用枠試験");
+        limited(cid);
+        // Nothing goes before the reset.
+        t.call("tick", json!({}));
+        assert_eq!(count("SELECT count(*) FROM messages WHERE chat=? AND purpose='continuation'", cid), 0);
+        pass();
+        let (data, c) = t.reply(cid, "再開 中断した所から続けてください");
+        assert!(c["retry_message"].is_null() && c["resume_at"].is_null(), "{c}");
+        let sent = rows(&data["messages"]).iter().filter(|m| m["role"] == "owner" && m["body"] == "利用枠試験").collect::<Vec<_>>();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["delivery"], "failed");
+        t.call("tick", json!({}));
+        assert_eq!(count("SELECT count(*) FROM messages WHERE chat=? AND purpose='continuation'", cid), 1);
+    }
+
+    // The owner can call it off, and a new request replaces it.
+    let bot = t.create_bot(json!({"takingOver":true,"name":"続けない","agent":"claude"}));
+    let cid = &bot["chat"];
+    t.send(cid, "利用枠試験");
+    let c = limited(cid);
+    t.call("limit.cancel", json!({"chat":cid,"id":c["retry_message"]}));
+    pass();
+    assert_eq!(count("SELECT count(*) FROM messages WHERE chat=? AND purpose='continuation'", cid), 0);
+    t.call("agentSession.continueAfterUsageLimit", json!({"enabled":false}));
+    let bot = t.create_bot(json!({"takingOver":true,"name":"設定オフ","agent":"claude"}));
+    t.send(&bot["chat"], "利用枠試験");
+    t.wait_for(&bot["chat"], "chats", |c| c["id"] == bot["chat"] && c["retry_message"].is_number());
+    assert_eq!(count("SELECT count(*) FROM continuations WHERE chat=?", &bot["chat"]), 0);
+    t.call("agentSession.continueAfterUsageLimit", json!({"enabled":true}));
+
+    // A limit that keeps coming back is left to the owner.
+    let bot = t.create_bot(json!({"takingOver":true,"name":"続く上限","agent":"claude"}));
+    let cid = &bot["chat"];
+    t.send(cid, "利用枠が続く");
+    for round in 1..=5 {
+        limited(cid);
+        pass();
+        until(|| (count("SELECT count(*) FROM messages WHERE chat=? AND purpose='continuation' AND delivery='failed'", cid) == round).then_some(()));
+    }
+    assert_eq!(count("SELECT count(*) FROM continuations WHERE chat=?", cid), 0);
+    pass();
+    assert_eq!(count("SELECT count(*) FROM messages WHERE chat=? AND purpose='continuation'", cid), 5);
+
+    // What waits behind the limit neither replaces the continue nor goes first.
+    let state = |id: i64| db.query_row("SELECT delivery FROM messages WHERE id=?", [id], |r| r.get::<_, String>(0)).unwrap();
+    let started = |id: i64| db.query_row("SELECT accepted FROM provider_turns WHERE message=?", [id], |r| r.get::<_, i64>(0)).unwrap();
+    for (name, body) in [("待つ連絡", "利用枠試験"), ("待つ連絡 二度目", "利用枠が続く")] {
+        let bot = t.create_bot(json!({"takingOver":true,"name":name,"agent":"claude"}));
+        let cid = &bot["chat"];
+        let cwd = Path::new(text(&find(&t.chat(cid)["chats"], "id", cid)["cwd"])).to_owned();
+        waiting(t, cid, "owner", body);
+        let next = waiting(t, cid, "owner", "後ろで待つ依頼");
+        t.call("wake", json!({"chat":cid}));
+        limited(cid);
+        let note = mail(t, cid, "上限の間の連絡");
+        if body == "利用枠が続く" {
+            pass();
+            until(|| (count("SELECT count(*) FROM messages WHERE chat=? AND purpose='continuation' AND delivery='failed'", cid) == 1).then_some(()));
+            limited(cid);
+            fs::remove_file(cwd.join(".quota-always")).unwrap();
+        }
+        // The provider is open again, and the mail still lets the continue go first.
+        let open = |ms: i64| db.execute("UPDATE chats SET retry_at=retry_at+? WHERE id=?", (ms, text(cid))).unwrap();
+        open(-700_000);
+        t.call("wake", json!({"chat":cid}));
+        thread::sleep(std::time::Duration::from_millis(900));
+        open(700_000);
+        assert_eq!((state(note), state(next)), ("queued".into(), "queued".into()), "{name}");
+        // Automations may be off. This is what the owner asked for.
+        t.call("mods.setEnabled", json!({"feature":"automations","enabled":false}));
+        db.execute("UPDATE continuations SET due=due-700000", []).unwrap();
+        t.call("tick", json!({}));
+        t.call("mods.setEnabled", json!({"feature":"automations","enabled":true}));
+        until(|| (state(note) == "sent" && state(next) == "sent").then_some(()));
+        let first = db.query_row("SELECT id FROM messages WHERE chat=? AND purpose='continuation' AND delivery='sent'", [text(cid)], |r| r.get::<_, i64>(0)).unwrap();
+        assert!(started(first) <= started(note) && started(first) <= started(next), "{name}");
+    }
+
+    // The same when the owner books it, also while mail is waiting.
+    let bot = t.create_bot(json!({"takingOver":true,"name":"手で予約","agent":"claude"}));
+    let cid = &bot["chat"];
+    t.send(cid, "利用枠試験");
+    let c = limited(cid);
+    let note = mail(t, cid, "予約の前の連絡");
+    t.call("limit.cancel", json!({"chat":cid,"id":c["retry_message"]}));
+    t.call("limit.schedule", json!({"chat":cid,"id":c["retry_message"]}));
+    let later = mail(t, cid, "予約の後の連絡");
+    pass();
+    until(|| (state(note) == "sent" && state(later) == "sent").then_some(()));
+    let first = db.query_row("SELECT id FROM messages WHERE chat=? AND purpose='continuation' AND delivery='sent'", [text(cid)], |r| r.get::<_, i64>(0)).unwrap();
+    assert!(started(first) <= started(note));
+
+    // Rewound: the booking goes with the request and holds up nobody else.
+    let bot = t.create_bot(json!({"takingOver":true,"name":"予約の巻き戻し","agent":"claude"}));
+    let cid = &bot["chat"];
+    t.send(cid, "最初の依頼");
+    let (data, _) = t.reply(cid, "最初の依頼");
+    let asked = rows(&data["messages"]).iter().find(|m| m["body"] == "最初の依頼" && m["role"] == "owner").unwrap().clone();
+    t.send(cid, "利用枠試験");
+    limited(cid);
+    let booked = db.query_row("SELECT message,due,requested FROM continuations WHERE chat=?", [text(cid)],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))).unwrap();
+    let last = rows(&t.chat(cid)["messages"]).iter().map(|m| m["id"].as_i64().unwrap()).max();
+    t.call("chat.rewind", json!({"chat":cid,"id":asked["id"],"last":last}));
+    assert_eq!(count("SELECT count(*) FROM continuations WHERE chat=?", cid), 0);
+    assert!(find(&t.chat(cid)["chats"], "id", cid)["retry_message"].is_null());
+    // An older version left such a booking behind.
+    db.execute("INSERT INTO continuations(chat,message,due,requested) VALUES(?,?,?,?)", (text(cid), booked.0, booked.1, booked.2)).unwrap();
+    pass();
+    assert_eq!(count("SELECT count(*) FROM continuations WHERE chat=?", cid), 0);
+
+    // Nothing continues while no Pod is open. The mail does not wait for that.
+    let bot = t.create_bot(json!({"takingOver":true,"name":"続かない連絡","agent":"claude"}));
+    let cid = &bot["chat"];
+    t.send(cid, "利用枠試験");
+    limited(cid);
+    db.execute("UPDATE chats SET retry_at=retry_at-1000000 WHERE id=?", [text(cid)]).unwrap();
+    db.execute("UPDATE continuations SET due=due-1000000 WHERE chat=?", [text(cid)]).unwrap();
+    let note = mail(t, cid, "上限の後の連絡");
+    until(|| (state(note) == "sent").then_some(()));
+
+    // The answer that followed can be taken back together with the request.
+    let bot = t.create_bot(json!({"takingOver":true,"name":"続きの巻き戻し","agent":"claude"}));
+    let cid = &bot["chat"];
+    t.send(cid, "最初の依頼");
+    t.reply(cid, "最初の依頼");
+    t.send(cid, "利用枠試験");
+    limited(cid);
+    pass();
+    let (data, _) = t.reply(cid, "再開 中断した所から続けてください");
+    let messages = rows(&data["messages"]);
+    let asked = messages.iter().find(|m| m["body"] == "最初の依頼" && m["role"] == "owner").unwrap();
+    let last = messages.iter().map(|m| m["id"].as_i64().unwrap()).max();
+    let check = merge(queue_origin(&t.chat(cid), &bot), json!({"id":asked["id"],"last":last}));
+    t.call("chat.rewindCheck", check);
+    t.call("chat.rewind", json!({"chat":cid,"id":asked["id"],"last":last}));
+    assert_eq!(count("SELECT count(*) FROM messages WHERE chat=? AND role='owner'", cid), 0);
+}
+
 fn retry_limits(t: &Lab) {
     for a in ["claude", "codex"] {
         let bot = t.create_bot(json!({"takingOver":true,"name":a,"agent":a}));
@@ -3475,6 +4070,7 @@ fn retry_limits(t: &Lab) {
         });
         assert!(c["retry_at"].is_number(), "{c}");
         let p = json!({"chat":cid,"id":c["retry_message"]});
+        t.call("limit.cancel", p.clone());
         assert_eq!(t.call("limit.schedule", p.clone())["due"], c["retry_at"]);
         t.reject("limit.schedule", p.clone());
         // This used to fail during the nightly tidy-up window. Force both
@@ -3499,7 +4095,7 @@ fn retry_limits(t: &Lab) {
             .unwrap();
         t.call("tick", json!({}));
         t.call("tick", json!({}));
-        let (s, c) = t.reply(&cid, "利用枠試験");
+        let (s, c) = t.reply(&cid, "中断した所から続けてください");
         assert!(c["retry_message"].is_null() && c["resume_at"].is_null());
         assert_eq!(
             rows(&s["messages"])

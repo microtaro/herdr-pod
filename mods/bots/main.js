@@ -1040,9 +1040,7 @@ class Panel {
     const now = Date.now();
     const ticking = this.dock || this.active && this.mode==="home" && this.chat?.running &&
       this.data.composerGoal?.chat===this.cid && this.data.composerGoal.goal?.status==="active" ||
-      this.data.dispatches?.some((d) => d.worker === this.cid && d.release_at > now) ||
-      this.data.approvals?.some((a) => a.expiresAt > now && (a.chat === this.cid ||
-        this.data.chats?.some((c) => c.id === a.chat && c.parent === this.cid)));
+      this.data.dispatches?.some((d) => d.worker === this.cid && d.release_at > now);
     if (!ticking) return;
     this.workerClock = cx.timer.after(1000, (ctx) => {
       this.workerClock = null;

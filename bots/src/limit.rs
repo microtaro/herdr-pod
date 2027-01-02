@@ -1,6 +1,7 @@
 //! Record explicit provider limits separately from connectivity and ordinary
 //! errors. Only an owner-approved, unchanged delivery can be retried on a tick.
 use super::*;
+pub(crate) mod onward;
 
 pub fn is_limit(text: &str) -> bool {
     let lower = text.to_lowercase();
@@ -149,8 +150,9 @@ pub fn schedule(db: &Store, op: &str, p: &V) -> Result<V> {
             && !db.has("SELECT 1 FROM executions WHERE message=?", [id])?,
         "依頼元から再度送ってください"
     );
+    let personal = matches!(c.s("kind"),"home"|"chat") && m["role"]=="owner" && c["room"].is_null();
     ensure!(
-        !newer(db, c.s("id"), id)?,
+        !newer(db, c.s("id"), id, personal)?,
         "新しい依頼があるため、自動再開できません"
     );
     let at = if c.n("retry_at") > now() {
@@ -163,11 +165,10 @@ pub fn schedule(db: &Store, op: &str, p: &V) -> Result<V> {
         );
         now() + minutes * 60000
     };
-    let personal = matches!(c.s("kind"),"home"|"chat") && m["role"]=="owner" && c["room"].is_null();
     if personal {
         ensure!(!store::chat_goal::guarded(&m) && c["switch_permission"].is_null()
-            && !db.has("SELECT 1 FROM messages WHERE chat=?1 AND delivery IN ('running','held','queued')
-                    UNION ALL SELECT 1 FROM approvals WHERE chat=?1 AND state='open'", [c.s("id")])?,
+            && !db.has(&format!("SELECT 1 FROM messages WHERE chat=?1 AND delivery IN ('running','held','queued') AND NOT {WAITS}
+                    UNION ALL SELECT 1 FROM approvals WHERE chat=?1 AND state='open'"), [c.s("id")])?,
             "他の送信または操作が残っています");
         ensure!(!m.s("error").to_ascii_lowercase().contains("model-unavailable"),"モデルを選び直してください");
     }
@@ -178,36 +179,52 @@ pub fn schedule(db: &Store, op: &str, p: &V) -> Result<V> {
     }
     Ok(json!({"due":at}))
 }
-fn newer(db: &Store, id: &str, msg: i64) -> Result<bool> {
+/// What lets an automatic continue go first. Claiming holds the same rows back.
+const WAITS: &str = "delivery IN ('queued','held') AND (role IN ('peer','notice','answer','failure','report','automation')
+    OR EXISTS(SELECT 1 FROM queue_cards q WHERE q.message=messages.id AND (q.held=1 OR q.paused IS NOT NULL)))";
+/// What waits behind a limited turn does not replace it. Anything that ran
+/// since then does.
+fn newer(db: &Store, id: &str, msg: i64, waits: bool) -> Result<bool> {
     db.has(
-        "SELECT 1 FROM messages WHERE chat=? AND id>? AND purpose NOT IN ('look','tidy')
-        AND (role IN ('owner','automation','agent','peer') OR delivery IN ('queued','running'))",
-        params![id, msg],
+        &format!("SELECT 1 FROM messages WHERE chat=?1 AND id>?2 AND purpose NOT IN ('look','tidy')
+        AND (role IN ('owner','automation','agent','peer') OR delivery IN ('queued','running'))
+        AND NOT (?3 AND {WAITS})"),
+        params![id, msg, waits],
     )
 }
 pub fn tick(db: &Store, fx: &mut Effects) -> Result<()> {
     let mut admitted = 0;
-    for row in db.rows("SELECT r.*,q.guard,c.closed,c.stopped,c.retry_message,m.delivery,m.root,i.revision AS rev,i.state AS state,b.paused,b.archived
+    for row in db.rows("SELECT r.*,q.guard,c.closed,c.stopped,c.retry_message,m.delivery,m.root,m.chat AS home,i.revision AS rev,i.state AS state,b.paused,b.archived
         FROM continuations r JOIN chats c ON r.chat=c.id JOIN bots b ON c.bot=b.id JOIN messages m ON r.message=m.id
         LEFT JOIN queue_continuations q ON q.chat=r.chat
         LEFT JOIN items i ON i.id=coalesce(m.item,c.item) WHERE r.due<=? ORDER BY r.due,r.requested,r.chat",[now()])? {
         let cid=row.s("chat");
-        if row.yes("paused") || row["guard"].is_string() && admitted>=2 {continue;}
-        if row["guard"].is_string() && db.has("SELECT 1 FROM messages WHERE chat=?1 AND delivery IN ('running','held','queued')
-            AND (id<?2 OR purpose IN ('look','tidy')) UNION ALL SELECT 1 FROM approvals WHERE chat=?1 AND state='open'",
-            params![cid,row["message"]])? { continue; }
+        let automatic=onward::automatic(&row);
+        let personal=row["guard"].is_string();
+        if row.yes("paused") || personal && admitted>=2 {continue;}
+        if personal && !onward::overdue(&row) && db.has(&format!("SELECT 1 FROM messages WHERE chat=?1
+            AND delivery IN ('running','held','queued') AND (id<?2 OR purpose IN ('look','tidy')) AND NOT (?3 AND {WAITS})
+            UNION ALL SELECT 1 FROM approvals WHERE chat=?1 AND state='open'"),
+            params![cid,row["message"],personal])? { continue; }
         db.exec("DELETE FROM continuations WHERE chat=?",[cid])?;
-        if row.yes("closed")||row.yes("archived")||row["retry_message"]!=row["message"]||row["delivery"]!="failed"||
+        if personal && !row.yes("closed") && db.has("SELECT 1 FROM messages WHERE chat=? AND delivery='queued'",[cid])? {
+            // Mail waited for this row. It may go on, whatever happens below.
+            fx.wake.push(cid.into());
+        }
+        if row["home"]!=cid||onward::overdue(&row)||automatic&&!onward::enabled(db)?||row.yes("closed")||row.yes("archived")||row["retry_message"]!=row["message"]||row["delivery"]!="failed"||
         row.n("root")<=row.n("stopped")||row["item_revision"]!=row["rev"]||matches!(row.s("state"),"canceled"|"done"|"needs_you")||
-        db.has("SELECT 1 FROM executions WHERE message=?", [row.n("message")])?||newer(db,cid,row.n("message"))?{continue;}
-        if row["guard"].is_string() {
+        db.has("SELECT 1 FROM executions WHERE message=?", [row.n("message")])?||newer(db,cid,row.n("message"),personal)?{continue;}
+        if personal {
             let c=db.chat(cid)?;
             let m=db.one("SELECT * FROM messages WHERE chat=? AND id=?",params![cid,row["message"]])?;
-            if db.ready(&c).is_err() || retry_guard(db,&c,&m)? != row["guard"] {
+            if automatic {
+                if db.ready(&c).is_err() || row["guard"] != onward::guard(&c,&m) {continue;}
+            } else if db.ready(&c).is_err() || retry_guard(db,&c,&m)? != row["guard"] {
                 db.exec("UPDATE messages SET error=error||'（実行条件が変わったため再送予約を取り消しました）' WHERE id=?",[row.n("message")])?;
                 continue;
             }
             admitted+=1;
+            if onward::send(db,&c,&m,automatic,fx)? {continue;}
         }
         let p=json!({"chat":cid,"id":row["message"]});
         rooms::change(db,"message.retry",&p,fx)?;

@@ -1,7 +1,8 @@
 use super::*;
 use provider::{Live, Sink};
-mod late;
+pub(crate) mod late;
 mod live_permission;
+pub(crate) mod words;
 
 fn status(s: &str) {
     print!("\x1b]7501;state={s}:app=herdr-bots\x1b\\");
@@ -105,6 +106,7 @@ struct Turn<'a> {
     folder: Mailbox,
     last: Option<i64>,
     taken_request: Option<i64>,
+    words: words::Words,
     poll: Instant,
     paint: Instant,
     steer_pending: Option<V>,
@@ -138,11 +140,12 @@ impl Turn<'_> {
         questions: &V,
         session: bool,
         plan: bool,
-        mut waiting: Option<&mut dyn FnMut(&mut dyn Sink)>,
+        waiting: &mut provider::Waiting<'_>,
     ) -> Result<Option<V>> {
-        if self.quiet || description.len() > 16000 {
+        if self.quiet {
             return Ok(None);
         }
+        let description = prompts::bounded(description);
         let id = uid();
         let db = self.db;
         db.delivery_tx(self.writes,||{
@@ -156,7 +159,21 @@ impl Turn<'_> {
         db.signal()?;
         loop {
             self.valid()?;
-            if let Some(wait) = waiting.as_mut() { wait(self); }
+            // There is no deadline. Silence is not a refusal.
+            if !waiting(self)? {
+                if self.update(|| db.exec(
+                    "UPDATE approvals SET state='expired' WHERE id=? AND state='open'",
+                    [&id],
+                ))? == 0
+                {
+                    // The owner answered just as the request went away.
+                    self.answered=Some(id);
+                    self.answer_written(false);
+                }
+                db.signal()?;
+                status("working");
+                return Ok(None);
+            }
             let row = db.one("SELECT * FROM approvals WHERE id=?", [&id])?;
             if row["state"] != "open" {
                 status("working");
@@ -167,19 +184,6 @@ impl Turn<'_> {
                     }
                 }
                 return Ok((row["state"] == "allowed").then_some(row));
-            }
-            if now() - row.n("created") > 600000 {
-                if self.update(|| db.exec(
-                    "UPDATE approvals SET state='expired' WHERE id=? AND state='open'",
-                    [&id],
-                ))? == 0
-                {
-                    // The owner answered between the read and the timeout.
-                    continue;
-                }
-                db.signal()?;
-                status("working");
-                return Ok(None);
             }
             thread::sleep(Duration::from_millis(250));
         }
@@ -781,8 +785,8 @@ impl Sink for Turn<'_> {
         self.m["interaction_mode"].as_str()
     }
     fn tool_approval(&mut self, description: &str, scoped: bool, plan: bool,
-        waiting: &mut dyn FnMut(&mut dyn Sink)) -> Result<provider::Approval> {
-        Ok(match self.prompt_owner(description,&V::Null,scoped,plan,Some(waiting))? {
+        waiting: &mut provider::Waiting<'_>) -> Result<provider::Approval> {
+        Ok(match self.prompt_owner(description,&V::Null,scoped,plan,waiting)? {
             Some(r) if r.yes("for_session") => provider::Approval::Session,
             Some(_) => provider::Approval::Once,
             None => provider::Approval::Deny,
@@ -885,6 +889,9 @@ impl Sink for Turn<'_> {
     }
     fn late_reply(&mut self, origin: Option<i64>, frame: &V) -> Result<()> {
         self.record_late(origin, frame)
+    }
+    fn late_words(&mut self, origin: Option<i64>) -> Result<()> {
+        self.foreign_words(origin)
     }
     fn group_task_origin(&self) -> Option<(i64,String)> {
         (!self.quiet && self.c["kind"]=="group" && self.m["operation"].is_string()
@@ -992,11 +999,24 @@ impl Sink for Turn<'_> {
             self.drain()?;
             self.poll = Instant::now();
         }
+        // Words held back by the repaint interval must not wait for more words.
+        if self.words.unpainted && self.paint.elapsed() >= Duration::from_millis(180) {
+            let words = self.words.live.clone();
+            self.event("stream", &words)?;
+        }
         Ok(())
     }
     fn event(&mut self, kind: &str, body: &str) -> Result<()> {
         let cid = self.c.s("id").to_owned();
         let mid = self.m.n("id");
+        match kind {
+            "stream" => {
+                body.clone_into(&mut self.words.live);
+                self.words.unpainted = true;
+            }
+            "answered" => self.words.answered(),
+            _ => {}
+        }
         if kind == "stream" && !self.first && self.paint.elapsed() < Duration::from_millis(180) {
             return Ok(());
         }
@@ -1059,6 +1079,8 @@ impl Sink for Turn<'_> {
                     }
                 }
                 "stream" if self.m["purpose"]=="look" => {}
+                "said" => self.said(body)?,
+                "stands" | "asked" => self.stands(kind, body)?,
                 "tool" if self.m["purpose"]=="look" => look::step(self.db,mid,body)?,
                 "stream" => {
                     if self.first {
@@ -1073,6 +1095,7 @@ impl Sink for Turn<'_> {
                         params![cid, mid, cut(body, 30000)],
                     )?;
                     self.paint = Instant::now();
+                    self.words.unpainted = false;
                 }
                 "reviewDenied" if !self.quiet && self.c["agent"]=="codex"
                     && self.m["role"]=="owner" && self.c["room"].is_null()
@@ -1097,29 +1120,19 @@ impl Sink for Turn<'_> {
         })?;
         self.db.signal_room(self.c["room"].as_str())
     }
-    fn approve(&mut self, description: &str) -> Result<bool> {
-        Ok(self.prompt_owner(description, &V::Null, false, false,None)?.is_some())
-    }
-    fn scoped(&mut self, description: &str) -> Result<provider::Approval> {
-        Ok(match self.prompt_owner(description, &V::Null, true, false,None)? {
-            Some(r) if r.yes("for_session") => provider::Approval::Session,
-            Some(_) => provider::Approval::Once,
-            None => provider::Approval::Deny,
-        })
-    }
     fn rejection_feedback(&mut self)->Option<String>{self.feedback.take()}
-    fn ask(&mut self, questions: &V) -> Result<Option<Vec<V>>> {
+    fn ask(&mut self, questions: &V, waiting: &mut provider::Waiting<'_>) -> Result<Option<Vec<V>>> {
         if !questions.as_array().is_some_and(|q| {
             !q.is_empty()
                 && q.len() <= 8
                 && q.iter()
                     .all(|v| !v.s("question").is_empty() && !v.yes("isSecret"))
-        }) || questions.to_string().len() > 20000
+        }) || questions.to_string().len() > prompts::MAX_TEXT
         {
             return Ok(None);
         }
         let questions=prompts::questions(questions,self.c.s("agent"))?;
-        let Some(row) = self.prompt_owner("担当からの質問", &questions, false, false,None)? else {
+        let Some(row) = self.prompt_owner("担当からの質問", &questions, false, false, waiting)? else {
             return Ok(None);
         };
         let answers = serde_json::from_str(row.s("response"))?;
@@ -1172,12 +1185,23 @@ impl Sink for Turn<'_> {
         self.interrupted=state=="confirmed";
         self.db.signal()
     }
+    fn interrupted(&self) -> bool {
+        self.interrupted || self.db.has("SELECT 1 FROM queue_live_turns WHERE message=? AND state='pending'",[self.opener]).unwrap_or(true)
+    }
+    fn goal_held(&mut self, held: bool) -> Result<()> {
+        let name = format!("chat.goal-held/{}", self.c.s("id"));
+        self.db.delivery_tx(self.writes, || {
+            self.valid()?;
+            self.db.exec(if held {"INSERT OR REPLACE INTO settings(name,value) VALUES(?,'1')"} else {"DELETE FROM settings WHERE name=?"}, [name])?;
+            Ok(())
+        })
+    }
     fn follow(&mut self) -> Result<Option<(i64, String)>> {
         if self.quiet
             || !self.m["interaction_mode"].is_null()
             || self.steer_pending.is_some()
             || self.c.yes("githubScoped")
-            || !matches!(self.m.s("role"), "owner" | "copy")
+            || !(matches!(self.m.s("role"), "owner" | "copy") || self.goal_turn())
             || !self.db.features()?.bots
         {
             return Ok(None);
@@ -1193,7 +1217,7 @@ impl Sink for Turn<'_> {
             .first()
             && matches!(m.s("role"), "owner" | "copy")
             && !store::chat_goal::guarded(m)
-            && queue::same_audience(&self.c,&self.m,m)
+            && queue::same_audience(&self.c,&self.asked()?,m)
             && m["item"].is_null()
             && m["attachments"] == "[]"
             && m["compact"].is_null()
@@ -1278,6 +1302,7 @@ impl Sink for Turn<'_> {
                 let words=silence::text(prior);
                 if !words.trim().is_empty() {
                     db.add(cid,"agent",&cut(words,30000),false,&json!({"reply_to":current,"root":self.m["root"]}))?;
+                    words::replaced(db,current,prior)?;
                 }
                 db.exec("INSERT INTO room_turns(message,continued_by,reply) VALUES(?,?,?) ON CONFLICT(message) DO UPDATE SET continued_by=excluded.continued_by,reply=excluded.reply",
                     params![current,next["operation"],(!words.trim().is_empty()).then(||group::context::tail(words))])?;
@@ -1285,6 +1310,7 @@ impl Sink for Turn<'_> {
                 Ok(next)
             })?;
             self.first = true;
+            self.words = words::Words::default();
         } else if ok {
             self.db.delivery_tx(self.writes, || {
                 self.valid()?;
@@ -1388,15 +1414,16 @@ pub(super) fn claim(
             mail::later::recovery::restore(db,None,Some(id),None,&mut Effects::default())?;
             c=db.chat(id)?;
         }
-        let Some(m) = db.rows("SELECT * FROM messages WHERE chat=? AND delivery='queued'
+        let Some(m) = db.rows("SELECT * FROM messages WHERE chat=?1 AND delivery='queued'
             AND NOT EXISTS(SELECT 1 FROM queue_cards q WHERE q.message=messages.id AND (q.held=1 OR q.paused IS NOT NULL))
-            AND (? OR role!='automation') AND (? OR purpose!='github')
-            AND (role NOT IN ('peer','notice','answer','failure','report') OR NOT EXISTS(
+            AND (?2 OR role!='automation') AND (?3 OR purpose!='github')
+            AND (role NOT IN ('peer','notice','answer','failure','report') OR NOT ?5 AND NOT EXISTS(
                 SELECT 1 FROM restart_offers r WHERE r.chat=messages.chat))
+            AND (role!='automation' OR NOT ?5 OR purpose IN ('look','tidy'))
             ORDER BY CASE WHEN purpose='continuation' AND role='owner' THEN 0 ELSE 1 END,
-            CASE WHEN ? AND operation IS NOT NULL AND role IN ('peer','notice','answer','failure')
+            CASE WHEN ?4 AND operation IS NOT NULL AND role IN ('peer','notice','answer','failure')
                 THEN root ELSE coalesce(queue_pos,id) END,id LIMIT 1",
-            params![id,flags.automations,flags.github,c["kind"]=="group"])?.pop() else { return Ok(None) };
+            params![id,flags.automations,flags.github,c["kind"]=="group",limit::onward::mail_from(db,id)?.is_some()])?.pop() else { return Ok(None) };
         let room_post = c["kind"] == "group" && m["operation"].is_string()
             && matches!(m.s("role"), "owner" | "copy");
         if c["kind"] == "group" && m.n("steer") == 2 {
@@ -1633,6 +1660,7 @@ fn run_turn(
         m: m.clone(),
         last: None,
         taken_request: None,
+        words: words::Words::default(),
         poll: Instant::now(),
         paint: Instant::now(),
         steer_pending: None,
@@ -1736,6 +1764,8 @@ fn run_turn(
             let data:V=serde_json::from_str(row.s("value"))?;
             if data["session"]==c["session"] {settings["previousCodex"]=data;}
         }
+        if !quiet && late::goal_stopped(db,c,mid)? {settings["pauseGoal"]=json!(true);}
+        else if !quiet && late::goal_held(db,c)? {settings["goalHeld"]=json!(true);}
         let directory = turn.folder.0.clone();
         turn.valid()?;
         if c["agent"]=="claude" && m["interaction_mode"] == "plan" {
@@ -1903,6 +1933,9 @@ fn run_turn(
     } else {
         live.run(&body, &attachments, &mut turn, plan.additional.take())
     };
+    if response.is_err() {
+        turn.cut_short()?;
+    }
     if interruptible(c,m) {
         db.delivery_tx(writes,|| {
             db.exec("UPDATE queue_cards SET live_settings=NULL,ready_pid=NULL WHERE message=?",[mid])?;
@@ -1947,6 +1980,8 @@ fn run_turn(
             db.exec("UPDATE messages SET manual_stop=1 WHERE id=?",[mid])?;
             Ok(())
         })?;
+        // The interrupt has paused the goal.
+        if !quiet && !c.yes("githubScoped") { let _ = live.goal.save(db, cid, live.pid()); }
         live.context=None;
         runtime::flush(db,fx);
         db.signal()?;
@@ -2013,6 +2048,7 @@ fn run_turn(
                     false,
                     &json!({"reply_to":mid,"item":m["item"],"root":m["root"]}),
                 )?;
+                words::replaced(db, mid, &result)?;
             }
             if visible.trim().is_empty() && m["purpose"]=="remote" && m["role"]=="owner" {
                 db.exec("UPDATE peer_receipts SET room_silent=? WHERE message=? AND chat=? AND json_extract(payload,'$.kind')='question'",
@@ -2110,7 +2146,7 @@ pub(super) fn cancel_turn(db: &Store, c: &V, m: &V, reason: &str, fx: &mut Effec
         "Worker の実行を確認してください"
     );
     ensure!(db.exec("UPDATE messages SET delivery='failed',manual_stop=1,finished=?,error=? WHERE id=? AND chat=? AND delivery='running'",params![now(),reason,m["id"],c["id"]])?==1,"対象の応答はすでに終了しました");
-    db.exec("DELETE FROM streams WHERE message=?", params![m["id"]])?;
+    words::settle(db, None, Some(m.n("id")))?;
     db.exec(
         "UPDATE timings SET finished=? WHERE message=?",
         params![now(), m["id"]],
@@ -2146,7 +2182,7 @@ pub fn fail_delivery(
         look::finished(db,c.s("bot"),m.n("id"),reason)?;
     }
     tidy::check_failures(db, c.s("bot"), m.s("purpose"), reason)?;
-    db.exec("DELETE FROM streams WHERE message=?", [m.n("id")])?;
+    words::settle(db, None, Some(m.n("id")))?;
     db.exec(
         "UPDATE timings SET finished=? WHERE message=?",
         params![now(), m["id"]],
@@ -2206,7 +2242,11 @@ fn failed(
         if background.is_none() && db.has("SELECT 1 FROM messages WHERE chat=? AND id=? AND delivery='running'",params![c["id"],m["id"]])? {
             queue::pause(db,c,"failed")?;
         }
-        fail_delivery(db,c,m,"running",&e,&mut fx)
+        fail_delivery(db,c,m,"running",&e,&mut fx)?;
+        if background.is_none() && m["role"]=="owner" {
+            limit::onward::arm(db,c.s("id"),m.n("id"))?;
+        }
+        Ok(())
     })?;
     runtime::flush(db, fx);
     db.signal()
@@ -2239,8 +2279,18 @@ pub fn serve(db: &Store, id: &str, token: &str) -> Result<()> {
         .then(|| runtime::GroupWrites::new(db)).transpose()?;
     let mut slot: Option<Live> = None;
     let mut was_busy = false;
+    let mut noted = false;
     loop {
-        runtime::reload_if_replaced(|| slot = None)?;
+        runtime::reload_if_replaced(|| {
+            let busy = slot.as_ref().is_some_and(|live| live.background_open(false));
+            slot = None;
+            // An update ends this work. Offer to continue it, as for a crash.
+            if let Some(writes) = admission.as_ref().filter(|_| busy)
+                && let Err(error) = db.delivery_tx(Some(writes), || restart::ownership::close_background(db, id, token))
+            {
+                eprintln!("裏の作業の中断を記録できませんでした。{error:#}");
+            }
+        })?;
         if writes.is_none() && let Some(live) = &slot && live.discarded(db.chat(id)?.s("session")) {
             slot = None;
             db.exec("UPDATE chats SET pid=NULL WHERE id=? AND token=?", params![id, token])?;
@@ -2262,13 +2312,20 @@ pub fn serve(db: &Store, id: &str, token: &str) -> Result<()> {
             }
         }
         let mut deferred = false;
-        // A late answer goes first. The next input would otherwise read it.
-        let late = if writes.is_none() { slot.as_mut().and_then(Live::late_output) } else { None };
-        let next = match late {
-            Some(origin) => late::open(db, admission.as_ref().or(writes), id, token,
-                slot.as_ref().map_or("", |live| &live.session), origin)?,
-            None => claim(db, admission.as_ref().or(writes), id, token, &mut deferred, &mut slot)?,
-        };
+        // A goal of Codex opens its next turn at once, so what waits would never
+        // get in. It joins that turn.
+        let goal = writes.is_none() && slot.as_ref().is_some_and(Live::goal_runs);
+        let mut next = if goal { claim(db, admission.as_ref(), id, token, &mut deferred, &mut slot)? } else { None };
+        if next.is_none() {
+            // A late answer goes first. The next input would otherwise read it.
+            let late = if writes.is_none() { slot.as_mut().and_then(Live::late_output) } else { None };
+            next = match late {
+                Some(origin) => late::open(db, admission.as_ref().or(writes), id, token,
+                    slot.as_ref().map_or("", |live| &live.session), origin)?,
+                None if goal => None,
+                None => claim(db, admission.as_ref().or(writes), id, token, &mut deferred, &mut slot)?,
+            };
+        }
         if let Some((c, b, mut m)) = next {
             was_busy = false;
             status("working");
@@ -2327,7 +2384,11 @@ pub fn serve(db: &Store, id: &str, token: &str) -> Result<()> {
             db.tx(true, || workers::rest::hold(db, id, now() + late::LEASE_MS))?;
         }
         was_busy = busy;
-        let busy_wait = (busy && worker).then(|| Duration::from_millis(late::LEASE_MS as u64 / 2));
+        if let Some(writes) = admission.as_ref().filter(|_| busy != noted) {
+            db.delivery_tx(Some(writes), || restart::ownership::note_background(db, id, token, busy))?;
+            noted = busy;
+        }
+        let busy_wait = (busy && (worker || goal)).then(|| Duration::from_millis(late::LEASE_MS as u64 / 2));
         let until = if worker {
             dock::deadline(db, id)?
         } else {
@@ -2336,7 +2397,10 @@ pub fn serve(db: &Store, id: &str, token: &str) -> Result<()> {
         let idle_wait = (idle > 0).then(|| Duration::from_secs(idle * 60));
         let limit_wait = if admission.is_some() {
             let current=db.chat(id)?;
-            queue::limit_held(&current).then(||Duration::from_millis((current.n("retry_at")-now()).max(0) as u64))
+            // Mail may go once the limit resets, or a little later when an
+            // automatic continue goes first.
+            let at = if queue::limit_held(&current) { Some(current.n("retry_at")) } else { limit::onward::mail_from(db,id)? };
+            at.map(|at|Duration::from_millis((at-now()).max(0) as u64))
         } else { None };
         let release_wait = until.map(|at| Duration::from_millis((at - now()).max(0) as u64));
         let rest_wait = if worker {

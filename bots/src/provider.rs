@@ -2,12 +2,16 @@
 use super::*;
 pub(crate) mod automation;
 mod claude_memory;
+mod codex_goal;
 mod claude_tools;
 pub(crate) mod claude_mode;
 mod droid;
 mod edits;
+mod forms;
 mod late;
 mod policy;
+mod prose;
+mod requests;
 pub(crate) mod skills;
 pub(crate) mod turn_interrupt;
 mod live_permission;
@@ -15,7 +19,7 @@ use base64::Engine;
 pub use edits::Edits;
 use std::{
     process::{Child, ChildStdin},
-    sync::mpsc::{self, Receiver, RecvTimeoutError, TrySendError},
+    sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError, TrySendError},
 };
 pub const API_KEYS: [&str; 4] = [
     "ANTHROPIC_API_KEY",
@@ -58,6 +62,8 @@ pub struct Live {
     group_work: Option<automation::GroupWork>,
     late: Option<late::Late>,
     answered_request: bool,
+    /// When the owner last settled a card.
+    decided: Option<Instant>,
     cancel_queued: bool,
     ended: bool,
     deferred: std::collections::VecDeque<V>,
@@ -69,6 +75,8 @@ pub struct Live {
     pub idle: u64,
     pub limit: Option<i64>,
     pub(crate) goal: store::chat_goal::Capture,
+    /// Turns that Codex opens by itself for that goal.
+    own: codex_goal::Goal,
     compact_available: Option<bool>,
 }
 #[derive(PartialEq, Eq)]
@@ -77,20 +85,22 @@ pub enum Approval {
     Once,
     Session,
 }
+/// Runs while a card is open. False means that the CLI took its request back.
+pub type Waiting<'a> = dyn FnMut(&mut dyn Sink) -> Result<bool> + 'a;
+
 pub trait Sink {
     fn skill_refs(&self, _steer:Option<i64>) -> Result<V> { Ok(V::Null) }
     fn interaction_mode(&self) -> Option<&str> { None }
-    fn tool_approval(&mut self, description: &str, scoped: bool, _plan: bool,
-        _waiting: &mut dyn FnMut(&mut dyn Sink)) -> Result<Approval> {
-        if scoped { self.scoped(description) }
-        else { Ok(if self.approve(description)? { Approval::Once } else { Approval::Deny }) }
-    }
+    fn tool_approval(&mut self, _description: &str, _scoped: bool, _plan: bool,
+        _waiting: &mut Waiting<'_>) -> Result<Approval> { Ok(Approval::Deny) }
     fn group_task_origin(&self) -> Option<(i64,String)> { None }
     /// Wakes the conversation when Claude speaks while nobody is waiting for it.
     fn idle_notify(&self) -> Option<String> { None }
     /// The message whose background work may answer later in this conversation.
     fn late_turn(&self) -> Option<i64> { None }
     fn late_reply(&mut self, _origin: Option<i64>, _frame: &V) -> Result<()> { Ok(()) }
+    /// The same for an answer that was stopped. Only its first words exist.
+    fn late_words(&mut self, _origin: Option<i64>) -> Result<()> { Ok(()) }
     fn wait_for_background(&self) -> bool { false }
     fn watch_background(&mut self, _active: bool) {}
     fn check_background(&self) -> Result<()> { Ok(()) }
@@ -115,25 +125,21 @@ pub trait Sink {
     fn edited(&mut self, _edits: &Edits) -> Result<()> {
         Ok(())
     }
-    fn scoped(&mut self, description: &str) -> Result<Approval> {
-        Ok(if self.approve(description)? {
-            Approval::Once
-        } else {
-            Approval::Deny
-        })
-    }
     fn tick(&mut self) -> Result<()>;
     fn event(&mut self, kind: &str, body: &str) -> Result<()>;
-    fn approve(&mut self, description: &str) -> Result<bool>;
     fn answer_written(&mut self, _ok: bool) {}
     fn rejection_feedback(&mut self)->Option<String>{None}
-    fn ask(&mut self, _questions: &V) -> Result<Option<Vec<V>>> {
+    fn ask(&mut self, _questions: &V, _waiting: &mut Waiting<'_>) -> Result<Option<Vec<V>>> {
         Ok(None)
     }
     fn running_permission(&self, _pid: u32, _session: &str) -> Result<Option<String>> { Ok(None) }
     fn permission_result(&mut self, _pid: u32, _session: &str, _selected: &str, _applied: bool, _deferred: bool) -> Result<bool> { Ok(false) }
     fn interrupt_requested(&self, _turn:&str) -> Result<bool> { Ok(false) }
     fn interrupt_result(&mut self, _turn:&str, _state:&str, _detail:&str) -> Result<()> { Ok(()) }
+    fn interrupted(&self) -> bool { false }
+    /// Keeps the pause of a goal for a plan turn until the goal goes on again,
+    /// even if this process ends before that.
+    fn goal_held(&mut self, _held: bool) -> Result<()> { Ok(()) }
     fn follow(&mut self) -> Result<Option<(i64, String)>>;
     fn steered(&mut self, id: i64, ok: bool, prior: &str) -> Result<bool>;
     fn codex_steered(&mut self, id: i64, frame: Option<&V>, _turn: &str, prior: &str) -> Result<bool> {
@@ -570,7 +576,7 @@ impl Live {
         });
         let (tx, rx) = mpsc::sync_channel(512);
         let mut first_frame=policy.first_frame;
-        let idle_notify=(a=="claude").then(||sink.idle_notify()).flatten();
+        let idle_notify=matches!(a,"claude"|"codex").then(||sink.idle_notify()).flatten();
         thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
                 let Ok(l)=line else {
@@ -580,7 +586,7 @@ impl Live {
                 };
                 if let Ok(event) = serde_json::from_str::<V>(&l) {
                     if let Some(signal)=first_frame.take() {let _=signal.send(());}
-                    let notify=idle_notify.as_ref().filter(|_|late::wakes(&event));
+                    let notify=idle_notify.as_ref().filter(|_|late::wakes(&event)||codex_goal::wakes(&event));
                     match tx.try_send(event) {
                         Ok(())=>{}
                         Err(TrySendError::Disconnected(_))=>break,
@@ -621,6 +627,7 @@ impl Live {
             group_work: None,
             late: None,
             answered_request: false,
+            decided: None,
             cancel_queued: false,
             ended: false,
             deferred: Default::default(),
@@ -632,6 +639,7 @@ impl Live {
             idle: idle as u64,
             limit: None,
             goal: Default::default(),
+            own: Default::default(),
             compact_available: None,
         };
         if a == "claude" && config.yes("startInPlan") {
@@ -639,7 +647,7 @@ impl Live {
         }
         // Launch-only settings must not invalidate a reusable child.
         if let Some(keys)=client.config.as_object_mut() {
-            for key in ["linkedFolder","ownSkillFolders","skillArgs","skillEnv"] { keys.remove(key); }
+            for key in ["pauseGoal","goalHeld","linkedFolder","ownSkillFolders","skillArgs","skillEnv"] { keys.remove(key); }
         }
         if a == "codex" {
             let init = client.call(
@@ -693,6 +701,13 @@ impl Live {
                 p["threadId"] = json!(session);
                 "thread/resume"
             };
+            client.own.held=config.yes("goalHeld");
+            if method=="thread/resume" {
+                if config.yes("pauseGoal") {
+                    client.hold_goal(false,sink)?;
+                    sink.goal_held(false)?;
+                } else if sink.interaction_mode()==Some("plan") {client.hold_goal(true,sink)?;}
+            }
             let r = client.call(method, p, sink)?;
             client.session = r["thread"].field("id", 300)?.to_owned();
             if method=="thread/resume" {ensure!(client.session==session,"続行先のセッションが変わりました");}
@@ -720,7 +735,7 @@ impl Live {
             }
             client.session = pi_file;
         } else if agents::acp(a) {
-            let capabilities=client.call("initialize", json!({"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"herdr-bots","version":"0.1.0"}}), sink)?;
+            let capabilities=client.call("initialize", json!({"protocolVersion":1,"clientCapabilities":forms::capabilities(a,&config),"clientInfo":{"name":"herdr-bots","version":"0.1.0"}}), sink)?;
             if a == "grok" { client.goal.initialized(&capabilities); }
             let servers=mcp::launch::acp_servers(a,&tools,&cmd,Path::new(cwd))?;
             let mut p = json!({"cwd":cwd,"mcpServers":servers});
@@ -822,6 +837,7 @@ impl Live {
         if let Some(late)=&mut self.late {late.observe(&v,&self.session);}
         sink.check_background()?;
         self.goal.observe(&self.agent, &self.session, &v);
+        if self.agent == "codex" {self.own.observe(&self.session, &v);}
         if v["method"] == "session/update"
             && v["params"]["update"]["sessionUpdate"] == "available_commands_update"
             && let Some(list) = v["params"]["update"]["availableCommands"].as_array()
@@ -843,12 +859,23 @@ impl Live {
         Ok(Some(v))
     }
     pub(crate) fn call(&mut self, m: &str, p: V, sink: &mut impl Sink) -> Result<V> {
+        self.call_within(Duration::from_secs(120), m, p, sink)
+    }
+    fn call_within(&mut self, limit: Duration, m: &str, p: V, sink: &mut impl Sink) -> Result<V> {
         let id = self.request(m, p)?;
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(120) {
-            if let Some(v) = self.next(sink)?
-                && v["id"] == id
-            {
+        // An input joins the turn that a goal has already opened. What came
+        // before the receipt is part of that turn.
+        let joins = m == "turn/start" && self.goal_runs();
+        let mut early = Vec::new();
+        while start.elapsed() < limit {
+            let Some(v) = self.next(sink)? else { continue };
+            if joins && v["id"] != id {
+                early.push(v);
+            } else if v["id"] == id {
+                for frame in early.into_iter().rev() {
+                    self.deferred.push_front(frame);
+                }
                 if m == "turn/start" && !v["error"].is_null() {
                     sink.refused(false)?;
                 }
@@ -868,7 +895,9 @@ impl Live {
         if self.config["permission"] != "read" {
             match v.s("method") {
                 "confirm" => {
-                    let ok = sink.approve(&format!("{}\n{}", v.s("title"), v.s("message")))?;
+                    let Some(choice) = self.decide(v, sink, &format!("{}\n{}", v.s("title"), v.s("message")), false, false, None)?
+                        else { return Ok(()) };
+                    let ok = choice != Approval::Deny;
                     response["confirmed"] = json!(ok);
                     response["cancelled"] = json!(false);
                 }
@@ -880,7 +909,8 @@ impl Live {
                         .map(|o| json!({"label":o}))
                         .collect::<Vec<_>>();
                     let qs = json!([{"question":v.s("title"),"options":opts,"isSecret":v.yes("password")}]);
-                    if let Some(values) = sink.ask(&qs)?
+                    let Some(answers) = self.question(v, sink, &qs)? else { return Ok(()) };
+                    if let Some(values) = answers
                         && let Some(value) = values.first()
                     {
                         response["value"] = json!(value);
@@ -895,13 +925,7 @@ impl Live {
     fn respond(&mut self, v: &V, sink: &mut impl Sink,
         mut permission: Option<&mut live_permission::Pick>) -> Result<()> {
         let inputs = &v["params"];
-        let ask = |s: &mut dyn Sink, description: &str| -> Result<bool> {
-            if self.config["permission"] == "read" {
-                Ok(false)
-            } else {
-                s.approve(description)
-            }
-        };
+        let readonly = self.config["permission"] == "read";
         if self.agent == "claude" {
             let req = &v["request"];
             if req["subtype"] == "can_use_tool" && req["tool_name"] == "AskUserQuestion" {
@@ -909,7 +933,8 @@ impl Live {
                 let answers = if self.config["quiet"] == true {
                     None
                 } else {
-                    sink.ask(&input["questions"])?
+                    let Some(answers) = self.question(v, sink, &input["questions"])? else { return Ok(()) };
+                    answers
                 };
                 let result = if let Some(values) = answers {
                     let mut map = json!({});
@@ -931,24 +956,22 @@ impl Live {
                             && s["rules"].as_array().is_some_and(|r| !r.is_empty())
                     })
             }).map(|list| V::Array(list.iter().map(|s|json!({"type":"addRules","behavior":"allow","destination":"session","rules":s["rules"]})).collect()));
-            let description = format!("{}\n{}", req.s("tool_name"), req["input"]);
             let plan = req["tool_name"]=="ExitPlanMode"
                 && !req["input"].s("plan").trim().is_empty()
                 && sink.interaction_mode()==Some("plan");
+            let description = if plan { requests::plan_text(&req["input"]) }
+                else { format!("{}\n{}", req.s("tool_name"), req["input"]) };
             let decision =
-                if req["subtype"] != "can_use_tool" || self.config["permission"] == "read" {
+                if req["subtype"] != "can_use_tool" || readonly {
                     Approval::Deny
                 } else {
                     let detail=match &rules {
                         Some(rules)=>format!("{description}\nセッション中の許可に含める規則\n{rules}"),
                         None=>description.clone()
                     };
-                    sink.tool_approval(&detail,rules.is_some(),plan,&mut |current| {
-                        if let Some(pick) = permission.as_deref_mut() {
-                            pick.waiting_for_owner(Instant::now());
-                            self.poll_permission(pick, current);
-                        }
-                    })?
+                    let Some(choice) = self.decide(v, sink, &detail, rules.is_some(), plan, permission.as_deref_mut())?
+                        else { return Ok(()) };
+                    choice
                 };
             let mut answer = match decision {
                 Approval::Deny => json!({"behavior":"deny","message":"許可されませんでした"}),
@@ -968,17 +991,41 @@ impl Live {
             return self.write_answer(json!({"type":"control_response","response":{"subtype":"success","request_id":v["request_id"],"response":answer}}),sink);
         }
         let value = match v.s("method") {
-            "item/tool/requestUserInput" if self.config["permission"] == "read" => {
+            "item/tool/requestUserInput" if readonly => {
                 return self.write(json!({"jsonrpc":"2.0","id":v["id"],"error":{"code":-32601,
                     "message":"読み取り専用の実行では入力を要求できません"}}));
             }
-            "mcpServer/elicitation/request" if self.config["permission"] == "read" =>
+            "mcpServer/elicitation/request" if readonly || !inputs["turnId"].is_string() =>
                 json!({"action":"decline","content":null,"_meta":null}),
+            "mcpServer/elicitation/request" if forms::tool_call(inputs) => {
+                let Some(choice)=self.decide(v,sink,&forms::tool_text(inputs),forms::keeps_for_session(inputs),false,None)?
+                    else {return Ok(())};
+                forms::tool_reply(choice)
+            }
+            "mcpServer/elicitation/request" => match self.fill_form(v, sink)? {
+                forms::Reply::Withdrawn => return Ok(()),
+                forms::Reply::Unsupported => json!({"action":"decline","content":null,"_meta":null}),
+                forms::Reply::Given(mut reply) => {
+                    reply["_meta"] = V::Null;
+                    reply
+                }
+            },
+            "elicitation/create" if forms::offered(&self.agent, &self.config) && inputs["sessionId"] == self.session.as_str() =>
+                match self.fill_form(v, sink)? {
+                    // ACP still expects one reply to a request it has cancelled.
+                    forms::Reply::Withdrawn => return self.write(json!({"jsonrpc":"2.0","id":v["id"],"result":{"action":"cancel"}})),
+                    // agy then asks in plain words.
+                    forms::Reply::Unsupported => return self.write(json!({"jsonrpc":"2.0","id":v["id"],
+                        "error":{"code":-32602,"message":"Unsupported ACP elicitation form"}})),
+                    forms::Reply::Given(reply) => reply,
+                },
             "item/tool/requestUserInput" => {
                 let mut answers = json!({});
-                if self.config["quiet"] != true
-                    && let Some(values) = sink.ask(&inputs["questions"])?
-                {
+                let values = if self.config["quiet"] == true { None } else {
+                    let Some(values) = self.question(v, sink, &inputs["questions"])? else { return Ok(()) };
+                    values
+                };
+                if let Some(values) = values {
                     for (q, a) in inputs["questions"].as_array().unwrap().iter().zip(values) {
                         answers[q.s("id")] = json!({"answers":if a.is_array(){a}else if a.is_null(){json!([])}else{json!([a])}});
                     }
@@ -986,24 +1033,38 @@ impl Live {
                 json!({"answers":answers})
             }
             "applyPatchApproval"|"execCommandApproval"=>{
-                let ok=ask(sink,&format!("{}\n{}",v.s("method"),inputs))?;
+                let Some(ok)=self.allowed(v,sink,&format!("{}\n{}",v.s("method"),inputs))? else {return Ok(())};
                 json!({"decision":if ok{"approved"}else{"denied"}})
             }
             "item/permissions/requestApproval" => {
-                let ok = ask(sink, &format!("この応答の間だけ権限を許可しますか\n{}", inputs))?;
+                let Some(ok) = self.allowed(v, sink, &format!("この応答の間だけ権限を許可しますか\n{}", inputs))? else { return Ok(()) };
                 json!({"scope":"turn","permissions":if ok{inputs["permissions"].clone()}else{json!({})}})
             }
             "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
                 let description=format!("{}\n{}",v.s("method"),inputs);
                 let available=inputs["availableDecisions"].as_array();
                 let offered=|name:&str|available.is_none_or(|a|a.iter().any(|d|d==name));
-                let choice=if self.config["permission"]=="read"||!offered("accept"){Approval::Deny}
-                    else if available.is_some()&&offered("acceptForSession"){sink.scoped(&description)?}
-                    else if sink.approve(&description)?{Approval::Once}else{Approval::Deny};
+                let choice=if readonly||!offered("accept"){Approval::Deny} else {
+                    let scoped=available.is_some()&&offered("acceptForSession");
+                    let Some(choice)=self.decide(v,sink,&description,scoped,false,None)? else {return Ok(())};
+                    choice
+                };
                 json!({"decision":match choice{Approval::Deny if offered("decline")=>"decline",Approval::Deny=>"cancel",Approval::Once=>"accept",Approval::Session=>"acceptForSession"}})
             }
+            "session/request_permission" if !readonly && self.config["quiet"] != true
+                && let Some(questions) = forms::interaction(&self.agent, inputs) => {
+                let chosen = self.question(v, sink, &questions)?.flatten()
+                    .and_then(|answers| forms::chosen(&questions, &answers));
+                match chosen {
+                    Some(id) => json!({"outcome":{"outcome":"selected","optionId":id}}),
+                    None => json!({"outcome":{"outcome":"cancelled"}}),
+                }
+            }
             "session/request_permission" => {
-                let ok = ask(sink, &format!("{}\n{}", inputs["toolCall"].s("title"), inputs["toolCall"]))?;
+                let Some(ok) = self.allowed(v, sink, &format!("{}\n{}", inputs["toolCall"].s("title"), inputs["toolCall"]))? else {
+                    // ACP still expects one reply to a request it has cancelled.
+                    return self.write(json!({"jsonrpc":"2.0","id":v["id"],"result":{"outcome":{"outcome":"cancelled"}}}));
+                };
                 let opt = inputs["options"].as_array().and_then(|opts| opts.iter().find(|o| o["kind"] == if ok { "allow_once" } else { "reject_once" }));
                 if let Some(o) = opt { json!({"outcome":{"outcome":"selected","optionId":o["optionId"]}}) } else { json!({"outcome":{"outcome":"cancelled"}}) }
             }
@@ -1130,7 +1191,9 @@ impl Live {
         sink: &mut impl Sink,
         additional: Option<context::codex::Additional>,
     ) -> Result<String> {
-        self.run_inner(body, images, sink, false, false, additional)
+        let answer=self.run_inner(body, images, sink, false, false, additional);
+        self.release_goal(sink);
+        answer
     }
     fn run_inner(
         &mut self,
@@ -1189,8 +1252,14 @@ impl Live {
         self.ended = false;
         if !woken { sink.submitting()?; }
         match agent.as_str() {
+            "codex" if woken => {
+                turn = self.goal_turn().context("Codex の続きの応答がありません")?;
+                self.own.reading(&turn, None);
+                sink.event("checkpoint", &json!({"threadId":sid,"turn":turn}).to_string())?;
+            }
             _ if woken => {}
             "codex" => {
+                if self.goal_runs() && sink.interaction_mode()==Some("plan") {self.hold_goal(true,sink)?;}
                 let configured_model = self.config.s("model");
                 let row=policy::codex_row(&self.codex_models,configured_model,&self.codex_options);
                 let mut p=policy::codex_turn(self.config.s("permission"),configured_model,row,self.config.s("effort"),&self.codex_options);
@@ -1218,6 +1287,7 @@ impl Live {
                 }
                 self.codex_options=applied;
                 turn = result["turn"].field("id", 300)?.to_owned();
+                self.own.reading(&turn, sink.late_turn());
                 sink.accepted()?;
                 sink.event("appliedCodex",&self.codex_options.to_string())?;
                 sink.event(
@@ -1234,8 +1304,8 @@ impl Live {
             _ => self.write(json!({"type":"user","uuid":input,"message":{"role":"user","content":parts}}))?,
         }
         let mut denials = std::collections::HashSet::new();
-        let mut stream = String::new();
-        let mut answer = String::new();
+        let mut prose = prose::Prose::default();
+        let mut message_id = V::Null;
         let mut boundary = false;
         let mut steer = None;
         let mut interrupt: Option<(u64,Instant)> = None;
@@ -1250,16 +1320,23 @@ impl Live {
         // The process already proved its session before it could be woken.
         let mut claude_verified=woken;
         let mut speaking=false;
-        let mut finished=String::new();
+        // Codex drops the answer it is writing when a steer arrives.
+        let mut writing=false;
+        let mut finished=prose::Prose::default();
         let mut withdrawn=false;
         let mut other_ended=false;
         let mut requeued:Option<Instant>=None;
         let mut group_tasks = (agent == "claude" && !compact && sink.group_task_origin().is_some())
             .then(automation::Tasks::default);
         let mut tasks = (agent == "claude" && !compact && sink.wait_for_background())
-            .then(automation::Tasks::default);
+            .then(automation::Tasks::chain);
+        let mut wait: Option<automation::Wait> = None;
         let started = Instant::now();
         loop {
+            if let (Some(wait), Some(tasks)) = (&wait, &tasks) {
+                sink.check_background()?;
+                if wait.over(tasks) { break; }
+            }
             ensure!(
                 !compact || started.elapsed() < Duration::from_secs(600),
                 "{agent} の要約完了を確認できません"
@@ -1270,6 +1347,7 @@ impl Live {
                 && interrupt_check.elapsed()>=Duration::from_millis(75) {
                 interrupt_check=Instant::now();
                 if sink.interrupt_requested(&turn)? {
+                    self.pause_goal()?;
                     let rid=self.request("turn/interrupt",json!({"threadId":sid,"turnId":turn}))?;
                     interrupt=Some((rid,Instant::now()));
                 }
@@ -1278,11 +1356,13 @@ impl Live {
                 ensure!(interrupted || sent.elapsed() < Duration::from_secs(3), "cancelUnconfirmed: Claude の中断を確認できません");
                 // A withdrawn input has no result to wait for.
                 if withdrawn && sent.elapsed() >= Duration::from_secs(5) {
+                    let origin = self.late.as_mut().and_then(late::Late::take_origin);
+                    sink.late_words(origin)?;
                     sink.interrupt_result(&turn, "confirmed", "")?;
                     bail!("本人が応答を中断しました");
                 }
             } else if let Some(since) = requeued {
-                ensure!(since.elapsed() < Duration::from_secs(90), "cancelUnconfirmed: Claude の中断を確認できません");
+                ensure!(!overdue(Instant::now(), since, self.decided), "cancelUnconfirmed: Claude の中断を確認できません");
             } else if agent == "claude" && claude_ready && !compact && replay.is_none()
                 && interrupt_check.elapsed() >= Duration::from_millis(75) {
                 interrupt_check = Instant::now();
@@ -1305,6 +1385,7 @@ impl Live {
                 && !compact
                 && interrupt.is_none()
                 && steer.is_none()
+                && !(woken && writing)
                 && let Some((mid, body)) = sink.follow()?
             {
                 let Ok(rows) = sink.skill_refs(Some(mid)) else {
@@ -1320,6 +1401,7 @@ impl Live {
             if agent == "claude"
                 && !compact
                 && claude_ready
+                && wait.is_none()
                 && !permission.uncertain
                 && claude_interrupt.is_none()
                 && requeued.is_none()
@@ -1336,16 +1418,14 @@ impl Live {
                 replay = Some((uuid, mid, Instant::now()));
             }
             if let Some((_, _, sent)) = &replay {
-                ensure!(
-                    sent.elapsed() < Duration::from_secs(90),
-                    "Claude の追記の受領を確認できません"
-                );
+                // The CLI reads nothing while a card waits for its owner.
+                ensure!(!overdue(Instant::now(), *sent, self.decided), "Claude の追記の受領を確認できません");
             }
             let Some(mut v) = self.next_for_turn(sink, (!compact && claude_interrupt.is_none())
                 .then_some(&mut permission))? else {
                 // A subagent can ask for permission while the lead is at rest.
                 // Its answer ends this turn. The lead speaks in a later one.
-                if woken && !speaking && self.answered_request { return Ok(String::new()); }
+                if woken && agent == "claude" && !speaking && self.answered_request { return Ok(String::new()); }
                 continue
             };
             speaking |= matches!(v.s("type"), "assistant" | "stream_event" | "result")
@@ -1395,11 +1475,10 @@ impl Live {
                 if interrupted && other {
                     // An answer that ended before Stop reached it is kept.
                     let origin = self.late.as_mut().and_then(late::Late::take_origin);
-                    if !v.yes("is_error") { sink.late_reply(origin, &v)?; }
+                    if v.yes("is_error") { sink.late_words(origin)?; } else { sink.late_reply(origin, &v)?; }
                 }
                 if interrupted && !withdrawn && (queued || other) {
-                    answer.clone_from(&finished);
-                    stream.clear();
+                    prose.clone_from(&finished);
                     claude_interrupt = None;
                     interrupted = false;
                     requeued = Some(Instant::now());
@@ -1408,6 +1487,11 @@ impl Live {
                 if interrupted && (over || v["type"] == "result" && (!stray || withdrawn)) {
                     ensure!(v["session_id"].is_null() || v["session_id"] == self.session,
                         "Claude の中断対象が変わりました");
+                    // An input taken back unread has no words of its own.
+                    if withdrawn {
+                        let origin = self.late.as_mut().and_then(late::Late::take_origin);
+                        sink.late_words(origin)?;
+                    }
                     sink.interrupt_result(&turn, "confirmed", "")?;
                     bail!("本人が応答を中断しました");
                 }
@@ -1453,7 +1537,9 @@ impl Live {
                 sink.accepted()?;
             }
             if agent == "claude" {
-                if let Some(tasks) = &mut tasks && !stray {
+                if let Some(wait) = &mut wait && let Some(tasks) = &mut tasks {
+                    wait.observe(tasks, &v, &self.session)?;
+                } else if let Some(tasks) = &mut tasks && !stray {
                     tasks.observe(&v, &self.session)?;
                 }
                 if let Some(tasks) = &mut group_tasks && !stray {
@@ -1473,11 +1559,10 @@ impl Live {
                     && v["type"] == "user"
                     && v.s("uuid") == uuid
                 {
-                    let prior = if answer.is_empty() { &stream } else { &answer };
-                    if sink.steered(*id, true, prior)? {
-                        answer.clear();
-                        stream.clear();
-                        finished.clear();
+                    prose.settle(sink)?;
+                    if sink.steered(*id, true, prose.as_str())? {
+                        prose = prose::Prose::default();
+                        finished = prose::Prose::default();
                     }
                     replay = None;
                     continue;
@@ -1494,14 +1579,9 @@ impl Live {
             if let Some((rid, mid)) = steer
                 && v["id"] == rid
             {
-                let prior = if answer.is_empty() {
-                    stream.as_str()
-                } else {
-                    answer.as_str()
-                };
-                if sink.codex_steered(mid, Some(&v), &turn, prior)? {
-                    answer.clear();
-                    stream.clear();
+                prose.settle(sink)?;
+                if sink.codex_steered(mid, Some(&v), &turn, &prose.full())? {
+                    prose = prose::Prose::default();
                 }
                 steer = None;
                 continue;
@@ -1519,7 +1599,10 @@ impl Live {
                     "message_update" if v["assistantMessageEvent"]["type"] == "text_delta" => {
                         delta = v["assistantMessageEvent"].s("delta")
                     }
-                    "tool_execution_start" => sink.event("tool", v.s("toolName"))?,
+                    "tool_execution_start" => {
+                        prose.keep(sink)?;
+                        sink.event("tool", v.s("toolName"))?
+                    }
                     "message_end" if v["message"]["role"] == "assistant" => {
                         let msg = &v["message"];
                         ensure!(
@@ -1527,7 +1610,7 @@ impl Live {
                             "Pi {}",
                             msg.s("errorMessage")
                         );
-                        answer = msg["content"]
+                        let said = msg["content"]
                             .as_array()
                             .into_iter()
                             .flatten()
@@ -1535,6 +1618,7 @@ impl Live {
                             .map(|p| p.s("text"))
                             .collect::<Vec<_>>()
                             .join("\n");
+                        prose.whole(&said, sink)?;
                     }
                     "agent_settled" => break,
                     _ => {}
@@ -1568,8 +1652,18 @@ impl Live {
                         continue;
                     }
                     match update.s("sessionUpdate") {
-                        "agent_message_chunk" => delta = update["content"].s("text"),
-                        "tool_call" => sink.event("tool", update.s("title"))?,
+                        "agent_message_chunk" => {
+                            let id = &update["messageId"];
+                            if id.is_string() && message_id.is_string() && *id != message_id {
+                                prose.begin(sink)?;
+                            }
+                            message_id = id.clone();
+                            delta = update["content"].s("text")
+                        }
+                        "tool_call" => {
+                            prose.keep(sink)?;
+                            sink.event("tool", update.s("title"))?
+                        }
                         _ => {}
                     }
                 }
@@ -1585,6 +1679,7 @@ impl Live {
                     }
                     if v["method"] == "thread/tokenUsage/updated" { self.goal.codex_usage(p); }
                     let item = &p["item"];
+                    writing = codex_goal::writing(writing, v.s("method"), item);
                     match v.s("method") {
                         "item/autoApprovalReview/completed" if p["turnId"]==turn && !compact => {
                             if let Some((id,notice))=policy::codex_denial(p)
@@ -1600,10 +1695,21 @@ impl Live {
                             self.edits.codex(&cwd, item);
                             self.edits.publish(sink)?;
                         }
-                        "item/agentMessage/delta" => delta = p.s("delta"),
-                        "item/started" if item["type"] == "agentMessage" => stream.clear(),
+                        // A question asked without waiting. It has no delta, and its
+                        // phase is that of a final answer.
+                        "item/started" | "item/completed"
+                            if item["type"] == "agentMessage" && item["delivery"] == "async" =>
+                        {
+                            if v["method"] == "item/completed" {
+                                prose.ask(item, sink)?;
+                            }
+                        }
+                        // R399. The plan of Plan mode is no agentMessage.
+                        "item/agentMessage/delta" | "item/plan/delta" => delta = p.s("delta"),
+                        "item/started" if matches!(item.s("type"), "agentMessage" | "plan") => prose.begin(sink)?,
+                        "item/completed" if item["type"] == "plan" => prose.plan(item.s("text"), sink)?,
                         "item/completed" if item["type"] == "agentMessage" => {
-                            answer = item.s("text").to_owned();
+                            prose.whole(item.s("text"), sink)?;
                         }
                         "item/started"
                             if matches!(
@@ -1611,10 +1717,14 @@ impl Live {
                                 "commandExecution" | "fileChange" | "mcpToolCall" | "webSearch"
                             ) =>
                         {
+                            prose.keep(sink)?;
                             sink.event("tool", item["command"].as_str().unwrap_or(item.s("type")))?
                         }
                         "turn/completed" if p["turn"]["id"] == turn => {
+                            self.own.ended(self.goal.pursuing());
                             if interrupt.is_some() && p["turn"]["status"]=="interrupted" {
+                                // The turn may have set a goal after the first pause.
+                                self.pause_goal()?;
                                 sink.interrupt_result(&turn,"confirmed","")?;
                                 bail!("本人が応答を中断しました");
                             }
@@ -1638,18 +1748,43 @@ impl Live {
                         }
                     }
                     "system" if v["subtype"] == "compact_boundary" => boundary = true,
-                    "stream_event" => delta = v["event"]["delta"].s("text"),
+                    "stream_event" if !v["parent_tool_use_id"].is_string() => delta = v["event"]["delta"].s("text"),
                     "assistant" => {
+                        // A subagent's words belong to its own report.
+                        let own = !v["parent_tool_use_id"].is_string();
                         if let Some(parts) = v["message"]["content"].as_array() {
                             for part in parts {
                                 if part["type"] == "tool_use" {
+                                    if own { prose.keep(sink)?; }
                                     sink.event("tool", part.s("name"))?;
                                 }
-                                if part["type"] == "text" {
-                                    answer = part.s("text").to_owned();
+                                // The failed result repeats the words of an API error.
+                                if own && part["type"] == "text" && !v["error"].is_string() {
+                                    prose.whole(part.s("text"), sink)?;
                                 }
                             }
                         }
+                    }
+                    "result" if wait.is_some() => {
+                        if late::placeholder(&v) { continue; }
+                        // The answer of a wake turn. The last one is the result
+                        // of the run, unless other work of this chat woke it.
+                        let origin = self.late.as_mut().and_then(late::Late::take_origin);
+                        if origin.is_some() && origin != sink.late_turn() {
+                            sink.late_reply(origin, &v)?;
+                            prose.clone_from(&finished);
+                            continue;
+                        }
+                        ensure!(!v.yes("is_error"), "Claude {}", v.s("result"));
+                        sink.claude_usage(&v, &self.session);
+                        prose.answer(v.s("result"), sink)?;
+                        if prose.as_str().trim().is_empty() {
+                            prose.clone_from(&finished);
+                        }
+                        prose.keep(sink)?;
+                        sink.event("answered", "")?;
+                        finished.clone_from(&prose);
+                        continue;
                     }
                     "result" => {
                         if late::placeholder(&v) { continue; }
@@ -1659,8 +1794,8 @@ impl Live {
                             let origin=late.take_origin();
                             // Stop can end that answer before its receipt.
                             if claude_interrupt.is_none() || !v.yes("is_error") {sink.late_reply(origin,&v)?;}
-                            answer.clone_from(&finished);
-                            stream.clear();
+                            else {sink.late_words(origin)?;}
+                            prose.clone_from(&finished);
                             continue;
                         }
                         self.ended = true;
@@ -1676,7 +1811,9 @@ impl Live {
                         );
                         if replay.is_some() {
                             // Our answer is complete, but a follow-up is on its way.
-                            finished = if v.s("result").is_empty() {answer.clone()} else {v.s("result").to_owned()};
+                            prose.answer(v.s("result"), sink)?;
+                            sink.event("answered", "")?;
+                            finished.clone_from(&prose);
                             continue;
                         }
                         if let Some(tasks)=group_tasks.take().filter(automation::Tasks::pending)
@@ -1684,23 +1821,16 @@ impl Live {
                             self.group_work=Some(automation::GroupWork::new(tasks,origin,operation));
                         }
                         sink.claude_usage(&v, &self.session);
-                        if !v.s("result").is_empty() {
-                            answer = v.s("result").to_owned()
-                        }
-                        if let Some(tasks) = &mut tasks && tasks.pending() {
-                            // Continue polling cancellation and permission requests. Child
-                            // notifications and summaries must not replace the owner's answer.
+                        prose.answer(v.s("result"), sink)?;
+                        if tasks.as_ref().is_some_and(automation::Tasks::pending) {
+                            // "Started" is not the result. Work of this run is
+                            // still open, and Claude answers again when it ends.
                             sink.watch_background(true);
-                            while tasks.pending() {
-                                sink.check_background()?;
-                                if let Some(frame) = self.next(sink)? {
-                                    sink.check_background()?;
-                                    tasks.observe(&frame, &self.session)?;
-                                    self.edits.claude(&cwd, &frame);
-                                    self.edits.publish(sink)?;
-                                }
-                            }
-                            sink.watch_background(false);
+                            wait = Some(automation::Wait::default());
+                            prose.keep(sink)?;
+                            sink.event("answered", "")?;
+                            finished.clone_from(&prose);
+                            continue;
                         }
                         break;
                     }
@@ -1708,18 +1838,17 @@ impl Live {
                 },
             }
             if !delta.is_empty() {
-                stream.push_str(delta);
+                prose.push(delta, sink)?;
                 if !compact {
-                    sink.event("stream", &stream)?;
+                    sink.event("stream", prose.as_str())?;
                 }
             }
         }
         if let Some((_, id)) = steer {
             sink.codex_steered(id, None, &turn, "")?;
         }
-        if answer.is_empty() {
-            answer = stream;
-        }
+        if wait.is_some() { sink.watch_background(false); }
+        let answer = prose.full();
         if woken { return Ok(answer); }
         if compact && agents::acp(&agent) {
             return compaction_status(&agent, &answer, boundary);
@@ -1797,9 +1926,27 @@ fn response(v: V) -> Result<V> {
     }
     Ok(v["result"].clone())
 }
+/// Claude has 90 seconds to take an input, counted from the last card that its
+/// owner settled.
+fn overdue(now: Instant, sent: Instant, decided: Option<Instant>) -> bool {
+    now.saturating_duration_since(decided.unwrap_or(sent).max(sent)) >= Duration::from_secs(90)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_card_does_not_use_up_the_time_for_an_input() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let now = at(3600);
+        assert!(!overdue(now, at(3520), None));
+        assert!(overdue(now, at(3509), None));
+        assert!(!overdue(now, start, Some(at(3520))));
+        assert!(overdue(now, start, Some(at(3509))));
+        // An older card changes nothing.
+        assert!(!overdue(now, at(3520), Some(start)));
+    }
     #[derive(Default)]
     struct Probe {
         session: String,
@@ -1817,9 +1964,6 @@ mod tests {
                 self.stream = true
             }
             Ok(())
-        }
-        fn approve(&mut self, _: &str) -> Result<bool> {
-            Ok(false)
         }
         fn follow(&mut self) -> Result<Option<(i64, String)>> {
             Ok(None)

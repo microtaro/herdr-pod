@@ -40,7 +40,6 @@ pub(crate) fn sanitize(row:&mut V) {
         row["personOnly"]=json!(true);
         row["session_option"]=json!(0);
     }
-    row["expiresAt"]=json!(row.n("created").saturating_add(600_000));
 }
 
 pub(super) fn entries(db: &Store, p: &V) -> Result<V> {
@@ -65,7 +64,7 @@ pub(super) fn entries(db: &Store, p: &V) -> Result<V> {
         let mut payload = json!({"v":1,"approvalId":row["id"],"state":state,
             "worker":{"handle":handle,"dispatchId":row.n("did").to_string(),"taskId":row.n("item").to_string()},
             "summary":{"title":cut(desc.lines().next().unwrap_or("承認"),192),"detail":limit(desc),"reason":row["reason"]},
-            "expiresAt":response::iso(row.n("expiresAt"))?,"message":row["message"],
+            "message":row["message"],
             "allowedActions":if open{json!(["allow","deny"])}else{json!([])}});
         if row.yes("personOnly") {
             payload["personOnly"]=json!(true);

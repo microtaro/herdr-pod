@@ -32,7 +32,7 @@ fn abandon(db: &Store, d: &V, c: &V, fx: &mut Effects) -> Result<()> {
         [id],
     )?;
     db.exec("UPDATE messages SET delivery='canceled',error='委任を解除しました',finished=? WHERE chat=? AND delivery IN ('running','queued','held')", params![now(), id])?;
-    db.exec("DELETE FROM streams WHERE chat=?", [id])?;
+    turns::words::settle(db, Some(id), None)?;
     db.exec(
         "UPDATE approvals SET state='expired' WHERE chat=? AND state='open'",
         [id],
@@ -243,10 +243,9 @@ fn abandon_context(db: &Store, p: &V) -> Result<V> {
     if let Some(msg) = d["origin"].as_i64() {
     db.exec("UPDATE messages SET delivery='canceled',outcome='stopped',finished=?,error=? WHERE (root=? OR id=?) AND delivery IN ('queued','held','running')",params![now(),reason,msg,msg])?;
     db.exec("UPDATE approvals SET state='expired' WHERE state='open' AND message IN (SELECT id FROM messages WHERE root=?)",[msg])?;
-    db.exec(
-        "DELETE FROM streams WHERE message IN (SELECT id FROM messages WHERE root=?)",
-        [msg],
-    )?;
+    for row in db.rows("SELECT s.message FROM streams s JOIN messages m ON m.id=s.message WHERE m.root=?", [msg])? {
+        turns::words::settle(db, None, row["message"].as_i64())?;
+    }
     }
     db.exec("UPDATE messages SET outcome='stopped',delivery='canceled',finished=?,error=?
         WHERE mail_dispatch=? AND purpose='question' AND role='peer' AND outcome=''",
@@ -465,7 +464,7 @@ pub fn read(db: &Store, p: &V, output: bool) -> Result<V> {
         && db.has("SELECT 1 FROM dispatches d WHERE d.id=? AND ready IS NULL
             AND json_extract(d.start_facts,'$.terminal') IS NULL AND NOT EXISTS
             (SELECT 1 FROM worker_inputs i JOIN messages m ON m.chat=d.worker
-             WHERE i.dispatch=d.id AND m.id>i.message AND m.role IN ('agent','tool') AND m.body<>''
+             WHERE i.dispatch=d.id AND m.id>i.message AND m.role IN ('agent','progress','tool') AND m.body<>''
              AND NOT EXISTS (SELECT 1 FROM worker_inputs j JOIN dispatches x ON x.id=j.dispatch
                 WHERE x.worker=d.worker AND j.message>i.message AND j.message<=m.id))",
             params![row["dispatchId"]])? {

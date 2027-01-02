@@ -73,7 +73,8 @@ pub(crate) fn accepted(db: &Store, c: &V, mid: i64) -> Result<()> {
 fn matches_lease(db: &Store, row: &V) -> Result<bool> {
     db.has("SELECT 1 FROM provider_turns p JOIN chats c ON c.id=p.chat JOIN messages m ON m.id=p.message
         WHERE p.message=? AND p.generation=? AND p.pid=? AND p.started IS ? AND p.host=? AND p.released IS NULL
-        AND c.token=p.generation AND c.pid=p.pid AND m.chat=c.id AND m.delivery='running'",
+        AND c.token=p.generation AND c.pid=p.pid AND m.chat=c.id AND (m.delivery='running'
+          OR EXISTS(SELECT 1 FROM settings s WHERE s.name='chat.work/'||c.id AND s.value=c.token))",
         params![row["message"],row["generation"],row["pid"],row["started"],row["host"]])
 }
 
@@ -147,11 +148,17 @@ pub(crate) fn resolve(db: &Store, c: &V) -> Result<()> {
     if c["token"].is_null() || !matches!(c.s("kind"), "home" | "chat") {
         return Ok(());
     }
-    let rows = db.rows(
+    let mut rows = db.rows(
         "SELECT p.* FROM provider_turns p JOIN messages m ON m.id=p.message
         WHERE p.chat=? AND p.released IS NULL AND m.delivery='running'",
         [c.s("id")],
     )?;
+    if rows.is_empty()
+        && let Some(row) = working(db, c)?
+        && matches_lease(db, &row)?
+    {
+        rows.push(row);
+    }
     let Some(row) = rows.first() else {
         return Ok(());
     };
@@ -167,18 +174,96 @@ pub(crate) fn resolve(db: &Store, c: &V) -> Result<()> {
         WHERE message=?3 AND generation=?4 AND released IS NULL AND EXISTS(
         SELECT 1 FROM chats c WHERE c.id=provider_turns.chat AND c.pid=provider_turns.pid AND c.token=?4)",
         params![now(),exited,row["message"],row["generation"]])?==1,"プロセスの所有者が変わりました");
+    // The work that it left in the background ended with the same process.
+    if let Some(open) = working(db, c)? {
+        db.exec("UPDATE provider_turns SET released=?1,exited=CASE WHEN ?2 THEN ?1 END
+            WHERE message=?3 AND generation=?4 AND released IS NULL",
+            params![now(),exited,open["message"],row["generation"]])?;
+    }
+    Ok(())
+}
+
+/// Work left in the background outlives the turn that launched it. Keep that
+/// fact with the exact terminal generation, because only the process knows it.
+pub(crate) fn note_background(db: &Store, id: &str, token: &str, open: bool) -> Result<()> {
+    if open {
+        db.exec(
+            "INSERT OR REPLACE INTO settings(name,value)
+            SELECT 'chat.work/'||id,token FROM chats WHERE id=? AND token=? AND kind IN ('home','chat')",
+            params![id, token],
+        )?;
+    } else {
+        db.exec(
+            "DELETE FROM settings WHERE name='chat.work/'||? AND value=?",
+            params![id, token],
+        )?;
+    }
+    Ok(())
+}
+
+/// The newest turn of a process whose background work was still open. Mail or
+/// an automation that it answered since then does not own that work.
+fn working(db: &Store, c: &V) -> Result<Option<V>> {
+    Ok(db
+        .rows(
+            "SELECT p.* FROM provider_turns p JOIN messages m ON m.id=p.message
+        WHERE p.chat=?1 AND p.generation=?2 AND p.accepted IS NOT NULL AND m.delivery='sent' AND m.role IN ('owner','woken')
+          AND EXISTS(SELECT 1 FROM settings WHERE name='chat.work/'||?1 AND value=?2)
+        ORDER BY p.accepted DESC,p.message DESC LIMIT 1",
+            params![c["id"], c["token"]],
+        )?
+        .pop())
+}
+
+/// The terminal is gone, and with it work that still owed an answer. Orca
+/// anchors the offer on the newest turn: structuredAgentSessionWorkingAtStop.
+pub(crate) fn capture_background(db: &Store, c: &V) -> Result<()> {
+    let Some(turn) = working(db, c)? else {
+        return Ok(());
+    };
+    db.exec(
+        "UPDATE settings SET value='lost/'||value WHERE name='chat.work/'||? AND value=?",
+        params![c["id"], c["token"]],
+    )?;
+    // The settings may have changed since this turn ended. The offer continues
+    // the session as it is now, so it is bound to the current ones.
+    db.exec(
+        "UPDATE provider_turns SET guard=? WHERE message=?",
+        params![guard(db, c)?, turn["message"]],
+    )?;
+    offer(db, c, &db.one("SELECT * FROM messages WHERE id=?", [turn.n("message")])?, true)
+}
+
+/// This process closes its own provider to load an updated executable.
+pub(crate) fn close_background(db: &Store, id: &str, token: &str) -> Result<()> {
+    note_background(db, id, token, true)?;
+    let c = db.chat(id)?;
+    if c["token"] != token {
+        return Ok(());
+    }
+    if let Some(turn) = working(db, &c)? {
+        db.exec(
+            "UPDATE provider_turns SET released=?1,exited=?1 WHERE message=?2 AND generation=?3 AND released IS NULL",
+            params![now(), turn["message"], token],
+        )?;
+    }
+    capture_background(db, &c)?;
+    db.exec("UPDATE chats SET pid=NULL WHERE id=? AND token=?", params![id, token])?;
     Ok(())
 }
 
 pub(crate) fn capture(db: &Store, c: &V, m: &V) -> Result<()> {
+    offer(db, c, m, false)
+}
+fn offer(db: &Store, c: &V, m: &V, background: bool) -> Result<()> {
     if !matches!(c.s("kind"), "chat" | "home")
         || !c["room"].is_null()
         || c.s("session").is_empty()
-        || m["role"] != "owner"
+        || !matches!(m.s("role"), "owner" | "woken")
         || m.yes("manual_stop")
         || m.n("id") <= c.n("stopped")
         || m["item"].is_number()
-        || !matches!(m.s("purpose"), "" | "retry" | "continuation")
+        || !matches!(m.s("purpose"), "" | "retry" | "continuation" | "woken")
         || store::chat_goal::guarded(m)
     {
         return Ok(());
@@ -187,7 +272,8 @@ pub(crate) fn capture(db: &Store, c: &V, m: &V) -> Result<()> {
         SELECT p.chat,p.message,?,?,p.exited IS NULL,EXISTS(SELECT 1 FROM approvals a WHERE a.message=p.message AND a.state='open')
         FROM provider_turns p WHERE p.message=? AND p.chat=? AND p.generation=? AND p.accepted IS NOT NULL
         AND p.session=? AND p.guard=? AND p.host=? AND p.released IS NOT NULL AND NOT EXISTS (SELECT 1 FROM restart_offers newer WHERE newer.chat=p.chat AND newer.revision<>1) AND NOT EXISTS
-        (SELECT 1 FROM provider_turns other WHERE other.chat=p.chat AND other.message<>p.message AND other.accepted>=p.accepted)",
-        params![uid(),now(),m["id"],c["id"],c["token"],c["session"],guard(db,c)?,host(db)?])?;
+        (SELECT 1 FROM provider_turns other JOIN messages o ON o.id=other.message WHERE other.chat=p.chat AND other.message<>p.message
+            AND other.accepted>=p.accepted AND (NOT ? OR o.role IN ('owner','woken')))",
+        params![uid(),now(),m["id"],c["id"],c["token"],c["session"],guard(db,c)?,host(db)?,background])?;
     Ok(())
 }

@@ -138,9 +138,6 @@ impl provider::Sink for Login {
     fn event(&mut self, _: &str, _: &str) -> Result<()> {
         Ok(())
     }
-    fn approve(&mut self, _: &str) -> Result<bool> {
-        Ok(false)
-    }
     fn follow(&mut self) -> Result<Option<(i64, String)>> {
         Ok(None)
     }

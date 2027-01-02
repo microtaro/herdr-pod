@@ -89,6 +89,49 @@ fn approve(agent: &str) -> bool {
     }
 }
 
+fn request_command(agent: &str, id: u64, command: &str) {
+    send(match agent {
+        "claude" => json!({"type":"control_request","request_id":id.to_string(),"request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":command}}}),
+        "agy" => json!({"id":id,"method":"session/request_permission","params":{"toolCall":{"title":command},"options":[{"kind":"allow_once","optionId":"yes"},{"kind":"reject_once","optionId":"no"}]}}),
+        _ => json!({"id":id,"method":"item/commandExecution/requestApproval","params":{"command":command}}),
+    });
+}
+fn command_allowed(agent: &str, id: u64) -> bool {
+    let reply = read().unwrap();
+    if agent == "claude" {
+        assert_eq!(reply["response"]["request_id"], id.to_string(), "{reply}");
+        return reply["response"]["response"]["behavior"] == "allow";
+    }
+    assert_eq!(reply["id"], id, "{reply}");
+    reply["result"]["decision"] == "accept" || reply["result"]["outcome"]["optionId"] == "yes"
+}
+
+fn words(agent: &str, text: &str) {
+    match agent {
+        "claude" => {
+            for part in text.split_inclusive('、') {
+                send(json!({"type":"stream_event","session_id":"claude-session","event":{"delta":{"text":part}}}));
+            }
+            send(json!({"type":"assistant","session_id":"claude-session","message":{"content":[{"type":"text","text":text}]}}));
+        }
+        "agy" => for part in text.split_inclusive('、') {
+            send(json!({"method":"session/update","params":{"sessionId":"agy-session","update":{"sessionUpdate":"agent_message_chunk","content":{"text":part}}}}));
+        },
+        _ => {
+            send(json!({"method":"item/started","params":{"threadId":"codex-session","item":{"type":"agentMessage","text":""}}}));
+            send(json!({"method":"item/agentMessage/delta","params":{"threadId":"codex-session","delta":text}}));
+            send(json!({"method":"item/completed","params":{"threadId":"codex-session","item":{"type":"agentMessage","text":text}}}));
+        }
+    }
+}
+fn tool(agent: &str, name: &str) {
+    send(match agent {
+        "claude" => json!({"type":"assistant","session_id":"claude-session","message":{"content":[{"type":"tool_use","id":name,"name":name}]}}),
+        "agy" => json!({"method":"session/update","params":{"sessionId":"agy-session","update":{"sessionUpdate":"tool_call","title":name}}}),
+        _ => json!({"method":"item/started","params":{"threadId":"codex-session","item":{"type":"commandExecution","command":name}}}),
+    });
+}
+
 fn permission_for_readonly() -> bool {
     send(
         json!({"id":92,"method":"session/request_permission","params":{"toolCall":{"title":"write X"},"options":[{"kind":"allow_once","optionId":"yes"},{"kind":"reject_once","optionId":"no"}]}}),
@@ -524,7 +567,10 @@ fn respond(agent: &str, prompt: &str, rid: &V, resumed: bool) -> String {
         // Drop both pipes after accepting a request but before completing it.
         std::process::exit(2);
     }
-    if body.starts_with("利用枠試験") && !Path::new(".quota-once").exists() {
+    if body.starts_with("利用枠が続く") {
+        fs::write(".quota-always", "").unwrap();
+    }
+    if body.starts_with("利用枠試験") && !Path::new(".quota-once").exists() || Path::new(".quota-always").exists() {
         fs::write(".quota-once", "").unwrap();
         if agent == "claude" {
             send(
@@ -789,6 +835,58 @@ fn respond(agent: &str, prompt: &str, rid: &V, resumed: bool) -> String {
             json!({"op":"job.add","title":"定期実行","at":"10:00","days":"daily","prompt":"日次報告"}),
         ),
         "応答待ち" => thread::sleep(Duration::from_secs(2)),
+        "途中の説明" => {
+            words(agent, "まず、設定を読みます。");
+            tool(agent, "読む");
+            words(agent, "次に、原因を調べます。");
+            tool(agent, "調べる");
+            return "直しました。".into();
+        }
+        "最後に道具" => {
+            words(agent, "確認、しました。");
+            tool(agent, "片付け");
+            return if agent == "agy" { String::new() } else { "確認、しました。".into() };
+        }
+        "途中で落ちる" => {
+            words(agent, "ここまで、分かりました。");
+            tool(agent, "調べる");
+            words(agent, "原因は、");
+            thread::sleep(Duration::from_millis(400));
+            std::process::exit(3);
+        }
+        "途中で止める" => {
+            words(agent, "長い、作業を始めます。");
+            thread::sleep(Duration::from_secs(20));
+        }
+        "許可の取り下げ" => {
+            request_command(agent, 301, "first.txt");
+            thread::sleep(Duration::from_millis(900));
+            send(match agent {
+                "claude" => json!({"type":"control_cancel_request","request_id":"301"}),
+                "agy" => json!({"method":"$/cancel_request","params":{"requestId":301}}),
+                _ => json!({"method":"serverRequest/resolved","params":{"threadId":"thread","requestId":301}}),
+            });
+            if agent == "agy" {
+                let reply = read().unwrap();
+                assert_eq!(reply["id"], 301);
+                assert_eq!(reply["result"]["outcome"]["outcome"], "cancelled");
+            }
+            // Only the second request may be answered.
+            request_command(agent, 302, "second.txt");
+            return if command_allowed(agent, 302) { "取り下げ後の許可" } else { "取り下げ後の拒否" }.into();
+        }
+        "長い許可" => {
+            for (id, size) in [(311, 20_000), (312, 200_000)] {
+                request_command(agent, id, &"長".repeat(size / 3));
+                assert!(command_allowed(agent, id));
+            }
+            return "長い許可を確認".into();
+        }
+        "許可待ちで終了" => {
+            request_command(agent, 321, "never.txt");
+            thread::sleep(Duration::from_millis(900));
+            std::process::exit(0);
+        }
         "見送り試験" => {
             let qs = json!([{"id":"which","question":"どちら？","header":"選択"}]);
             if agent == "claude" {
@@ -934,6 +1032,178 @@ fn respond(agent: &str, prompt: &str, rid: &V, resumed: bool) -> String {
     format!("{} {body}", if resumed { "再開" } else { "新規" })
 }
 
+// Frames that the real Codex 0.180.0 sent on 2027-01-02, without its IDs.
+fn note(method: &str, turn: &V, more: V) {
+    let mut params = json!({"threadId":"codex-session","turnId":turn});
+    params.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+    send(json!({"method":method,"params":params}));
+}
+fn said(turn: &V, phase: &str, text: &str) {
+    for method in ["item/started", "item/completed"] {
+        note(method, turn, json!({"item":{"type":"agentMessage","id":text,"phase":phase,"delivery":null,
+            "text":if method == "item/started" { "" } else { text }}}));
+    }
+}
+fn turn_state(turn: &V, state: &str) {
+    let method = if state == "inProgress" { "turn/started" } else { "turn/completed" };
+    send(json!({"method":method,"params":{"threadId":"codex-session","turn":{"id":turn,"status":state}}}));
+}
+/// The goal outlives the process, as it does in Codex.
+const GOAL: &str = ".goal-state";
+fn goal(status: &str) -> V {
+    json!({"threadId":"codex-session","objective":"順に数える","status":status,
+        "tokenBudget":null,"tokensUsed":1,"timeUsedSeconds":1,"createdAt":1,"updatedAt":1})
+}
+fn goal_state(turn: &V, status: &str) {
+    fs::write(GOAL, status).unwrap();
+    note("thread/goal/updated", turn, json!({"goal":goal(status)}));
+}
+/// The notification of a change follows its receipt.
+fn set_goal(req: &V) {
+    let status = text(&req["params"]["status"]);
+    assert_eq!(req["params"], json!({"threadId":"codex-session","status":status,"origin":"user"}));
+    send(json!({"id":req["id"],"result":{"goal":goal(status)}}));
+    goal_state(&V::Null, status);
+}
+fn paused_by_owner() {
+    let pause = read().expect("the goal goes on");
+    assert_eq!(pause["method"], "thread/goal/set", "{pause}");
+    assert_eq!(pause["params"]["status"], "paused");
+    set_goal(&pause);
+}
+/// True when the turn is complete.
+fn codex_signals(prompt: &str, turn: &V) -> bool {
+    let plan = |text: &str| {
+        note("item/started", turn, json!({"item":{"type":"plan","id":"p","text":""}}));
+        for part in ["# 計", "画の下書き"] {
+            note("item/plan/delta", turn, json!({"itemId":"p","delta":part}));
+        }
+        note("item/completed", turn, json!({"item":{"type":"plan","id":"p","text":text}}));
+    };
+    let elicit = |id: u64, meta: V, fields: V| {
+        send(json!({"id":id,"method":"mcpServer/elicitation/request","params":{"threadId":"codex-session","turnId":turn,
+            "serverName":"sigtest","mode":"form","_meta":meta,"message":"Allow the sigtest MCP server to run tool \"write_note\"?",
+            "requestedSchema":{"type":"object","properties":fields}}}));
+        let reply = read().unwrap();
+        assert_eq!(reply["id"], id, "{reply}");
+        reply["result"].clone()
+    };
+    let call = json!({"codex_approval_kind":"mcp_tool_call","persist":["session","always"],"tool_name":"write_note","tool_params":{"text":"first"}});
+    match prompt.lines().last().unwrap_or_default() {
+        "計画だけ返す" => plan("# 計画\n1. 書く\n"),
+        "計画に一言添える" => {
+            plan("# 計画\n1. 書く");
+            said(turn, "final_answer", "進めてよいですか");
+        }
+        "待たずに質問" => {
+            said(turn, "commentary", "色を聞いておきます。");
+            for method in ["item/started", "item/completed"] {
+                note(method, turn, json!({"item":{"type":"agentMessage","id":"ask","phase":"final_answer","delivery":"async",
+                    "text":"好きな色は？\n- 赤\n- 青","questions":[{"title":"好きな色は？","options":["赤","青"]}]}}));
+            }
+            tool("codex", "計算");
+            said(turn, "final_answer", "2 + 3 = 5");
+        }
+        "MCPの許可" => {
+            let replies: Vec<String> = (0..3).map(|id| elicit(id, call.clone(), json!({})).to_string()).collect();
+            said(turn, "final_answer", &format!("MCP {}", replies.join(" ")));
+        }
+        "MCPの入力欄" => {
+            let reply = elicit(0, V::Null, json!({"color":{"type":"string","title":"色","enum":["red","blue"]},"count":{"type":"integer","minimum":1}}));
+            said(turn, "final_answer", &format!("入力 {reply}"));
+        }
+        "目標を続ける" => {
+            goal_state(turn, "active");
+            said(turn, "final_answer", "一");
+            turn_state(turn, "completed");
+            let own = |id: &str| {
+                let id = json!(id);
+                turn_state(&id, "inProgress");
+                id
+            };
+            // Nobody writes anything for these turns.
+            let b = own("goal-b");
+            said(&b, "final_answer", "二");
+            turn_state(&b, "completed");
+            let c = own("goal-c");
+            said(&c, "commentary", "待機します。");
+            let at = std::time::Instant::now();
+            while !Path::new(".goal-go").exists() {
+                assert!(at.elapsed().as_secs() < 15);
+                thread::sleep(Duration::from_millis(20));
+            }
+            said(&c, "final_answer", "三");
+            turn_state(&c, "completed");
+            // The queued input joins the turn that is already open.
+            let d = own("goal-d");
+            said(&d, "commentary", "四を数えます。");
+            let input = read().expect("the queued input");
+            assert_eq!(input["method"], "turn/start", "{input}");
+            assert!(text(&input["params"]["input"][0]["text"]).ends_with("途中の質問"));
+            send(json!({"id":input["id"],"result":{"turn":{"id":d,"status":"inProgress"}}}));
+            said(&d, "final_answer", "七");
+            turn_state(&d, "completed");
+            let e = own("goal-e");
+            let steer = read().expect("the follow-up");
+            assert_eq!(steer["method"], "turn/steer", "{steer}");
+            assert_eq!(steer["params"]["expectedTurnId"], e);
+            send(json!({"id":steer["id"],"result":{"turnId":e}}));
+            said(&e, "final_answer", "追記を反映");
+            turn_state(&e, "completed");
+            let f = own("goal-f");
+            said(&f, "commentary", "六を数えます。");
+            paused_by_owner();
+            let stop = read().expect("missing interrupt");
+            assert_eq!(stop["method"], "turn/interrupt", "{stop}");
+            assert_eq!(stop["params"]["turnId"], f);
+            send(json!({"id":stop["id"],"result":{}}));
+            goal_state(&f, "paused");
+            turn_state(&f, "interrupted");
+            return true;
+        }
+        "目標の途中で止める" => {
+            goal_state(turn, "active");
+            said(turn, "final_answer", "目標を始めました");
+            turn_state(turn, "completed");
+            turn_state(&json!("goal-z"), "inProgress");
+            while read().is_some() {}
+            std::process::exit(0);
+        }
+        "最初の番で止める" => {
+            goal_state(turn, "active");
+            said(turn, "commentary", "目標の作業中です");
+            while read().is_some() {}
+            std::process::exit(0);
+        }
+        "目標中の計画" => {
+            goal_state(turn, "active");
+            said(turn, "commentary", "計画の前です");
+            let at = std::time::Instant::now();
+            while !Path::new(".goal-go").exists() {
+                assert!(at.elapsed().as_secs() < 15);
+                thread::sleep(Duration::from_millis(20));
+            }
+            said(turn, "final_answer", "目標を始めました");
+            turn_state(turn, "completed");
+            turn_state(&json!("goal-p"), "inProgress");
+            return true;
+        }
+        "計画の途中で失敗" => {
+            note("turn/completed", turn, json!({"turn":{"id":turn,"status":"failed","error":{"message":"計画の試験用の失敗"}}}));
+            return true;
+        }
+        "計画の途中で完了" => {
+            goal_state(turn, "complete");
+            said(turn, "final_answer", "計画の間に目標も完了");
+        }
+        "計画の途中で終了" => std::process::exit(0),
+        "止めた後の依頼" => said(turn, "final_answer", "止めた後に返事"),
+        _ => return false,
+    }
+    turn_state(turn, "completed");
+    true
+}
+
 pub const PROVIDERS: &[&str] = &[
     "codex",
     "claude",
@@ -1039,6 +1309,8 @@ pub fn agent(name: &str) {
     let mut launch_instructions = String::new();
     let mut mode = String::from("default");
     let mut refused_plan=false;
+    let mut forms=false;
+    let mut joined=None;
     while let Some(req) = read() {
         let id = &req["id"];
         let params = &req["params"];
@@ -1061,14 +1333,32 @@ pub fn agent(name: &str) {
                 }}));
             }
             "initialize" if name == "codex" => {
-                assert_eq!(params["capabilities"]["experimentalApi"], true);
+                // Listing models opens no thread and asks for no extra capability.
+                if params["clientInfo"]["title"].is_string() {
+                    assert_eq!(params["capabilities"]["experimentalApi"], true);
+                }
                 let result = match fs::read_to_string(".pod-soul-context") {
                     Ok(version) => json!({"userAgent":format!("herdr_bots/{version} (mock)")}),
                     Err(_) => json!({}),
                 };
                 send(json!({"id":id,"result":result}));
             }
-            "initialize" | "session/set_model" => send(json!({"id":id,"result":{}})),
+            "thread/goal/get" => {
+                let status = fs::read_to_string(GOAL);
+                send(json!({"id":id,"result":{"goal":status.ok().map(|s| goal(&s))}}));
+            }
+            "thread/goal/set" => set_goal(&req),
+            "turn/interrupt" if text(&params["turnId"]).starts_with("goal-") => {
+                joined = None;
+                send(json!({"id":id,"result":{}}));
+                turn_state(&params["turnId"], "interrupted");
+            }
+            "initialize" | "session/set_model" => {
+                if req["method"] == "initialize" {
+                    forms = params["clientCapabilities"] == json!({"elicitation":{"form":{}}});
+                }
+                send(json!({"id":id,"result":{}}))
+            }
             "config/read" => send(json!({"id":id,"result":{"config":{},"origins":{}}})),
             "model/list" => {
                 let models = if Path::new(".pod-launch-controls").is_file() {
@@ -1098,10 +1388,32 @@ pub fn agent(name: &str) {
                 send(
                     json!({"id":id,"result":{"thread":{"id":"codex-session"},"model":"observed-test-model"}}),
                 );
+                // Codex goes on with an active goal at once.
+                if resumed && fs::read_to_string(GOAL).is_ok_and(|s| s == "active") {
+                    goal_state(&V::Null, "active");
+                    turn_state(&json!("goal-r"), "inProgress");
+                    joined = Some("goal-r");
+                    fs::write(".goal-went-on", "").unwrap();
+                }
             }
             "session/new" | "session/load" => {
                 resumed = req["method"] == "session/load";
                 send(json!({"id":id,"result":{"sessionId":"agy-session"}}));
+            }
+            // What agy 1.6.7 sends once the client can show forms.
+            "session/prompt" if name == "agy" && text(&params["prompt"][0]["text"]).ends_with("入力欄で質問") => {
+                assert!(forms);
+                send(json!({"id":"1","method":"elicitation/create","params":{"sessionId":"agy-session","toolCallId":"call","mode":"form",
+                    "message":"The agent has 2 questions.","requestedSchema":{"type":"object","properties":{
+                    "q1":{"type":"string","title":"飲み物は？","oneOf":[{"const":"1","title":"お茶"},{"const":"2","title":"水"}]},
+                    "q1_other":{"type":"string","title":"Other"},
+                    "q2":{"type":"array","title":"付け合わせは？","items":{"anyOf":[{"const":"1","title":"卵"},{"const":"2","title":"のり"}]}},
+                    "q2_other":{"type":"string","title":"Other"}}}}}));
+                let reply = read().unwrap();
+                assert_eq!(reply["id"], "1");
+                words(name, &format!("選択 {}", reply["result"]));
+                send(json!({"id":id,"result":{"stopReason":"end_turn"}}));
+                resumed = true;
             }
             "session/prompt" => {
                 let answer = process(name, text(&params["prompt"][0]["text"]), id, resumed);
@@ -1186,7 +1498,9 @@ pub fn agent(name: &str) {
                         include_bytes!("../../mods/bots/faces/A1.webp")
                     );
                 }
-                let turn = json!({"id":id.to_string(),"status":"completed"});
+                // An input joins the turn that is already open.
+                let joins = joined.take();
+                let turn = json!({"id":joins.map_or(id.to_string(), str::to_owned),"status":"completed"});
                 send(json!({"id":id,"result":{"turn":turn}}));
                 if prompt.ends_with("審査通知を確認") {
                     for (thread,tid,key) in [("other",turn["id"].clone(),"a"),("codex-session",json!("old"),"b"),
@@ -1207,10 +1521,18 @@ pub fn agent(name: &str) {
                     resumed=true;
                     continue;
                 }
+                if codex_signals(prompt, &turn["id"]) {
+                    if prompt.ends_with("目標中の計画") {
+                        joined = Some("goal-p");
+                    }
+                    resumed = true;
+                    continue;
+                }
                 let answer = if let Some(label) = mode_probe(prompt) {
                     let collaboration = &params["collaborationMode"];
                     assert_eq!(collaboration["settings"]["model"], "test-dispatch");
-                    format!("{label} {}", text(&collaboration["mode"]))
+                    // The open turn keeps the mode that it began with.
+                    format!("{label} {}", if joins.is_some() { "default" } else { text(&collaboration["mode"]) })
                 } else if prompt.ends_with("Codex 次の権限を確認") {
                     format!("新規ターンの権限 {}", text(&params["approvalsReviewer"]))
                 } else if prompt.ends_with("追送設定の変更を待つ") {
@@ -1327,7 +1649,7 @@ pub fn agent(name: &str) {
                     send(json!({"type":"result","uuid":"ended","session_id":"claude-session","subtype":"success","result":"背景作業を完了しました"}));
                     continue;
                 }
-                if let Some(kind)=["手渡し","通知だけ","許可","失敗","割込","止めた子","重なる","重なる中断","重なる先着","重なる二度","重なる旧版","重なる旧版先着","落ちる","計画"].into_iter()
+                if let Some(kind)=["手渡し","通知だけ","許可","失敗","割込","止めた子","重なる","重なる中断","重なる先着","重なる二度","重なる旧版","重なる旧版先着","落ちる","計画","間に連絡"].into_iter()
                     .find(|kind|prompt.ends_with(&format!("裏の担当に頼む {kind}"))) {
                     late_reply(kind);
                     continue;
@@ -1355,6 +1677,19 @@ pub fn agent(name: &str) {
                     assert_eq!(follow["message"]["content"][0]["text"],"代替の追記");
                     send(json!({"type":"user","uuid":follow["uuid"]}));
                     send(json!({"type":"result","session_id":"claude-session","result":format!("追記を {mode} で受理")}));
+                    continue;
+                }
+                if prompt.ends_with("追記の後の許可") {
+                    send(json!({"type":"system","subtype":"init","session_id":"claude-session"}));
+                    send(json!({"type":"assistant","message":{"content":[{"type":"text","text":"着手"}]}}));
+                    let follow = read().unwrap();
+                    assert_eq!(follow["message"]["content"][0]["text"], "許可より前の追記");
+                    send(json!({"type":"control_request","request_id":"card","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"touch late.txt"}}}));
+                    assert_eq!(read().unwrap()["response"]["request_id"], "card");
+                    send(json!({"type":"assistant","message":{"content":[{"type":"text","text":"許可の後"}]}}));
+                    thread::sleep(Duration::from_millis(400));
+                    send(json!({"type":"user","uuid":follow["uuid"]}));
+                    send(json!({"type":"result","session_id":"claude-session","result":"追記も許可も確認"}));
                     continue;
                 }
                 if prompt.ends_with("Claude 実際は承認待ち") {
@@ -1429,7 +1764,7 @@ pub fn agent(name: &str) {
                     let home=std::path::PathBuf::from(env::var_os("HERDR_BOTS_HOME").unwrap());
                     send(json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"tool1","name":"Agent"}]}}));
                     send(json!({"type":"system","subtype":"task_started","session_id":"claude-session","tool_use_id":"tool1","task_id":"child"}));
-                    send(json!({"type":"result","session_id":"claude-session","result":"今回の自動化だけの返答"}));
+                    send(json!({"type":"result","session_id":"claude-session","result":"始めました"}));
                     if prompt.ends_with("自動化の背景切断") { return; }
                     send(json!({"type":"system","subtype":"task_notification","tool_use_id":"other","task_id":"child","status":"completed"}));
                     std::fs::write(home.join("foreground-ended"),b"").unwrap();
@@ -1439,7 +1774,17 @@ pub fn agent(name: &str) {
                         thread::sleep(Duration::from_millis(25));
                     }
                     send(json!({"type":"system","subtype":"task_notification","tool_use_id":"tool1","task_id":"child","status":"completed"}));
-                    send(json!({"type":"result","result":"別の遅延回答"}));
+                    // Claude answers for the finished work by itself, and starts more.
+                    let origin=json!({"kind":"task-notification"});
+                    words("claude","一つ目、終わり");
+                    send(json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"tool2","name":"Agent"}]}}));
+                    send(json!({"type":"system","subtype":"task_started","session_id":"claude-session","tool_use_id":"tool2","task_id":"second"}));
+                    send(json!({"type":"result","session_id":"claude-session","num_turns":1,"result":"一つ目、終わり","origin":origin}));
+                    thread::sleep(Duration::from_millis(600));
+                    send(json!({"type":"system","subtype":"task_notification","tool_use_id":"tool2","task_id":"second","status":"completed"}));
+                    thread::sleep(Duration::from_millis(600));
+                    words("claude","今回の自動化だけの返答");
+                    send(json!({"type":"result","session_id":"claude-session","num_turns":1,"result":"今回の自動化だけの返答","origin":origin}));
                     continue;
                 }
                 let answer = if prompt.ends_with("一括の準備確認") {
@@ -1519,6 +1864,21 @@ fn late_reply(kind: &str) {
         root(json!({"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":id("helper")}]}));
         send(json!({"type":"control_response","response":{"request_id":change["request_id"],"subtype":"success"}}));
         return;
+    }
+    if kind == "間に連絡" {
+        // Another agent's mail has a turn of its own while the helper works.
+        let mut mail = read().expect("missing mail");
+        if text(&mail["message"]["content"][0]["text"]).ends_with("返事の途中で落ちる連絡") {
+            mail["isReplay"] = json!(true);
+            root(mail);
+            say("連絡を読んでいます");
+            while read().is_some() {}
+            std::process::exit(0);
+        }
+        mail["isReplay"] = json!(true);
+        root(mail);
+        say("連絡を受けました");
+        root(json!({"type":"result","subtype":"success","uuid":id("mail"),"is_error":false,"num_turns":1,"result":"連絡を受けました"}));
     }
     let begin = std::time::Instant::now();
     while !home.join("release-helper").is_file() {
